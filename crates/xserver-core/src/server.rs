@@ -1,7 +1,9 @@
 //! Minimal X11 core sessions (C-4 - C-13) driven over local Unix streams.
 //!
-//! The owner calls `adopt`, then repeatedly `run_until_idle`. There are no
-//! callbacks, no background threads, and no host ABI in G2.
+//! G2 owners adopt streams and call `run_until_idle`.  The embedded host
+//! (G3) instead drives `dispatch` with a work budget and drains host events;
+//! both share the same request handling, so resources, commits, and cleanup
+//! mean the same thing in either mode.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
@@ -12,10 +14,11 @@ use xserver_wire::generated::core::{
     decode_create_pixmap_request, decode_create_window_request, decode_destroy_window_request,
     decode_free_gc_request, decode_free_pixmap_request, decode_get_geometry_request,
     decode_get_image_request, decode_list_fonts_with_info_request, decode_map_window_request,
-    decode_poly_fill_rectangle_request, decode_query_extension_request, encode_get_geometry_reply,
-    encode_get_image_reply, encode_list_fonts_with_info_reply, encode_query_extension_reply,
-    CreateGCRequest, GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply,
-    CW_BACK_PIXEL, CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT,
+    decode_poly_fill_rectangle_request, decode_query_extension_request,
+    decode_unmap_window_request, encode_get_geometry_reply, encode_get_image_reply,
+    encode_list_fonts_with_info_reply, encode_query_extension_reply, CreateGCRequest,
+    GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply, CW_BACK_PIXEL,
+    CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
     ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH,
     ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, GC_BACKGROUND,
     GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
@@ -27,89 +30,99 @@ use xserver_wire::{
 };
 
 use crate::draw::{fill_rectangles, Gc, Rect, PIXEL_MASK};
+use crate::host::{HostState, Limits};
+use crate::poll::PollSet;
 use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
 use crate::setup;
 
 pub type ClientId = u64;
 
-const STRUCTURE_NOTIFY: u32 = 1 << 17;
-const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
-const SUPPORTED_CW: u32 = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK;
-const SUPPORTED_GC: u32 = GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND | GC_BACKGROUND;
+pub(crate) const STRUCTURE_NOTIFY: u32 = 1 << 17;
+pub(crate) const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
+pub(crate) const SUPPORTED_CW: u32 =
+    CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK;
+pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND | GC_BACKGROUND;
 const XID_MASK: u32 = 0x0003_FFFF;
 const XID_BASE_START: u32 = 0x0100_0000;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClientState {
+pub(crate) enum ClientState {
     AwaitingSetup,
     Active,
     Closing,
 }
 
-struct Client {
-    stream: UnixStream,
-    order: Option<ByteOrder>,
-    decoder: FrameDecoder,
-    output: Vec<u8>,
-    output_pos: usize,
+pub(crate) struct Client {
+    pub(crate) stream: UnixStream,
+    pub(crate) order: Option<ByteOrder>,
+    pub(crate) decoder: FrameDecoder,
+    pub(crate) output: Vec<u8>,
+    pub(crate) output_pos: usize,
     /// Next request sequence, starting at one after setup.
-    sequence: u16,
+    pub(crate) sequence: u16,
     /// Last completely processed request sequence.
-    last_sequence: u16,
-    base: u32,
-    mask: u32,
-    state: ClientState,
+    pub(crate) last_sequence: u16,
+    pub(crate) base: u32,
+    pub(crate) mask: u32,
+    pub(crate) state: ClientState,
+    /// Queued output exceeded the configured bound; disconnect after cleanup.
+    pub(crate) overflow: bool,
+    /// `EPOLLOUT` interest is currently enabled for this client.
+    pub(crate) wants_write: bool,
+    /// `EPOLLIN` interest is currently enabled for this client.
+    pub(crate) wants_read: bool,
 }
 
-struct Window {
-    parent: u32,
-    owner: Option<ClientId>,
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-    border_width: u16,
-    depth: u8,
-    input_only: bool,
-    mapped: bool,
-    override_redirect: bool,
-    background_pixel: u32,
-    border_pixel: u32,
-    selections: BTreeMap<ClientId, u32>,
-    children: Vec<u32>,
-    pixels: Vec<u32>,
+pub(crate) struct Window {
+    pub(crate) parent: u32,
+    pub(crate) owner: Option<ClientId>,
+    pub(crate) x: i16,
+    pub(crate) y: i16,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) border_width: u16,
+    pub(crate) depth: u8,
+    pub(crate) input_only: bool,
+    pub(crate) mapped: bool,
+    pub(crate) override_redirect: bool,
+    pub(crate) background_pixel: u32,
+    pub(crate) border_pixel: u32,
+    pub(crate) selections: BTreeMap<ClientId, u32>,
+    pub(crate) children: Vec<u32>,
+    pub(crate) pixels: Vec<u32>,
+    /// Surface identity for a root-child `InputOutput` window (C-16).
+    pub(crate) surface: Option<crate::host::SurfaceId>,
 }
 
-struct Pixmap {
-    owner: ClientId,
-    width: u16,
-    height: u16,
-    depth: u8,
-    pixels: Vec<u32>,
+pub(crate) struct Pixmap {
+    pub(crate) owner: ClientId,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) depth: u8,
+    pub(crate) pixels: Vec<u32>,
 }
 
-struct GcResource {
-    owner: ClientId,
-    gc: Gc,
+pub(crate) struct GcResource {
+    pub(crate) owner: ClientId,
+    pub(crate) gc: Gc,
 }
 
-struct CreateWindowEvent {
-    parent: u32,
-    window: u32,
-    x: i16,
-    y: i16,
-    width: u16,
-    height: u16,
-    border_width: u16,
-    override_redirect: bool,
+pub(crate) struct CreateWindowEvent {
+    pub(crate) parent: u32,
+    pub(crate) window: u32,
+    pub(crate) x: i16,
+    pub(crate) y: i16,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) border_width: u16,
+    pub(crate) override_redirect: bool,
 }
 
 #[derive(Clone, Copy)]
-struct ClipRect {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
+pub(crate) struct ClipRect {
+    pub(crate) x0: i32,
+    pub(crate) y0: i32,
+    pub(crate) x1: i32,
+    pub(crate) y1: i32,
 }
 
 impl ClipRect {
@@ -126,6 +139,9 @@ pub struct ServerConfig {
     pub root_height: u16,
     pub max_request_units: u16,
     pub max_clients: usize,
+    /// Host-facing limits; only the embedded mode uses them.
+    pub limits: Limits,
+    pub embedded: bool,
 }
 
 impl ServerConfig {
@@ -137,6 +153,8 @@ impl ServerConfig {
             root_height: 480,
             max_request_units: ADVERTISED_REQUEST_UNITS,
             max_clients: 64,
+            limits: Limits::default(),
+            embedded: false,
         }
     }
 
@@ -182,18 +200,24 @@ impl From<std::io::Error> for ServerError {
 }
 
 pub struct Server {
-    cookie: Vec<u8>,
-    registry: ExtensionRegistry,
-    root: u32,
-    root_width: u16,
-    root_height: u16,
-    max_request_units: u16,
-    max_clients: usize,
-    windows: BTreeMap<u32, Window>,
-    pixmaps: BTreeMap<u32, Pixmap>,
-    gcs: BTreeMap<u32, GcResource>,
-    clients: BTreeMap<ClientId, Client>,
-    next_client_id: ClientId,
+    pub(crate) cookie: Vec<u8>,
+    pub(crate) registry: ExtensionRegistry,
+    pub(crate) root: u32,
+    pub(crate) root_width: u16,
+    pub(crate) root_height: u16,
+    pub(crate) max_request_units: u16,
+    pub(crate) max_clients: usize,
+    pub(crate) windows: BTreeMap<u32, Window>,
+    pub(crate) pixmaps: BTreeMap<u32, Pixmap>,
+    pub(crate) gcs: BTreeMap<u32, GcResource>,
+    pub(crate) clients: BTreeMap<ClientId, Client>,
+    pub(crate) next_client_id: ClientId,
+    /// Host-facing surfaces, events, leases, and seat state.
+    pub(crate) host: HostState,
+    /// Borrowed level-triggered descriptor; only in embedded mode.
+    pub(crate) poll: Option<PollSet>,
+    /// Window and pixmap pixel storage in bytes (C-25).
+    pub(crate) pixel_bytes_used: usize,
 }
 
 impl Server {
@@ -222,6 +246,12 @@ impl Server {
             selections: BTreeMap::new(),
             children: Vec::new(),
             pixels: vec![0; width as usize * height as usize],
+            surface: None,
+        };
+        let poll = if config.embedded {
+            Some(PollSet::new()?)
+        } else {
+            None
         };
         let mut windows = BTreeMap::new();
         windows.insert(root, root_window);
@@ -238,6 +268,9 @@ impl Server {
             gcs: BTreeMap::new(),
             clients: BTreeMap::new(),
             next_client_id: 0,
+            host: HostState::new(config.limits, config.embedded),
+            poll,
+            pixel_bytes_used: width as usize * height as usize * 4,
         })
     }
 
@@ -254,17 +287,32 @@ impl Server {
     }
 
     /// Take ownership of a connected local stream and begin setup. The stream
-    /// becomes nonblocking; the caller keeps ownership only on error.
+    /// becomes nonblocking; a G2 caller keeps ownership only on error.
     pub fn adopt(&mut self, stream: UnixStream) -> Result<ClientId, ServerError> {
+        self.try_adopt(stream).map_err(|(_, error)| error)
+    }
+
+    /// Adopt a connected local stream, handing it back unchanged on failure so
+    /// the embedded caller retains ownership (C-14).
+    pub fn try_adopt(&mut self, stream: UnixStream) -> Result<ClientId, (UnixStream, ServerError)> {
         if self.clients.len() >= self.max_clients {
-            return Err(ServerError::TooManyClients);
+            return Err((stream, ServerError::TooManyClients));
         }
-        stream.set_nonblocking(true)?;
+        if let Err(error) = stream.set_nonblocking(true) {
+            return Err((stream, ServerError::Io(error)));
+        }
         let id = self.next_client_id;
         let used: BTreeSet<u32> = self.clients.values().map(|client| client.base).collect();
-        let slot = (0..64u32)
-            .find(|slot| !used.contains(&(XID_BASE_START | (slot << 18))))
-            .ok_or(ServerError::TooManyClients)?;
+        let Some(slot) = (0..64u32).find(|slot| !used.contains(&(XID_BASE_START | (slot << 18))))
+        else {
+            return Err((stream, ServerError::TooManyClients));
+        };
+        if let Some(poll) = self.poll.as_mut() {
+            use std::os::unix::io::AsRawFd;
+            if let Err(error) = poll.add(stream.as_raw_fd()) {
+                return Err((stream, ServerError::Io(error)));
+            }
+        }
         self.next_client_id += 1;
         let base = XID_BASE_START | (slot << 18);
         self.clients.insert(
@@ -280,6 +328,9 @@ impl Server {
                 base,
                 mask: XID_MASK,
                 state: ClientState::AwaitingSetup,
+                overflow: false,
+                wants_write: false,
+                wants_read: true,
             },
         );
         Ok(id)
@@ -294,18 +345,19 @@ impl Server {
             let ids: Vec<ClientId> = self.clients.keys().copied().collect();
             for id in &ids {
                 if self.clients.contains_key(id) {
-                    progress += self.read_client(*id);
-                }
-            }
-            for id in &ids {
-                if self.clients.contains_key(id) {
-                    progress += self.process_client(*id);
+                    progress += usize::from(self.read_chunk(*id));
                 }
             }
             let ids: Vec<ClientId> = self.clients.keys().copied().collect();
             for id in &ids {
-                if self.clients.contains_key(id) {
-                    progress += self.flush_client(*id);
+                while self.clients.contains_key(id) && self.process_one(*id) {
+                    progress += 1;
+                }
+            }
+            let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+            for id in &ids {
+                while self.clients.contains_key(id) && self.flush_chunk(*id) {
+                    progress += 1;
                 }
             }
             self.reap();
@@ -317,143 +369,137 @@ impl Server {
         total
     }
 
-    fn read_client(&mut self, id: ClientId) -> usize {
+    /// One nonblocking read; reports whether it moved bytes or closed a client.
+    pub(crate) fn read_chunk(&mut self, id: ClientId) -> bool {
         let mut buffer = [0u8; 8192];
-        let mut read = 0;
-        loop {
-            let result = {
-                let Some(client) = self.clients.get_mut(&id) else {
-                    return read;
-                };
-                client.stream.read(&mut buffer)
+        let result = {
+            let Some(client) = self.clients.get_mut(&id) else {
+                return false;
             };
-            match result {
-                Ok(0) => {
-                    self.drop_client(id);
-                    return read + 1;
+            client.stream.read(&mut buffer)
+        };
+        match result {
+            Ok(0) => {
+                self.drop_client(id);
+                true
+            }
+            Ok(count) => {
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.decoder.feed(&buffer[..count]);
                 }
-                Ok(count) => {
-                    if let Some(client) = self.clients.get_mut(&id) {
-                        client.decoder.feed(&buffer[..count]);
-                    }
-                    read += count;
+                true
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+            Err(_) => {
+                self.drop_client(id);
+                true
+            }
+        }
+    }
+
+    /// Handle at most one complete setup frame or request.
+    pub(crate) fn process_one(&mut self, id: ClientId) -> bool {
+        let Some(state) = self.clients.get(&id).map(|client| client.state) else {
+            return false;
+        };
+        if state == ClientState::Closing {
+            return false;
+        }
+        if state == ClientState::AwaitingSetup {
+            let polled = {
+                let client = self.clients.get_mut(&id).expect("client exists");
+                client.decoder.poll_setup().map(|poll| match poll {
+                    SetupPoll::Frame(frame) => Some(frame.to_vec()),
+                    SetupPoll::Pending => None,
+                })
+            };
+            return match polled {
+                Ok(Some(frame)) => {
+                    self.handle_setup(id, &frame);
+                    true
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Ok(None) => false,
                 Err(_) => {
+                    let order = self
+                        .clients
+                        .get(&id)
+                        .and_then(|client| client.order)
+                        .unwrap_or(ByteOrder::Little);
+                    self.fail_setup(id, order, b"setup frame exceeds the advertised cap");
+                    true
+                }
+            };
+        }
+        let Some(order) = self.clients.get(&id).and_then(|client| client.order) else {
+            return false;
+        };
+        let header = {
+            let client = self.clients.get(&id).expect("client exists");
+            client.decoder.peek(4).to_vec()
+        };
+        if header.len() < 4 {
+            return false;
+        }
+        let polled: Result<Option<Vec<u8>>, xserver_wire::WireError> = {
+            let client = self.clients.get_mut(&id).expect("client exists");
+            match client.decoder.poll(order) {
+                Ok(FramePoll::Frame(frame)) => Ok(Some(frame.to_vec())),
+                Ok(FramePoll::Pending) => Ok(None),
+                Ok(FramePoll::Closed) => {
                     self.drop_client(id);
-                    return read + 1;
+                    return true;
                 }
+                Err(error) => Err(error),
+            }
+        };
+        match polled {
+            Ok(Some(frame)) => {
+                self.handle_request(id, &frame);
+                if self
+                    .clients
+                    .get(&id)
+                    .map(|client| client.overflow)
+                    .unwrap_or(false)
+                {
+                    self.drop_client(id);
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                let minor = if header[0] >= 128 {
+                    header[1] as u16
+                } else {
+                    0
+                };
+                let sequence = self.take_sequence(id);
+                self.send_error(
+                    id,
+                    wire_error_code(error.kind),
+                    sequence,
+                    error.bad_value,
+                    header[0],
+                    minor,
+                );
+                true
             }
         }
-        read
     }
 
-    fn process_client(&mut self, id: ClientId) -> usize {
-        let mut processed = 0;
-        while let Some(client) = self.clients.get(&id) {
-            let state = client.state;
-            match state {
-                ClientState::AwaitingSetup => {
-                    let polled = {
-                        let client = self.clients.get_mut(&id).expect("client exists");
-                        client.decoder.poll_setup().map(|poll| match poll {
-                            SetupPoll::Frame(frame) => Some(frame.to_vec()),
-                            SetupPoll::Pending => None,
-                        })
-                    };
-                    match polled {
-                        Ok(Some(frame)) => {
-                            processed += 1;
-                            if !self.handle_setup(id, &frame) {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            processed += 1;
-                            let order = self
-                                .clients
-                                .get(&id)
-                                .and_then(|client| client.order)
-                                .unwrap_or(ByteOrder::Little);
-                            let _ = error;
-                            self.fail_setup(id, order, b"setup frame exceeds the advertised cap");
-                            break;
-                        }
-                    }
-                }
-                ClientState::Active => {
-                    let Some(order) = self.clients.get(&id).and_then(|client| client.order) else {
-                        break;
-                    };
-                    let header = {
-                        let client = self.clients.get(&id).expect("client exists");
-                        client.decoder.peek(4).to_vec()
-                    };
-                    if header.len() < 4 {
-                        break;
-                    }
-                    let polled: Result<Option<Vec<u8>>, xserver_wire::WireError> = {
-                        let client = self.clients.get_mut(&id).expect("client exists");
-                        match client.decoder.poll(order) {
-                            Ok(FramePoll::Frame(frame)) => Ok(Some(frame.to_vec())),
-                            Ok(FramePoll::Pending | FramePoll::Closed) => Ok(None),
-                            Err(error) => Err(error),
-                        }
-                    };
-                    match polled {
-                        Ok(Some(frame)) => {
-                            processed += 1;
-                            self.handle_request(id, &frame);
-                        }
-                        Ok(None) => {
-                            if order.u16([header[2], header[3]]) == 0 {
-                                self.drop_client(id);
-                                processed += 1;
-                            }
-                            break;
-                        }
-                        Err(error) => {
-                            processed += 1;
-                            let minor = if header[0] >= 128 {
-                                header[1] as u16
-                            } else {
-                                0
-                            };
-                            let sequence = self.take_sequence(id);
-                            self.send_error(
-                                id,
-                                wire_error_code(error.kind),
-                                sequence,
-                                error.bad_value,
-                                header[0],
-                                minor,
-                            );
-                        }
-                    }
-                }
-                ClientState::Closing => break,
-            }
-        }
-        processed
-    }
-
-    fn flush_client(&mut self, id: ClientId) -> usize {
-        let mut written = 0;
+    /// Flush one nonblocking write chunk.
+    pub(crate) fn flush_chunk(&mut self, id: ClientId) -> bool {
         let mut drop = false;
+        let mut progress = false;
         if let Some(client) = self.clients.get_mut(&id) {
-            while client.output_pos < client.output.len() {
+            if client.output_pos < client.output.len() {
                 match client.stream.write(&client.output[client.output_pos..]) {
-                    Ok(0) => break,
+                    Ok(0) => {}
                     Ok(count) => {
                         client.output_pos += count;
-                        written += count;
+                        progress = true;
                     }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        drop = true;
-                        break;
-                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => drop = true,
                 }
             }
             if client.output_pos == client.output.len() {
@@ -463,11 +509,12 @@ impl Server {
         }
         if drop {
             self.drop_client(id);
+            return true;
         }
-        written
+        progress
     }
 
-    fn reap(&mut self) {
+    pub(crate) fn reap(&mut self) {
         let ids: Vec<ClientId> = self
             .clients
             .iter()
@@ -562,7 +609,16 @@ impl Server {
             2 => self.change_window_attributes(id, order, sequence, frame),
             4 => self.destroy_window(id, order, sequence, frame),
             8 => self.map_window(id, order, sequence, frame),
+            10 => self.unmap_window(id, order, sequence, frame),
             14 => self.get_geometry(id, order, sequence, frame),
+            26 => self.grab_pointer(id, order, sequence, frame),
+            27 => self.ungrab_pointer(id, order, sequence, frame),
+            31 => self.grab_keyboard(id, order, sequence, frame),
+            32 => self.ungrab_keyboard(id, order, sequence, frame),
+            38 => self.query_pointer(id, order, sequence, frame),
+            42 => self.set_input_focus(id, order, sequence, frame),
+            43 => self.get_input_focus(id, order, sequence, frame),
+            44 => self.query_keymap(id, order, sequence, frame),
             50 => self.list_fonts_with_info(id, order, sequence, frame),
             53 => self.create_pixmap(id, order, sequence, frame),
             54 => self.free_pixmap(id, order, sequence, frame),
@@ -679,6 +735,11 @@ impl Server {
         let background = request.value_list.background_pixel.unwrap_or(0) & PIXEL_MASK;
         let border = request.value_list.border_pixel.unwrap_or(0) & PIXEL_MASK;
         let override_redirect = request.value_list.override_redirect.unwrap_or(0) != 0;
+        let pixel_bytes = request.width as usize * request.height as usize * 4;
+        if !input_only && self.pixel_bytes_used + pixel_bytes > self.host.limits.max_pixmap_bytes {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 1, 0);
+            return;
+        }
         let pixels = if input_only {
             Vec::new()
         } else {
@@ -705,7 +766,11 @@ impl Server {
             selections,
             children: Vec::new(),
             pixels,
+            surface: None,
         };
+        if !input_only {
+            self.pixel_bytes_used += pixel_bytes;
+        }
         if let Some(parent) = self.windows.get_mut(&request.parent) {
             parent.children.push(request.wid);
         }
@@ -826,6 +891,14 @@ impl Server {
         if window.mapped {
             return;
         }
+        if window.parent == self.root
+            && !window.input_only
+            && window.surface.is_none()
+            && self.host.surface_count() >= self.host.limits.max_surfaces
+        {
+            self.send_error(id, ERROR_ALLOC, sequence, request.window, 8, 0);
+            return;
+        }
         window.mapped = true;
         let parent = window.parent;
         let override_redirect = window.override_redirect;
@@ -854,6 +927,58 @@ impl Server {
                 map_notify(order, seq, event, request.window, override_redirect)
             });
         }
+        self.host_mapped_window(request.window);
+    }
+
+    fn unmap_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_unmap_window_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 10, 0, error);
+                return;
+            }
+        };
+        if request.window == self.root {
+            self.send_error(id, ERROR_MATCH, sequence, request.window, 10, 0);
+            return;
+        }
+        let Some(window) = self.windows.get_mut(&request.window) else {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 10, 0);
+            return;
+        };
+        if !window.mapped {
+            return;
+        }
+        window.mapped = false;
+        let parent = window.parent;
+        let mut targets = Vec::new();
+        let window_selections = self
+            .windows
+            .get(&request.window)
+            .map(|window| window.selections.clone())
+            .unwrap_or_default();
+        for (client, mask) in window_selections {
+            if mask & STRUCTURE_NOTIFY != 0 {
+                targets.push((client, request.window));
+            }
+        }
+        if let Some(parent_window) = self.windows.get(&parent) {
+            for (client, mask) in &parent_window.selections {
+                if mask & SUBSTRUCTURE_NOTIFY != 0 {
+                    targets.push((*client, parent));
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for (target, event) in targets {
+            self.send_event(target, Some((id, sequence)), |order, seq| {
+                unmap_notify(order, seq, event, request.window)
+            });
+        }
+        self.drop_grabs_on(request.window);
+        self.host_unmapped_window(request.window);
+        self.host_tree_changed();
     }
 
     fn get_geometry(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -945,6 +1070,12 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.width as u32, 53, 0);
             return;
         }
+        let pixel_bytes = request.width as usize * request.height as usize * 4;
+        if self.pixel_bytes_used + pixel_bytes > self.host.limits.max_pixmap_bytes {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 53, 0);
+            return;
+        }
+        self.pixel_bytes_used += pixel_bytes;
         self.pixmaps.insert(
             request.pid,
             Pixmap {
@@ -965,7 +1096,11 @@ impl Server {
                 return;
             }
         };
-        if self.pixmaps.remove(&request.pixmap).is_none() {
+        if let Some(pixmap) = self.pixmaps.remove(&request.pixmap) {
+            self.pixel_bytes_used = self
+                .pixel_bytes_used
+                .saturating_sub(pixmap.width as usize * pixmap.height as usize * 4);
+        } else {
             self.send_error(id, ERROR_PIXMAP, sequence, request.pixmap, 54, 0);
         }
     }
@@ -1123,6 +1258,9 @@ impl Server {
                 &rectangles,
                 |x, y| clips.iter().any(|clip| clip.contains(x, y)),
             );
+        }
+        if self.windows.contains_key(&request.drawable) {
+            self.host_draw_window(request.drawable, &rectangles);
             return;
         }
         if let Some(pixmap) = self.pixmaps.get_mut(&request.drawable) {
@@ -1275,8 +1413,12 @@ impl Server {
         self.queue(id, list_extensions_reply(order, sequence, &names));
     }
 
-    fn send_event<F>(&mut self, target: ClientId, current: Option<(ClientId, u16)>, build: F)
-    where
+    pub(crate) fn send_event<F>(
+        &mut self,
+        target: ClientId,
+        current: Option<(ClientId, u16)>,
+        build: F,
+    ) where
         F: FnOnce(ByteOrder, u16) -> [u8; 32],
     {
         let Some(client) = self.clients.get(&target) else {
@@ -1293,12 +1435,17 @@ impl Server {
             _ => client.last_sequence,
         };
         let bytes = build(order, sequence);
+        let limit = self.host.limits.max_output_bytes;
         if let Some(client) = self.clients.get_mut(&target) {
+            if client.output.len() + bytes.len() > limit {
+                client.overflow = true;
+                return;
+            }
             client.output.extend_from_slice(&bytes);
         }
     }
 
-    fn send_error(
+    pub(crate) fn send_error(
         &mut self,
         id: ClientId,
         code: u8,
@@ -1314,7 +1461,7 @@ impl Server {
         self.queue(id, bytes.to_vec());
     }
 
-    fn send_wire_error(
+    pub(crate) fn send_wire_error(
         &mut self,
         id: ClientId,
         _order: ByteOrder,
@@ -1333,8 +1480,15 @@ impl Server {
         );
     }
 
-    fn queue(&mut self, id: ClientId, bytes: Vec<u8>) {
+    pub(crate) fn queue(&mut self, id: ClientId, bytes: Vec<u8>) {
+        let limit = self.host.limits.max_output_bytes;
         if let Some(client) = self.clients.get_mut(&id) {
+            if client.output.len() + bytes.len() > limit {
+                // The slow recipient is disconnected with cleanup instead of
+                // buffering without bound (C-12, C-25).
+                client.overflow = true;
+                return;
+            }
             client.output.extend_from_slice(&bytes);
         }
     }
@@ -1347,7 +1501,7 @@ impl Server {
 
     /// A window is viewable when it and every ancestor through the root are
     /// mapped (C-11, C-13).
-    fn window_viewable(&self, window_id: u32) -> bool {
+    pub(crate) fn window_viewable(&self, window_id: u32) -> bool {
         let mut current = window_id;
         loop {
             let Some(window) = self.windows.get(&current) else {
@@ -1365,7 +1519,7 @@ impl Server {
 
     /// Root-space origin of a window's interior; every ancestor border shifts
     /// its descendants (C-13).
-    fn window_root_origin(&self, window_id: u32) -> Option<(i32, i32)> {
+    pub(crate) fn window_root_origin(&self, window_id: u32) -> Option<(i32, i32)> {
         let mut current = window_id;
         let mut x = 0;
         let mut y = 0;
@@ -1407,7 +1561,7 @@ impl Server {
 
     /// Topmost mapped inferior wins; recurse into the same-depth child subtree
     /// so read-back composes the child contents over the parent (C-13).
-    fn window_pixel(&self, window_id: u32, x: i32, y: i32) -> Option<u32> {
+    pub(crate) fn window_pixel(&self, window_id: u32, x: i32, y: i32) -> Option<u32> {
         let window = self.windows.get(&window_id)?;
         if window.input_only
             || x < 0
@@ -1458,9 +1612,15 @@ impl Server {
         for child in children {
             self.destroy_window_tree(child, current);
         }
+        self.host_will_destroy_window(window_id);
         let Some(window) = self.windows.remove(&window_id) else {
             return;
         };
+        if !window.input_only {
+            self.pixel_bytes_used = self
+                .pixel_bytes_used
+                .saturating_sub(window.width as usize * window.height as usize * 4);
+        }
         let mut targets = Vec::new();
         for (client, mask) in &window.selections {
             if mask & STRUCTURE_NOTIFY != 0 {
@@ -1484,9 +1644,10 @@ impl Server {
         if let Some(parent) = self.windows.get_mut(&window.parent) {
             parent.children.retain(|child| *child != window_id);
         }
+        self.host_destroyed_window(window_id, window.surface, window.mapped, window.parent);
     }
 
-    fn drop_client(&mut self, id: ClientId) {
+    pub(crate) fn drop_client(&mut self, id: ClientId) {
         let owned_windows: Vec<u32> = self
             .windows
             .iter()
@@ -1501,9 +1662,17 @@ impl Server {
         for window in self.windows.values_mut() {
             window.selections.remove(&id);
         }
+        let freed: usize = self
+            .pixmaps
+            .values()
+            .filter(|pixmap| pixmap.owner == id)
+            .map(|pixmap| pixmap.width as usize * pixmap.height as usize * 4)
+            .sum();
+        self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(freed);
         self.pixmaps.retain(|_, pixmap| pixmap.owner != id);
         self.gcs.retain(|_, gc| gc.owner != id);
         self.clients.remove(&id);
+        self.host_client_gone(id);
     }
 }
 
@@ -1613,6 +1782,14 @@ fn map_notify(
     bytes[4..8].copy_from_slice(&order.put_u32(event));
     bytes[8..12].copy_from_slice(&order.put_u32(window));
     bytes[12] = override_redirect as u8;
+    bytes
+}
+fn unmap_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 18;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(event));
+    bytes[8..12].copy_from_slice(&order.put_u32(window));
     bytes
 }
 

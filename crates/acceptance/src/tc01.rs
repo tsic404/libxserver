@@ -177,10 +177,16 @@ fn assert_no_prohibited_dependencies(root: &Path) -> Result<(), String> {
                 .map(str::to_owned)
         })
         .collect::<BTreeSet<_>>();
-    let expected = ["acceptance", "xcbproto-gen", "xserver-core", "xserver-wire"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+    let expected = [
+        "acceptance",
+        "xcbproto-gen",
+        "xserver-abi",
+        "xserver-core",
+        "xserver-wire",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<BTreeSet<_>>();
     ensure!(
         packages == expected,
         "workspace pulls external packages, so an X11/Wayland dependency cannot be excluded: {packages:?}"

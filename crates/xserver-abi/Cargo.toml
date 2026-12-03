@@ -1,0 +1,13 @@
+[package]
+name = "xserver-abi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "C ABI for embedding libxserver in a compositor (G3)"
+
+[lib]
+name = "xserver"
+crate-type = ["cdylib"]
+
+[dependencies]
+xserver-core = { path = "../xserver-core" }

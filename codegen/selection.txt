@@ -1,5 +1,6 @@
-# G2 selected core requests (xproto.xml). ListExtensions has no request
-# fields and its reply is written by the extension registry (C-10).
+# Selected core requests (xproto.xml). G2: session; G3: input, focus,
+# grabs. ListExtensions has no request fields and its reply is written by the
+# extension registry (C-10).
 core CreateWindow
 core ChangeWindowAttributes
 core DestroyWindow
@@ -13,6 +14,15 @@ core ChangeGC
 core FreeGC
 core PolyFillRectangle
 core GetImage
+core UnmapWindow
+core GrabPointer
+core UngrabPointer
+core GrabKeyboard
+core UngrabKeyboard
+core QueryPointer
+core SetInputFocus
+core GetInputFocus
+core QueryKeymap
 core QueryExtension
 
 # G2 extension request (extensions/libxserver-test.xml).

@@ -780,8 +780,26 @@ impl Schema {
                             )
                         })?;
                         let mut seen_bits = BTreeSet::new();
+                        // Upstream masks such as `EventMask` name an explicit
+                        // zero item (`NoEvent`); it means "no bits set" and is
+                        // not a mask bit, so only reject nonzero non-bit items
+                        // and duplicate bit positions.
                         for item in items {
-                            if !item.bit || !seen_bits.insert(item.value) {
+                            if !item.bit {
+                                if item.value != 0 {
+                                    return Err(GenError::new(
+                                        file,
+                                        field.line,
+                                        "field",
+                                        format!(
+                                            "mask enum `{mask}` has a duplicate or non-bit item `{}`",
+                                            item.name
+                                        ),
+                                    ));
+                                }
+                                continue;
+                            }
+                            if !seen_bits.insert(item.value) {
                                 return Err(GenError::new(
                                     file,
                                     field.line,

@@ -4,12 +4,13 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 and G2**. G1 is the reproducible
+This repository currently contains **G1 through G3**. G1 is the reproducible
 generator and its wire-byte proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
 tree, software fills and read-back, disconnect cleanup, and explicit extension
-registration. The host C ABI, frame leases, and compositor integration remain
-later gates.
+registration. G3 adds the `libxserver.so` C ABI, host surfaces and CPU frame
+leases, popup input and seat cancellation, and a headless C test host. Real
+compositor integration remains G4.
 
 ## Status
 
@@ -23,13 +24,20 @@ later gates.
 - Extension registration is explicit and sealed before service. The default
   profile advertises no extension; the test profile registers
   `LIBXSERVER-TEST` with its `Echo32` request.
+- G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
+  adopts connected nonblocking Unix streams, polls the borrowed descriptor,
+  dispatches a bounded work budget, and drains versioned surface and frame
+  events. Mapped root children get opaque surface identities; frames are
+  immutable B, G, R, X CPU leases returned with `xsv_frame_done`.
 
 The frozen design is
 [`tsic/libxserver-design`](https://gitea.tsic.top/tsic/libxserver-design) at
 commit `12caf1df061affab8c1f07a95901afa9412570f2` (`01-scope`, `02-contracts`,
 `03-acceptance`, and `ADR-001`). G1 covers C-1–C-3 and AC-1–AC-5
-(TC-1–TC-10); G2 covers C-4–C-13 and AC-6–AC-11 (TC-11–TC-19). The declared
-and locked wire subset is [`docs/protocol-subset.md`](docs/protocol-subset.md).
+(TC-1–TC-10); G2 covers C-4–C-13 and AC-6–AC-11 (TC-11–TC-19); G3 covers
+C-14–C-27 and AC-12–AC-19 (TC-20–TC-33). The declared and locked wire subset
+is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
+[`include/libxserver.h`](include/libxserver.h).
 
 ## Locked protocol input
 
@@ -52,8 +60,9 @@ plus the explicit multi-reply terminator policy.
 
 ## Build and test
 
-Requirements: a Rust toolchain and `cargo`. There are no external crates and no
-system X11, XCB, Xorg, or Wayland development packages.
+Requirements: a Rust toolchain, `cargo`, and a C compiler (`cc`) for the G3
+host. There are no external crates and no system X11, XCB, Xorg, or Wayland
+development packages.
 
 ```sh
 cargo build --workspace
@@ -64,8 +73,13 @@ Each case is executable on its own:
 
 ```sh
 tests/acceptance/TC-03/run.sh
-tests/acceptance/TC-11/run.sh
+tests/acceptance/TC-20/run.sh
 ```
+
+G3 cases install the built `libxserver.so`, compile `tests/c/xsv_host.c`
+independently against the public header, and run one scenario per case with no
+Wayland session. `TC-21` also checks the exported entry points and the dynamic
+dependencies of the shared library.
 
 ## Regenerating the codecs
 
@@ -87,8 +101,12 @@ upstream schema expresses it as a list of variable-length `STR` records; the
 ```text
 crates/xcbproto-gen/     upstream XML reader, validator, deterministic emitter
 crates/xserver-wire/     generated codecs plus hand-written framing/envelopes
-crates/xserver-core/     G2 sessions, resources, drawing, extension registry
-crates/acceptance/       TC-1..TC-19 assertions with independent wire records
+crates/xserver-core/     sessions, resources, drawing, extension registry,
+                         embedded surfaces, frames, and seat input
+crates/xserver-abi/      the `libxserver.so` C ABI
+include/libxserver.h     public declarations, records, and numeric values
+crates/acceptance/       TC-1..TC-33 assertions and drivers
+tests/c/xsv_host.c       headless C host for abort, frames, and input
 tests/acceptance/        one executable carrier per TC
 docs/                    declared protocol subset and behavior notes
 vendor/                  unmodified locked xcb-proto 1.17.0 input
@@ -98,8 +116,9 @@ codegen/selection.txt    selected definitions and stream policy
 
 Generated codecs validate lengths, alignment, counts, and switch layout. They
 do not authorize requests: resource lookup, value rules, and state changes stay
-in hand-written layers, as required by C-3. G2 has no callbacks, threads, or
-host ABI: the owner adopts local streams and drives `run_until_idle`.
+in hand-written layers, as required by C-3. Instance calls use one owner thread
+without callbacks or re-entry; no call waits for peer I/O, a host acknowledgment,
+or GPU work.
 
 ## License
 
