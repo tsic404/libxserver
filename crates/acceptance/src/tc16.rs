@@ -346,6 +346,70 @@ fn stacking(order: Order) -> Result<(), String> {
         "{order:?} parent fill was not clipped by the child border band"
     );
 
+    // A bordered middle window may hang partly off the root's top-left: its
+    // interior origin, and the nested child's root origin, only become
+    // non-negative when every ancestor border is counted (C-13). Reading the
+    // child stays inside the child's own pixels, so only the root-space bound
+    // check of GetImage can reject it.
+    let middle = client.xid(12);
+    let nested = client.xid(13);
+    let middle_offset = -6i16;
+    let middle_border = 6u16;
+    let mut middle_setup = Raw::new()
+        .u8(1)
+        .u8(0)
+        .u16(order, 8)
+        .u32(order, middle)
+        .u32(order, root)
+        .i16(order, middle_offset)
+        .i16(order, middle_offset)
+        .u16(order, 40)
+        .u16(order, 40)
+        .u16(order, middle_border)
+        .u16(order, 1)
+        .u32(order, 0)
+        .u32(order, 0)
+        .done();
+    middle_setup.extend_from_slice(&map_window(order, middle));
+    client.send_and_pump(&mut server, &middle_setup);
+
+    let mut nested_setup = Raw::new()
+        .u8(1)
+        .u8(0)
+        .u16(order, 8)
+        .u32(order, nested)
+        .u32(order, middle)
+        .i16(order, 2)
+        .i16(order, 2)
+        .u16(order, 16)
+        .u16(order, 16)
+        .u16(order, 0)
+        .u16(order, 1)
+        .u32(order, 0)
+        .u32(order, 0)
+        .done();
+    nested_setup.extend_from_slice(&map_window(order, nested));
+    client.send_and_pump(&mut server, &nested_setup);
+
+    let nested_gc = client.xid(14);
+    client.send_and_pump(
+        &mut server,
+        &create_gc(order, nested_gc, root, 3, 0x0012_3456),
+    );
+    client.send_and_pump(&mut server, &fill(order, nested, nested_gc, 16, 16));
+
+    let reply = client.roundtrip(&mut server, &get_image(order, nested, 16, 16));
+    ensure!(
+        reply[0] == 1 && reply.len() == 32 + 16 * 16 * 4,
+        "{order:?} nested child under a bordered ancestor at negative root coordinates was rejected"
+    );
+    ensure!(
+        pixel(&reply, 16, 0, 0) == 0x0012_3456 && pixel(&reply, 16, 15, 15) == 0x0012_3456,
+        "{order:?} nested child pixels {:#x} {:#x}",
+        pixel(&reply, 16, 0, 0),
+        pixel(&reply, 16, 15, 15)
+    );
+
     // GetImage must reject a rectangle that leaves the screen even when it is
     // inside the window (C-13).
     let edge = client.xid(11);
