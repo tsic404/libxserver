@@ -37,6 +37,33 @@ pub const CW_DONT_PROPAGATE: u32 = 4096;
 pub const CW_COLORMAP: u32 = 8192;
 pub const CW_CURSOR: u32 = 16384;
 pub const CW_MASK_DEFINED: u32 = 32767;
+pub const EVENT_MASK_NO_EVENT: u32 = 0;
+pub const EVENT_MASK_KEY_PRESS: u32 = 1;
+pub const EVENT_MASK_KEY_RELEASE: u32 = 2;
+pub const EVENT_MASK_BUTTON_PRESS: u32 = 4;
+pub const EVENT_MASK_BUTTON_RELEASE: u32 = 8;
+pub const EVENT_MASK_ENTER_WINDOW: u32 = 16;
+pub const EVENT_MASK_LEAVE_WINDOW: u32 = 32;
+pub const EVENT_MASK_POINTER_MOTION: u32 = 64;
+pub const EVENT_MASK_POINTER_MOTION_HINT: u32 = 128;
+pub const EVENT_MASK_BUTTON1_MOTION: u32 = 256;
+pub const EVENT_MASK_BUTTON2_MOTION: u32 = 512;
+pub const EVENT_MASK_BUTTON3_MOTION: u32 = 1024;
+pub const EVENT_MASK_BUTTON4_MOTION: u32 = 2048;
+pub const EVENT_MASK_BUTTON5_MOTION: u32 = 4096;
+pub const EVENT_MASK_BUTTON_MOTION: u32 = 8192;
+pub const EVENT_MASK_KEYMAP_STATE: u32 = 16384;
+pub const EVENT_MASK_EXPOSURE: u32 = 32768;
+pub const EVENT_MASK_VISIBILITY_CHANGE: u32 = 65536;
+pub const EVENT_MASK_STRUCTURE_NOTIFY: u32 = 131072;
+pub const EVENT_MASK_RESIZE_REDIRECT: u32 = 262144;
+pub const EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 524288;
+pub const EVENT_MASK_SUBSTRUCTURE_REDIRECT: u32 = 1048576;
+pub const EVENT_MASK_FOCUS_CHANGE: u32 = 2097152;
+pub const EVENT_MASK_PROPERTY_CHANGE: u32 = 4194304;
+pub const EVENT_MASK_COLOR_MAP_CHANGE: u32 = 8388608;
+pub const EVENT_MASK_OWNER_GRAB_BUTTON: u32 = 16777216;
+pub const EVENT_MASK_MASK_DEFINED: u32 = 33554431;
 pub const GC_FUNCTION: u32 = 1;
 pub const GC_PLANE_MASK: u32 = 2;
 pub const GC_FOREGROUND: u32 = 4;
@@ -61,6 +88,20 @@ pub const GC_DASH_OFFSET: u32 = 1048576;
 pub const GC_DASH_LIST: u32 = 2097152;
 pub const GC_ARC_MODE: u32 = 4194304;
 pub const GC_MASK_DEFINED: u32 = 8388607;
+pub const KEY_BUT_MASK_SHIFT: u32 = 1;
+pub const KEY_BUT_MASK_LOCK: u32 = 2;
+pub const KEY_BUT_MASK_CONTROL: u32 = 4;
+pub const KEY_BUT_MASK_MOD1: u32 = 8;
+pub const KEY_BUT_MASK_MOD2: u32 = 16;
+pub const KEY_BUT_MASK_MOD3: u32 = 32;
+pub const KEY_BUT_MASK_MOD4: u32 = 64;
+pub const KEY_BUT_MASK_MOD5: u32 = 128;
+pub const KEY_BUT_MASK_BUTTON1: u32 = 256;
+pub const KEY_BUT_MASK_BUTTON2: u32 = 512;
+pub const KEY_BUT_MASK_BUTTON3: u32 = 1024;
+pub const KEY_BUT_MASK_BUTTON4: u32 = 2048;
+pub const KEY_BUT_MASK_BUTTON5: u32 = 4096;
+pub const KEY_BUT_MASK_MASK_DEFINED: u32 = 8191;
 
 pub type ATOM = u32;
 pub type BOOL32 = u32;
@@ -70,6 +111,7 @@ pub type DRAWABLE = u32;
 pub type FONT = u32;
 pub type GCONTEXT = u32;
 pub type PIXMAP = u32;
+pub type TIMESTAMP = u32;
 pub type VISUALID = u32;
 pub type WINDOW = u32;
 
@@ -755,6 +797,141 @@ pub fn encode_get_image_reply(order: ByteOrder, sequence: u16, value: &GetImageR
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetInputFocusRequest {
+}
+
+pub fn decode_get_input_focus_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetInputFocusRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(43, false)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(GetInputFocusRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetInputFocusReply {
+    pub revert_to: u8,
+    pub focus: u32,
+}
+
+pub const GET_INPUT_FOCUS_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_input_focus_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetInputFocusReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetInputFocusReply", header.extra_units)); }
+    let revert_to = header.data;
+    let focus = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetInputFocusReply { revert_to, focus })
+}
+
+
+pub fn encode_get_input_focus_reply(order: ByteOrder, sequence: u16, value: &GetInputFocusReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.revert_to, sequence, 32)?;
+    w.write_u32(value.focus)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabKeyboardRequest {
+    pub owner_events: u8,
+    pub grab_window: u32,
+    pub time: u32,
+    pub pointer_mode: u8,
+    pub keyboard_mode: u8,
+}
+
+pub fn decode_grab_keyboard_request(order: ByteOrder, frame: &[u8]) -> WireResult<GrabKeyboardRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(31, false)?;
+    c.require_units(4)?;
+    let owner_events = header.data;
+    let grab_window = c.read_u32()?;
+    let time = c.read_u32()?;
+    let pointer_mode = c.read_u8()?;
+    let keyboard_mode = c.read_u8()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(GrabKeyboardRequest { owner_events, grab_window, time, pointer_mode, keyboard_mode })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabKeyboardReply {
+    pub status: u8,
+}
+
+pub const GRAB_KEYBOARD_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_grab_keyboard_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GrabKeyboardReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GrabKeyboardReply", header.extra_units)); }
+    let status = header.data;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GrabKeyboardReply { status })
+}
+
+
+pub fn encode_grab_keyboard_reply(order: ByteOrder, sequence: u16, value: &GrabKeyboardReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.status, sequence, 32)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabPointerRequest {
+    pub owner_events: u8,
+    pub grab_window: u32,
+    pub event_mask: u16,
+    pub pointer_mode: u8,
+    pub keyboard_mode: u8,
+    pub confine_to: u32,
+    pub cursor: u32,
+    pub time: u32,
+}
+
+pub fn decode_grab_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResult<GrabPointerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(26, false)?;
+    c.require_units(6)?;
+    let owner_events = header.data;
+    let grab_window = c.read_u32()?;
+    let event_mask = c.read_u16()?;
+    let pointer_mode = c.read_u8()?;
+    let keyboard_mode = c.read_u8()?;
+    let confine_to = c.read_u32()?;
+    let cursor = c.read_u32()?;
+    let time = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GrabPointerRequest { owner_events, grab_window, event_mask, pointer_mode, keyboard_mode, confine_to, cursor, time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabPointerReply {
+    pub status: u8,
+}
+
+pub const GRAB_POINTER_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_grab_pointer_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GrabPointerReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GrabPointerReply", header.extra_units)); }
+    let status = header.data;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GrabPointerReply { status })
+}
+
+
+pub fn encode_grab_pointer_reply(order: ByteOrder, sequence: u16, value: &GrabPointerReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.status, sequence, 32)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ListFontsWithInfoRequest {
     pub max_names: u16,
     pub pattern: Vec<u8>,
@@ -944,6 +1121,165 @@ pub fn encode_query_extension_reply(order: ByteOrder, sequence: u16, value: &Que
     w.write_u8(value.first_error)?;
     Ok(w.finish())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryKeymapRequest {
+}
+
+pub fn decode_query_keymap_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryKeymapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(44, false)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(QueryKeymapRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryKeymapReply {
+    pub keys: Vec<u8>,
+}
+
+pub const QUERY_KEYMAP_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_keymap_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryKeymapReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let mut keys = vec![0u8; c.remaining()];
+    c.read_exact(&mut keys)?;
+    c.expect_end()?;
+    Ok(QueryKeymapReply { keys })
+}
+
+
+pub fn encode_query_keymap_reply(order: ByteOrder, sequence: u16, value: &QueryKeymapReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, (8) + value.keys.len())?;
+    w.write_bytes(&value.keys)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryPointerRequest {
+    pub window: u32,
+}
+
+pub fn decode_query_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryPointerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(38, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(QueryPointerRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryPointerReply {
+    pub same_screen: u8,
+    pub root: u32,
+    pub child: u32,
+    pub root_x: i16,
+    pub root_y: i16,
+    pub win_x: i16,
+    pub win_y: i16,
+    pub mask: u16,
+}
+
+pub const QUERY_POINTER_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_pointer_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryPointerReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("QueryPointerReply", header.extra_units)); }
+    let same_screen = header.data;
+    let root = c.read_u32()?;
+    let child = c.read_u32()?;
+    let root_x = c.read_i16()?;
+    let root_y = c.read_i16()?;
+    let win_x = c.read_i16()?;
+    let win_y = c.read_i16()?;
+    let mask = c.read_u16()?;
+    c.skip(2)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(QueryPointerReply { same_screen, root, child, root_x, root_y, win_x, win_y, mask })
+}
+
+
+pub fn encode_query_pointer_reply(order: ByteOrder, sequence: u16, value: &QueryPointerReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.same_screen, sequence, 32)?;
+    w.write_u32(value.root)?;
+    w.write_u32(value.child)?;
+    w.write_i16(value.root_x)?;
+    w.write_i16(value.root_y)?;
+    w.write_i16(value.win_x)?;
+    w.write_i16(value.win_y)?;
+    w.write_u16(value.mask)?;
+    w.pad(2)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetInputFocusRequest {
+    pub revert_to: u8,
+    pub focus: u32,
+    pub time: u32,
+}
+
+pub fn decode_set_input_focus_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetInputFocusRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(42, false)?;
+    c.require_units(3)?;
+    let revert_to = header.data;
+    let focus = c.read_u32()?;
+    let time = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SetInputFocusRequest { revert_to, focus, time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UngrabKeyboardRequest {
+    pub time: u32,
+}
+
+pub fn decode_ungrab_keyboard_request(order: ByteOrder, frame: &[u8]) -> WireResult<UngrabKeyboardRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(32, false)?;
+    c.require_units(2)?;
+    let time = c.read_u32()?;
+    c.expect_end()?;
+    Ok(UngrabKeyboardRequest { time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UngrabPointerRequest {
+    pub time: u32,
+}
+
+pub fn decode_ungrab_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResult<UngrabPointerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(27, false)?;
+    c.require_units(2)?;
+    let time = c.read_u32()?;
+    c.expect_end()?;
+    Ok(UngrabPointerRequest { time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnmapWindowRequest {
+    pub window: u32,
+}
+
+pub fn decode_unmap_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<UnmapWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(10, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(UnmapWindowRequest { window })
+}
+
 
 pub const LIST_FONTS_WITH_INFO_TERMINATOR_BYTES: usize = 60;
 pub fn is_list_fonts_with_info_terminator(frame: &[u8]) -> bool {

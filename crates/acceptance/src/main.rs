@@ -1,3 +1,4 @@
+mod chost;
 mod harness;
 mod session;
 mod tc01;
@@ -19,13 +20,27 @@ mod tc16;
 mod tc17;
 mod tc18;
 mod tc19;
+mod tc20;
+mod tc21;
+mod tc22;
+mod tc23;
+mod tc24;
+mod tc25;
+mod tc26;
+mod tc27;
+mod tc28;
+mod tc29;
+mod tc30;
+mod tc31;
+mod tc32;
+mod tc33;
 mod wirebytes;
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let Some(case) = std::env::args().nth(1) else {
-        eprintln!("usage: acceptance TC-01 ... TC-19");
+        eprintln!("usage: acceptance TC-01 ... TC-33");
         return ExitCode::FAILURE;
     };
     let result = match case.as_str() {
@@ -48,6 +63,20 @@ fn main() -> ExitCode {
         "TC-17" => tc17::run(),
         "TC-18" => tc18::run(),
         "TC-19" => tc19::run(),
+        "TC-20" => tc20::run(),
+        "TC-21" => tc21::run(),
+        "TC-22" => tc22::run(),
+        "TC-23" => tc23::run(),
+        "TC-24" => tc24::run(),
+        "TC-25" => tc25::run(),
+        "TC-26" => tc26::run(),
+        "TC-27" => tc27::run(),
+        "TC-28" => tc28::run(),
+        "TC-29" => tc29::run(),
+        "TC-30" => tc30::run(),
+        "TC-31" => tc31::run(),
+        "TC-32" => tc32::run(),
+        "TC-33" => tc33::run(),
         other => {
             eprintln!("unknown case `{other}`");
             return ExitCode::FAILURE;

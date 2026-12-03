@@ -1,0 +1,171 @@
+//! Borrowed level-triggered readiness descriptor (C-14).
+//!
+//! The library owns an epoll set and a nonblocking eventfd that it arms while
+//! internal work (buffered requests, queued input, pending output) remains.
+//! The host only polls the returned epoll descriptor; it never reads or closes
+//! it.  Any syscall failure on that descriptor is reported as `FATAL` with
+//! lease-preserving teardown.
+
+use std::io;
+use std::os::unix::io::RawFd;
+
+const EPOLL_CTL_ADD: i32 = 1;
+const EPOLL_CTL_MOD: i32 = 3;
+const EPOLLIN: u32 = 0x001;
+const EPOLLOUT: u32 = 0x004;
+const EFD_NONBLOCK: i32 = 0o4000;
+const EFD_CLOEXEC: i32 = 0o2000000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+extern "C" {
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+    fn eventfd(initval: u32, flags: i32) -> i32;
+    #[link_name = "read"]
+    fn sys_read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    #[link_name = "write"]
+    fn sys_write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+#[derive(Debug)]
+pub struct PollSet {
+    epoll: RawFd,
+    wake: RawFd,
+    armed: bool,
+}
+
+impl PollSet {
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: plain syscalls with owned descriptors, no pointers borrowed.
+        let epoll = unsafe { epoll_create1(0) };
+        if epoll < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: same as above; the eventfd stays owned by this struct.
+        let wake = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+        if wake < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: epoll is a valid descriptor we just created.
+            unsafe { close(epoll) };
+            return Err(error);
+        }
+        let set = Self {
+            epoll,
+            wake,
+            armed: false,
+        };
+        let mut event = EpollEvent {
+            events: EPOLLIN,
+            data: 1,
+        };
+        // SAFETY: `event` is a live C-layout record for this call.
+        let status = unsafe { epoll_ctl(epoll, EPOLL_CTL_ADD, wake, &mut event) };
+        if status < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(set)
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.epoll
+    }
+
+    pub fn add(&mut self, fd: RawFd) -> io::Result<()> {
+        let mut event = EpollEvent {
+            events: EPOLLIN,
+            data: 0,
+        };
+        // SAFETY: the caller owns `fd` until it is closed by the library.
+        let status = unsafe { epoll_ctl(self.epoll, EPOLL_CTL_ADD, fd, &mut event) };
+        if status < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Set the level-triggered read/write interests for an adopted client.
+    /// Write backlog uses `EPOLLOUT` instead of renewing the wake counter, and
+    /// read interest drops while the host event queue is full (C-14, C-25).
+    pub fn set_interest(&mut self, fd: RawFd, readable: bool, writable: bool) -> io::Result<()> {
+        let mut events = 0u32;
+        if readable {
+            events |= EPOLLIN;
+        }
+        if writable {
+            events |= EPOLLOUT;
+        }
+        let mut event = EpollEvent { events, data: 0 };
+        // SAFETY: `fd` is an adopted client descriptor owned by the library.
+        let status = unsafe { epoll_ctl(self.epoll, EPOLL_CTL_MOD, fd, &mut event) };
+        if status < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Confirm the borrowed descriptor is still usable.
+    pub fn validate(&self) -> io::Result<()> {
+        let mut event = EpollEvent {
+            events: EPOLLIN,
+            data: 1,
+        };
+        // SAFETY: EPOLL_CTL_MOD only reads the live event record.
+        let status = unsafe { epoll_ctl(self.epoll, EPOLL_CTL_MOD, self.wake, &mut event) };
+        if status < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn arm(&mut self) -> io::Result<()> {
+        if self.armed {
+            return Ok(());
+        }
+        let value: u64 = 1;
+        // SAFETY: writes one 8-byte counter value into the owned eventfd.
+        let written = unsafe {
+            sys_write(
+                self.wake,
+                &value as *const u64 as *const std::ffi::c_void,
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if written < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.armed = true;
+        Ok(())
+    }
+
+    pub fn drain(&mut self) {
+        let mut buffer = [0u8; 8];
+        loop {
+            // SAFETY: nonblocking read into a local 8-byte buffer.
+            let count = unsafe { sys_read(self.wake, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count <= 0 {
+                break;
+            }
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for PollSet {
+    fn drop(&mut self) {
+        // SAFETY: both descriptors are owned by this struct and closed once.
+        unsafe {
+            close(self.wake);
+            close(self.epoll);
+        }
+    }
+}

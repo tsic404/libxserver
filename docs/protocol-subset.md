@@ -1,8 +1,8 @@
-# Declared protocol subset (G2)
+# Declared protocol subset (G2, G3)
 
-This document locks the observable X11 subset served by libxserver G2 against
-`tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
-(C-4–C-13, AC-6–AC-11, TC-11–TC-19). Codecs come from the locked upstream
+This document locks the observable X11 subset and host ABI served by libxserver
+against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
+(C-4–C-27, AC-6–AC-19, TC-11–TC-33). Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
 design-contract change, not an implementation detail.
@@ -13,9 +13,10 @@ design-contract change, not an implementation detail.
   the configured cookie. Each authentication field is padded independently.
 - Setup failure uses the setup failure envelope; setup never advances the
   request sequence. The advertised request cap is 4,096 four-byte units.
-- One depth-24 TrueColor root (`0x25`) at 640x480, one screen, one pixmap
-  format (24/32/32), and one visual (`0x21`). Image and bitmap orders are
-  fixed `LSBFirst`, independent of the connection order.
+- One depth-24 TrueColor root (`0x25`), one screen, one pixmap format
+  (24/32/32), and one visual (`0x21`). Image and bitmap orders are fixed
+  `LSBFirst`, independent of the connection order. Root size comes from the
+  host configuration.
 - Each client receives a disjoint XID base and the 18-bit mask `0x3FFFF`.
 
 ## Core requests
@@ -25,10 +26,19 @@ design-contract change, not an implementation detail.
 | `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing |
 | `ChangeWindowAttributes` | 2 | `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask` |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
-| `MapWindow` | 8 | Idempotent map state and `MapNotify` |
+| `MapWindow` | 8 | Idempotent map state and `MapNotify`; `BadAlloc` when pixel storage or surface identities are exhausted |
+| `UnmapWindow` | 10 | Idempotent unmap with `UnmapNotify`; an active grab on the window ends |
 | `GetGeometry` | 14 | Windows and pixmaps; `InputOnly` reports depth 0 and border 0 |
+| `GrabPointer` | 26 | Active pointer grab while the seat is active; `confine_to` and `cursor` must be zero |
+| `UngrabPointer` | 27 | Ends the pointer grab |
+| `GrabKeyboard` | 31 | Active keyboard grab while the seat is active; `Access` if a grab is already active |
+| `UngrabKeyboard` | 32 | Ends the keyboard grab |
+| `QueryPointer` | 38 | Root and window coordinates; button/modifier mask is zero while the seat is inactive |
+| `SetInputFocus` | 42 | `None`, `PointerRoot`, or a viewable window with revert `None`/`PointerRoot`/`Parent`; `BadImplementation` while the seat is inactive |
+| `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
+| `QueryKeymap` | 44 | 32 bytes of pressed keycodes; all zero while the seat is inactive |
 | `ListFontsWithInfo` | 50 | No fonts: exactly one 60-byte terminator with `name_len = 0` |
-| `CreatePixmap` | 53 | Depth 24, pixel storage initialized to zero |
+| `CreatePixmap` | 53 | Depth 24, pixel storage initialized to zero, `BadAlloc` over the configured budget |
 | `FreePixmap` | 54 | Release the resource |
 | `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background` |
 | `ChangeGC` | 56 | Same four values |
@@ -44,11 +54,87 @@ records. All other selected replies are generated.
 
 ## Events
 
-Only `CreateNotify` (16), `DestroyNotify` (17), and `MapNotify` (19) are
-emitted. Recipients are selected per client with `StructureNotify` (1<<17) on
-the window or `SubstructureNotify` (1<<19) on its parent. Events use the
-recipient's byte order and last processed sequence; self-caused events use the
-currently committing sequence.
+Structure events `CreateNotify` (16), `DestroyNotify` (17), `UnmapNotify` (18),
+and `MapNotify` (19) are emitted to `StructureNotify` (1<<17) and
+`SubstructureNotify` (1<<19) selections.
+
+The input subset emits `KeyPress` (2), `KeyRelease` (3), `ButtonPress` (4),
+`ButtonRelease` (5), `MotionNotify` (6), `EnterNotify` (7), `LeaveNotify` (8),
+`FocusIn` (9), and `FocusOut` (10) in the X11 32-byte layouts, in the recipient
+byte order, carrying the recipient's last processed sequence.
+
+- `PointerMotionMask` (1<<6) selects every motion record.
+- Key events start at the focus window and propagate up the parent chain until
+  a window selects them; `BadImplementation`-free focus changes follow normal
+  X11 revert rules.
+- Button events are delivered to the pointer window, or through the active
+  pointer grab; `owner_events` prefers the pointer window when it selects the
+  event.
+- Crossing and focus events describe pointer-path and focus changes; an
+  unmapped or destroyed focus window reverts to its closest viewable ancestor,
+  `PointerRoot`, or `None` according to the current revert policy.
+
+## Injected input and seat
+
+The host supplies root-space coordinates, keycodes, and button transitions
+under one seat authority (`docs/../include/libxserver.h`). Injected keycodes
+are delivered verbatim as X keycodes; the fixed modifier map is:
+
+| Modifier | Keycodes |
+|---|---|
+| Shift | 50, 62 |
+| Lock | 66 |
+| Control | 37, 105 |
+| Mod1 | 64, 113 |
+| Mod2 | 77 |
+| Mod3 | 78 |
+| Mod4 | 133, 134 |
+| Mod5 | 79 |
+
+The seat starts inactive. Ordinary input is refused with `BUSY` while inactive
+or cancelling, and with `LIMIT` when the FIFO is full. `DEACTIVATE` is always
+accepted, drops queued ordinary input, supersedes a pending activation, and
+commits on the next positive-budget dispatch: pressed buttons release first,
+then keys, in ascending X number within each group, using pre-transition state
+and normal grab routing; remaining grabs end; crossing and focus events are
+applied; pressed and modifier state clears; X focus and revert become `None`.
+`ACTIVATE` is refused with `BUSY` while active or transitioning; the next
+positive-budget dispatch hit-tests current coordinates, sends crossing events,
+and resumes ordinary input without restoring old focus, grabs, or pressed
+state. Unmatched releases are ignored.
+
+## Embedded host
+
+- Only mapped root-child `InputOutput` windows have surface identities, and an
+  identity is never reused: `HIDE` is reversible, `DESTROY` retires the
+  identity, and a replacement XID gets a new one.
+- `UPSERT` carries root-space geometry, stacking index, and
+  `override_redirect`. `override_redirect` is a presentation hint only: it
+  grants no focus or grab.
+- A `FRAME` transfers one immutable CPU frame with a fresh token. Memory order
+  is B, G, R, X; stride is `width * 4`; damage is surface-local. A mapped
+  surface's first frame carries full-surface damage. Queued frames coalesce
+  accumulated damage, and a surface keeps its damage while its queued frame
+  credit or the global delivered-lease bound is exhausted; returning a lease
+  delivers that retained damage.
+- Returning the first valid token after retirement reports `STALE`; repeated
+  or unknown tokens report `NOT_FOUND`.
+- `xsv_stop` and reported `FATAL` discard queued events, retire surfaces, and
+  keep delivered leases readable. `xsv_destroy` reports `BUSY` while any lease
+  is outstanding. Event reads report `AGAIN` after a clean stop and `FATAL`
+  after a failure.
+- Limits bound adopted clients, request size, pixel storage, surface
+  identities, undelivered frames per surface, delivered leases, queued input,
+  and per-client wire output. A slow client that exceeds the output bound is
+  disconnected with cleanup rather than buffered without bound; queued output
+  is tracked with a level-triggered write interest instead of renewed wakeups.
+- Queued host events are derived-bounded from those limits. When the queue is
+  full, dispatch stops processing further requests and stops renewing
+  readiness instead of growing the queue or dropping notifications; draining
+  events resumes progress and stop remains available.
+- A `FATAL` is reported when the library's own poll descriptor becomes
+  unusable (for example a closed borrowed descriptor); teardown then preserves
+  lease pixels, and `AGAIN` becomes `FATAL` for event reads.
 
 ## Errors and exclusions
 
@@ -59,9 +145,10 @@ currently committing sequence.
   `BadDrawable`, `BadGC`, or `BadIDChoice` as applicable.
 - `InputOnly` draw destinations, depth/class mismatches, out-of-bounds
   `GetImage`, and unsupported `XYBitmap` -> `BadMatch`/`BadImplementation`.
-- No input/keyboard/pointer routing, grabs, focus, properties, atoms,
-  colormaps, visuals beyond the root visual, configuration, reparenting,
-  unmap, or font loading. No host C ABI, frames, or surfaces (G3).
+- Configure/reparent/properties/atoms/colormaps/other visuals, font loading,
+  keyboard mapping requests, pointer warping, passive grabs, and cursor
+  objects are outside the subset.
+- No host callbacks, re-entry, threads, GPU sharing, or stable release ABI.
 
 ## Extensions
 

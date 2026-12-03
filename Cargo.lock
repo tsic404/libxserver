@@ -16,6 +16,13 @@ name = "xcbproto-gen"
 version = "0.1.0"
 
 [[package]]
+name = "xserver-abi"
+version = "0.1.0"
+dependencies = [
+ "xserver-core",
+]
+
+[[package]]
 name = "xserver-core"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,1495 @@
+//! Embedded host drive loop, surface/frame delivery, and input routing
+//! (C-14 - C-25).
+//!
+//! Every host-facing behavior lives here so `server.rs` keeps the wire state
+//! machine and G2 session drive unchanged.  The store is inert unless the
+//! instance was created in embedded mode.
+
+use xserver_wire::generated::core::{
+    decode_get_input_focus_request, decode_grab_keyboard_request, decode_grab_pointer_request,
+    decode_query_keymap_request, decode_query_pointer_request, decode_set_input_focus_request,
+    decode_ungrab_keyboard_request, decode_ungrab_pointer_request, encode_get_input_focus_reply,
+    encode_grab_pointer_reply, encode_query_keymap_reply, encode_query_pointer_reply,
+    GetInputFocusReply, GrabPointerReply, QueryKeymapReply, QueryPointerReply, ERROR_ACCESS,
+    ERROR_IMPLEMENTATION, ERROR_MATCH, ERROR_VALUE, ERROR_WINDOW,
+};
+use xserver_wire::ByteOrder;
+
+use crate::host::{coalesce_damage, Damage, HostEvent, Status, SurfaceId, SurfaceRect, Upsert};
+use crate::input::{
+    crossing_event, focus_event, key_button_motion_event, FocusTarget, InputRecord, KeyboardGrab,
+    PointerGrab, RevertTo, BUTTON_PRESS_MASK, BUTTON_RELEASE_MASK, ENTER_WINDOW_MASK,
+    FOCUS_CHANGE_MASK, KEY_PRESS_MASK, KEY_RELEASE_MASK, LEAVE_WINDOW_MASK, NOTIFY_NONLINEAR,
+    NOTIFY_NORMAL, POINTER_MOTION_MASK,
+};
+use crate::server::{ClientId, ClientState, Server};
+
+const KEY_PRESS: u8 = 2;
+const KEY_RELEASE: u8 = 3;
+const BUTTON_PRESS: u8 = 4;
+const BUTTON_RELEASE: u8 = 5;
+const MOTION_NOTIFY: u8 = 6;
+const ENTER_NOTIFY: u8 = 7;
+const LEAVE_NOTIFY: u8 = 8;
+const FOCUS_IN: u8 = 9;
+const FOCUS_OUT: u8 = 10;
+
+const GRAB_SUCCESS: u8 = 0;
+const GRAB_ALREADY_GRABBED: u8 = 1;
+const GRAB_NOT_VIEWABLE: u8 = 3;
+
+const INPUT_MOTION: u32 = 1;
+const INPUT_BUTTON_PRESS: u32 = 2;
+const INPUT_BUTTON_RELEASE: u32 = 3;
+const INPUT_KEY_PRESS: u32 = 4;
+const INPUT_KEY_RELEASE: u32 = 5;
+const INPUT_ACTIVATE: u32 = 6;
+const INPUT_DEACTIVATE: u32 = 7;
+
+impl Server {
+    // ---------------------------------------------------------------- host hooks
+
+    pub(crate) fn host_mapped_window(&mut self, xid: u32) {
+        if !self.host.embedded {
+            return;
+        }
+        let Some((parent, input_only, x, y, width, height, override_redirect, existing)) =
+            self.windows.get(&xid).map(|window| {
+                (
+                    window.parent,
+                    window.input_only,
+                    window.x,
+                    window.y,
+                    window.width,
+                    window.height,
+                    window.override_redirect,
+                    window.surface,
+                )
+            })
+        else {
+            return;
+        };
+        if parent == self.root && !input_only {
+            let stacking = self.stacking_index(xid);
+            let rect = SurfaceRect {
+                x: x as i32,
+                y: y as i32,
+                width: width as u32,
+                height: height as u32,
+            };
+            let surface = match existing {
+                Some(id) => id,
+                None => {
+                    let Some(id) =
+                        self.host
+                            .register_surface(xid, rect, stacking, override_redirect, None)
+                    else {
+                        return;
+                    };
+                    if let Some(window) = self.windows.get_mut(&xid) {
+                        window.surface = Some(id);
+                    }
+                    id
+                }
+            };
+            if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                record.rect = rect;
+                record.stacking = stacking;
+                record.is_override_redirect = override_redirect;
+            }
+            self.host.push_upsert(
+                surface,
+                Upsert {
+                    rect,
+                    stacking,
+                    is_override_redirect: override_redirect,
+                    transient: None,
+                },
+            );
+            // `push_upsert` resets damage; the first frame is the whole surface.
+            if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                record.mapped = true;
+                record.damage = vec![Damage {
+                    x: 0,
+                    y: 0,
+                    width: rect.width,
+                    height: rect.height,
+                }];
+            }
+            self.refresh_surface(surface);
+            return;
+        }
+        self.damage_ancestor_surface(xid);
+    }
+
+    pub(crate) fn host_unmapped_window(&mut self, xid: u32) {
+        if !self.host.embedded {
+            return;
+        }
+        if let Some(surface) = self.windows.get(&xid).and_then(|window| window.surface) {
+            self.host.push_hide(surface);
+        } else {
+            self.damage_ancestor_surface(xid);
+        }
+    }
+
+    /// Called before the window is removed so focus and crossing events still
+    /// reach the retiring window (C-16, C-20).
+    pub(crate) fn host_will_destroy_window(&mut self, xid: u32) {
+        if !self.host.embedded {
+            return;
+        }
+        if let Some(window) = self.windows.get_mut(&xid) {
+            window.mapped = false;
+        }
+        self.recompute_pointer();
+        self.revalidate_focus();
+        self.drop_grabs_on(xid);
+        self.drop_unviewable_grabs();
+    }
+
+    pub(crate) fn host_destroyed_window(
+        &mut self,
+        xid: u32,
+        surface: Option<SurfaceId>,
+        _mapped: bool,
+        parent: u32,
+    ) {
+        if !self.host.embedded {
+            return;
+        }
+        if let Some(surface) = surface {
+            self.host.push_destroy(surface);
+            return;
+        }
+        let _ = xid;
+        if parent != self.root && self.windows.contains_key(&parent) {
+            self.damage_ancestor_surface(parent);
+        }
+    }
+
+    pub(crate) fn host_tree_changed(&mut self) {
+        if !self.host.embedded {
+            return;
+        }
+        self.recompute_pointer();
+        self.revalidate_focus();
+        self.drop_unviewable_grabs();
+    }
+
+    /// Release the grabs a closing client owned (C-11).
+    pub(crate) fn host_client_gone(&mut self, id: ClientId) {
+        if !self.host.embedded {
+            return;
+        }
+        if self
+            .host
+            .seat
+            .pointer_grab
+            .map(|grab| grab.owner == id)
+            .unwrap_or(false)
+        {
+            self.host.seat.pointer_grab = None;
+        }
+        if self
+            .host
+            .seat
+            .keyboard_grab
+            .map(|grab| grab.owner == id)
+            .unwrap_or(false)
+        {
+            self.host.seat.keyboard_grab = None;
+        }
+        self.host_tree_changed();
+    }
+
+    /// A grab ends when its grab window is no longer viewable.
+    fn drop_unviewable_grabs(&mut self) {
+        if let Some(grab) = self.host.seat.pointer_grab {
+            if !self.window_viewable(grab.window) {
+                self.host.seat.pointer_grab = None;
+            }
+        }
+        if let Some(grab) = self.host.seat.keyboard_grab {
+            if !self.window_viewable(grab.window) {
+                self.host.seat.keyboard_grab = None;
+            }
+        }
+    }
+
+    pub(crate) fn host_draw_window(&mut self, xid: u32, rects: &[crate::draw::Rect]) {
+        if !self.host.embedded {
+            return;
+        }
+        let Some((surface, surface_xid)) = self.surface_for_window(xid) else {
+            return;
+        };
+        if !self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| record.mapped)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let (Some(surface_origin), Some(window_origin)) = (
+            self.window_root_origin(surface_xid),
+            self.window_root_origin(xid),
+        ) else {
+            return;
+        };
+        let Some((width, height)) = self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| (record.rect.width, record.rect.height))
+        else {
+            return;
+        };
+        let mut damage: Vec<Damage> = rects
+            .iter()
+            .map(|rect| Damage {
+                x: window_origin.0 - surface_origin.0 + rect.x as i32,
+                y: window_origin.1 - surface_origin.1 + rect.y as i32,
+                width: rect.width as u32,
+                height: rect.height as u32,
+            })
+            .collect();
+        coalesce_damage(&mut damage, width, height);
+        if let Some(record) = self.host.surfaces.get_mut(&surface) {
+            record.damage.extend(damage);
+            coalesce_damage(&mut record.damage, width, height);
+        }
+        self.refresh_surface(surface);
+    }
+
+    fn damage_ancestor_surface(&mut self, xid: u32) {
+        let Some((surface, _)) = self.surface_for_window(xid) else {
+            return;
+        };
+        let Some(record) = self.host.surfaces.get_mut(&surface) else {
+            return;
+        };
+        let (width, height) = (record.rect.width, record.rect.height);
+        if record.mapped {
+            record.damage = vec![Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }];
+        }
+        self.refresh_surface(surface);
+    }
+
+    fn stacking_index(&self, xid: u32) -> u32 {
+        self.windows
+            .get(&self.root)
+            .and_then(|root| root.children.iter().position(|child| *child == xid))
+            .unwrap_or(0) as u32
+    }
+
+    /// Nearest root-child ancestor (or the window itself) that owns a surface.
+    fn surface_for_window(&self, xid: u32) -> Option<(SurfaceId, u32)> {
+        let mut current = xid;
+        loop {
+            if current == self.root {
+                return None;
+            }
+            let window = self.windows.get(&current)?;
+            if window.parent == self.root {
+                return window.surface.map(|surface| (surface, current));
+            }
+            current = window.parent;
+        }
+    }
+
+    /// Capture accumulated damage as one CPU frame when credit allows (C-17).
+    fn refresh_surface(&mut self, surface: SurfaceId) {
+        if self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| record.damage.is_empty())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        if !self.host.can_accept_frame(surface) {
+            return;
+        }
+        let Some((xid, width, height)) = self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| (record.xid, record.rect.width, record.rect.height))
+        else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let pixel = self.window_pixel(xid, x, y).unwrap_or(0);
+                pixels.extend_from_slice(&pixel.to_le_bytes());
+            }
+        }
+        let damage = self
+            .host
+            .surfaces
+            .get_mut(&surface)
+            .map(|record| std::mem::take(&mut record.damage))
+            .unwrap_or_default();
+        self.host.push_frame(surface, pixels, damage);
+    }
+
+    // ------------------------------------------------------------ host event reads
+
+    pub fn peek_host_event(&self) -> Option<&HostEvent> {
+        self.host.peek_event()
+    }
+
+    /// Dequeue one host event.  Draining the queue can free the read interest
+    /// and wake counter that were withdrawn while it was full, so restore
+    /// them here: the host's `poll -> dispatch -> drain` loop must find the
+    /// borrowed descriptor ready again without an extra dispatch call.
+    pub fn pop_host_event(&mut self) -> Option<HostEvent> {
+        let event = self.host.pop_event();
+        if event.is_some() && !self.host.events_full() {
+            self.sync_output_interest();
+            if self.has_runnable_work() {
+                if let Some(poll) = self.poll.as_mut() {
+                    let _ = poll.arm();
+                }
+            }
+        }
+        event
+    }
+
+    // --------------------------------------------------------------- dispatch loop
+
+    pub fn dispatch(&mut self, budget: u32) -> Status {
+        if self.host.fatal {
+            return Status::Fatal;
+        }
+        if self.host.stopped {
+            return Status::Ok;
+        }
+        if let Some(poll) = self.poll.as_mut() {
+            if poll.validate().is_err() {
+                self.enter_fatal();
+                return Status::Fatal;
+            }
+            poll.drain();
+        }
+        let mut used = 0u32;
+        while used < budget {
+            if self.host.seat.cancel_pending {
+                self.commit_cancellation();
+                used += 1;
+                continue;
+            }
+            if self.host.seat.activate_pending {
+                self.commit_activation();
+                used += 1;
+                continue;
+            }
+            if let Some(record) = self.host.seat.queue.pop_front() {
+                self.apply_input(record);
+                used += 1;
+                continue;
+            }
+            if self.dispatch_one_step() {
+                used += 1;
+                continue;
+            }
+            break;
+        }
+        self.sync_output_interest();
+        // A full host queue throttles further state changes; the host drains
+        // events before progress resumes, so do not renew readiness for it.
+        if !self.host.events_full() && self.has_runnable_work() {
+            if let Some(poll) = self.poll.as_mut() {
+                let _ = poll.arm();
+            }
+        }
+        Status::Ok
+    }
+
+    fn dispatch_one_step(&mut self) -> bool {
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        // Requests are the only source of host notifications; stop processing
+        // them at the queue bound instead of dropping notifications (C-25).
+        if !self.host.events_full() {
+            for id in &ids {
+                if self.clients.contains_key(id) && self.process_one(*id) {
+                    return true;
+                }
+            }
+        }
+        for id in &ids {
+            if self.flush_chunk(*id) {
+                return true;
+            }
+        }
+        if !self.host.events_full() {
+            for id in &ids {
+                if self.read_chunk(*id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Track real readiness: `EPOLLOUT` while output is queued, and no read
+    /// interest while the host event queue is full (C-14, C-25).
+    fn sync_output_interest(&mut self) {
+        if self.poll.is_none() {
+            return;
+        }
+        let readable = !self.host.events_full();
+        let mut updates = Vec::new();
+        for client in self.clients.values_mut() {
+            let writable = client.output_pos < client.output.len();
+            if writable != client.wants_write || readable != client.wants_read {
+                client.wants_write = writable;
+                client.wants_read = readable;
+                use std::os::unix::io::AsRawFd;
+                updates.push((client.stream.as_raw_fd(), readable, writable));
+            }
+        }
+        if let Some(poll) = self.poll.as_mut() {
+            for (fd, readable, writable) in updates {
+                let _ = poll.set_interest(fd, readable, writable);
+            }
+        }
+    }
+
+    fn has_runnable_work(&self) -> bool {
+        if !self.host.seat.queue.is_empty()
+            || self.host.seat.cancel_pending
+            || self.host.seat.activate_pending
+        {
+            return true;
+        }
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        ids.iter().any(|id| self.client_complete_frame(*id))
+    }
+
+    fn client_complete_frame(&self, id: ClientId) -> bool {
+        let Some(client) = self.clients.get(&id) else {
+            return false;
+        };
+        let available = client.decoder.pending_bytes();
+        if available < 4 {
+            return false;
+        }
+        if client.state == ClientState::AwaitingSetup {
+            let header = client.decoder.peek(12);
+            if header.len() < 12 {
+                return false;
+            }
+            let order = match header[0] {
+                b'l' => ByteOrder::Little,
+                b'B' => ByteOrder::Big,
+                _ => return true,
+            };
+            let name = order.u16([header[6], header[7]]) as usize;
+            let data = order.u16([header[8], header[9]]) as usize;
+            let total = 12 + name.div_ceil(4) * 4 + data.div_ceil(4) * 4;
+            return available >= total;
+        }
+        let header = client.decoder.peek(4);
+        if header.len() < 4 {
+            return false;
+        }
+        let order = client.order.unwrap_or(ByteOrder::Little);
+        let units = order.u16([header[2], header[3]]);
+        units == 0 || available >= units as usize * 4
+    }
+
+    // ------------------------------------------------------------------- input
+
+    pub fn inject_input(
+        &mut self,
+        kind: u32,
+        x: i32,
+        y: i32,
+        keycode: u32,
+        button: u32,
+        time_ms: u64,
+    ) -> Status {
+        if self.host.fatal {
+            return Status::Fatal;
+        }
+        if self.host.stopped {
+            return Status::Invalid;
+        }
+        self.host.seat.time_ms = time_ms.min(u32::MAX as u64) as u32;
+        match kind {
+            INPUT_ACTIVATE => {
+                if self.host.seat.active
+                    || self.host.seat.activate_pending
+                    || self.host.seat.cancel_pending
+                {
+                    return Status::Busy;
+                }
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                self.host.seat.activate_pending = true;
+                self.wake();
+                Status::Ok
+            }
+            INPUT_DEACTIVATE => {
+                self.host.seat.cancel_pending = true;
+                self.host.seat.activate_pending = false;
+                self.host.seat.queue.clear();
+                self.wake();
+                Status::Ok
+            }
+            INPUT_MOTION | INPUT_BUTTON_PRESS | INPUT_BUTTON_RELEASE | INPUT_KEY_PRESS
+            | INPUT_KEY_RELEASE => {
+                if !self.host.seat.active || self.host.seat.cancel_pending {
+                    return Status::Busy;
+                }
+                if self.host.seat.queue.len() >= self.host.limits.max_queued_input {
+                    return Status::Limit;
+                }
+                let record = match kind {
+                    INPUT_MOTION => InputRecord::Motion { x, y },
+                    INPUT_BUTTON_PRESS => {
+                        let Ok(button) = u8::try_from(button) else {
+                            return Status::Invalid;
+                        };
+                        if button == 0 {
+                            return Status::Invalid;
+                        }
+                        InputRecord::ButtonPress { button, x, y }
+                    }
+                    INPUT_BUTTON_RELEASE => {
+                        let Ok(button) = u8::try_from(button) else {
+                            return Status::Invalid;
+                        };
+                        InputRecord::ButtonRelease { button, x, y }
+                    }
+                    INPUT_KEY_PRESS => {
+                        let Ok(keycode) = u8::try_from(keycode) else {
+                            return Status::Invalid;
+                        };
+                        if keycode == 0 {
+                            return Status::Invalid;
+                        }
+                        InputRecord::KeyPress { keycode, x, y }
+                    }
+                    _ => {
+                        let Ok(keycode) = u8::try_from(keycode) else {
+                            return Status::Invalid;
+                        };
+                        InputRecord::KeyRelease { keycode, x, y }
+                    }
+                };
+                self.host.seat.queue.push_back(record);
+                self.wake();
+                Status::Ok
+            }
+            _ => Status::Invalid,
+        }
+    }
+
+    fn wake(&mut self) {
+        if let Some(poll) = self.poll.as_mut() {
+            let _ = poll.arm();
+        }
+    }
+
+    fn commit_activation(&mut self) {
+        self.host.seat.activate_pending = false;
+        self.host.seat.cancel_pending = false;
+        self.host.seat.active = true;
+        self.host.seat.pointer_path.clear();
+        self.recompute_pointer();
+    }
+
+    fn commit_cancellation(&mut self) {
+        self.host.seat.cancel_pending = false;
+        if !self.host.seat.active {
+            self.host.seat.activate_pending = false;
+            self.host.seat.queue.clear();
+            return;
+        }
+        let state = self.host.seat.state_mask();
+        let buttons: Vec<u8> = self.host.seat.buttons.iter().copied().collect();
+        let keys: Vec<u8> = self.host.seat.keys.iter().copied().collect();
+        for button in buttons {
+            self.emit_button(button, false, state);
+        }
+        for keycode in keys {
+            self.emit_key(keycode, false, state);
+        }
+        self.host.seat.pointer_grab = None;
+        self.host.seat.keyboard_grab = None;
+        let path = std::mem::take(&mut self.host.seat.pointer_path);
+        for window in path.iter().rev().copied() {
+            if self.windows.contains_key(&window) {
+                self.emit_crossing(window, LEAVE_NOTIFY, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+        }
+        if let FocusTarget::Window(window) = self.host.seat.focus {
+            if self.windows.contains_key(&window) {
+                self.emit_focus(window, FOCUS_OUT, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+        }
+        self.host.seat.buttons.clear();
+        self.host.seat.keys.clear();
+        self.host.seat.focus = FocusTarget::None;
+        self.host.seat.revert = RevertTo::None;
+        self.host.seat.active = false;
+        self.host.seat.activate_pending = false;
+        self.host.seat.queue.clear();
+    }
+
+    fn apply_input(&mut self, record: InputRecord) {
+        if !self.host.seat.active {
+            return;
+        }
+        match record {
+            InputRecord::Motion { x, y } => {
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                self.recompute_pointer();
+                self.emit_pointer_event(MOTION_NOTIFY, 0, POINTER_MOTION_MASK);
+            }
+            InputRecord::ButtonPress { button, x, y } => {
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                self.recompute_pointer();
+                self.host.seat.buttons.insert(button);
+                self.emit_button(button, true, self.host.seat.state_mask());
+            }
+            InputRecord::ButtonRelease { button, x, y } => {
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                self.recompute_pointer();
+                if self.host.seat.buttons.remove(&button) {
+                    self.emit_button(button, false, self.host.seat.state_mask());
+                }
+            }
+            InputRecord::KeyPress { keycode, x, y } => {
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                self.host.seat.keys.insert(keycode);
+                self.emit_key(keycode, true, self.host.seat.state_mask());
+            }
+            InputRecord::KeyRelease { keycode, x, y } => {
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                if self.host.seat.keys.remove(&keycode) {
+                    self.emit_key(keycode, false, self.host.seat.state_mask());
+                }
+            }
+        }
+    }
+
+    fn pointer_target(&self) -> u32 {
+        let root = self.windows.get(&self.root);
+        if root.is_none() {
+            return self.root;
+        }
+        self.hit_test(self.host.seat.pointer_x, self.host.seat.pointer_y)
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> u32 {
+        self.hit_test_relative(self.root, x, y)
+    }
+
+    fn hit_test_relative(&self, window: u32, x: i32, y: i32) -> u32 {
+        let Some(record) = self.windows.get(&window) else {
+            return window;
+        };
+        for child_id in record.children.iter().rev() {
+            let Some(child) = self.windows.get(child_id) else {
+                continue;
+            };
+            if !child.mapped {
+                continue;
+            }
+            let border = child.border_width as i32;
+            let left = child.x as i32;
+            let top = child.y as i32;
+            let right = left + child.width as i32 + border * 2;
+            let bottom = top + child.height as i32 + border * 2;
+            if x < left || y < top || x >= right || y >= bottom {
+                continue;
+            }
+            let inner_x = x - left - border;
+            let inner_y = y - top - border;
+            if inner_x >= 0
+                && inner_y >= 0
+                && inner_x < child.width as i32
+                && inner_y < child.height as i32
+            {
+                return self.hit_test_relative(*child_id, inner_x, inner_y);
+            }
+            return *child_id;
+        }
+        window
+    }
+
+    fn pointer_chain(&self, target: u32) -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut current = target;
+        loop {
+            chain.push(current);
+            if current == self.root {
+                break;
+            }
+            let Some(window) = self.windows.get(&current) else {
+                break;
+            };
+            current = window.parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn recompute_pointer(&mut self) {
+        if !self.host.seat.active {
+            return;
+        }
+        let target = self.pointer_target();
+        let new_chain = self.pointer_chain(target);
+        let old_chain = std::mem::take(&mut self.host.seat.pointer_path);
+        let common = old_chain
+            .iter()
+            .zip(new_chain.iter())
+            .take_while(|(left, right)| left == right)
+            .count();
+        for window in old_chain[common..].iter().rev().copied() {
+            if self.windows.contains_key(&window) {
+                self.emit_crossing(window, LEAVE_NOTIFY, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+        }
+        if self.host.seat.focus == FocusTarget::PointerRoot && old_chain.len() > common {
+            if let Some(window) = old_chain.last().copied() {
+                if self.windows.contains_key(&window) {
+                    self.emit_focus(window, FOCUS_OUT, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+                }
+            }
+        }
+        for window in new_chain[common..].iter().copied() {
+            if self.windows.contains_key(&window) {
+                self.emit_crossing(window, ENTER_NOTIFY, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+        }
+        if self.host.seat.focus == FocusTarget::PointerRoot && new_chain.len() > common {
+            if let Some(window) = new_chain.last().copied() {
+                if self.windows.contains_key(&window) {
+                    self.emit_focus(window, FOCUS_IN, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+                }
+            }
+        }
+        self.host.seat.pointer_path = new_chain;
+    }
+
+    fn emit_crossing(&mut self, window: u32, kind: u8, detail: u8, mode: u8) {
+        let bit = if kind == ENTER_NOTIFY {
+            ENTER_WINDOW_MASK
+        } else {
+            LEAVE_WINDOW_MASK
+        };
+        let Some(origin) = self.window_root_origin(window) else {
+            return;
+        };
+        let root = self.root;
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let state = self.host.seat.state_mask();
+        let time = self.host.seat.time_ms;
+        self.deliver_to_window(window, bit, |order, sequence| {
+            crossing_event(
+                order,
+                kind,
+                detail,
+                sequence,
+                time,
+                root,
+                window,
+                0,
+                (pointer.0 as i16, pointer.1 as i16),
+                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                state,
+                mode,
+            )
+        });
+    }
+
+    fn emit_focus(&mut self, window: u32, kind: u8, detail: u8, mode: u8) {
+        if !self.windows.contains_key(&window) {
+            return;
+        }
+        self.deliver_to_window(window, FOCUS_CHANGE_MASK, |order, sequence| {
+            focus_event(order, kind, detail, sequence, window, mode)
+        });
+    }
+
+    fn emit_pointer_event(&mut self, kind: u8, detail: u8, mask: u32) {
+        let Some((window, owner)) = self.pointer_route(mask) else {
+            return;
+        };
+        let Some(origin) = self.window_root_origin(window) else {
+            return;
+        };
+        let root = self.root;
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let state = self.host.seat.state_mask();
+        let time = self.host.seat.time_ms;
+        self.deliver_targeted_event(window, owner, mask, |order, sequence| {
+            key_button_motion_event(
+                order,
+                kind,
+                detail,
+                sequence,
+                time,
+                root,
+                window,
+                0,
+                (pointer.0 as i16, pointer.1 as i16),
+                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                state,
+            )
+        });
+    }
+
+    /// Active pointer grab chooses between the pointer window and the grab
+    /// window, honoring the grab's own event mask; a released grab restores
+    /// ordinary hit-based routing (C-20).
+    fn pointer_route(&self, mask: u32) -> Option<(u32, Option<ClientId>)> {
+        let pointer_window = self.pointer_target();
+        let Some(grab) = self.host.seat.pointer_grab else {
+            return self
+                .window_selects(pointer_window, mask)
+                .then_some((pointer_window, None));
+        };
+        if grab.owner_events && self.window_selects_for(grab.owner, pointer_window, mask) {
+            return Some((pointer_window, None));
+        }
+        if self.window_selects_for(grab.owner, grab.window, mask) {
+            return Some((grab.window, None));
+        }
+        if u32::from(grab.event_mask) & mask != 0 {
+            return Some((grab.window, Some(grab.owner)));
+        }
+        None
+    }
+
+    fn deliver_targeted_event<F>(
+        &mut self,
+        window: u32,
+        owner: Option<ClientId>,
+        mask: u32,
+        mut encode: F,
+    ) where
+        F: FnMut(ByteOrder, u16) -> [u8; 32],
+    {
+        if let Some(client) = owner {
+            self.send_event(client, None, |order, sequence| encode(order, sequence));
+        } else {
+            self.deliver_to_window(window, mask, |order, sequence| encode(order, sequence));
+        }
+    }
+
+    fn emit_button(&mut self, button: u8, press: bool, state: u16) {
+        let kind = if press { BUTTON_PRESS } else { BUTTON_RELEASE };
+        let mask = if press {
+            BUTTON_PRESS_MASK
+        } else {
+            BUTTON_RELEASE_MASK
+        };
+        let Some((window, owner)) = self.pointer_route(mask) else {
+            return;
+        };
+        let Some(origin) = self.window_root_origin(window) else {
+            return;
+        };
+        let root = self.root;
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let time = self.host.seat.time_ms;
+        self.deliver_targeted_event(window, owner, mask, |order, sequence| {
+            key_button_motion_event(
+                order,
+                kind,
+                button,
+                sequence,
+                time,
+                root,
+                window,
+                0,
+                (pointer.0 as i16, pointer.1 as i16),
+                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                state,
+            )
+        });
+    }
+
+    fn emit_key(&mut self, keycode: u8, press: bool, state: u16) {
+        let kind = if press { KEY_PRESS } else { KEY_RELEASE };
+        let mask = if press {
+            KEY_PRESS_MASK
+        } else {
+            KEY_RELEASE_MASK
+        };
+        let target = match self.host.seat.focus {
+            FocusTarget::None => return,
+            FocusTarget::PointerRoot => self.pointer_target(),
+            FocusTarget::Window(window) => window,
+        };
+        let grab = self.host.seat.keyboard_grab;
+        let (window, owner) = match grab {
+            Some(grab) if !grab.owner_events => {
+                if self.window_selects_for(grab.owner, grab.window, mask) {
+                    (grab.window, Some(grab.owner))
+                } else {
+                    return;
+                }
+            }
+            _ => {
+                let mut current = Some(target);
+                let mut chosen = None;
+                while let Some(window) = current {
+                    let selected = match grab {
+                        Some(grab) => self.window_selects_for(grab.owner, window, mask),
+                        None => self.window_selects(window, mask),
+                    };
+                    if selected {
+                        chosen = Some(window);
+                        break;
+                    }
+                    if window == self.root {
+                        break;
+                    }
+                    current = self.windows.get(&window).map(|record| record.parent);
+                }
+                match (chosen, grab) {
+                    (Some(window), grab) => (window, grab.map(|grab| grab.owner)),
+                    (None, Some(grab)) => {
+                        if self.window_selects_for(grab.owner, grab.window, mask) {
+                            (grab.window, Some(grab.owner))
+                        } else {
+                            return;
+                        }
+                    }
+                    (None, None) => return,
+                }
+            }
+        };
+        let Some(origin) = self.window_root_origin(window) else {
+            return;
+        };
+        let root = self.root;
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let time = self.host.seat.time_ms;
+        self.deliver_targeted_event(window, owner, mask, |order, sequence| {
+            key_button_motion_event(
+                order,
+                kind,
+                keycode,
+                sequence,
+                time,
+                root,
+                window,
+                0,
+                (pointer.0 as i16, pointer.1 as i16),
+                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                state,
+            )
+        });
+    }
+
+    fn window_selects(&self, window: u32, mask: u32) -> bool {
+        self.windows
+            .get(&window)
+            .map(|record| record.selections.values().any(|value| value & mask != 0))
+            .unwrap_or(false)
+    }
+
+    /// Selection of one client on one window, used for grab delivery.
+    fn window_selects_for(&self, client: ClientId, window: u32, mask: u32) -> bool {
+        self.windows
+            .get(&window)
+            .and_then(|record| record.selections.get(&client))
+            .map(|value| value & mask != 0)
+            .unwrap_or(false)
+    }
+
+    fn deliver_to_window<F>(&mut self, window: u32, mask: u32, mut encode: F)
+    where
+        F: FnMut(ByteOrder, u16) -> [u8; 32],
+    {
+        let targets: Vec<ClientId> = self
+            .windows
+            .get(&window)
+            .map(|record| {
+                record
+                    .selections
+                    .iter()
+                    .filter(|(_, value)| **value & mask != 0)
+                    .map(|(client, _)| *client)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for target in targets {
+            self.send_event(target, None, |order, sequence| encode(order, sequence));
+        }
+    }
+
+    // ------------------------------------------------------------------- focus
+
+    fn set_focus(&mut self, target: FocusTarget) {
+        let old = self.host.seat.focus;
+        if old == target {
+            return;
+        }
+        if let FocusTarget::Window(window) = old {
+            if self.windows.contains_key(&window) {
+                self.emit_focus(window, FOCUS_OUT, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+        }
+        self.host.seat.focus = target;
+        match target {
+            FocusTarget::Window(window) => {
+                self.emit_focus(window, FOCUS_IN, NOTIFY_NONLINEAR, NOTIFY_NORMAL)
+            }
+            FocusTarget::PointerRoot => {
+                let pointer = self.pointer_target();
+                self.emit_focus(pointer, FOCUS_IN, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+            FocusTarget::None => {}
+        }
+    }
+
+    fn revalidate_focus(&mut self) {
+        let FocusTarget::Window(window) = self.host.seat.focus else {
+            return;
+        };
+        if self.window_viewable(window) {
+            return;
+        }
+        if self.windows.contains_key(&window) {
+            self.emit_focus(window, FOCUS_OUT, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+        }
+        let revert = self.host.seat.revert;
+        let next = match revert {
+            RevertTo::None => FocusTarget::None,
+            RevertTo::PointerRoot => FocusTarget::PointerRoot,
+            RevertTo::Parent => {
+                let mut current = self.windows.get(&window).map(|record| record.parent);
+                let mut found = FocusTarget::None;
+                while let Some(candidate) = current {
+                    if self.window_viewable(candidate) {
+                        found = FocusTarget::Window(candidate);
+                        break;
+                    }
+                    if candidate == self.root {
+                        break;
+                    }
+                    current = self.windows.get(&candidate).map(|record| record.parent);
+                }
+                found
+            }
+        };
+        self.host.seat.focus = next;
+        match next {
+            FocusTarget::Window(window) => {
+                self.emit_focus(window, FOCUS_IN, NOTIFY_NONLINEAR, NOTIFY_NORMAL)
+            }
+            FocusTarget::PointerRoot => {
+                let pointer = self.pointer_target();
+                self.emit_focus(pointer, FOCUS_IN, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+            }
+            FocusTarget::None => {}
+        }
+    }
+
+    pub(crate) fn drop_grabs_on(&mut self, window: u32) {
+        if self
+            .host
+            .seat
+            .pointer_grab
+            .map(|grab| grab.window == window)
+            .unwrap_or(false)
+        {
+            self.host.seat.pointer_grab = None;
+        }
+        if self
+            .host
+            .seat
+            .keyboard_grab
+            .map(|grab| grab.window == window)
+            .unwrap_or(false)
+        {
+            self.host.seat.keyboard_grab = None;
+        }
+    }
+
+    pub(crate) fn set_input_focus(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_set_input_focus_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 42, 0, error);
+                return;
+            }
+        };
+        if !self.host.seat.active {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 42, 0);
+            return;
+        }
+        let Some(revert) = RevertTo::from_wire(request.revert_to) else {
+            self.send_error(id, ERROR_VALUE, sequence, request.revert_to as u32, 42, 0);
+            return;
+        };
+        let target = match FocusTarget::from_wire(request.focus) {
+            FocusTarget::Window(window) if !self.windows.contains_key(&window) => {
+                self.send_error(id, ERROR_WINDOW, sequence, window, 42, 0);
+                return;
+            }
+            FocusTarget::Window(window) => {
+                if !self.window_viewable(window) {
+                    self.send_error(id, ERROR_MATCH, sequence, window, 42, 0);
+                    return;
+                }
+                FocusTarget::Window(window)
+            }
+            other => other,
+        };
+        self.host.seat.revert = revert;
+        self.set_focus(target);
+    }
+
+    pub(crate) fn get_input_focus(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Err(error) = decode_get_input_focus_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 43, 0, error);
+            return;
+        }
+        let (focus, revert) = self.host.seat.reported_focus();
+        let reply = GetInputFocusReply {
+            revert_to: revert,
+            focus,
+        };
+        match encode_get_input_focus_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 43, 0, error),
+        }
+    }
+
+    pub(crate) fn query_pointer(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_query_pointer_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 38, 0, error);
+                return;
+            }
+        };
+        let Some(origin) = self.window_root_origin(request.window) else {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 38, 0);
+            return;
+        };
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let mask = if self.host.seat.active {
+            self.host.seat.state_mask()
+        } else {
+            0
+        };
+        let reply = QueryPointerReply {
+            same_screen: 1,
+            root: self.root,
+            child: 0,
+            root_x: pointer.0 as i16,
+            root_y: pointer.1 as i16,
+            win_x: (pointer.0 - origin.0) as i16,
+            win_y: (pointer.1 - origin.1) as i16,
+            mask,
+        };
+        match encode_query_pointer_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 38, 0, error),
+        }
+    }
+
+    pub(crate) fn query_keymap(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Err(error) = decode_query_keymap_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 44, 0, error);
+            return;
+        }
+        let mut keys = vec![0u8; 32];
+        if self.host.seat.active {
+            for keycode in &self.host.seat.keys {
+                let index = *keycode as usize;
+                keys[index / 8] |= 1 << (index % 8);
+            }
+        }
+        let reply = QueryKeymapReply { keys };
+        match encode_query_keymap_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 44, 0, error),
+        }
+    }
+
+    pub(crate) fn grab_pointer(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_grab_pointer_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 26, 0, error);
+                return;
+            }
+        };
+        if !self.host.seat.active {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 26, 0);
+            return;
+        }
+        if !self.windows.contains_key(&request.grab_window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.grab_window, 26, 0);
+            return;
+        }
+        if !self.window_viewable(request.grab_window) {
+            let reply = GrabPointerReply {
+                status: GRAB_NOT_VIEWABLE,
+            };
+            match encode_grab_pointer_reply(order, sequence, &reply) {
+                Ok(bytes) => self.queue(id, bytes),
+                Err(error) => self.send_wire_error(id, order, sequence, 26, 0, error),
+            }
+            return;
+        }
+        if request.pointer_mode > 1 || request.keyboard_mode > 1 {
+            self.send_error(
+                id,
+                ERROR_VALUE,
+                sequence,
+                request.pointer_mode as u32,
+                26,
+                0,
+            );
+            return;
+        }
+        if request.confine_to != 0 || request.cursor != 0 {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 26, 0);
+            return;
+        }
+        let status =
+            if self.host.seat.pointer_grab.is_some() || self.host.seat.keyboard_grab.is_some() {
+                GRAB_ALREADY_GRABBED
+            } else {
+                self.host.seat.pointer_grab = Some(PointerGrab {
+                    owner: id,
+                    window: request.grab_window,
+                    owner_events: request.owner_events != 0,
+                    event_mask: request.event_mask,
+                });
+                GRAB_SUCCESS
+            };
+        match encode_grab_pointer_reply(order, sequence, &GrabPointerReply { status }) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 26, 0, error),
+        }
+    }
+
+    pub(crate) fn ungrab_pointer(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Err(error) = decode_ungrab_pointer_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 27, 0, error);
+            return;
+        }
+        if self
+            .host
+            .seat
+            .pointer_grab
+            .map(|grab| grab.owner == id)
+            .unwrap_or(false)
+        {
+            self.host.seat.pointer_grab = None;
+        }
+    }
+
+    pub(crate) fn grab_keyboard(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_grab_keyboard_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 31, 0, error);
+                return;
+            }
+        };
+        if !self.host.seat.active {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 31, 0);
+            return;
+        }
+        if !self.windows.contains_key(&request.grab_window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.grab_window, 31, 0);
+            return;
+        }
+        if !self.window_viewable(request.grab_window) {
+            self.send_error(id, ERROR_MATCH, sequence, request.grab_window, 31, 0);
+            return;
+        }
+        if request.pointer_mode > 1 || request.keyboard_mode > 1 {
+            self.send_error(
+                id,
+                ERROR_VALUE,
+                sequence,
+                request.keyboard_mode as u32,
+                31,
+                0,
+            );
+            return;
+        }
+        if self.host.seat.keyboard_grab.is_some() {
+            self.send_error(id, ERROR_ACCESS, sequence, 0, 31, 0);
+            return;
+        }
+        self.host.seat.keyboard_grab = Some(KeyboardGrab {
+            owner: id,
+            window: request.grab_window,
+            owner_events: request.owner_events != 0,
+        });
+    }
+
+    pub(crate) fn ungrab_keyboard(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Err(error) = decode_ungrab_keyboard_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 32, 0, error);
+            return;
+        }
+        if self
+            .host
+            .seat
+            .keyboard_grab
+            .map(|grab| grab.owner == id)
+            .unwrap_or(false)
+        {
+            self.host.seat.keyboard_grab = None;
+        }
+    }
+
+    // ------------------------------------------------------------ frame returns
+
+    pub fn finish_frame(&mut self, token: u64) -> Status {
+        match self.host.finish_frame(token) {
+            Ok((retired, surface)) => {
+                if retired {
+                    Status::Stale
+                } else {
+                    // Freed credit delivers damage retained while the bound
+                    // was exhausted (C-17).
+                    if !self.host.stopped && !self.host.fatal {
+                        self.refresh_surface(surface);
+                    }
+                    Status::Ok
+                }
+            }
+            Err(()) => Status::NotFound,
+        }
+    }
+
+    // ------------------------------------------------------------------ teardown
+
+    pub fn stop_instance(&mut self) -> Status {
+        if self.host.fatal {
+            return Status::Ok;
+        }
+        if self.host.stopped {
+            return Status::Ok;
+        }
+        self.close_all_clients();
+        self.host.retire_all();
+        self.host.seat = Default::default();
+        self.host.stopped = true;
+        Status::Ok
+    }
+
+    pub fn enter_fatal(&mut self) {
+        if self.host.fatal {
+            return;
+        }
+        self.close_all_clients();
+        self.host.retire_all();
+        self.host.seat = Default::default();
+        self.host.fatal = true;
+        self.host.stopped = false;
+    }
+
+    fn close_all_clients(&mut self) {
+        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+        for id in ids {
+            self.drop_client(id);
+        }
+        self.reap();
+    }
+
+    /// Borrowed level-triggered descriptor, or -1 when not embedded.
+    pub fn poll_descriptor(&self) -> i32 {
+        self.poll
+            .as_ref()
+            .map(|poll| poll.as_raw_fd())
+            .unwrap_or(-1)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.host.stopped
+    }
+
+    pub fn is_failed(&self) -> bool {
+        self.host.fatal
+    }
+
+    pub fn leases_outstanding(&self) -> usize {
+        self.host.outstanding_leases()
+    }
+}
