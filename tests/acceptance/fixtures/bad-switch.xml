@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xcb header="bad-switch">
+  <enum name="Bits">
+    <item name="A"><bit>0</bit></item>
+  </enum>
+  <request name="Broken" opcode="3">
+    <pad bytes="1" />
+    <field type="CARD32" name="mask" mask="Bits" />
+    <switch name="list">
+      <fieldref>mask</fieldref>
+      <bitcase>
+        <enumref ref="Bits">Missing</enumref>
+        <field type="CARD32" name="a" />
+      </bitcase>
+    </switch>
+  </request>
+</xcb>

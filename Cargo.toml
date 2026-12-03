@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/acceptance",
+    "crates/xcbproto-gen",
+    "crates/xserver-wire",
+]

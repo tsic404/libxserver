@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xcb header="bad-union">
+  <union name="BrokenUnion">
+    <field type="CARD32" name="value" />
+  </union>
+  <request name="Broken" opcode="1">
+    <pad bytes="1" />
+    <field type="BrokenUnion" name="payload" />
+  </request>
+</xcb>

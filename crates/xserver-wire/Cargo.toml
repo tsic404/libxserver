@@ -1,0 +1,8 @@
+[package]
+name = "xserver-wire"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Generated X11 server wire codecs and hand-written framing for libxserver G1"
+
+[dependencies]

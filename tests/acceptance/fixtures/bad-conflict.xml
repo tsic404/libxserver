@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xcb header="bad-conflict">
+  <import>xproto</import>
+  <struct name="RECTANGLE">
+    <field type="CARD32" name="x" />
+  </struct>
+</xcb>
