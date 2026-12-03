@@ -1,0 +1,112 @@
+//! Deterministic server-codec generation for the locked xcb-proto input.
+
+pub mod codegen;
+pub mod error;
+pub mod lock;
+pub mod model;
+pub mod xml;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::{GenError, GenResult};
+
+#[derive(Debug, Clone)]
+pub struct GenConfig {
+    /// Root of the vendored release (`COPYING`, `src/`).
+    pub release_dir: PathBuf,
+    /// XML input, normally `<release_dir>/src/xproto.xml`.
+    pub proto_file: PathBuf,
+    /// Separate extension XML input, using the same upstream schema.
+    pub extension_file: Option<PathBuf>,
+    pub selection_file: PathBuf,
+    pub lock_file: PathBuf,
+    pub output_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct GenReport {
+    /// Verified lock entries, relative to the release directory.
+    pub verified: Vec<String>,
+    /// `(file name, sha256)` for every emitted artifact.
+    pub artifacts: Vec<(String, String)>,
+}
+
+impl GenConfig {
+    pub fn from_workspace(root: &Path) -> Self {
+        Self {
+            release_dir: root.join("vendor/xcb-proto-1.17.0"),
+            proto_file: root.join("vendor/xcb-proto-1.17.0/src/xproto.xml"),
+            extension_file: Some(root.join("extensions/libxserver-test.xml")),
+            selection_file: root.join("codegen/selection.txt"),
+            lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),
+            output_dir: root.join("crates/xserver-wire/src/generated"),
+        }
+    }
+}
+
+pub fn generate(config: &GenConfig) -> GenResult<GenReport> {
+    let verified = lock::verify_lock(&config.release_dir, &config.lock_file)?;
+    let selection = codegen::read_selection(&config.selection_file)?;
+
+    let import_root = config.release_dir.join("src");
+    let core = model::load(&config.proto_file, &import_root)
+        .map_err(|error| GenError::new(&error.file, error.line, &error.element, error.message))?;
+
+    let extension = match &config.extension_file {
+        Some(path) => Some(model::load(path, &import_root)?),
+        None => None,
+    };
+    if !selection.extension.is_empty() && extension.is_none() {
+        return Err(GenError::new(
+            &config.selection_file.to_string_lossy(),
+            0,
+            "selection",
+            "extension requests are selected but no extension XML input was provided",
+        ));
+    }
+
+    let empty = model::Schema::default();
+    let extension_schema = extension.as_ref().unwrap_or(&empty);
+    let files = codegen::emit(
+        &core,
+        extension_schema,
+        &selection,
+        &config.proto_file.to_string_lossy(),
+        config
+            .extension_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .as_deref()
+            .unwrap_or("<none>"),
+    )?;
+
+    let mut artifacts = Vec::new();
+    for (name, contents) in files {
+        let path = config.output_dir.join(&name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                GenError::new(
+                    &path.to_string_lossy(),
+                    0,
+                    "output",
+                    format!("cannot create output: {error}"),
+                )
+            })?;
+        }
+        fs::write(&path, contents.as_bytes()).map_err(|error| {
+            GenError::new(
+                &path.to_string_lossy(),
+                0,
+                "output",
+                format!("cannot write output: {error}"),
+            )
+        })?;
+        artifacts.push((name, lock::sha256_hex(contents.as_bytes())));
+    }
+    artifacts.sort();
+    Ok(GenReport {
+        verified,
+        artifacts,
+    })
+}

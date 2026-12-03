@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  G1 extension input. It is separate from the locked core XML and uses the
+  same upstream schema. Registration and advertisement belong to G2; this
+  file proves that extension definitions share the generator pipeline.
+-->
+<xcb header="libxserver-test"
+     extension-xname="LIBXSERVER-TEST"
+     extension-name="LibXserverTest"
+     major-version="1"
+     minor-version="0">
+  <import>xproto</import>
+
+  <request name="Echo32" opcode="1">
+    <field type="CARD32" name="value" />
+    <reply>
+      <field type="CARD32" name="value" />
+    </reply>
+  </request>
+</xcb>

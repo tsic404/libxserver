@@ -1,0 +1,12 @@
+# G1 selected core requests (xproto.xml).
+core GetGeometry
+core ChangeWindowAttributes
+core PolyFillRectangle
+core ListFontsWithInfo
+
+# G1 extension request (extensions/libxserver-test.xml).
+extension Echo32
+
+# Multi-reply stream policy: the terminal record is the reply whose one-byte
+# name_len data byte is zero. The hint never delimits the stream (C-8).
+stream ListFontsWithInfo name_len

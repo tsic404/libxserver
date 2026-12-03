@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<xcb header="bad-type">
+  <request name="Broken" opcode="1">
+    <pad bytes="1" />
+    <field type="CARD32" name="value" />
+    <field type="NoSuchType" name="payload" />
+  </request>
+</xcb>
