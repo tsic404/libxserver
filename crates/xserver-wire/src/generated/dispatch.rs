@@ -10,10 +10,20 @@ pub struct RequestCodec {
 }
 
 pub static CORE_REQUESTS: &[RequestCodec] = &[
+    RequestCodec { name: "CreateWindow", major_opcode: Some(1), minor_opcode: None, codec_only: true },
     RequestCodec { name: "ChangeWindowAttributes", major_opcode: Some(2), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "DestroyWindow", major_opcode: Some(4), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "MapWindow", major_opcode: Some(8), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetGeometry", major_opcode: Some(14), minor_opcode: None, codec_only: true },
     RequestCodec { name: "ListFontsWithInfo", major_opcode: Some(50), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "CreatePixmap", major_opcode: Some(53), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "FreePixmap", major_opcode: Some(54), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "CreateGC", major_opcode: Some(55), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "ChangeGC", major_opcode: Some(56), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "FreeGC", major_opcode: Some(60), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyFillRectangle", major_opcode: Some(70), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "GetImage", major_opcode: Some(73), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "QueryExtension", major_opcode: Some(98), minor_opcode: None, codec_only: true },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

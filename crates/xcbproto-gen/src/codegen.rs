@@ -641,20 +641,25 @@ fn emit_request(out: &mut String, item: &Selected<'_>) -> GenResult<()> {
     let snake = snake_case(&base);
 
     emit_request_struct(out, schema, item)?;
-
     let _ = writeln!(
         out,
         "pub fn decode_{snake}_request(order: ByteOrder, frame: &[u8]) -> WireResult<{base}Request> {{"
     );
     out.push_str("    let mut c = Cursor::new(frame, order);\n");
+
+    let leading_data = if item.extension {
+        None
+    } else {
+        match definition.fields.first() {
+            Some(node @ Node::Field(field)) if node_size(schema, node) == 1 => Some(field),
+            _ => None,
+        }
+    };
+    let uses_header = item.shape.variable || leading_data.is_some();
     let _ = writeln!(
         out,
         "    let {} = c.request_header({}, {})?;",
-        if item.shape.variable {
-            "header"
-        } else {
-            "_header"
-        },
+        if uses_header { "header" } else { "_header" },
         definition.opcode,
         item.extension
     );
@@ -673,7 +678,21 @@ fn emit_request(out: &mut String, item: &Selected<'_>) -> GenResult<()> {
         let units = 1 + (item.shape.fixed_body.saturating_sub(first)) / 4;
         let _ = writeln!(out, "    c.require_units({units})?;");
     }
-    let skip_first = !item.extension && matches!(definition.fields.first(), Some(Node::Pad(1)));
+    if let Some(field) = leading_data {
+        let identifier = safe_ident(&field.name);
+        let signed = schema
+            .base_type(&field.ty)
+            .map(|base| base.signed)
+            .unwrap_or(false);
+        let cast = if signed { " as i8" } else { "" };
+        if item.shape.derived.contains(&field.name) {
+            let _ = writeln!(out, "    let {identifier} = header.data as usize;");
+        } else {
+            let _ = writeln!(out, "    let {identifier} = header.data{cast};");
+        }
+    }
+    let skip_first = !item.extension
+        && (matches!(definition.fields.first(), Some(Node::Pad(1))) || leading_data.is_some());
     let start = if skip_first { 1 } else { 0 };
     for node in &definition.fields[start..] {
         emit_decode_node(out, schema, &item.shape, node, &base)?;
@@ -989,37 +1008,72 @@ fn emit_reply(
                 len_field,
                 line,
             } => {
-                let Some(length) = len_field else {
-                    return Err(GenError::new(
-                        &schema.file,
-                        *line,
-                        "list",
-                        "reply decoder does not support a rest-of-frame list",
-                    ));
-                };
-                let length = safe_ident(length);
                 let identifier = safe_ident(name);
                 let element = rust_type(schema, ty)
                     .map_err(|message| GenError::new(&schema.file, *line, "list", message))?;
-                if element == "u8" {
-                    let _ = writeln!(out, "    let mut {identifier} = vec![0u8; {length}];");
-                    let _ = writeln!(out, "    c.read_exact(&mut {identifier})?;");
-                    let _ = writeln!(out, "    c.align4()?;");
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "    let mut {identifier} = Vec::with_capacity({length});"
-                    );
-                    let _ = writeln!(out, "    for _ in 0..{length} {{");
-                    let read = if schema.struct_fields(ty).is_some() {
-                        format!("decode_{}(&mut c)?", snake_case(&element))
-                    } else {
-                        read_expr(schema, ty).map_err(|message| {
-                            GenError::new(&schema.file, *line, "list", message)
-                        })?
-                    };
-                    let _ = writeln!(out, "        {identifier}.push({read});");
-                    let _ = writeln!(out, "    }}");
+                match len_field {
+                    Some(length) => {
+                        let length = safe_ident(length);
+                        if element == "u8" {
+                            let _ =
+                                writeln!(out, "    let mut {identifier} = vec![0u8; {length}];");
+                            let _ = writeln!(out, "    c.read_exact(&mut {identifier})?;");
+                            let _ = writeln!(out, "    c.align4()?;");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "    let mut {identifier} = Vec::with_capacity({length});"
+                            );
+                            let _ = writeln!(out, "    for _ in 0..{length} {{");
+                            let read = if schema.struct_fields(ty).is_some() {
+                                format!("decode_{}(&mut c)?", snake_case(&element))
+                            } else {
+                                read_expr(schema, ty).map_err(|message| {
+                                    GenError::new(&schema.file, *line, "list", message)
+                                })?
+                            };
+                            let _ = writeln!(out, "        {identifier}.push({read});");
+                            let _ = writeln!(out, "    }}");
+                        }
+                    }
+                    None => {
+                        if element == "u8" {
+                            let _ = writeln!(
+                                out,
+                                "    let mut {identifier} = vec![0u8; c.remaining()];"
+                            );
+                            let _ = writeln!(out, "    c.read_exact(&mut {identifier})?;");
+                        } else {
+                            let element_size = schema.fixed_size(ty).map_err(|message| {
+                                GenError::new(&schema.file, *line, "list", message)
+                            })?;
+                            let _ = writeln!(
+                                out,
+                                "    if !c.remaining().is_multiple_of({element_size}) {{"
+                            );
+                            let _ = writeln!(
+                                out,
+                                "        return Err(WireError::bad_length(\"{name}\", c.remaining() as u32));"
+                            );
+                            let _ = writeln!(out, "    }}");
+                            let _ =
+                                writeln!(out, "    let count = c.remaining() / {element_size};");
+                            let _ = writeln!(
+                                out,
+                                "    let mut {identifier} = Vec::with_capacity(count);"
+                            );
+                            let _ = writeln!(out, "    for _ in 0..count {{");
+                            let read = if schema.struct_fields(ty).is_some() {
+                                format!("decode_{}(&mut c)?", snake_case(&element))
+                            } else {
+                                read_expr(schema, ty).map_err(|message| {
+                                    GenError::new(&schema.file, *line, "list", message)
+                                })?
+                            };
+                            let _ = writeln!(out, "        {identifier}.push({read});");
+                            let _ = writeln!(out, "    }}");
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1091,20 +1145,15 @@ fn emit_reply(
                 len_field,
                 line,
             } => {
-                let Some(_) = len_field else {
-                    return Err(GenError::new(
-                        &schema.file,
-                        *line,
-                        "list",
-                        "reply encoder does not support a rest-of-frame list",
-                    ));
-                };
                 let identifier = safe_ident(name);
                 let element = rust_type(schema, ty)
                     .map_err(|message| GenError::new(&schema.file, *line, "list", message))?;
                 if element == "u8" {
                     let _ = writeln!(out, "    w.write_bytes(&value.{identifier})?;");
-                    let _ = writeln!(out, "    w.pad((4 - (value.{identifier}.len() % 4)) % 4)?;");
+                    if len_field.is_some() {
+                        let _ =
+                            writeln!(out, "    w.pad((4 - (value.{identifier}.len() % 4)) % 4)?;");
+                    }
                 } else if schema.struct_fields(ty).is_some() {
                     let _ = writeln!(out, "    for item in &value.{identifier} {{");
                     let _ = writeln!(
@@ -1182,27 +1231,35 @@ fn reply_total_expr(schema: &Schema, reply: &[Node]) -> GenResult<String> {
     for node in reply {
         if let Node::List {
             ty,
+            name,
             len_field,
             line,
             ..
         } = node
         {
-            let Some(length) = len_field else {
-                return Err(GenError::new(
-                    &schema.file,
-                    *line,
-                    "list",
-                    "replies with a rest-of-frame list are unsupported",
-                ));
-            };
-            let length = safe_ident(length);
-            if rust_type(schema, ty).as_deref() == Ok("u8") {
-                terms.push(format!("{length}.div_ceil(4) * 4"));
-            } else {
-                let element = schema
-                    .fixed_size(ty)
-                    .map_err(|message| GenError::new(&schema.file, *line, "list", message))?;
-                terms.push(format!("{length} * {element}"));
+            let identifier = safe_ident(name);
+            match len_field {
+                Some(length) => {
+                    let length = safe_ident(length);
+                    if rust_type(schema, ty).as_deref() == Ok("u8") {
+                        terms.push(format!("{length}.div_ceil(4) * 4"));
+                    } else {
+                        let element = schema.fixed_size(ty).map_err(|message| {
+                            GenError::new(&schema.file, *line, "list", message)
+                        })?;
+                        terms.push(format!("{length} * {element}"));
+                    }
+                }
+                None => {
+                    if rust_type(schema, ty).as_deref() == Ok("u8") {
+                        terms.push(format!("value.{identifier}.len()"));
+                    } else {
+                        let element = schema.fixed_size(ty).map_err(|message| {
+                            GenError::new(&schema.file, *line, "list", message)
+                        })?;
+                        terms.push(format!("value.{identifier}.len() * {element}"));
+                    }
+                }
             }
         }
     }

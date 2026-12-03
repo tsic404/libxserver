@@ -1,0 +1,1626 @@
+//! Minimal X11 core sessions (C-4 - C-13) driven over local Unix streams.
+//!
+//! The owner calls `adopt`, then repeatedly `run_until_idle`. There are no
+//! callbacks, no background threads, and no host ABI in G2.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+
+use xserver_wire::generated::core::{
+    decode_change_gc_request, decode_change_window_attributes_request, decode_create_gc_request,
+    decode_create_pixmap_request, decode_create_window_request, decode_destroy_window_request,
+    decode_free_gc_request, decode_free_pixmap_request, decode_get_geometry_request,
+    decode_get_image_request, decode_list_fonts_with_info_request, decode_map_window_request,
+    decode_poly_fill_rectangle_request, decode_query_extension_request, encode_get_geometry_reply,
+    encode_get_image_reply, encode_list_fonts_with_info_reply, encode_query_extension_reply,
+    CreateGCRequest, GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply,
+    CW_BACK_PIXEL, CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT,
+    ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH,
+    ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, GC_BACKGROUND,
+    GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
+};
+use xserver_wire::generated::extension::{decode_echo32_request, encode_echo32_reply, Echo32Reply};
+use xserver_wire::semantics::encode_error;
+use xserver_wire::{
+    ByteOrder, FrameDecoder, FramePoll, SetupPoll, WireErrorKind, ADVERTISED_REQUEST_UNITS,
+};
+
+use crate::draw::{fill_rectangles, Gc, Rect, PIXEL_MASK};
+use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
+use crate::setup;
+
+pub type ClientId = u64;
+
+const STRUCTURE_NOTIFY: u32 = 1 << 17;
+const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
+const SUPPORTED_CW: u32 = CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK;
+const SUPPORTED_GC: u32 = GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND | GC_BACKGROUND;
+const XID_MASK: u32 = 0x0003_FFFF;
+const XID_BASE_START: u32 = 0x0100_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientState {
+    AwaitingSetup,
+    Active,
+    Closing,
+}
+
+struct Client {
+    stream: UnixStream,
+    order: Option<ByteOrder>,
+    decoder: FrameDecoder,
+    output: Vec<u8>,
+    output_pos: usize,
+    /// Next request sequence, starting at one after setup.
+    sequence: u16,
+    /// Last completely processed request sequence.
+    last_sequence: u16,
+    base: u32,
+    mask: u32,
+    state: ClientState,
+}
+
+struct Window {
+    parent: u32,
+    owner: Option<ClientId>,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border_width: u16,
+    depth: u8,
+    input_only: bool,
+    mapped: bool,
+    override_redirect: bool,
+    background_pixel: u32,
+    border_pixel: u32,
+    selections: BTreeMap<ClientId, u32>,
+    children: Vec<u32>,
+    pixels: Vec<u32>,
+}
+
+struct Pixmap {
+    owner: ClientId,
+    width: u16,
+    height: u16,
+    depth: u8,
+    pixels: Vec<u32>,
+}
+
+struct GcResource {
+    owner: ClientId,
+    gc: Gc,
+}
+
+struct CreateWindowEvent {
+    parent: u32,
+    window: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    border_width: u16,
+    override_redirect: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ClipRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl ClipRect {
+    fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+}
+
+/// Server construction settings. `registry` is sealed before the first client.
+pub struct ServerConfig {
+    pub cookie: Vec<u8>,
+    pub registry: ExtensionRegistry,
+    pub root_width: u16,
+    pub root_height: u16,
+    pub max_request_units: u16,
+    pub max_clients: usize,
+}
+
+impl ServerConfig {
+    pub fn new(cookie: impl Into<Vec<u8>>) -> Self {
+        Self {
+            cookie: cookie.into(),
+            registry: ExtensionRegistry::new(),
+            root_width: 640,
+            root_height: 480,
+            max_request_units: ADVERTISED_REQUEST_UNITS,
+            max_clients: 64,
+        }
+    }
+
+    /// Register the G2 test extension before service starts (C-9, C-10).
+    pub fn with_test_extension(mut self) -> Self {
+        self.registry = ExtensionRegistry::new();
+        self.registry
+            .register(test_extension())
+            .expect("test extension descriptor is valid");
+        self
+    }
+}
+
+#[derive(Debug)]
+pub enum ServerError {
+    Registry(RegistryError),
+    Io(std::io::Error),
+    TooManyClients,
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Registry(error) => write!(f, "{error}"),
+            Self::Io(error) => write!(f, "{error}"),
+            Self::TooManyClients => write!(f, "client limit reached"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+impl From<RegistryError> for ServerError {
+    fn from(error: RegistryError) -> Self {
+        Self::Registry(error)
+    }
+}
+
+impl From<std::io::Error> for ServerError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub struct Server {
+    cookie: Vec<u8>,
+    registry: ExtensionRegistry,
+    root: u32,
+    root_width: u16,
+    root_height: u16,
+    max_request_units: u16,
+    max_clients: usize,
+    windows: BTreeMap<u32, Window>,
+    pixmaps: BTreeMap<u32, Pixmap>,
+    gcs: BTreeMap<u32, GcResource>,
+    clients: BTreeMap<ClientId, Client>,
+    next_client_id: ClientId,
+}
+
+impl Server {
+    pub fn new(config: ServerConfig) -> Result<Self, ServerError> {
+        let mut registry = config.registry;
+        if !registry.is_sealed() {
+            registry.seal()?;
+        }
+        let root = setup::ROOT_WINDOW;
+        let width = config.root_width;
+        let height = config.root_height;
+        let root_window = Window {
+            parent: root,
+            owner: None,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            border_width: 0,
+            depth: 24,
+            input_only: false,
+            mapped: true,
+            override_redirect: false,
+            background_pixel: 0,
+            border_pixel: 0,
+            selections: BTreeMap::new(),
+            children: Vec::new(),
+            pixels: vec![0; width as usize * height as usize],
+        };
+        let mut windows = BTreeMap::new();
+        windows.insert(root, root_window);
+        Ok(Self {
+            cookie: config.cookie,
+            registry,
+            root,
+            root_width: width,
+            root_height: height,
+            max_request_units: config.max_request_units,
+            max_clients: config.max_clients,
+            windows,
+            pixmaps: BTreeMap::new(),
+            gcs: BTreeMap::new(),
+            clients: BTreeMap::new(),
+            next_client_id: 0,
+        })
+    }
+
+    pub fn root_window(&self) -> u32 {
+        self.root
+    }
+
+    pub fn registry(&self) -> &ExtensionRegistry {
+        &self.registry
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Take ownership of a connected local stream and begin setup. The stream
+    /// becomes nonblocking; the caller keeps ownership only on error.
+    pub fn adopt(&mut self, stream: UnixStream) -> Result<ClientId, ServerError> {
+        if self.clients.len() >= self.max_clients {
+            return Err(ServerError::TooManyClients);
+        }
+        stream.set_nonblocking(true)?;
+        let id = self.next_client_id;
+        let used: BTreeSet<u32> = self.clients.values().map(|client| client.base).collect();
+        let slot = (0..64u32)
+            .find(|slot| !used.contains(&(XID_BASE_START | (slot << 18))))
+            .ok_or(ServerError::TooManyClients)?;
+        self.next_client_id += 1;
+        let base = XID_BASE_START | (slot << 18);
+        self.clients.insert(
+            id,
+            Client {
+                stream,
+                order: None,
+                decoder: FrameDecoder::new(self.max_request_units),
+                output: Vec::new(),
+                output_pos: 0,
+                sequence: 1,
+                last_sequence: 0,
+                base,
+                mask: XID_MASK,
+                state: ClientState::AwaitingSetup,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Drive reads, complete frames, request handling, and queued writes until
+    /// no client makes progress. Never blocks on peer I/O.
+    pub fn run_until_idle(&mut self) -> usize {
+        let mut total = 0;
+        loop {
+            let mut progress = 0;
+            let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+            for id in &ids {
+                if self.clients.contains_key(id) {
+                    progress += self.read_client(*id);
+                }
+            }
+            for id in &ids {
+                if self.clients.contains_key(id) {
+                    progress += self.process_client(*id);
+                }
+            }
+            let ids: Vec<ClientId> = self.clients.keys().copied().collect();
+            for id in &ids {
+                if self.clients.contains_key(id) {
+                    progress += self.flush_client(*id);
+                }
+            }
+            self.reap();
+            if progress == 0 {
+                break;
+            }
+            total += progress;
+        }
+        total
+    }
+
+    fn read_client(&mut self, id: ClientId) -> usize {
+        let mut buffer = [0u8; 8192];
+        let mut read = 0;
+        loop {
+            let result = {
+                let Some(client) = self.clients.get_mut(&id) else {
+                    return read;
+                };
+                client.stream.read(&mut buffer)
+            };
+            match result {
+                Ok(0) => {
+                    self.drop_client(id);
+                    return read + 1;
+                }
+                Ok(count) => {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        client.decoder.feed(&buffer[..count]);
+                    }
+                    read += count;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.drop_client(id);
+                    return read + 1;
+                }
+            }
+        }
+        read
+    }
+
+    fn process_client(&mut self, id: ClientId) -> usize {
+        let mut processed = 0;
+        while let Some(client) = self.clients.get(&id) {
+            let state = client.state;
+            match state {
+                ClientState::AwaitingSetup => {
+                    let polled = {
+                        let client = self.clients.get_mut(&id).expect("client exists");
+                        client.decoder.poll_setup().map(|poll| match poll {
+                            SetupPoll::Frame(frame) => Some(frame.to_vec()),
+                            SetupPoll::Pending => None,
+                        })
+                    };
+                    match polled {
+                        Ok(Some(frame)) => {
+                            processed += 1;
+                            if !self.handle_setup(id, &frame) {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            processed += 1;
+                            let order = self
+                                .clients
+                                .get(&id)
+                                .and_then(|client| client.order)
+                                .unwrap_or(ByteOrder::Little);
+                            let _ = error;
+                            self.fail_setup(id, order, b"setup frame exceeds the advertised cap");
+                            break;
+                        }
+                    }
+                }
+                ClientState::Active => {
+                    let Some(order) = self.clients.get(&id).and_then(|client| client.order) else {
+                        break;
+                    };
+                    let header = {
+                        let client = self.clients.get(&id).expect("client exists");
+                        client.decoder.peek(4).to_vec()
+                    };
+                    if header.len() < 4 {
+                        break;
+                    }
+                    let polled: Result<Option<Vec<u8>>, xserver_wire::WireError> = {
+                        let client = self.clients.get_mut(&id).expect("client exists");
+                        match client.decoder.poll(order) {
+                            Ok(FramePoll::Frame(frame)) => Ok(Some(frame.to_vec())),
+                            Ok(FramePoll::Pending | FramePoll::Closed) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    };
+                    match polled {
+                        Ok(Some(frame)) => {
+                            processed += 1;
+                            self.handle_request(id, &frame);
+                        }
+                        Ok(None) => {
+                            if order.u16([header[2], header[3]]) == 0 {
+                                self.drop_client(id);
+                                processed += 1;
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            processed += 1;
+                            let minor = if header[0] >= 128 {
+                                header[1] as u16
+                            } else {
+                                0
+                            };
+                            let sequence = self.take_sequence(id);
+                            self.send_error(
+                                id,
+                                wire_error_code(error.kind),
+                                sequence,
+                                error.bad_value,
+                                header[0],
+                                minor,
+                            );
+                        }
+                    }
+                }
+                ClientState::Closing => break,
+            }
+        }
+        processed
+    }
+
+    fn flush_client(&mut self, id: ClientId) -> usize {
+        let mut written = 0;
+        let mut drop = false;
+        if let Some(client) = self.clients.get_mut(&id) {
+            while client.output_pos < client.output.len() {
+                match client.stream.write(&client.output[client.output_pos..]) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        client.output_pos += count;
+                        written += count;
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        drop = true;
+                        break;
+                    }
+                }
+            }
+            if client.output_pos == client.output.len() {
+                client.output.clear();
+                client.output_pos = 0;
+            }
+        }
+        if drop {
+            self.drop_client(id);
+        }
+        written
+    }
+
+    fn reap(&mut self) {
+        let ids: Vec<ClientId> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.state == ClientState::Closing && client.output.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.drop_client(id);
+        }
+    }
+
+    fn take_sequence(&mut self, id: ClientId) -> u16 {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return 0;
+        };
+        let sequence = client.sequence;
+        client.last_sequence = sequence;
+        client.sequence = sequence.wrapping_add(1);
+        sequence
+    }
+
+    fn handle_setup(&mut self, id: ClientId, frame: &[u8]) -> bool {
+        let parsed = setup::parse(frame);
+        let order = parsed
+            .as_ref()
+            .map(|request| request.order)
+            .unwrap_or(ByteOrder::Little);
+        let reason: Option<&'static [u8]> = match &parsed {
+            Err(_) => Some(b"malformed setup request"),
+            Ok(request) if request.major != 11 || request.minor != 0 => {
+                Some(b"X11 protocol 11.0 required")
+            }
+            Ok(request) if request.auth_name != b"MIT-MAGIC-COOKIE-1" => {
+                Some(b"MIT-MAGIC-COOKIE-1 authorization required")
+            }
+            Ok(request) if request.auth_data != self.cookie.as_slice() => {
+                Some(b"invalid authorization data")
+            }
+            Ok(_) => None,
+        };
+        if let Some(reason) = reason {
+            self.fail_setup(id, order, reason);
+            return false;
+        }
+        let (base, mask) = {
+            let client = self.clients.get(&id).expect("client exists");
+            (client.base, client.mask)
+        };
+        let reply = setup::success(
+            order,
+            base,
+            mask,
+            self.root_width,
+            self.root_height,
+            self.max_request_units,
+        );
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.order = Some(order);
+            client.state = ClientState::Active;
+            client.sequence = 1;
+            client.last_sequence = 0;
+            client.output.extend_from_slice(&reply);
+        }
+        true
+    }
+
+    fn fail_setup(&mut self, id: ClientId, order: ByteOrder, reason: &[u8]) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.order = Some(order);
+            client
+                .output
+                .extend_from_slice(&setup::failure(order, reason));
+            client.state = ClientState::Closing;
+        }
+    }
+
+    fn handle_request(&mut self, id: ClientId, frame: &[u8]) {
+        let (order, sequence) = {
+            let client = self.clients.get_mut(&id).expect("client exists");
+            let sequence = client.sequence;
+            client.last_sequence = sequence;
+            client.sequence = sequence.wrapping_add(1);
+            (client.order.expect("active client has an order"), sequence)
+        };
+        let opcode = frame[0];
+        if opcode >= 128 {
+            self.handle_extension(id, order, sequence, frame);
+            return;
+        }
+        match opcode {
+            1 => self.create_window(id, order, sequence, frame),
+            2 => self.change_window_attributes(id, order, sequence, frame),
+            4 => self.destroy_window(id, order, sequence, frame),
+            8 => self.map_window(id, order, sequence, frame),
+            14 => self.get_geometry(id, order, sequence, frame),
+            50 => self.list_fonts_with_info(id, order, sequence, frame),
+            53 => self.create_pixmap(id, order, sequence, frame),
+            54 => self.free_pixmap(id, order, sequence, frame),
+            55 => self.create_gc(id, order, sequence, frame),
+            56 => self.change_gc(id, order, sequence, frame),
+            60 => self.free_gc(id, order, sequence, frame),
+            70 => self.poly_fill_rectangle(id, order, sequence, frame),
+            73 => self.get_image(id, order, sequence, frame),
+            98 => self.query_extension(id, order, sequence, frame),
+            99 => self.list_extensions(id, order, sequence, frame),
+            other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
+        }
+    }
+
+    fn handle_extension(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let opcode = frame[0];
+        let Some(extension) = self.registry.find_opcode(opcode) else {
+            self.send_error(
+                id,
+                ERROR_REQUEST,
+                sequence,
+                opcode as u32,
+                opcode,
+                frame[1] as u16,
+            );
+            return;
+        };
+        let minor = frame[1] as u16;
+        match extension.descriptor.kind {
+            ExtensionKind::TestEcho32 if minor == 1 => match decode_echo32_request(order, frame) {
+                Ok(request) => {
+                    let reply = Echo32Reply {
+                        value: request.value,
+                    };
+                    match encode_echo32_reply(order, sequence, &reply) {
+                        Ok(bytes) => self.queue(id, bytes),
+                        Err(error) => {
+                            self.send_wire_error(id, order, sequence, opcode, minor, error)
+                        }
+                    }
+                }
+                Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
+            },
+            _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
+        }
+    }
+
+    fn create_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if let Some(mask) = frame_mask(order, frame, 28) {
+            if mask & !CW_MASK_DEFINED != 0 {
+                self.send_error(id, ERROR_VALUE, sequence, mask, 1, 0);
+                return;
+            }
+        }
+        let request = match decode_create_window_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 1, 0, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        let owned = owns_xid(client, request.wid);
+        let parent_exists = self.windows.contains_key(&request.parent);
+        if !owned || self.resource_used(request.wid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.wid, 1, 0);
+            return;
+        }
+        if !parent_exists {
+            self.send_error(id, ERROR_WINDOW, sequence, request.parent, 1, 0);
+            return;
+        }
+        if request.class != 1 && request.class != 2 {
+            self.send_error(id, ERROR_VALUE, sequence, request.class as u32, 1, 0);
+            return;
+        }
+        let input_only = request.class == 2;
+        if input_only && (request.depth != 0 || request.border_width != 0) {
+            self.send_error(id, ERROR_MATCH, sequence, request.wid, 1, 0);
+            return;
+        }
+        let parent = self.windows.get(&request.parent).expect("parent exists");
+        if !input_only && parent.input_only {
+            self.send_error(id, ERROR_MATCH, sequence, request.parent, 1, 0);
+            return;
+        }
+        let depth = if request.depth == 0 {
+            parent.depth
+        } else {
+            request.depth
+        };
+        if !input_only && depth != 24 {
+            self.send_error(id, ERROR_MATCH, sequence, request.depth as u32, 1, 0);
+            return;
+        }
+        if request.visual != 0 && request.visual != setup::ROOT_VISUAL {
+            self.send_error(id, ERROR_MATCH, sequence, request.visual, 1, 0);
+            return;
+        }
+        if let Err((code, bad)) = validate_value_mask(
+            request.value_mask,
+            CW_MASK_DEFINED,
+            SUPPORTED_CW,
+            frame.len(),
+            32,
+        ) {
+            self.send_error(id, code, sequence, bad, 1, 0);
+            return;
+        }
+        if request.width == 0 || request.height == 0 {
+            self.send_error(id, ERROR_VALUE, sequence, request.width as u32, 1, 0);
+            return;
+        }
+        let background = request.value_list.background_pixel.unwrap_or(0) & PIXEL_MASK;
+        let border = request.value_list.border_pixel.unwrap_or(0) & PIXEL_MASK;
+        let override_redirect = request.value_list.override_redirect.unwrap_or(0) != 0;
+        let pixels = if input_only {
+            Vec::new()
+        } else {
+            vec![background; request.width as usize * request.height as usize]
+        };
+        let mut selections = BTreeMap::new();
+        if let Some(mask) = request.value_list.event_mask {
+            selections.insert(id, mask);
+        }
+        let window = Window {
+            parent: request.parent,
+            owner: Some(id),
+            x: request.x,
+            y: request.y,
+            width: request.width,
+            height: request.height,
+            border_width: request.border_width,
+            depth,
+            input_only,
+            mapped: false,
+            override_redirect,
+            background_pixel: background,
+            border_pixel: border,
+            selections,
+            children: Vec::new(),
+            pixels,
+        };
+        if let Some(parent) = self.windows.get_mut(&request.parent) {
+            parent.children.push(request.wid);
+        }
+        self.windows.insert(request.wid, window);
+        let mut targets = Vec::new();
+        if let Some(parent) = self.windows.get(&request.parent) {
+            for (client, mask) in &parent.selections {
+                if mask & SUBSTRUCTURE_NOTIFY != 0 {
+                    targets.push((*client, request.parent));
+                }
+            }
+        }
+        for (target, event) in targets {
+            self.send_event(target, Some((id, sequence)), |order, seq| {
+                create_notify(
+                    order,
+                    seq,
+                    &CreateWindowEvent {
+                        parent: event,
+                        window: request.wid,
+                        x: request.x,
+                        y: request.y,
+                        width: request.width,
+                        height: request.height,
+                        border_width: request.border_width,
+                        override_redirect,
+                    },
+                )
+            });
+        }
+    }
+
+    fn change_window_attributes(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Some(mask) = frame_mask(order, frame, 8) {
+            if mask & !CW_MASK_DEFINED != 0 {
+                self.send_error(id, ERROR_VALUE, sequence, mask, 2, 0);
+                return;
+            }
+        }
+        let request = match decode_change_window_attributes_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 2, 0, error);
+                return;
+            }
+        };
+        if !self.windows.contains_key(&request.window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 2, 0);
+            return;
+        }
+        if let Err(error) = xserver_wire::semantics::validate_change_window_attributes(
+            frame.len(),
+            request.value_mask,
+        ) {
+            self.send_wire_error(id, order, sequence, 2, 0, error);
+            return;
+        }
+        let unsupported = request.value_mask & !SUPPORTED_CW;
+        if unsupported != 0 {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, unsupported, 2, 0);
+            return;
+        }
+        let window = self
+            .windows
+            .get_mut(&request.window)
+            .expect("window exists");
+        if let Some(value) = request.value_list.background_pixel {
+            window.background_pixel = value & PIXEL_MASK;
+        }
+        if let Some(value) = request.value_list.border_pixel {
+            window.border_pixel = value & PIXEL_MASK;
+        }
+        if let Some(value) = request.value_list.override_redirect {
+            window.override_redirect = value != 0;
+        }
+        if let Some(mask) = request.value_list.event_mask {
+            window.selections.insert(id, mask);
+        }
+    }
+
+    fn destroy_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_destroy_window_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 4, 0, error);
+                return;
+            }
+        };
+        if request.window == self.root {
+            self.send_error(id, ERROR_MATCH, sequence, request.window, 4, 0);
+            return;
+        }
+        if !self.windows.contains_key(&request.window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 4, 0);
+            return;
+        }
+        self.destroy_window_tree(request.window, Some((id, sequence)));
+    }
+
+    fn map_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_map_window_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 8, 0, error);
+                return;
+            }
+        };
+        let Some(window) = self.windows.get_mut(&request.window) else {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 8, 0);
+            return;
+        };
+        if window.mapped {
+            return;
+        }
+        window.mapped = true;
+        let parent = window.parent;
+        let override_redirect = window.override_redirect;
+        let mut targets = Vec::new();
+        let window_selections = self
+            .windows
+            .get(&request.window)
+            .map(|window| window.selections.clone())
+            .unwrap_or_default();
+        for (client, mask) in window_selections {
+            if mask & STRUCTURE_NOTIFY != 0 {
+                targets.push((client, request.window));
+            }
+        }
+        if let Some(parent_window) = self.windows.get(&parent) {
+            for (client, mask) in &parent_window.selections {
+                if mask & SUBSTRUCTURE_NOTIFY != 0 {
+                    targets.push((*client, parent));
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for (target, event) in targets {
+            self.send_event(target, Some((id, sequence)), |order, seq| {
+                map_notify(order, seq, event, request.window, override_redirect)
+            });
+        }
+    }
+
+    fn get_geometry(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_get_geometry_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 14, 0, error);
+                return;
+            }
+        };
+        let reply = if let Some(window) = self.windows.get(&request.drawable) {
+            GetGeometryReply {
+                depth: if window.input_only { 0 } else { window.depth },
+                root: self.root,
+                x: window.x,
+                y: window.y,
+                width: window.width,
+                height: window.height,
+                border_width: if window.input_only {
+                    0
+                } else {
+                    window.border_width
+                },
+            }
+        } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
+            GetGeometryReply {
+                depth: pixmap.depth,
+                root: self.root,
+                x: 0,
+                y: 0,
+                width: pixmap.width,
+                height: pixmap.height,
+                border_width: 0,
+            }
+        } else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 14, 0);
+            return;
+        };
+        match encode_get_geometry_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 14, 0, error),
+        }
+    }
+
+    fn list_fonts_with_info(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Err(error) = decode_list_fonts_with_info_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 50, 0, error);
+            return;
+        }
+        // The declared subset serves no fonts: the stream is one terminator
+        // record whose name length byte is zero (C-8).
+        let reply = ListFontsWithInfoReply::default();
+        match encode_list_fonts_with_info_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 50, 0, error),
+        }
+    }
+
+    fn create_pixmap(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_create_pixmap_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 53, 0, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !owns_xid(client, request.pid) || self.resource_used(request.pid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.pid, 53, 0);
+            return;
+        }
+        if !self.windows.contains_key(&request.drawable)
+            && !self.pixmaps.contains_key(&request.drawable)
+        {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 53, 0);
+            return;
+        }
+        if request.depth != 24 {
+            self.send_error(id, ERROR_MATCH, sequence, request.depth as u32, 53, 0);
+            return;
+        }
+        if request.width == 0 || request.height == 0 {
+            self.send_error(id, ERROR_VALUE, sequence, request.width as u32, 53, 0);
+            return;
+        }
+        self.pixmaps.insert(
+            request.pid,
+            Pixmap {
+                owner: id,
+                width: request.width,
+                height: request.height,
+                depth: request.depth,
+                pixels: vec![0; request.width as usize * request.height as usize],
+            },
+        );
+    }
+
+    fn free_pixmap(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_free_pixmap_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 54, 0, error);
+                return;
+            }
+        };
+        if self.pixmaps.remove(&request.pixmap).is_none() {
+            self.send_error(id, ERROR_PIXMAP, sequence, request.pixmap, 54, 0);
+        }
+    }
+
+    fn create_gc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if let Some(mask) = frame_mask(order, frame, 12) {
+            if mask & !GC_MASK_DEFINED != 0 {
+                self.send_error(id, ERROR_VALUE, sequence, mask, 55, 0);
+                return;
+            }
+        }
+        let request = match decode_create_gc_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 55, 0, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !owns_xid(client, request.cid) || self.resource_used(request.cid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, 55, 0);
+            return;
+        }
+        let drawable_input_only = self
+            .windows
+            .get(&request.drawable)
+            .map(|window| window.input_only)
+            .unwrap_or(false);
+        let drawable_exists = self.windows.contains_key(&request.drawable)
+            || self.pixmaps.contains_key(&request.drawable);
+        if !drawable_exists {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 55, 0);
+            return;
+        }
+        if drawable_input_only {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 55, 0);
+            return;
+        }
+        if let Err((code, bad)) = validate_value_mask(
+            request.value_mask,
+            GC_MASK_DEFINED,
+            SUPPORTED_GC,
+            frame.len(),
+            16,
+        ) {
+            self.send_error(id, code, sequence, bad, 55, 0);
+            return;
+        }
+        let gc = match gc_from_values(&request) {
+            Ok(gc) => gc,
+            Err(bad) => {
+                self.send_error(id, ERROR_VALUE, sequence, bad, 55, 0);
+                return;
+            }
+        };
+        self.gcs.insert(request.cid, GcResource { owner: id, gc });
+    }
+
+    fn change_gc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if let Some(mask) = frame_mask(order, frame, 8) {
+            if mask & !GC_MASK_DEFINED != 0 {
+                self.send_error(id, ERROR_VALUE, sequence, mask, 56, 0);
+                return;
+            }
+        }
+        let request = match decode_change_gc_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 56, 0, error);
+                return;
+            }
+        };
+        if !self.gcs.contains_key(&request.gc) {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 56, 0);
+            return;
+        }
+        if let Err((code, bad)) = validate_value_mask(
+            request.value_mask,
+            GC_MASK_DEFINED,
+            SUPPORTED_GC,
+            frame.len(),
+            12,
+        ) {
+            self.send_error(id, code, sequence, bad, 56, 0);
+            return;
+        }
+        let Some(resource) = self.gcs.get_mut(&request.gc) else {
+            return;
+        };
+        if let Some(value) = request.value_list.function {
+            if value > 15 {
+                self.send_error(id, ERROR_VALUE, sequence, value, 56, 0);
+                return;
+            }
+            resource.gc.function = value as u8;
+        }
+        if let Some(value) = request.value_list.plane_mask {
+            resource.gc.plane_mask = value;
+        }
+        if let Some(value) = request.value_list.foreground {
+            resource.gc.foreground = value & PIXEL_MASK;
+        }
+        if let Some(value) = request.value_list.background {
+            resource.gc.background = value & PIXEL_MASK;
+        }
+    }
+
+    fn free_gc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_free_gc_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 60, 0, error);
+                return;
+            }
+        };
+        if self.gcs.remove(&request.gc).is_none() {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 60, 0);
+        }
+    }
+
+    fn poly_fill_rectangle(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_poly_fill_rectangle_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 70, 0, error);
+                return;
+            }
+        };
+        let Some(resource) = self.gcs.get(&request.gc) else {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 70, 0);
+            return;
+        };
+        let gc = resource.gc;
+        let rectangles: Vec<Rect> = request
+            .rectangles
+            .iter()
+            .map(|rectangle| Rect {
+                x: rectangle.x,
+                y: rectangle.y,
+                width: rectangle.width,
+                height: rectangle.height,
+            })
+            .collect();
+        let clips = self.child_clip_rects(request.drawable);
+        if let Some(window) = self.windows.get_mut(&request.drawable) {
+            if window.input_only {
+                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 70, 0);
+                return;
+            }
+            fill_rectangles(
+                &mut window.pixels,
+                window.width,
+                window.height,
+                &gc,
+                &rectangles,
+                |x, y| clips.iter().any(|clip| clip.contains(x, y)),
+            );
+            return;
+        }
+        if let Some(pixmap) = self.pixmaps.get_mut(&request.drawable) {
+            fill_rectangles(
+                &mut pixmap.pixels,
+                pixmap.width,
+                pixmap.height,
+                &gc,
+                &rectangles,
+                |_, _| false,
+            );
+            return;
+        }
+        self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 70, 0);
+    }
+
+    fn get_image(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_get_image_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 73, 0, error);
+                return;
+            }
+        };
+        if request.format == 1 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.format as u32,
+                73,
+                0,
+            );
+            return;
+        }
+        if request.format != 2 {
+            self.send_error(id, ERROR_VALUE, sequence, request.format as u32, 73, 0);
+            return;
+        }
+        let (width, height, depth, visual, is_window) =
+            if let Some(window) = self.windows.get(&request.drawable) {
+                if window.input_only {
+                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+                    return;
+                }
+                if !self.window_viewable(request.drawable) {
+                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+                    return;
+                }
+                (
+                    window.width,
+                    window.height,
+                    window.depth,
+                    setup::ROOT_VISUAL,
+                    true,
+                )
+            } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
+                (pixmap.width, pixmap.height, pixmap.depth, 0, false)
+            } else {
+                self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 73, 0);
+                return;
+            };
+        let x0 = request.x.max(0) as i32;
+        let y0 = request.y.max(0) as i32;
+        let x1 = request.x as i32 + request.width as i32;
+        let y1 = request.y as i32 + request.height as i32;
+        if x0 != request.x as i32
+            || y0 != request.y as i32
+            || x1 > width as i32
+            || y1 > height as i32
+        {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+            return;
+        }
+        if is_window {
+            let Some((origin_x, origin_y)) = self.window_root_origin(request.drawable) else {
+                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+                return;
+            };
+            if origin_x + x0 < 0
+                || origin_y + y0 < 0
+                || origin_x + x1 > self.root_width as i32
+                || origin_y + y1 > self.root_height as i32
+            {
+                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+                return;
+            }
+        }
+        let mut data = Vec::with_capacity(request.width as usize * request.height as usize * 4);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pixel = if is_window {
+                    self.window_pixel(request.drawable, x, y).unwrap_or(0)
+                } else {
+                    let pixmap = self.pixmaps.get(&request.drawable).expect("pixmap exists");
+                    let index = y as usize * width as usize + x as usize;
+                    pixmap.pixels[index]
+                };
+                // The setup reply fixes the image byte order to LSBFirst, so
+                // pixel bytes never follow the connection order (C-4, C-13).
+                let value = pixel & request.plane_mask & PIXEL_MASK;
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let reply = GetImageReply {
+            depth,
+            visual,
+            data,
+        };
+        match encode_get_image_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 73, 0, error),
+        }
+    }
+
+    fn query_extension(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_query_extension_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 98, 0, error);
+                return;
+            }
+        };
+        let reply = match self.registry.find_name(&request.name) {
+            Some(extension) => QueryExtensionReply {
+                present: 1,
+                major_opcode: extension.major_opcode,
+                first_event: extension.event_base.unwrap_or(0),
+                first_error: extension.error_base.unwrap_or(0),
+            },
+            None => QueryExtensionReply::default(),
+        };
+        match encode_query_extension_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 98, 0, error),
+        }
+    }
+
+    fn list_extensions(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if frame.len() != 4 || order.u16([frame[2], frame[3]]) != 1 {
+            self.send_error(id, ERROR_LENGTH, sequence, frame.len() as u32, 99, 0);
+            return;
+        }
+        let names: Vec<&[u8]> = self
+            .registry
+            .extensions()
+            .iter()
+            .map(|extension| extension.descriptor.name.as_bytes())
+            .collect();
+        self.queue(id, list_extensions_reply(order, sequence, &names));
+    }
+
+    fn send_event<F>(&mut self, target: ClientId, current: Option<(ClientId, u16)>, build: F)
+    where
+        F: FnOnce(ByteOrder, u16) -> [u8; 32],
+    {
+        let Some(client) = self.clients.get(&target) else {
+            return;
+        };
+        if client.state != ClientState::Active {
+            return;
+        }
+        let Some(order) = client.order else {
+            return;
+        };
+        let sequence = match current {
+            Some((sender, sequence)) if sender == target => sequence,
+            _ => client.last_sequence,
+        };
+        let bytes = build(order, sequence);
+        if let Some(client) = self.clients.get_mut(&target) {
+            client.output.extend_from_slice(&bytes);
+        }
+    }
+
+    fn send_error(
+        &mut self,
+        id: ClientId,
+        code: u8,
+        sequence: u16,
+        bad_value: u32,
+        major: u8,
+        minor: u16,
+    ) {
+        let Some(order) = self.clients.get(&id).and_then(|client| client.order) else {
+            return;
+        };
+        let bytes = encode_error(order, code, sequence, bad_value, major, minor);
+        self.queue(id, bytes.to_vec());
+    }
+
+    fn send_wire_error(
+        &mut self,
+        id: ClientId,
+        _order: ByteOrder,
+        sequence: u16,
+        major: u8,
+        minor: u16,
+        error: xserver_wire::WireError,
+    ) {
+        self.send_error(
+            id,
+            wire_error_code(error.kind),
+            sequence,
+            error.bad_value,
+            major,
+            minor,
+        );
+    }
+
+    fn queue(&mut self, id: ClientId, bytes: Vec<u8>) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.output.extend_from_slice(&bytes);
+        }
+    }
+
+    fn resource_used(&self, xid: u32) -> bool {
+        self.windows.contains_key(&xid)
+            || self.pixmaps.contains_key(&xid)
+            || self.gcs.contains_key(&xid)
+    }
+
+    /// A window is viewable when it and every ancestor through the root are
+    /// mapped (C-11, C-13).
+    fn window_viewable(&self, window_id: u32) -> bool {
+        let mut current = window_id;
+        loop {
+            let Some(window) = self.windows.get(&current) else {
+                return false;
+            };
+            if !window.mapped {
+                return false;
+            }
+            if current == self.root {
+                return true;
+            }
+            current = window.parent;
+        }
+    }
+
+    /// Root-space origin of a window's interior; every ancestor border shifts
+    /// its descendants (C-13).
+    fn window_root_origin(&self, window_id: u32) -> Option<(i32, i32)> {
+        let mut current = window_id;
+        let mut x = 0;
+        let mut y = 0;
+        loop {
+            let window = self.windows.get(&current)?;
+            if current == self.root {
+                return Some((x, y));
+            }
+            x += window.x as i32 + window.border_width as i32;
+            y += window.y as i32 + window.border_width as i32;
+            current = window.parent;
+        }
+    }
+
+    /// Pixels covered by mapped `InputOutput` children clip parent fills; the
+    /// extent includes the child border (C-13).
+    fn child_clip_rects(&self, window_id: u32) -> Vec<ClipRect> {
+        let Some(window) = self.windows.get(&window_id) else {
+            return Vec::new();
+        };
+        window
+            .children
+            .iter()
+            .filter_map(|child_id| {
+                let child = self.windows.get(child_id)?;
+                if child.input_only || !child.mapped {
+                    return None;
+                }
+                let border = child.border_width as i32;
+                Some(ClipRect {
+                    x0: child.x as i32,
+                    y0: child.y as i32,
+                    x1: child.x as i32 + child.width as i32 + border * 2,
+                    y1: child.y as i32 + child.height as i32 + border * 2,
+                })
+            })
+            .collect()
+    }
+
+    /// Topmost mapped inferior wins; recurse into the same-depth child subtree
+    /// so read-back composes the child contents over the parent (C-13).
+    fn window_pixel(&self, window_id: u32, x: i32, y: i32) -> Option<u32> {
+        let window = self.windows.get(&window_id)?;
+        if window.input_only
+            || x < 0
+            || y < 0
+            || x >= window.width as i32
+            || y >= window.height as i32
+        {
+            return None;
+        }
+        for child_id in window.children.iter().rev() {
+            let child = self.windows.get(child_id)?;
+            if child.input_only || !child.mapped {
+                continue;
+            }
+            let border = child.border_width as i32;
+            let outer_x = child.x as i32;
+            let outer_y = child.y as i32;
+            let inner_x = outer_x + border;
+            let inner_y = outer_y + border;
+            if x < outer_x
+                || y < outer_y
+                || x >= outer_x + child.width as i32 + border * 2
+                || y >= outer_y + child.height as i32 + border * 2
+            {
+                continue;
+            }
+            if x >= inner_x
+                && x < inner_x + child.width as i32
+                && y >= inner_y
+                && y < inner_y + child.height as i32
+            {
+                return self.window_pixel(*child_id, x - inner_x, y - inner_y);
+            }
+            if border > 0 {
+                return Some(child.border_pixel & PIXEL_MASK);
+            }
+        }
+        let index = y as usize * window.width as usize + x as usize;
+        window.pixels.get(index).copied()
+    }
+
+    fn destroy_window_tree(&mut self, window_id: u32, current: Option<(ClientId, u16)>) {
+        let children = self
+            .windows
+            .get(&window_id)
+            .map(|window| window.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            self.destroy_window_tree(child, current);
+        }
+        let Some(window) = self.windows.remove(&window_id) else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for (client, mask) in &window.selections {
+            if mask & STRUCTURE_NOTIFY != 0 {
+                targets.push((*client, window_id));
+            }
+        }
+        if let Some(parent) = self.windows.get(&window.parent) {
+            for (client, mask) in &parent.selections {
+                if mask & SUBSTRUCTURE_NOTIFY != 0 {
+                    targets.push((*client, window.parent));
+                }
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for (target, event) in targets {
+            self.send_event(target, current, |order, seq| {
+                destroy_notify(order, seq, event, window_id)
+            });
+        }
+        if let Some(parent) = self.windows.get_mut(&window.parent) {
+            parent.children.retain(|child| *child != window_id);
+        }
+    }
+
+    fn drop_client(&mut self, id: ClientId) {
+        let owned_windows: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|(_, window)| window.owner == Some(id))
+            .map(|(window, _)| *window)
+            .collect();
+        for window in owned_windows {
+            if self.windows.contains_key(&window) {
+                self.destroy_window_tree(window, None);
+            }
+        }
+        for window in self.windows.values_mut() {
+            window.selections.remove(&id);
+        }
+        self.pixmaps.retain(|_, pixmap| pixmap.owner != id);
+        self.gcs.retain(|_, gc| gc.owner != id);
+        self.clients.remove(&id);
+    }
+}
+
+fn frame_mask(order: ByteOrder, frame: &[u8], offset: usize) -> Option<u32> {
+    let bytes = frame.get(offset..offset + 4)?;
+    Some(order.u32([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn owns_xid(client: &Client, xid: u32) -> bool {
+    xid != 0 && (xid & !client.mask) == client.base
+}
+
+fn wire_error_code(kind: WireErrorKind) -> u8 {
+    match kind {
+        WireErrorKind::BadLength => ERROR_LENGTH,
+        WireErrorKind::BadValue | WireErrorKind::ValueTooLarge => ERROR_VALUE,
+        WireErrorKind::BadRequest => ERROR_REQUEST,
+    }
+}
+
+fn validate_value_mask(
+    mask: u32,
+    defined: u32,
+    supported: u32,
+    frame_len: usize,
+    prefix_len: usize,
+) -> Result<(), (u8, u32)> {
+    if mask & !defined != 0 {
+        return Err((ERROR_VALUE, mask));
+    }
+    let slots = frame_len.saturating_sub(prefix_len) / 4;
+    if slots != mask.count_ones() as usize {
+        return Err((ERROR_LENGTH, slots as u32));
+    }
+    let unsupported = mask & !supported;
+    if unsupported != 0 {
+        return Err((ERROR_IMPLEMENTATION, unsupported));
+    }
+    Ok(())
+}
+
+fn gc_from_values(request: &CreateGCRequest) -> Result<Gc, u32> {
+    let mut gc = Gc::default();
+    if let Some(value) = request.value_list.function {
+        if value > 15 {
+            return Err(value);
+        }
+        gc.function = value as u8;
+    }
+    if let Some(value) = request.value_list.plane_mask {
+        gc.plane_mask = value;
+    }
+    if let Some(value) = request.value_list.foreground {
+        gc.foreground = value & PIXEL_MASK;
+    }
+    if let Some(value) = request.value_list.background {
+        gc.background = value & PIXEL_MASK;
+    }
+    Ok(gc)
+}
+
+fn list_extensions_reply(order: ByteOrder, sequence: u16, names: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for name in names {
+        let short = name.len().min(u8::MAX as usize);
+        body.push(short as u8);
+        body.extend_from_slice(&name[..short]);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+    }
+    let mut bytes = vec![0u8; 32];
+    bytes[0] = 1;
+    bytes[1] = names.len() as u8;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    let units = body.len() / 4;
+    bytes[4..8].copy_from_slice(&order.put_u32(units as u32));
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+fn create_notify(order: ByteOrder, sequence: u16, event: &CreateWindowEvent) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 16;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(event.parent));
+    bytes[8..12].copy_from_slice(&order.put_u32(event.window));
+    bytes[12..14].copy_from_slice(&order.put_u16(event.x as u16));
+    bytes[14..16].copy_from_slice(&order.put_u16(event.y as u16));
+    bytes[16..18].copy_from_slice(&order.put_u16(event.width));
+    bytes[18..20].copy_from_slice(&order.put_u16(event.height));
+    bytes[20..22].copy_from_slice(&order.put_u16(event.border_width));
+    bytes[22] = event.override_redirect as u8;
+    bytes
+}
+
+fn map_notify(
+    order: ByteOrder,
+    sequence: u16,
+    event: u32,
+    window: u32,
+    override_redirect: bool,
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 19;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(event));
+    bytes[8..12].copy_from_slice(&order.put_u32(window));
+    bytes[12] = override_redirect as u8;
+    bytes
+}
+
+fn destroy_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 17;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(event));
+    bytes[8..12].copy_from_slice(&order.put_u32(window));
+    bytes
+}

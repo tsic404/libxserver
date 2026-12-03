@@ -6,4 +6,4 @@ for script in tests/acceptance/TC-*/run.sh; do
     echo "== $script =="
     "$script"
 done
-echo "all G1 acceptance cases passed"
+echo "all acceptance cases passed"

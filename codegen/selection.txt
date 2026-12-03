@@ -1,10 +1,21 @@
-# G1 selected core requests (xproto.xml).
-core GetGeometry
+# G2 selected core requests (xproto.xml). ListExtensions has no request
+# fields and its reply is written by the extension registry (C-10).
+core CreateWindow
 core ChangeWindowAttributes
-core PolyFillRectangle
+core DestroyWindow
+core MapWindow
+core GetGeometry
 core ListFontsWithInfo
+core CreatePixmap
+core FreePixmap
+core CreateGC
+core ChangeGC
+core FreeGC
+core PolyFillRectangle
+core GetImage
+core QueryExtension
 
-# G1 extension request (extensions/libxserver-test.xml).
+# G2 extension request (extensions/libxserver-test.xml).
 extension Echo32
 
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
