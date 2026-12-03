@@ -1,0 +1,241 @@
+//! Local-session harness for G2 acceptance. Request and reply bytes are built
+//! and inspected here with independent field offsets, never with libxserver
+//! codecs.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use xserver_core::{Server, ServerConfig};
+
+use crate::wirebytes::{Order, Raw};
+
+pub const COOKIE: &[u8] = b"acceptance-cookie";
+
+pub fn default_server() -> Server {
+    Server::new(ServerConfig::new(COOKIE)).expect("default profile starts")
+}
+
+pub fn test_server() -> Server {
+    Server::new(ServerConfig::new(COOKIE).with_test_extension()).expect("test profile starts")
+}
+
+pub fn pump(server: &mut Server) {
+    server.run_until_idle();
+}
+
+pub fn setup_request(order: Order, cookie: &[u8]) -> Vec<u8> {
+    let name = b"MIT-MAGIC-COOKIE-1";
+    let order_byte = match order {
+        Order::Le => b'l',
+        Order::Be => b'B',
+    };
+    Raw::new()
+        .u8(order_byte)
+        .u8(0)
+        .u16(order, 11)
+        .u16(order, 0)
+        .u16(order, name.len() as u16)
+        .u16(order, cookie.len() as u16)
+        .u16(order, 0)
+        .raw(name)
+        .pad((4 - name.len() % 4) % 4)
+        .raw(cookie)
+        .pad((4 - cookie.len() % 4) % 4)
+        .done()
+}
+
+pub struct Client {
+    stream: UnixStream,
+    pub order: Order,
+    pub setup: Vec<u8>,
+    pub setup_status: u8,
+    pub base: u32,
+    pub mask: u32,
+    pub root: u32,
+    pub width: u16,
+    pub height: u16,
+    pub max_request_units: u16,
+    pub image_byte_order: u8,
+    pub bitmap_bit_order: u8,
+}
+
+impl Client {
+    pub fn connect(server: &mut Server, order: Order) -> Self {
+        Self::open(server, order, COOKIE).expect("setup succeeds")
+    }
+
+    pub fn open(server: &mut Server, order: Order, cookie: &[u8]) -> Result<Self, String> {
+        let (server_end, mut client_end) = UnixStream::pair().map_err(|error| error.to_string())?;
+        client_end
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| error.to_string())?;
+        server
+            .adopt(server_end)
+            .map_err(|error| format!("adopt: {error}"))?;
+        client_end
+            .write_all(&setup_request(order, cookie))
+            .map_err(|error| format!("write setup: {error}"))?;
+        pump(server);
+        let mut head = [0u8; 8];
+        read_exact(&mut client_end, &mut head).map_err(|error| format!("setup header: {error}"))?;
+        let units = order.u16(&head[6..8]);
+        let mut setup = head.to_vec();
+        let mut rest = vec![0u8; units as usize * 4];
+        read_exact(&mut client_end, &mut rest).map_err(|error| format!("setup body: {error}"))?;
+        setup.extend_from_slice(&rest);
+        let mut client = Self {
+            stream: client_end,
+            order,
+            setup,
+            setup_status: head[0],
+            base: 0,
+            mask: 0,
+            root: 0,
+            width: 0,
+            height: 0,
+            max_request_units: 0,
+            image_byte_order: 0,
+            bitmap_bit_order: 0,
+        };
+        if head[0] == 1 {
+            client
+                .parse_setup_success()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(client)
+    }
+
+    fn parse_setup_success(&mut self) -> Result<(), String> {
+        let bytes = &self.setup;
+        let order = self.order;
+        if bytes.len() < 40 {
+            return Err("short setup success".into());
+        }
+        if order.u16(&bytes[2..4]) != 11 || order.u16(&bytes[4..6]) != 0 {
+            return Err("setup protocol version is not 11.0".into());
+        }
+        self.base = order.u32(&bytes[12..16]);
+        self.mask = order.u32(&bytes[16..20]);
+        self.max_request_units = order.u16(&bytes[26..28]);
+        self.image_byte_order = bytes[30];
+        self.bitmap_bit_order = bytes[31];
+        let vendor_len = order.u16(&bytes[24..26]) as usize;
+        let formats_len = bytes[29] as usize;
+        let vendor_start = 40;
+        let formats_start = vendor_start + align4(vendor_len);
+        let screens_start = formats_start + formats_len * 8;
+        if bytes.len() < screens_start + 40 {
+            return Err("short setup screen".into());
+        }
+        self.root = order.u32(&bytes[screens_start..screens_start + 4]);
+        self.width = order.u16(&bytes[screens_start + 20..screens_start + 22]);
+        self.height = order.u16(&bytes[screens_start + 22..screens_start + 24]);
+        Ok(())
+    }
+
+    pub fn xid(&self, index: u32) -> u32 {
+        self.base | index
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).expect("write request");
+    }
+
+    pub fn send_and_pump(&mut self, server: &mut Server, bytes: &[u8]) {
+        self.send(bytes);
+        pump(server);
+    }
+
+    pub fn roundtrip(&mut self, server: &mut Server, bytes: &[u8]) -> Vec<u8> {
+        self.send_and_pump(server, bytes);
+        self.packet()
+    }
+
+    pub fn packet(&mut self) -> Vec<u8> {
+        let mut head = [0u8; 8];
+        read_exact(&mut self.stream, &mut head).expect("read packet header");
+        let kind = head[0];
+        let mut packet = head.to_vec();
+        let rest = if kind == 1 {
+            24 + self.order.u32(&head[4..8]) as usize * 4
+        } else {
+            24
+        };
+        let mut body = vec![0u8; rest];
+        read_exact(&mut self.stream, &mut body).expect("read packet body");
+        packet.extend_from_slice(&body);
+        packet
+    }
+
+    pub fn event(&mut self) -> Vec<u8> {
+        let mut bytes = vec![0u8; 32];
+        read_exact(&mut self.stream, &mut bytes).expect("read event");
+        bytes
+    }
+
+    pub fn eof(&mut self) -> bool {
+        let mut byte = [0u8; 1];
+        matches!(self.stream.read(&mut byte), Ok(0))
+    }
+}
+
+impl Order {
+    pub fn u16(self, bytes: &[u8]) -> u16 {
+        let pair = [bytes[0], bytes[1]];
+        match self {
+            Order::Le => u16::from_le_bytes(pair),
+            Order::Be => u16::from_be_bytes(pair),
+        }
+    }
+
+    pub fn u32(self, bytes: &[u8]) -> u32 {
+        let four = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        match self {
+            Order::Le => u32::from_le_bytes(four),
+            Order::Be => u32::from_be_bytes(four),
+        }
+    }
+}
+
+fn read_exact(stream: &mut UnixStream, bytes: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match stream.read(&mut bytes[filled..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed",
+                ))
+            }
+            Ok(count) => filled += count,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn align4(value: usize) -> usize {
+    value.div_ceil(4) * 4
+}
+
+/// Error payload decoded from a 32-byte error envelope.
+pub struct ErrorPacket {
+    pub code: u8,
+    pub sequence: u16,
+    pub bad_value: u32,
+    pub major: u8,
+    pub minor: u16,
+}
+
+pub fn parse_error(order: Order, bytes: &[u8]) -> ErrorPacket {
+    assert_eq!(bytes.len(), 32, "error envelope is 32 bytes");
+    assert_eq!(bytes[0], 0, "error type");
+    ErrorPacket {
+        code: bytes[1],
+        sequence: order.u16(&bytes[2..4]),
+        bad_value: order.u32(&bytes[4..8]),
+        minor: order.u16(&bytes[8..10]),
+        major: bytes[10],
+    }
+}

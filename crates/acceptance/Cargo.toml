@@ -8,3 +8,4 @@ description = "Executable acceptance cases TC-1..TC-10 for libxserver G1"
 [dependencies]
 xcbproto-gen = { path = "../xcbproto-gen" }
 xserver-wire = { path = "../xserver-wire" }
+xserver-core = { path = "../xserver-core" }

@@ -997,15 +997,21 @@ impl Schema {
         }
 
         if is_request {
+            // A core request carries its one-byte data byte either as an
+            // unused pad or as a leading CARD8 field (for example CreateWindow
+            // depth). The generator reads that byte from the request header.
             match nodes.first() {
                 Some(Node::Pad(1)) => {}
+                Some(Node::Field(field))
+                    if !extension && self.fixed_size(&field.ty).ok() == Some(1) => {}
+                None if !extension => {}
                 _ if extension => {}
                 _ => {
                     return Err(GenError::new(
                         file,
                         nodes.first().map(node_line).unwrap_or(0),
                         "request",
-                        "core request must begin with the one-byte data pad",
+                        "core request must begin with the one-byte data pad or a one-byte field",
                     ))
                 }
             }

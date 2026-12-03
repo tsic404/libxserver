@@ -4,4 +4,5 @@ members = [
     "crates/acceptance",
     "crates/xcbproto-gen",
     "crates/xserver-wire",
+    "crates/xserver-core",
 ]

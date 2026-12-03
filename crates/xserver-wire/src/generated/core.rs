@@ -37,14 +37,40 @@ pub const CW_DONT_PROPAGATE: u32 = 4096;
 pub const CW_COLORMAP: u32 = 8192;
 pub const CW_CURSOR: u32 = 16384;
 pub const CW_MASK_DEFINED: u32 = 32767;
+pub const GC_FUNCTION: u32 = 1;
+pub const GC_PLANE_MASK: u32 = 2;
+pub const GC_FOREGROUND: u32 = 4;
+pub const GC_BACKGROUND: u32 = 8;
+pub const GC_LINE_WIDTH: u32 = 16;
+pub const GC_LINE_STYLE: u32 = 32;
+pub const GC_CAP_STYLE: u32 = 64;
+pub const GC_JOIN_STYLE: u32 = 128;
+pub const GC_FILL_STYLE: u32 = 256;
+pub const GC_FILL_RULE: u32 = 512;
+pub const GC_TILE: u32 = 1024;
+pub const GC_STIPPLE: u32 = 2048;
+pub const GC_TILE_STIPPLE_ORIGIN_X: u32 = 4096;
+pub const GC_TILE_STIPPLE_ORIGIN_Y: u32 = 8192;
+pub const GC_FONT: u32 = 16384;
+pub const GC_SUBWINDOW_MODE: u32 = 32768;
+pub const GC_GRAPHICS_EXPOSURES: u32 = 65536;
+pub const GC_CLIP_ORIGIN_X: u32 = 131072;
+pub const GC_CLIP_ORIGIN_Y: u32 = 262144;
+pub const GC_CLIP_MASK: u32 = 524288;
+pub const GC_DASH_OFFSET: u32 = 1048576;
+pub const GC_DASH_LIST: u32 = 2097152;
+pub const GC_ARC_MODE: u32 = 4194304;
+pub const GC_MASK_DEFINED: u32 = 8388607;
 
 pub type ATOM = u32;
 pub type BOOL32 = u32;
 pub type COLORMAP = u32;
 pub type CURSOR = u32;
 pub type DRAWABLE = u32;
+pub type FONT = u32;
 pub type GCONTEXT = u32;
 pub type PIXMAP = u32;
+pub type VISUALID = u32;
 pub type WINDOW = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -118,6 +144,124 @@ pub fn encode_rectangle(w: &mut Writer, value: &RECTANGLE) -> WireResult<()> {
     w.write_u16(value.height)?;
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeGCRequest {
+    pub gc: u32,
+    pub value_mask: u32,
+    pub value_list: ChangeGCValueList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeGCValueList {
+    pub function: Option<u32>,
+    pub plane_mask: Option<u32>,
+    pub foreground: Option<u32>,
+    pub background: Option<u32>,
+    pub line_width: Option<u32>,
+    pub line_style: Option<u32>,
+    pub cap_style: Option<u32>,
+    pub join_style: Option<u32>,
+    pub fill_style: Option<u32>,
+    pub fill_rule: Option<u32>,
+    pub tile: Option<u32>,
+    pub stipple: Option<u32>,
+    pub tile_stipple_x_origin: Option<i32>,
+    pub tile_stipple_y_origin: Option<i32>,
+    pub font: Option<u32>,
+    pub subwindow_mode: Option<u32>,
+    pub graphics_exposures: Option<u32>,
+    pub clip_x_origin: Option<i32>,
+    pub clip_y_origin: Option<i32>,
+    pub clip_mask: Option<u32>,
+    pub dash_offset: Option<u32>,
+    pub dashes: Option<u32>,
+    pub arc_mode: Option<u32>,
+}
+
+pub fn decode_change_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<ChangeGCRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(56, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let gc = c.read_u32()?;
+    let value_mask = c.read_u32()?;
+    let mut value_list = ChangeGCValueList::default();
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("switch slots", c.remaining() as u32));
+    }
+    if value_mask & (1u32 << 0) != 0 {
+        value_list.function = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 1) != 0 {
+        value_list.plane_mask = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 2) != 0 {
+        value_list.foreground = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 3) != 0 {
+        value_list.background = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 4) != 0 {
+        value_list.line_width = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 5) != 0 {
+        value_list.line_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 6) != 0 {
+        value_list.cap_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 7) != 0 {
+        value_list.join_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 8) != 0 {
+        value_list.fill_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 9) != 0 {
+        value_list.fill_rule = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 10) != 0 {
+        value_list.tile = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 11) != 0 {
+        value_list.stipple = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 12) != 0 {
+        value_list.tile_stipple_x_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 13) != 0 {
+        value_list.tile_stipple_y_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 14) != 0 {
+        value_list.font = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 15) != 0 {
+        value_list.subwindow_mode = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 16) != 0 {
+        value_list.graphics_exposures = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 17) != 0 {
+        value_list.clip_x_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 18) != 0 {
+        value_list.clip_y_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 19) != 0 {
+        value_list.clip_mask = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 20) != 0 {
+        value_list.dash_offset = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 21) != 0 {
+        value_list.dashes = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 22) != 0 {
+        value_list.arc_mode = Some(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(ChangeGCRequest { gc, value_mask, value_list })
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeWindowAttributesRequest {
@@ -206,6 +350,298 @@ pub fn decode_change_window_attributes_request(order: ByteOrder, frame: &[u8]) -
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateGCRequest {
+    pub cid: u32,
+    pub drawable: u32,
+    pub value_mask: u32,
+    pub value_list: CreateGCValueList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateGCValueList {
+    pub function: Option<u32>,
+    pub plane_mask: Option<u32>,
+    pub foreground: Option<u32>,
+    pub background: Option<u32>,
+    pub line_width: Option<u32>,
+    pub line_style: Option<u32>,
+    pub cap_style: Option<u32>,
+    pub join_style: Option<u32>,
+    pub fill_style: Option<u32>,
+    pub fill_rule: Option<u32>,
+    pub tile: Option<u32>,
+    pub stipple: Option<u32>,
+    pub tile_stipple_x_origin: Option<i32>,
+    pub tile_stipple_y_origin: Option<i32>,
+    pub font: Option<u32>,
+    pub subwindow_mode: Option<u32>,
+    pub graphics_exposures: Option<u32>,
+    pub clip_x_origin: Option<i32>,
+    pub clip_y_origin: Option<i32>,
+    pub clip_mask: Option<u32>,
+    pub dash_offset: Option<u32>,
+    pub dashes: Option<u32>,
+    pub arc_mode: Option<u32>,
+}
+
+pub fn decode_create_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateGCRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(55, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let cid = c.read_u32()?;
+    let drawable = c.read_u32()?;
+    let value_mask = c.read_u32()?;
+    let mut value_list = CreateGCValueList::default();
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("switch slots", c.remaining() as u32));
+    }
+    if value_mask & (1u32 << 0) != 0 {
+        value_list.function = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 1) != 0 {
+        value_list.plane_mask = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 2) != 0 {
+        value_list.foreground = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 3) != 0 {
+        value_list.background = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 4) != 0 {
+        value_list.line_width = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 5) != 0 {
+        value_list.line_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 6) != 0 {
+        value_list.cap_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 7) != 0 {
+        value_list.join_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 8) != 0 {
+        value_list.fill_style = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 9) != 0 {
+        value_list.fill_rule = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 10) != 0 {
+        value_list.tile = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 11) != 0 {
+        value_list.stipple = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 12) != 0 {
+        value_list.tile_stipple_x_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 13) != 0 {
+        value_list.tile_stipple_y_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 14) != 0 {
+        value_list.font = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 15) != 0 {
+        value_list.subwindow_mode = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 16) != 0 {
+        value_list.graphics_exposures = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 17) != 0 {
+        value_list.clip_x_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 18) != 0 {
+        value_list.clip_y_origin = Some(c.read_i32()?);
+    }
+    if value_mask & (1u32 << 19) != 0 {
+        value_list.clip_mask = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 20) != 0 {
+        value_list.dash_offset = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 21) != 0 {
+        value_list.dashes = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 22) != 0 {
+        value_list.arc_mode = Some(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(CreateGCRequest { cid, drawable, value_mask, value_list })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreatePixmapRequest {
+    pub depth: u8,
+    pub pid: u32,
+    pub drawable: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn decode_create_pixmap_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreatePixmapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(53, false)?;
+    c.require_units(4)?;
+    let depth = header.data;
+    let pid = c.read_u32()?;
+    let drawable = c.read_u32()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    c.expect_end()?;
+    Ok(CreatePixmapRequest { depth, pid, drawable, width, height })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateWindowRequest {
+    pub depth: u8,
+    pub wid: u32,
+    pub parent: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub border_width: u16,
+    pub class: u16,
+    pub visual: u32,
+    pub value_mask: u32,
+    pub value_list: CreateWindowValueList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateWindowValueList {
+    pub background_pixmap: Option<u32>,
+    pub background_pixel: Option<u32>,
+    pub border_pixmap: Option<u32>,
+    pub border_pixel: Option<u32>,
+    pub bit_gravity: Option<u32>,
+    pub win_gravity: Option<u32>,
+    pub backing_store: Option<u32>,
+    pub backing_planes: Option<u32>,
+    pub backing_pixel: Option<u32>,
+    pub override_redirect: Option<u32>,
+    pub save_under: Option<u32>,
+    pub event_mask: Option<u32>,
+    pub do_not_propogate_mask: Option<u32>,
+    pub colormap: Option<u32>,
+    pub cursor: Option<u32>,
+}
+
+pub fn decode_create_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(1, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let depth = header.data;
+    let wid = c.read_u32()?;
+    let parent = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let border_width = c.read_u16()?;
+    let class = c.read_u16()?;
+    let visual = c.read_u32()?;
+    let value_mask = c.read_u32()?;
+    let mut value_list = CreateWindowValueList::default();
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("switch slots", c.remaining() as u32));
+    }
+    if value_mask & (1u32 << 0) != 0 {
+        value_list.background_pixmap = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 1) != 0 {
+        value_list.background_pixel = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 2) != 0 {
+        value_list.border_pixmap = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 3) != 0 {
+        value_list.border_pixel = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 4) != 0 {
+        value_list.bit_gravity = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 5) != 0 {
+        value_list.win_gravity = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 6) != 0 {
+        value_list.backing_store = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 7) != 0 {
+        value_list.backing_planes = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 8) != 0 {
+        value_list.backing_pixel = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 9) != 0 {
+        value_list.override_redirect = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 10) != 0 {
+        value_list.save_under = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 11) != 0 {
+        value_list.event_mask = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 12) != 0 {
+        value_list.do_not_propogate_mask = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 13) != 0 {
+        value_list.colormap = Some(c.read_u32()?);
+    }
+    if value_mask & (1u32 << 14) != 0 {
+        value_list.cursor = Some(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(CreateWindowRequest { depth, wid, parent, x, y, width, height, border_width, class, visual, value_mask, value_list })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DestroyWindowRequest {
+    pub window: u32,
+}
+
+pub fn decode_destroy_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<DestroyWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DestroyWindowRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FreeGCRequest {
+    pub gc: u32,
+}
+
+pub fn decode_free_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<FreeGCRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(60, false)?;
+    c.require_units(2)?;
+    let gc = c.read_u32()?;
+    c.expect_end()?;
+    Ok(FreeGCRequest { gc })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FreePixmapRequest {
+    pub pixmap: u32,
+}
+
+pub fn decode_free_pixmap_request(order: ByteOrder, frame: &[u8]) -> WireResult<FreePixmapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(54, false)?;
+    c.require_units(2)?;
+    let pixmap = c.read_u32()?;
+    c.expect_end()?;
+    Ok(FreePixmapRequest { pixmap })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetGeometryRequest {
     pub drawable: u32,
 }
@@ -259,6 +695,62 @@ pub fn encode_get_geometry_reply(order: ByteOrder, sequence: u16, value: &GetGeo
     w.write_u16(value.height)?;
     w.write_u16(value.border_width)?;
     w.pad(2)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetImageRequest {
+    pub format: u8,
+    pub drawable: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub plane_mask: u32,
+}
+
+pub fn decode_get_image_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetImageRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(73, false)?;
+    c.require_units(5)?;
+    let format = header.data;
+    let drawable = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let plane_mask = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetImageRequest { format, drawable, x, y, width, height, plane_mask })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetImageReply {
+    pub depth: u8,
+    pub visual: u32,
+    pub data: Vec<u8>,
+}
+
+pub const GET_IMAGE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_image_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetImageReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let depth = header.data;
+    let visual = c.read_u32()?;
+    c.skip(20)?;
+    let mut data = vec![0u8; c.remaining()];
+    c.read_exact(&mut data)?;
+    c.expect_end()?;
+    Ok(GetImageReply { depth, visual, data })
+}
+
+
+pub fn encode_get_image_reply(order: ByteOrder, sequence: u16, value: &GetImageReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.depth, sequence, (32) + value.data.len())?;
+    w.write_u32(value.visual)?;
+    w.pad(20)?;
+    w.write_bytes(&value.data)?;
     Ok(w.finish())
 }
 
@@ -362,6 +854,21 @@ pub fn encode_list_fonts_with_info_reply(order: ByteOrder, sequence: u16, value:
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MapWindowRequest {
+    pub window: u32,
+}
+
+pub fn decode_map_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<MapWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(8, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(MapWindowRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolyFillRectangleRequest {
     pub drawable: u32,
     pub gc: u32,
@@ -386,6 +893,57 @@ pub fn decode_poly_fill_rectangle_request(order: ByteOrder, frame: &[u8]) -> Wir
     Ok(PolyFillRectangleRequest { drawable, gc, rectangles })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryExtensionRequest {
+    pub name: Vec<u8>,
+}
+
+pub fn decode_query_extension_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryExtensionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(98, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let name_len = c.read_u16()? as usize;
+    c.skip(2)?;
+    let mut name = vec![0u8; name_len];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(QueryExtensionRequest { name })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryExtensionReply {
+    pub present: u8,
+    pub major_opcode: u8,
+    pub first_event: u8,
+    pub first_error: u8,
+}
+
+pub const QUERY_EXTENSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_extension_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryExtensionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("QueryExtensionReply", header.extra_units)); }
+    let present = c.read_u8()?;
+    let major_opcode = c.read_u8()?;
+    let first_event = c.read_u8()?;
+    let first_error = c.read_u8()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(QueryExtensionReply { present, major_opcode, first_event, first_error })
+}
+
+
+pub fn encode_query_extension_reply(order: ByteOrder, sequence: u16, value: &QueryExtensionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u8(value.present)?;
+    w.write_u8(value.major_opcode)?;
+    w.write_u8(value.first_event)?;
+    w.write_u8(value.first_error)?;
+    Ok(w.finish())
+}
 
 pub const LIST_FONTS_WITH_INFO_TERMINATOR_BYTES: usize = 60;
 pub fn is_list_fonts_with_info_terminator(frame: &[u8]) -> bool {

@@ -7,12 +7,20 @@ name = "acceptance"
 version = "0.1.0"
 dependencies = [
  "xcbproto-gen",
+ "xserver-core",
  "xserver-wire",
 ]
 
 [[package]]
 name = "xcbproto-gen"
 version = "0.1.0"
+
+[[package]]
+name = "xserver-core"
+version = "0.1.0"
+dependencies = [
+ "xserver-wire",
+]
 
 [[package]]
 name = "xserver-wire"

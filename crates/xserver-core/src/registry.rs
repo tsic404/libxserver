@@ -1,0 +1,241 @@
+//! Explicit extension registration and advertisement (C-9, C-10).
+//!
+//! Registration is complete before any client is accepted. Major opcodes and
+//! ordinary-event/error ranges are allocated in bytewise name order; holes
+//! inside a declared relative range stay reserved so two extensions never
+//! overlap.
+
+use core::fmt;
+
+/// How the server dispatches a registered extension's requests. G2 ships the
+/// `LIBXSERVER-TEST` handler; metadata-only extensions are still advertised and
+/// discovered but dispatch no request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionKind {
+    MetadataOnly,
+    TestEcho32,
+}
+
+/// One complete extension implementation offered before service starts.
+#[derive(Clone, Debug)]
+pub struct ExtensionDescriptor {
+    pub name: String,
+    pub major_version: u16,
+    pub minor_version: u16,
+    /// Request minor opcodes this implementation handles. Sparse sets are
+    /// valid; duplicates are not.
+    pub request_minors: Vec<u8>,
+    /// Highest relative event code plus one. Holes below it stay reserved.
+    pub event_range: u8,
+    /// Highest relative error code plus one. Holes below it stay reserved.
+    pub error_range: u8,
+    pub kind: ExtensionKind,
+}
+
+impl ExtensionDescriptor {
+    pub fn new(name: &str, request_minors: &[u8], kind: ExtensionKind) -> Self {
+        Self {
+            name: name.to_owned(),
+            major_version: 1,
+            minor_version: 0,
+            request_minors: request_minors.to_vec(),
+            event_range: 0,
+            error_range: 0,
+            kind,
+        }
+    }
+}
+
+/// The G2 test extension. `Echo32` is request minor 1 (C-10).
+pub fn test_extension() -> ExtensionDescriptor {
+    ExtensionDescriptor::new("LIBXSERVER-TEST", &[1], ExtensionKind::TestEcho32)
+}
+
+/// A descriptor with its allocated wire identity.
+#[derive(Clone, Debug)]
+pub struct RegisteredExtension {
+    pub descriptor: ExtensionDescriptor,
+    pub major_opcode: u8,
+    /// First ordinary event code (64-127), or `None` when the extension has no
+    /// event range.
+    pub event_base: Option<u8>,
+    /// First error code (128-255), or `None` when the extension has no error
+    /// range.
+    pub error_base: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    Sealed,
+    EmptyName,
+    DuplicateName(String),
+    DuplicateRequestMinor { name: String, minor: u8 },
+    EventRangeTooLarge { name: String, range: u8 },
+    ErrorRangeTooLarge { name: String, range: u8 },
+    MajorOpcodesExhausted,
+    EventRangesExhausted { name: String },
+    ErrorRangesExhausted { name: String },
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sealed => write!(f, "extension registry is sealed"),
+            Self::EmptyName => write!(f, "extension name is empty"),
+            Self::DuplicateName(name) => write!(f, "duplicate extension name `{name}`"),
+            Self::DuplicateRequestMinor { name, minor } => {
+                write!(f, "extension `{name}` repeats request minor {minor}")
+            }
+            Self::EventRangeTooLarge { name, range } => {
+                write!(f, "extension `{name}` event range {range} exceeds 64")
+            }
+            Self::ErrorRangeTooLarge { name, range } => {
+                write!(f, "extension `{name}` error range {range} exceeds 128")
+            }
+            Self::MajorOpcodesExhausted => write!(f, "major opcodes 128-255 are exhausted"),
+            Self::EventRangesExhausted { name } => {
+                write!(f, "ordinary event range 64-127 is exhausted for `{name}`")
+            }
+            Self::ErrorRangesExhausted { name } => {
+                write!(f, "error range 128-255 is exhausted for `{name}`")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// Registration table. `seal` fixes every allocation; a sealed table accepts
+/// no further registration, so live connections never see a changed layout.
+#[derive(Clone, Debug, Default)]
+pub struct ExtensionRegistry {
+    entries: Vec<RegisteredExtension>,
+    sealed: bool,
+}
+
+impl ExtensionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.sealed
+    }
+
+    /// Register one complete implementation. Name and request-minor validity
+    /// are checked immediately; range capacity is checked by `seal`.
+    pub fn register(&mut self, descriptor: ExtensionDescriptor) -> Result<(), RegistryError> {
+        if self.sealed {
+            return Err(RegistryError::Sealed);
+        }
+        if descriptor.name.is_empty() {
+            return Err(RegistryError::EmptyName);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.descriptor.name == descriptor.name)
+        {
+            return Err(RegistryError::DuplicateName(descriptor.name));
+        }
+        let mut minors = descriptor.request_minors.clone();
+        minors.sort_unstable();
+        if let Some(window) = minors.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(RegistryError::DuplicateRequestMinor {
+                name: descriptor.name,
+                minor: window[0],
+            });
+        }
+        if descriptor.event_range > 64 {
+            return Err(RegistryError::EventRangeTooLarge {
+                name: descriptor.name,
+                range: descriptor.event_range,
+            });
+        }
+        if descriptor.error_range > 128 {
+            return Err(RegistryError::ErrorRangeTooLarge {
+                name: descriptor.name,
+                range: descriptor.error_range,
+            });
+        }
+        self.entries.push(RegisteredExtension {
+            descriptor,
+            major_opcode: 0,
+            event_base: None,
+            error_base: None,
+        });
+        Ok(())
+    }
+
+    /// Fix bytewise name order and every wire allocation. This is the only
+    /// point where allocation can fail for capacity.
+    pub fn seal(&mut self) -> Result<(), RegistryError> {
+        if self.sealed {
+            return Err(RegistryError::Sealed);
+        }
+        self.entries.sort_by(|left, right| {
+            left.descriptor
+                .name
+                .as_bytes()
+                .cmp(right.descriptor.name.as_bytes())
+        });
+        let mut event_cursor = 64u16;
+        let mut error_cursor = 128u16;
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let major = 128u16 + index as u16;
+            if major > 255 {
+                return Err(RegistryError::MajorOpcodesExhausted);
+            }
+            entry.major_opcode = major as u8;
+            if entry.descriptor.event_range > 0 {
+                let end = event_cursor + entry.descriptor.event_range as u16;
+                if end > 128 {
+                    return Err(RegistryError::EventRangesExhausted {
+                        name: entry.descriptor.name.clone(),
+                    });
+                }
+                entry.event_base = Some(event_cursor as u8);
+                event_cursor = end;
+            }
+            if entry.descriptor.error_range > 0 {
+                let end = error_cursor + entry.descriptor.error_range as u16;
+                if end > 256 {
+                    return Err(RegistryError::ErrorRangesExhausted {
+                        name: entry.descriptor.name.clone(),
+                    });
+                }
+                entry.error_base = Some(error_cursor as u8);
+                error_cursor = end;
+            }
+        }
+        self.sealed = true;
+        Ok(())
+    }
+
+    pub fn extensions(&self) -> &[RegisteredExtension] {
+        &self.entries
+    }
+
+    /// Exact name-byte match (C-10).
+    pub fn find_name(&self, name: &[u8]) -> Option<&RegisteredExtension> {
+        self.entries
+            .iter()
+            .find(|entry| entry.descriptor.name.as_bytes() == name)
+    }
+
+    pub fn find_opcode(&self, opcode: u8) -> Option<&RegisteredExtension> {
+        self.entries
+            .iter()
+            .find(|entry| entry.major_opcode == opcode)
+    }
+}
+
+/// A sealed registry carrying only `LIBXSERVER-TEST`.
+pub fn test_registry() -> ExtensionRegistry {
+    let mut registry = ExtensionRegistry::new();
+    registry
+        .register(test_extension())
+        .expect("test descriptor is valid");
+    registry.seal().expect("test registry fits");
+    registry
+}
