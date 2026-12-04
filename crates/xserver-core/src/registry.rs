@@ -16,6 +16,7 @@ pub enum ExtensionKind {
     MetadataOnly,
     TestEcho32,
     XcMisc,
+    Shape,
 }
 
 impl ExtensionKind {
@@ -26,6 +27,7 @@ impl ExtensionKind {
             Self::MetadataOnly => false,
             Self::TestEcho32 => minors.iter().all(|minor| *minor == 1),
             Self::XcMisc => minors.iter().all(|minor| *minor <= 2),
+            Self::Shape => minors.iter().all(|minor| *minor <= 8),
         }
     }
 }
@@ -76,6 +78,18 @@ pub fn test_extension() -> ExtensionDescriptor {
 pub fn xc_misc_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new("XC-MISC", &[0, 1, 2], ExtensionKind::XcMisc);
     descriptor.minor_version = 1;
+    descriptor
+}
+
+/// The standard SHAPE 1.1 extension (C-38).  `QueryVersion`, `Rectangles`,
+/// `Mask`, `Combine`, `Offset`, `QueryExtents`, `SelectInput`,
+/// `InputSelected`, and `GetRectangles` are minors 0-8.
+pub fn shape_extension() -> ExtensionDescriptor {
+    let mut descriptor =
+        ExtensionDescriptor::new("SHAPE", &[0, 1, 2, 3, 4, 5, 6, 7, 8], ExtensionKind::Shape);
+    descriptor.minor_version = 1;
+    // ShapeNotify is relative event 0; SHAPE declares no error codes.
+    descriptor.event_range = 1;
     descriptor
 }
 

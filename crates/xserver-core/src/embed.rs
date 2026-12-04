@@ -264,7 +264,7 @@ impl Server {
         self.refresh_surface(surface);
     }
 
-    fn damage_ancestor_surface(&mut self, xid: u32) {
+    pub(crate) fn damage_ancestor_surface(&mut self, xid: u32) {
         let Some((surface, _)) = self.surface_for_window(xid) else {
             return;
         };
@@ -281,6 +281,18 @@ impl Server {
             }];
         }
         self.refresh_surface(surface);
+    }
+
+    /// A committed visible shape change damages the owning surface and reruns
+    /// pointer routing (C-42, C-41).
+    pub(crate) fn host_shape_changed(&mut self, xid: u32) {
+        if !self.host.embedded {
+            return;
+        }
+        self.damage_ancestor_surface(xid);
+        if self.host.seat.active {
+            self.recompute_pointer();
+        }
     }
 
     fn stacking_index(&self, xid: u32) -> u32 {
@@ -727,6 +739,9 @@ impl Server {
             }
             let inner_x = x - left - border;
             let inner_y = y - top - border;
+            if !self.effective_input_contains(*child_id, inner_x, inner_y) {
+                continue;
+            }
             if inner_x >= 0
                 && inner_y >= 0
                 && inner_x < child.width as i32
@@ -756,7 +771,7 @@ impl Server {
         chain
     }
 
-    fn recompute_pointer(&mut self) {
+    pub(crate) fn recompute_pointer(&mut self) {
         if !self.host.seat.active {
             return;
         }
@@ -1419,6 +1434,15 @@ impl Server {
     }
 
     // ------------------------------------------------------------ frame returns
+
+    /// Pixels of a delivered frame lease (C-17).  `pop_host_event` moves the
+    /// buffer into the lease, so the returned event carries no pixels.
+    pub fn frame_pixels(&self, token: u64) -> Option<&[u8]> {
+        self.host
+            .leases
+            .get(&token)
+            .map(|lease| lease.pixels.as_slice())
+    }
 
     pub fn finish_frame(&mut self, token: u64) -> Status {
         match self.host.finish_frame(token) {

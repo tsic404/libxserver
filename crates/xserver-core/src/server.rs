@@ -14,14 +14,14 @@ use xserver_wire::generated::core::{
     decode_create_pixmap_request, decode_create_window_request, decode_destroy_window_request,
     decode_free_gc_request, decode_free_pixmap_request, decode_get_geometry_request,
     decode_get_image_request, decode_list_fonts_with_info_request, decode_map_window_request,
-    decode_poly_fill_rectangle_request, decode_query_extension_request,
-    decode_unmap_window_request, encode_get_geometry_reply, encode_get_image_reply,
-    encode_list_fonts_with_info_reply, encode_query_extension_reply, CreateGCRequest,
-    GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply, CW_BACK_PIXEL,
-    CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
-    ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH,
-    ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, GC_BACKGROUND,
-    GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
+    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request,
+    decode_query_extension_request, decode_unmap_window_request, encode_get_geometry_reply,
+    encode_get_image_reply, encode_list_fonts_with_info_reply, encode_query_extension_reply,
+    CreateGCRequest, GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply,
+    CW_BACK_PIXEL, CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT,
+    ERROR_ALLOC, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
+    ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+    GC_BACKGROUND, GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -34,11 +34,13 @@ use xserver_wire::{
     ByteOrder, FrameDecoder, FramePoll, SetupPoll, WireErrorKind, ADVERTISED_REQUEST_UNITS,
 };
 
-use crate::draw::{fill_rectangles, Gc, Rect, PIXEL_MASK};
+use crate::bitmap::Bitmap;
+use crate::draw::{fill_arcs, fill_rectangles, Arc, Gc, Rect, PIXEL_MASK};
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
 use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
 use crate::setup;
+use crate::shape::ShapeState;
 
 pub type ClientId = u64;
 
@@ -103,6 +105,8 @@ pub(crate) struct Window {
     pub(crate) pixels: Vec<u32>,
     /// Surface identity for a root-child `InputOutput` window (C-16).
     pub(crate) surface: Option<crate::host::SurfaceId>,
+    /// Client shape regions and per-connection notification selections (C-39).
+    pub(crate) shape: ShapeState,
 }
 
 pub(crate) struct Pixmap {
@@ -110,12 +114,20 @@ pub(crate) struct Pixmap {
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) depth: u8,
+    /// Depth-24 storage; empty for a depth-1 bitmap.
     pub(crate) pixels: Vec<u32>,
+    /// Depth-1 storage; `None` for a depth-24 pixmap.
+    pub(crate) bitmap: Option<Bitmap>,
+    /// Bytes charged against the pixel budget.
+    pub(crate) bytes: usize,
 }
 
 pub(crate) struct GcResource {
     pub(crate) owner: ClientId,
     pub(crate) gc: Gc,
+    /// Drawable depth the GC was created with; drawing elsewhere yields
+    /// `BadMatch` (C-36).
+    pub(crate) depth: u8,
 }
 
 pub(crate) struct CreateWindowEvent {
@@ -278,6 +290,7 @@ impl Server {
             children: Vec::new(),
             pixels: vec![0; width as usize * height as usize],
             surface: None,
+            shape: ShapeState::default(),
         };
         let poll = if config.embedded {
             Some(PollSet::new()?)
@@ -661,6 +674,7 @@ impl Server {
             56 => self.change_gc(id, order, sequence, frame),
             60 => self.free_gc(id, order, sequence, frame),
             70 => self.poly_fill_rectangle(id, order, sequence, frame),
+            71 => self.poly_fill_arc(id, order, sequence, frame),
             73 => self.get_image(id, order, sequence, frame),
             98 => self.query_extension(id, order, sequence, frame),
             99 => self.list_extensions(id, order, sequence, frame),
@@ -698,6 +712,7 @@ impl Server {
                 Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
             },
             ExtensionKind::XcMisc => self.handle_xc_misc(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::Shape => self.handle_shape(id, order, sequence, opcode, minor, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
         }
     }
@@ -982,6 +997,7 @@ impl Server {
             children: Vec::new(),
             pixels,
             surface: None,
+            shape: ShapeState::default(),
         };
         if !input_only {
             self.pixel_bytes_used += pixel_bytes;
@@ -1278,7 +1294,7 @@ impl Server {
             self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 53, 0);
             return;
         }
-        if request.depth != 24 {
+        if request.depth != 24 && request.depth != 1 {
             self.send_error(id, ERROR_MATCH, sequence, request.depth as u32, 53, 0);
             return;
         }
@@ -1286,11 +1302,33 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.width as u32, 53, 0);
             return;
         }
-        let pixel_bytes = request.width as usize * request.height as usize * 4;
-        if self.pixel_bytes_used + pixel_bytes > self.host.limits.max_pixmap_bytes {
+        // Preflight the request size before allocating either storage form so
+        // an outsized request cannot force a large allocation ahead of
+        // `BadAlloc` (C-25, C-36). Depth-1 bitmaps are charged by their padded
+        // scanline storage; the budget counts real bytes in either depth.
+        let requested_bytes: u64 = if request.depth == 1 {
+            Bitmap::storage_bytes(request.width, request.height) as u64
+        } else {
+            request.width as u64 * request.height as u64 * 4
+        };
+        let budget_left = self
+            .host
+            .limits
+            .max_pixmap_bytes
+            .saturating_sub(self.pixel_bytes_used);
+        if requested_bytes > budget_left as u64 {
             self.send_error(id, ERROR_ALLOC, sequence, 0, 53, 0);
             return;
         }
+        let pixel_bytes = requested_bytes as usize;
+        let (pixels, bitmap) = if request.depth == 1 {
+            (Vec::new(), Some(Bitmap::new(request.width, request.height)))
+        } else {
+            (
+                vec![0; request.width as usize * request.height as usize],
+                None,
+            )
+        };
         self.pixel_bytes_used += pixel_bytes;
         self.pixmaps.insert(
             request.pid,
@@ -1299,7 +1337,9 @@ impl Server {
                 width: request.width,
                 height: request.height,
                 depth: request.depth,
-                pixels: vec![0; request.width as usize * request.height as usize],
+                pixels,
+                bitmap,
+                bytes: pixel_bytes,
             },
         );
         self.consume_grant(id, request.pid);
@@ -1314,9 +1354,7 @@ impl Server {
             }
         };
         if let Some(pixmap) = self.pixmaps.remove(&request.pixmap) {
-            self.pixel_bytes_used = self
-                .pixel_bytes_used
-                .saturating_sub(pixmap.width as usize * pixmap.height as usize * 4);
+            self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(pixmap.bytes);
         } else {
             self.send_error(id, ERROR_PIXMAP, sequence, request.pixmap, 54, 0);
         }
@@ -1356,6 +1394,16 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.drawable, 55, 0);
             return;
         }
+        let drawable_depth = self
+            .windows
+            .get(&request.drawable)
+            .map(|window| window.depth)
+            .or_else(|| {
+                self.pixmaps
+                    .get(&request.drawable)
+                    .map(|pixmap| pixmap.depth)
+            })
+            .unwrap_or(24);
         if let Err((code, bad)) = validate_value_mask(
             request.value_mask,
             GC_MASK_DEFINED,
@@ -1373,7 +1421,14 @@ impl Server {
                 return;
             }
         };
-        self.gcs.insert(request.cid, GcResource { owner: id, gc });
+        self.gcs.insert(
+            request.cid,
+            GcResource {
+                owner: id,
+                gc,
+                depth: drawable_depth,
+            },
+        );
         self.consume_grant(id, request.cid);
     }
 
@@ -1447,11 +1502,9 @@ impl Server {
                 return;
             }
         };
-        let Some(resource) = self.gcs.get(&request.gc) else {
-            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 70, 0);
+        let Some(gc) = self.fill_gc(id, sequence, request.drawable, request.gc, 70) else {
             return;
         };
-        let gc = resource.gc;
         let rectangles: Vec<Rect> = request
             .rectangles
             .iter()
@@ -1462,37 +1515,167 @@ impl Server {
                 height: rectangle.height,
             })
             .collect();
-        let clips = self.child_clip_rects(request.drawable);
-        if let Some(window) = self.windows.get_mut(&request.drawable) {
-            if window.input_only {
-                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 70, 0);
+        self.fill_drawable(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            70,
+            FillShape::Rectangles(&rectangles),
+        );
+    }
+
+    fn poly_fill_arc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_poly_fill_arc_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 71, 0, error);
                 return;
             }
-            fill_rectangles(
-                &mut window.pixels,
-                window.width,
-                window.height,
-                &gc,
-                &rectangles,
-                |x, y| clips.iter().any(|clip| clip.contains(x, y)),
-            );
+        };
+        let Some(gc) = self.fill_gc(id, sequence, request.drawable, request.gc, 71) else {
+            return;
+        };
+        let arcs: Vec<Arc> = request
+            .arcs
+            .iter()
+            .map(|arc| Arc {
+                x: arc.x,
+                y: arc.y,
+                width: arc.width,
+                height: arc.height,
+                angle1: arc.angle1,
+                angle2: arc.angle2,
+            })
+            .collect();
+        self.fill_drawable(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            71,
+            FillShape::Arcs(&arcs),
+        );
+    }
+
+    /// Resolve the GC and enforce the drawable's depth (C-36).
+    fn fill_gc(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc_id: u32,
+        major: u8,
+    ) -> Option<Gc> {
+        let Some(resource) = self.gcs.get(&gc_id) else {
+            self.send_error(id, ERROR_GCONTEXT, sequence, gc_id, major, 0);
+            return None;
+        };
+        let gc = resource.gc;
+        let gc_depth = resource.depth;
+        let window = self.windows.get(&drawable);
+        let drawable_depth = match window {
+            Some(window) => {
+                if window.input_only {
+                    self.send_error(id, ERROR_MATCH, sequence, drawable, major, 0);
+                    return None;
+                }
+                window.depth
+            }
+            None => match self.pixmaps.get(&drawable) {
+                Some(pixmap) => pixmap.depth,
+                None => {
+                    self.send_error(id, ERROR_DRAWABLE, sequence, drawable, major, 0);
+                    return None;
+                }
+            },
+        };
+        if gc_depth != drawable_depth {
+            self.send_error(id, ERROR_MATCH, sequence, gc_id, major, 0);
+            return None;
         }
-        if self.windows.contains_key(&request.drawable) {
-            self.host_draw_window(request.drawable, &rectangles);
+        Some(gc)
+    }
+
+    /// Solid fill under the GC and the drawable's effective clip (C-13, C-46).
+    fn fill_drawable(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc: &Gc,
+        major: u8,
+        shape: FillShape<'_>,
+    ) {
+        let clips = self.child_clip_rects(drawable);
+        let clip_region = self
+            .windows
+            .contains_key(&drawable)
+            .then(|| self.effective_clip_region(drawable));
+        let covered = |x: i32, y: i32| {
+            clips.iter().any(|clip| clip.contains(x, y))
+                || clip_region
+                    .as_ref()
+                    .map(|region| !region.contains(x, y))
+                    .unwrap_or(false)
+        };
+        if let Some(window) = self.windows.get_mut(&drawable) {
+            match shape {
+                FillShape::Rectangles(rectangles) => fill_rectangles(
+                    &mut window.pixels,
+                    window.width,
+                    window.height,
+                    gc,
+                    rectangles,
+                    covered,
+                ),
+                FillShape::Arcs(arcs) => fill_arcs(
+                    &mut window.pixels,
+                    window.width,
+                    window.height,
+                    gc,
+                    arcs,
+                    covered,
+                ),
+            }
+            let damage: Vec<Rect> = match shape {
+                FillShape::Rectangles(rectangles) => rectangles.to_vec(),
+                FillShape::Arcs(arcs) => arcs.iter().map(arc_bounding_rect).collect(),
+            };
+            self.host_draw_window(drawable, &damage);
             return;
         }
-        if let Some(pixmap) = self.pixmaps.get_mut(&request.drawable) {
-            fill_rectangles(
-                &mut pixmap.pixels,
-                pixmap.width,
-                pixmap.height,
-                &gc,
-                &rectangles,
-                |_, _| false,
-            );
+        let Some(pixmap) = self.pixmaps.get_mut(&drawable) else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, drawable, major, 0);
             return;
+        };
+        if let Some(bitmap) = pixmap.bitmap.as_mut() {
+            match shape {
+                FillShape::Rectangles(rectangles) => {
+                    bitmap.fill_rectangles(gc, rectangles, |_, _| false)
+                }
+                FillShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, |_, _| false),
+            }
+        } else {
+            match shape {
+                FillShape::Rectangles(rectangles) => fill_rectangles(
+                    &mut pixmap.pixels,
+                    pixmap.width,
+                    pixmap.height,
+                    gc,
+                    rectangles,
+                    |_, _| false,
+                ),
+                FillShape::Arcs(arcs) => fill_arcs(
+                    &mut pixmap.pixels,
+                    pixmap.width,
+                    pixmap.height,
+                    gc,
+                    arcs,
+                    |_, _| false,
+                ),
+            }
         }
-        self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 70, 0);
     }
 
     fn get_image(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -1503,21 +1686,95 @@ impl Server {
                 return;
             }
         };
-        if request.format == 1 {
-            self.send_error(
+        match request.format {
+            // `XYBitmap` is the depth-1 read-back format (C-37).
+            0 => self.get_image_bitmap(id, order, sequence, &request),
+            // `XYPixmap` is unsupported at every depth.
+            1 => self.send_error(
                 id,
                 ERROR_IMPLEMENTATION,
                 sequence,
                 request.format as u32,
                 73,
                 0,
-            );
-            return;
+            ),
+            2 => self.get_image_zpixmap(id, order, sequence, &request),
+            other => self.send_error(id, ERROR_VALUE, sequence, other as u32, 73, 0),
         }
-        if request.format != 2 {
+    }
+
+    fn get_image_bitmap(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        request: &xserver_wire::generated::core::GetImageRequest,
+    ) {
+        let depth = self
+            .pixmaps
+            .get(&request.drawable)
+            .map(|pixmap| pixmap.depth);
+        let Some(depth) = depth else {
+            if self.windows.contains_key(&request.drawable) {
+                // Depth-24 drawables do not offer this format (C-37).
+                self.send_error(id, ERROR_VALUE, sequence, request.format as u32, 73, 0);
+            } else {
+                self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 73, 0);
+            }
+            return;
+        };
+        if depth != 1 {
             self.send_error(id, ERROR_VALUE, sequence, request.format as u32, 73, 0);
             return;
         }
+        let (width, height) = self
+            .pixmaps
+            .get(&request.drawable)
+            .map(|pixmap| (pixmap.width, pixmap.height))
+            .unwrap_or((0, 0));
+        let Some((x0, y0, x1, y1)) = self.image_span(request, width, height) else {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+            return;
+        };
+        let stride = (request.width as usize).div_ceil(32) * 4;
+        let mut data = vec![0u8; stride * request.height as usize];
+        if request.plane_mask & 1 != 0 {
+            let Some(bitmap) = self
+                .pixmaps
+                .get(&request.drawable)
+                .and_then(|pixmap| pixmap.bitmap.as_ref())
+            else {
+                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+                return;
+            };
+            for y in y0..y1 {
+                let row = (y - y0) as usize * stride;
+                for x in x0..x1 {
+                    if bitmap.get(x, y) {
+                        let index = (x - x0) as usize;
+                        data[row + index / 8] |= 1 << (index % 8);
+                    }
+                }
+            }
+        }
+        let reply = GetImageReply {
+            depth: 1,
+            visual: 0,
+            data,
+        };
+        match encode_get_image_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 73, 0, error),
+        }
+    }
+
+    fn get_image_zpixmap(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        request: &xserver_wire::generated::core::GetImageRequest,
+    ) {
         let (width, height, depth, visual, is_window) =
             if let Some(window) = self.windows.get(&request.drawable) {
                 if window.input_only {
@@ -1541,18 +1798,21 @@ impl Server {
                 self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 73, 0);
                 return;
             };
-        let x0 = request.x.max(0) as i32;
-        let y0 = request.y.max(0) as i32;
-        let x1 = request.x as i32 + request.width as i32;
-        let y1 = request.y as i32 + request.height as i32;
-        if x0 != request.x as i32
-            || y0 != request.y as i32
-            || x1 > width as i32
-            || y1 > height as i32
-        {
-            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+        if depth == 1 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.format as u32,
+                73,
+                0,
+            );
             return;
         }
+        let Some((x0, y0, x1, y1)) = self.image_span(request, width, height) else {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
+            return;
+        };
         if is_window {
             let Some((origin_x, origin_y)) = self.window_root_origin(request.drawable) else {
                 self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
@@ -1592,6 +1852,28 @@ impl Server {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 73, 0, error),
         }
+    }
+
+    /// Clamp-free span check shared by both `GetImage` formats; an out-of-range
+    /// request is rejected rather than clipped (C-37).
+    fn image_span(
+        &self,
+        request: &xserver_wire::generated::core::GetImageRequest,
+        width: u16,
+        height: u16,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let x0 = request.x.max(0) as i32;
+        let y0 = request.y.max(0) as i32;
+        let x1 = request.x as i32 + request.width as i32;
+        let y1 = request.y as i32 + request.height as i32;
+        if x0 != request.x as i32
+            || y0 != request.y as i32
+            || x1 > width as i32
+            || y1 > height as i32
+        {
+            return None;
+        }
+        Some((x0, y0, x1, y1))
     }
 
     fn query_extension(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -1758,27 +2040,35 @@ impl Server {
         let Some(window) = self.windows.get(&window_id) else {
             return Vec::new();
         };
-        window
-            .children
-            .iter()
-            .filter_map(|child_id| {
-                let child = self.windows.get(child_id)?;
-                if child.input_only || !child.mapped {
-                    return None;
-                }
-                let border = child.border_width as i32;
-                Some(ClipRect {
-                    x0: child.x as i32,
-                    y0: child.y as i32,
-                    x1: child.x as i32 + child.width as i32 + border * 2,
-                    y1: child.y as i32 + child.height as i32 + border * 2,
-                })
-            })
-            .collect()
+        let mut clips = Vec::new();
+        for child_id in &window.children {
+            let Some(child) = self.windows.get(child_id) else {
+                continue;
+            };
+            if child.input_only || !child.mapped {
+                continue;
+            }
+            // The child covers its effective bounding, not its full rectangle,
+            // so a shaped child leaves the revealed parent area paintable
+            // (C-41, C-42).
+            let origin_x = child.x as i32 + child.border_width as i32;
+            let origin_y = child.y as i32 + child.border_width as i32;
+            for rect in self.effective_bounding_region(*child_id).rects() {
+                clips.push(ClipRect {
+                    x0: rect.x + origin_x,
+                    y0: rect.y + origin_y,
+                    x1: rect.x + origin_x + rect.width as i32,
+                    y1: rect.y + origin_y + rect.height as i32,
+                });
+            }
+        }
+        clips
     }
 
     /// Topmost mapped inferior wins; recurse into the same-depth child subtree
     /// so read-back composes the child contents over the parent (C-13).
+    /// Shape verdicts zero everything outside effective bounding and show the
+    /// border pixel where effective clip excludes coverage (C-41, C-42).
     pub(crate) fn window_pixel(&self, window_id: u32, x: i32, y: i32) -> Option<u32> {
         let window = self.windows.get(&window_id)?;
         if window.input_only
@@ -1788,6 +2078,11 @@ impl Server {
             || y >= window.height as i32
         {
             return None;
+        }
+        match crate::shape::window_shape_verdict(window, x, y) {
+            crate::shape::ShapeVerdict::Outside => return None,
+            crate::shape::ShapeVerdict::Border => return Some(window.border_pixel & PIXEL_MASK),
+            crate::shape::ShapeVerdict::Interior => {}
         }
         for child_id in window.children.iter().rev() {
             let child = self.windows.get(child_id)?;
@@ -1806,15 +2101,24 @@ impl Server {
             {
                 continue;
             }
-            if x >= inner_x
-                && x < inner_x + child.width as i32
-                && y >= inner_y
-                && y < inner_y + child.height as i32
-            {
-                return self.window_pixel(*child_id, x - inner_x, y - inner_y);
-            }
-            if border > 0 {
-                return Some(child.border_pixel & PIXEL_MASK);
+            let local_x = x - inner_x;
+            let local_y = y - inner_y;
+            match crate::shape::window_shape_verdict(child, local_x, local_y) {
+                crate::shape::ShapeVerdict::Outside => continue,
+                crate::shape::ShapeVerdict::Border => return Some(child.border_pixel & PIXEL_MASK),
+                crate::shape::ShapeVerdict::Interior => {
+                    if local_x >= 0
+                        && local_y >= 0
+                        && local_x < child.width as i32
+                        && local_y < child.height as i32
+                    {
+                        if let Some(pixel) = self.window_pixel(*child_id, local_x, local_y) {
+                            return Some(pixel);
+                        }
+                        continue;
+                    }
+                    return Some(child.border_pixel & PIXEL_MASK);
+                }
             }
         }
         let index = y as usize * window.width as usize + x as usize;
@@ -1879,18 +2183,34 @@ impl Server {
         }
         for window in self.windows.values_mut() {
             window.selections.remove(&id);
+            window.shape.selected.remove(&id);
         }
         let freed: usize = self
             .pixmaps
             .values()
             .filter(|pixmap| pixmap.owner == id)
-            .map(|pixmap| pixmap.width as usize * pixmap.height as usize * 4)
+            .map(|pixmap| pixmap.bytes)
             .sum();
         self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(freed);
         self.pixmaps.retain(|_, pixmap| pixmap.owner != id);
         self.gcs.retain(|_, gc| gc.owner != id);
         self.clients.remove(&id);
         self.host_client_gone(id);
+    }
+}
+
+/// The solid fill a request carries; both forms share clipping and depth rules.
+enum FillShape<'a> {
+    Rectangles(&'a [Rect]),
+    Arcs(&'a [Arc]),
+}
+
+fn arc_bounding_rect(arc: &Arc) -> Rect {
+    Rect {
+        x: arc.x,
+        y: arc.y,
+        width: arc.width,
+        height: arc.height,
     }
 }
 
@@ -1958,9 +2278,11 @@ fn list_extensions_reply(order: ByteOrder, sequence: u16, names: &[&[u8]]) -> Ve
         let short = name.len().min(u8::MAX as usize);
         body.push(short as u8);
         body.extend_from_slice(&name[..short]);
-        while !body.len().is_multiple_of(4) {
-            body.push(0);
-        }
+    }
+    // The whole name list is padded once; per-name padding would insert a
+    // bogus zero-length name for a client that reads the list sequentially.
+    while !body.len().is_multiple_of(4) {
+        body.push(0);
     }
     let mut bytes = vec![0u8; 32];
     bytes[0] = 1;

@@ -73,6 +73,11 @@ protocol).
 | `input-driver` | real Wayland client driving the compositor seat through `zwp_virtual_keyboard_v1` / `zwlr_virtual_pointer_v1` (same seat path as hardware) |
 | `ppm-check` | asserts one pixel in a captured frame |
 
+`x11-app --shape-demo` is a separate mode used by the headless G6 UAT carrier
+(`tests/acceptance/TC-78/run.sh`): two overlapping windows select motion, and
+an `apply` line on stdin draws an inset ellipse into a depth-1 pixmap and sets
+the front window's SHAPE bounding mask.
+
 ## UAT
 
 `example/uat/tc34.sh` and `example/uat/tc35.sh` start weston 15.0.1 headless as

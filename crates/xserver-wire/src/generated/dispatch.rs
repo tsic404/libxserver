@@ -31,6 +31,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "ChangeGC", major_opcode: Some(56), minor_opcode: None, codec_only: true },
     RequestCodec { name: "FreeGC", major_opcode: Some(60), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyFillRectangle", major_opcode: Some(70), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "PolyFillArc", major_opcode: Some(71), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetImage", major_opcode: Some(73), minor_opcode: None, codec_only: true },
     RequestCodec { name: "QueryExtension", major_opcode: Some(98), minor_opcode: None, codec_only: true },
 ];
@@ -52,6 +53,23 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
         minor_version: 0,
         requests: &[
             RequestCodec { name: "Echo32", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
+        xname: "SHAPE",
+        name: "Shape",
+        major_version: 1,
+        minor_version: 1,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "Rectangles", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+            RequestCodec { name: "Mask", major_opcode: None, minor_opcode: Some(2), codec_only: true },
+            RequestCodec { name: "Combine", major_opcode: None, minor_opcode: Some(3), codec_only: true },
+            RequestCodec { name: "Offset", major_opcode: None, minor_opcode: Some(4), codec_only: true },
+            RequestCodec { name: "QueryExtents", major_opcode: None, minor_opcode: Some(5), codec_only: true },
+            RequestCodec { name: "SelectInput", major_opcode: None, minor_opcode: Some(6), codec_only: true },
+            RequestCodec { name: "InputSelected", major_opcode: None, minor_opcode: Some(7), codec_only: true },
+            RequestCodec { name: "GetRectangles", major_opcode: None, minor_opcode: Some(8), codec_only: true },
         ],
     },
     ExtensionCodec {

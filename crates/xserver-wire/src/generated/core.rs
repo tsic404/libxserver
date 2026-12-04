@@ -116,6 +116,36 @@ pub type VISUALID = u32;
 pub type WINDOW = u32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ARC {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub angle1: i16,
+    pub angle2: i16,
+}
+
+pub fn decode_arc(c: &mut Cursor<'_>) -> WireResult<ARC> {
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let angle1 = c.read_i16()?;
+    let angle2 = c.read_i16()?;
+    Ok(ARC { x, y, width, height, angle1, angle2 })
+}
+
+pub fn encode_arc(w: &mut Writer, value: &ARC) -> WireResult<()> {
+    w.write_i16(value.x)?;
+    w.write_i16(value.y)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    w.write_i16(value.angle1)?;
+    w.write_i16(value.angle2)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CHARINFO {
     pub left_side_bearing: i16,
     pub right_side_bearing: i16,
@@ -1042,6 +1072,32 @@ pub fn decode_map_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<M
     let window = c.read_u32()?;
     c.expect_end()?;
     Ok(MapWindowRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolyFillArcRequest {
+    pub drawable: u32,
+    pub gc: u32,
+    pub arcs: Vec<ARC>,
+}
+
+pub fn decode_poly_fill_arc_request(order: ByteOrder, frame: &[u8]) -> WireResult<PolyFillArcRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(71, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    if !c.remaining().is_multiple_of(12) {
+        return Err(WireError::bad_length("arcs", c.remaining() as u32));
+    }
+    let count = c.remaining() / 12;
+    let mut arcs = Vec::with_capacity(count);
+    for _ in 0..count {
+        arcs.push(decode_arc(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(PolyFillArcRequest { drawable, gc, arcs })
 }
 
 

@@ -5,12 +5,13 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let Some(case) = std::env::args().nth(1) else {
-        eprintln!("usage: acceptance TC-20 ... TC-33");
+        eprintln!("usage: acceptance TC-20 ... TC-33|TC-52|TC-78");
         return ExitCode::FAILURE;
     };
     let result = match case.as_str() {
         "TC-20" | "TC-21" | "TC-22" | "TC-23" | "TC-24" | "TC-25" | "TC-26" | "TC-27" | "TC-28"
         | "TC-29" | "TC-30" | "TC-31" | "TC-32" | "TC-33" | "TC-52" => acceptance::chost::tc(&case),
+        "TC-78" => acceptance::chost::run_shape_demo(),
         other => {
             eprintln!("unknown case `{other}`");
             return ExitCode::FAILURE;
