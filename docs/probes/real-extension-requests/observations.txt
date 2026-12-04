@@ -1,0 +1,39 @@
+Observed commands, exit codes, and client messages
+=================================================
+
+All trace sessions were invoked as:
+
+  x11trace -d <server-display> -D <fake-display> -n -s -o <trace> -- <client>
+
+Adding -e fakes a present=false reply for every QueryExtension.
+
+Exit code 124 means the client was still running and was stopped by
+`timeout`; that is expected for xev and xcompmgr.
+
+Extension-enabled server (:99)
+------------------------------
+x11trace ... -- ./clients/xopen_probe              exit 0
+x11trace ... -- ./clients/gtk_probe               exit 0
+x11trace ... -- ./clients/cairo_probe             exit 0
+timeout 30 x11trace ... -- xev -geometry 200x100  exit 124 (kept running)
+x11trace ... -- xinput list                       exit 0
+x11trace ... -- xrandr --query                    exit 0
+timeout 30 x11trace ... -- xcompmgr -a            exit 124 (kept running)
+
+Restricted server (:98, RANDR/MIT-SHM/Composite disabled)
+---------------------------------------------------------
+DISPLAY=:98 ./clients/gtk_probe                   exit 0
+DISPLAY=:98 ./clients/cairo_probe                 exit 0
+DISPLAY=:98 xcompmgr                              exit 1, stderr: No composite extension
+DISPLAY=:98 xrandr --query                        exit 1, stderr: RandR extension missing
+
+All extensions denied through x11trace -e
+-----------------------------------------
+x11trace ... -e -- ./clients/gtk_probe            exit 0
+x11trace ... -e -- ./clients/cairo_probe          exit 0
+x11trace ... -e -- xinput list                    exit 1, stdout: X Input extension not available.
+timeout 20 x11trace ... -e -- xev -geometry 100x80 exit 124 (kept running)
+
+No client crashed or aborted in any of these runs. GTK and cairo exit 0 with
+and without the probed extensions; xinput, xrandr, and xcompmgr report the
+missing extension and exit 1.
