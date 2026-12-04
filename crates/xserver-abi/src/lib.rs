@@ -13,7 +13,10 @@ use xserver_core::{Server, ServerConfig};
 
 pub const ABI_VERSION: u32 = 1;
 
-const CONFIG_BYTES: usize = 64;
+const CONFIG_V1_BYTES: usize = 64;
+const CONFIG_V2_BYTES: usize = 68;
+const CONFIG_VERSION: u32 = 1;
+const CONFIG_VERSION_EXTENSIONS: u32 = 2;
 const INPUT_BYTES: usize = std::mem::size_of::<XsvInput>();
 const HEADER_BYTES: usize = 24;
 const UPSERT_BYTES: u32 = 56;
@@ -31,7 +34,8 @@ const AF_UNIX: u16 = 1;
 const MIN_REQUEST_UNITS: u32 = 4096;
 
 #[repr(C)]
-pub struct XsvConfig {
+#[derive(Clone, Copy)]
+struct XsvConfigV1 {
     size: u32,
     abi_version: u32,
     root_width: u32,
@@ -47,6 +51,13 @@ pub struct XsvConfig {
     cookie: *const u8,
     cookie_len: u32,
     reserved: u32,
+}
+
+/// Full public record.  Version 1 callers pass only the `v1` prefix.
+#[repr(C)]
+pub struct XsvConfig {
+    v1: XsvConfigV1,
+    enabled_extensions: u32,
 }
 
 #[repr(C)]
@@ -148,15 +159,33 @@ fn status(status: Status) -> u32 {
     status.code()
 }
 
-fn read_config(config: *const XsvConfig) -> Result<(Vec<u8>, u32, u32, Limits), ()> {
+fn read_config(config: *const XsvConfig) -> Result<(Vec<u8>, u32, u32, Limits, u32), ()> {
     if config.is_null() {
         return Err(());
     }
-    // SAFETY: the caller promises a readable `size`-byte record (C-24).
-    let raw = unsafe { &*config };
-    if raw.size < CONFIG_BYTES as u32 || raw.abi_version != ABI_VERSION {
+    // SAFETY: the caller promises a readable record of at least its `size`.
+    // Only the version 1 prefix is referenced here; the appended field is read
+    // below once `size` proves it exists (C-26, C-32).
+    let raw = unsafe { &*config.cast::<XsvConfigV1>() };
+    if raw.size < CONFIG_V1_BYTES as u32 {
         return Err(());
     }
+    let enabled_extensions = match raw.abi_version {
+        CONFIG_VERSION => 0,
+        CONFIG_VERSION_EXTENSIONS => {
+            if raw.size < CONFIG_V2_BYTES as u32 {
+                return Err(());
+            }
+            // SAFETY: `size` covers the appended field (C-32).
+            unsafe {
+                (config as *const u8)
+                    .add(CONFIG_V1_BYTES)
+                    .cast::<u32>()
+                    .read_unaligned()
+            }
+        }
+        _ => return Err(()),
+    };
     if raw.reserved != 0
         || raw.root_width == 0
         || raw.root_height == 0
@@ -197,7 +226,13 @@ fn read_config(config: *const XsvConfig) -> Result<(Vec<u8>, u32, u32, Limits), 
         max_queued_input: raw.max_queued_input as usize,
         max_output_bytes: raw.max_output_bytes as usize,
     };
-    Ok((cookie, raw.root_width, raw.root_height, limits))
+    Ok((
+        cookie,
+        raw.root_width,
+        raw.root_height,
+        limits,
+        enabled_extensions,
+    ))
 }
 
 fn check_fd(fd: RawFd) -> Result<(), ()> {
@@ -260,7 +295,10 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
     }
     // SAFETY: `out` is writable per the caller contract.
     unsafe { *out = std::ptr::null_mut() };
-    let Ok((cookie, width, height, limits)) = read_config(config) else {
+    let Ok((cookie, width, height, limits, enabled_extensions)) = read_config(config) else {
+        return status(Status::Invalid);
+    };
+    let Ok(selected) = xserver_core::profile::select(enabled_extensions) else {
         return status(Status::Invalid);
     };
     // Preflight the root allocation before creating the instance (C-24, C-25).
@@ -269,6 +307,11 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
         return status(Status::Invalid);
     }
     let mut server_config = ServerConfig::new(cookie);
+    for descriptor in selected {
+        if server_config.registry.register(descriptor).is_err() {
+            return status(Status::Invalid);
+        }
+    }
     server_config.root_width = width as u16;
     server_config.root_height = height as u16;
     server_config.max_clients = limits.max_clients;
@@ -496,4 +539,111 @@ pub extern "C" fn xsv_destroy(instance: *mut XsvInstance) -> u32 {
     // SAFETY: the caller gives up the pointer on `OK`.
     drop(unsafe { Box::from_raw(instance) });
     status(Status::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xserver_core::profile::ENABLED_XC_MISC;
+
+    const COOKIE: &[u8] = b"abi-cookie";
+
+    fn config(version: u32, size: u32) -> XsvConfig {
+        XsvConfig {
+            v1: XsvConfigV1 {
+                size,
+                abi_version: version,
+                root_width: 640,
+                root_height: 480,
+                max_clients: 4,
+                max_request_units: MIN_REQUEST_UNITS,
+                max_pixmap_bytes: 640 * 480 * 4,
+                max_surfaces: 4,
+                frame_credit: 1,
+                max_leases: 4,
+                max_queued_input: 4,
+                max_output_bytes: 4096,
+                cookie: COOKIE.as_ptr(),
+                cookie_len: COOKIE.len() as u32,
+                reserved: 0,
+            },
+            enabled_extensions: 0,
+        }
+    }
+
+    fn create(config: &XsvConfig) -> Result<*mut XsvInstance, u32> {
+        let mut out = std::ptr::null_mut();
+        let code = xsv_create(config, &mut out);
+        if code == status(Status::Ok) {
+            Ok(out)
+        } else {
+            assert!(out.is_null(), "a rejected create returned an instance");
+            Err(code)
+        }
+    }
+
+    fn teardown(instance: *mut XsvInstance) {
+        assert_eq!(xsv_stop(instance), status(Status::Ok));
+        assert_eq!(xsv_destroy(instance), status(Status::Ok));
+    }
+
+    #[test]
+    fn version_1_record__ignores_trailing_bytes_and_creates_core_only() {
+        // Version 1 callers stop at the v0 record; the appended field is not
+        // read even when the storage carries it (C-32).
+        let mut cfg = config(CONFIG_VERSION, CONFIG_V1_BYTES as u32);
+        cfg.enabled_extensions = u32::MAX;
+        let instance = create(&cfg).expect("version 1 record");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        assert!(unsafe { (*instance).server.registry().extensions().is_empty() });
+        assert_eq!(xsv_abi_version(), ABI_VERSION);
+        teardown(instance);
+    }
+
+    #[test]
+    fn version_2_zero_selection__creates_core_only_instance() {
+        let cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        let instance = create(&cfg).expect("selection 0");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        assert!(unsafe { (*instance).server.registry().extensions().is_empty() });
+        teardown(instance);
+    }
+
+    #[test]
+    fn version_2_xc_misc_selection__returns_invalid_without_instance() {
+        let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        cfg.enabled_extensions = ENABLED_XC_MISC;
+        assert!(matches!(
+            create(&cfg),
+            Err(code) if code == status(Status::Invalid)
+        ));
+    }
+
+    #[test]
+    fn version_2_unknown_bits__return_invalid_without_instance() {
+        let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        cfg.enabled_extensions = 0x2;
+        assert!(matches!(
+            create(&cfg),
+            Err(code) if code == status(Status::Invalid)
+        ));
+    }
+
+    #[test]
+    fn version_2_truncated_record__returns_invalid_without_instance() {
+        // The version 2 record requires the appended field (C-32).
+        let cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V1_BYTES as u32);
+        assert!(matches!(
+            create(&cfg),
+            Err(code) if code == status(Status::Invalid)
+        ));
+    }
+
+    #[test]
+    fn public_config_record__matches_header_offsets() {
+        assert_eq!(std::mem::size_of::<XsvConfigV1>(), CONFIG_V1_BYTES);
+        // `enabled_extensions` follows the v1 prefix, and the C record pads to
+        // its pointer alignment.
+        assert_eq!(std::mem::size_of::<XsvConfig>(), CONFIG_V2_BYTES + 4);
+    }
 }

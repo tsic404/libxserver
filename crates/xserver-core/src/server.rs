@@ -226,6 +226,20 @@ impl Server {
         if !registry.is_sealed() {
             registry.seal()?;
         }
+        // Advertise only complete implementations (C-9, C-33).  Registration
+        // still accepts metadata-only descriptors so G2 allocation rules keep
+        // their frozen verdicts, but such a registry cannot serve clients.
+        if let Some(incomplete) = registry
+            .extensions()
+            .iter()
+            .find(|extension| !extension.descriptor.is_complete())
+        {
+            return Err(ServerError::Registry(
+                RegistryError::IncompleteImplementation {
+                    name: incomplete.descriptor.name.clone(),
+                },
+            ));
+        }
         let root = setup::ROOT_WINDOW;
         let width = config.root_width;
         let height = config.root_height;

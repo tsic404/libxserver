@@ -24,6 +24,17 @@ extern "C" {
 
 #define XSV_ABI_VERSION 1u
 
+/*
+ * xsv_config record versions (C-26, C-32).  Version 1 is the v0 record and
+ * selects core-only.  Version 2 appends enabled_extensions and requires the
+ * full record; xsv_abi_version still reports XSV_ABI_VERSION.
+ */
+#define XSV_CONFIG_VERSION 1u
+#define XSV_CONFIG_VERSION_EXTENSIONS 2u
+
+/* xsv_config version 2 enabled_extensions bits (C-32). */
+#define XSV_EXTENSION_XC_MISC (1u << 0)
+
 typedef struct xsv_instance xsv_instance;
 
 /* Status values.  OK is zero; every other result is a distinct failure. */
@@ -91,7 +102,19 @@ typedef struct xsv_config {
     const uint8_t *cookie;      /* MIT-MAGIC-COOKIE-1 data, copied */
     uint32_t cookie_len;
     uint32_t reserved;          /* must be zero */
+    /*
+     * Version 2 only (C-32): selected standard extension bits.  A version 1
+     * caller ends the record at `reserved` and sets size =
+     * XSV_CONFIG_V1_BYTES; trailing bytes it passes are ignored.  Version 2
+     * sets abi_version = XSV_CONFIG_VERSION_EXTENSIONS and size through this
+     * field.
+     */
+    uint32_t enabled_extensions;
 } xsv_config;
+
+#define XSV_CONFIG_V1_BYTES (offsetof(xsv_config, reserved) + sizeof(uint32_t))
+#define XSV_CONFIG_V2_BYTES \
+    (offsetof(xsv_config, enabled_extensions) + sizeof(uint32_t))
 
 typedef struct xsv_rect {
     int32_t x;

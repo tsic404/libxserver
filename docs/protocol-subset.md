@@ -1,8 +1,10 @@
-# Declared protocol subset (G2, G3)
+# Declared protocol subset (G2, G3, G5a)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
-(C-4–C-27, AC-6–AC-19, TC-11–TC-33). Codecs come from the locked upstream
+(C-4–C-27, AC-6–AC-19, TC-11–TC-33) and its G5a addendum at
+`tsic/libxserver-design@10844118a97ec01be3ec9016714d5e82c8173d3a`
+(C-32, C-33; AC-22–AC-24). Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
 design-contract change, not an implementation detail.
@@ -155,10 +157,15 @@ state. Unmatched releases are ignored.
 - The default registry is empty: `ListExtensions` is empty, a missing
   `QueryExtension` reports `present = 0` with zero bases, and extension-range
   opcodes yield `BadRequest`.
-- Registration is complete before the first client. Major opcodes use 128–255;
-  ordinary-event ranges use 64–127; error ranges use 128–255. Bytewise name
-  order fixes allocation, sparse ranges reserve their holes, and duplicates,
-  invalid descriptors, or exhausted ranges prevent service.
+- `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
+  unknown bits or selections this artifact does not link return `XSV_INVALID`
+  without creating an instance. Version 1 records keep their v0 behavior and
+  ignore trailing bytes. The profile is fixed per instance.
+- Registration is complete before the first client; a descriptor without a
+  handler for every declared request prevents service. Major opcodes use
+  128–255; ordinary-event ranges use 64–127; error ranges use 128–255. Bytewise
+  name order fixes allocation, sparse ranges reserve their holes, and
+  duplicates, invalid descriptors, or exhausted ranges prevent service.
 - The test profile registers `LIBXSERVER-TEST` (major 1, minor 0). Its
   `Echo32` request (minor 1) returns its `CARD32` argument. The profile is
-  opt-in; builds that do not register it advertise no extension.
+  test-only; builds that do not register it advertise no extension.
