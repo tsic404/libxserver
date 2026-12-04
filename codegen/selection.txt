@@ -25,8 +25,13 @@ core GetInputFocus
 core QueryKeymap
 core QueryExtension
 
-# G2 extension request (extensions/libxserver-test.xml).
+# G2 test extension (extensions/libxserver-test.xml).
 extension Echo32
+
+# Standard XC-MISC 1.1 (vendor/xcb-proto-1.17.0/src/xc_misc.xml).
+extension GetVersion
+extension GetXIDRange
+extension GetXIDList
 
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).

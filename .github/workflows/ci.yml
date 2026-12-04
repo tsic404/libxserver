@@ -10,6 +10,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install the XCB client fixture headers
+        run: sudo apt-get update && sudo apt-get install -y libxcb1-dev
+
       - name: Build workspace
         run: cargo build --workspace --offline --locked
 

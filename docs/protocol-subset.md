@@ -1,10 +1,10 @@
-# Declared protocol subset (G2, G3, G5a)
+# Declared protocol subset (G2, G3, G5a, G5b)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
-(C-4–C-27, AC-6–AC-19, TC-11–TC-33) and its G5a addendum at
+(C-4–C-27, AC-6–AC-19, TC-11–TC-33), its G5a addendum, and its G5b addendum at
 `tsic/libxserver-design@10844118a97ec01be3ec9016714d5e82c8173d3a`
-(C-32, C-33; AC-22–AC-24). Codecs come from the locked upstream
+(C-32–C-35; AC-22–AC-31). Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
 design-contract change, not an implementation detail.
@@ -169,3 +169,25 @@ state. Unmatched releases are ignored.
 - The test profile registers `LIBXSERVER-TEST` (major 1, minor 0). Its
   `Echo32` request (minor 1) returns its `CARD32` argument. The profile is
   test-only; builds that do not register it advertise no extension.
+
+## XC-MISC 1.1
+
+`xsv_config` version 2 with `XSV_EXTENSION_XC_MISC` (`0x1`) registers the
+standard `XC-MISC` extension (major version 1, minor version 1). It adds no
+events, errors, or extension dependencies; `ListExtensions` reports the name
+and `QueryExtension` reports a dynamic major in 128–255 with zero bases.
+
+- `GetVersion` (minor 0) returns 1.1 for every client version. `GetXIDRange`
+  (minor 1) and `GetXIDList` (minor 2) need no preceding version exchange.
+- The range reply carries one contiguous span inside the connection's setup
+  allocation, or zero start and count. The list reply's `ids_len`, four-byte
+  reply length, and returned IDs agree; a request for zero IDs returns an
+  empty list when its header fits.
+- Each connection may hold 4,096 unconsumed grants; one reply grants at most
+  256 IDs. Grants are nonzero setup IDs that are neither live nor already
+  reserved, and list length is also bounded by `max_output_bytes` with a
+  32-byte header and four bytes per ID.
+- A grant counts only when its reply is queued. A successful window, pixmap,
+  or GC create consumes that ID's grant in the same commit; a failed create
+  leaves it intact. Freeing the resource or closing the connection makes the
+  ID eligible again. A reply that cannot be admitted commits no grant.

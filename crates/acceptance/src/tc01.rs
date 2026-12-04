@@ -62,7 +62,7 @@ pub fn run() -> Result<(), String> {
 
     // An extension selection without a separate extension input must fail.
     let mut missing_extension = a_config.clone();
-    missing_extension.extension_file = None;
+    missing_extension.extension_files.clear();
     let error = generate(&missing_extension).expect_err("missing extension input must fail");
     ensure!(
         error.to_string().contains("no extension XML"),
@@ -125,7 +125,10 @@ fn config_for(base: &Path) -> GenConfig {
     GenConfig {
         release_dir: base.join("vendor/xcb-proto-1.17.0"),
         proto_file: base.join("vendor/xcb-proto-1.17.0/src/xproto.xml"),
-        extension_file: Some(base.join("extensions/libxserver-test.xml")),
+        extension_files: vec![
+            base.join("extensions/libxserver-test.xml"),
+            base.join("vendor/xcb-proto-1.17.0/src/xc_misc.xml"),
+        ],
         selection_file: base.join("selection.txt"),
         lock_file: base.join("lock/xcb-proto-1.17.0.sha256"),
         output_dir: base.join("generated"),

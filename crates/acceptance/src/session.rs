@@ -2,11 +2,12 @@
 //! and inspected here with independent field offsets, never with libxserver
 //! codecs.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-use xserver_core::{Server, ServerConfig};
+use xserver_core::{xc_misc_extension, ExtensionRegistry, Server, ServerConfig};
 
 use crate::wirebytes::{Order, Raw};
 
@@ -18,6 +19,50 @@ pub fn default_server() -> Server {
 
 pub fn test_server() -> Server {
     Server::new(ServerConfig::new(COOKIE).with_test_extension()).expect("test profile starts")
+}
+
+/// An `xc-misc` profile with the default allocation and output bound.
+pub fn xc_misc_server() -> Server {
+    xc_misc_server_with(0x0003_FFFF, 256 * 1024)
+}
+
+/// An `xc-misc` profile with an explicit allocation mask and output bound.
+pub fn xc_misc_server_with(xid_mask: u32, max_output_bytes: usize) -> Server {
+    xc_misc_server_with_limits(xid_mask, max_output_bytes, 64 * 1024 * 1024)
+}
+
+/// An `xc-misc` profile with explicit allocation, output, and pixel bounds.
+pub fn xc_misc_server_with_limits(
+    xid_mask: u32,
+    max_output_bytes: usize,
+    max_pixmap_bytes: usize,
+) -> Server {
+    let mut registry = ExtensionRegistry::new();
+    registry
+        .register(xc_misc_extension())
+        .expect("XC-MISC descriptor is complete");
+    let mut config = ServerConfig::new(COOKIE);
+    config.registry = registry;
+    config.xid_mask = xid_mask;
+    config.limits.max_output_bytes = max_output_bytes;
+    config.limits.max_pixmap_bytes = max_pixmap_bytes;
+    Server::new(config).expect("xc-misc profile starts")
+}
+
+/// Discover `XC-MISC` and return its dynamically allocated major opcode.
+pub fn xc_misc_major(client: &mut Client, server: &mut Server, order: Order) -> Result<u8, String> {
+    let reply = client.roundtrip(server, &query_extension_request(order, b"XC-MISC"));
+    if reply[0] != 1 || reply[8] != 1 {
+        return Err(format!("{order:?} XC-MISC was not present"));
+    }
+    let major = reply[9];
+    if !(128..=255).contains(&major) {
+        return Err(format!("{order:?} XC-MISC major {major} outside 128-255"));
+    }
+    if reply[10] != 0 || reply[11] != 0 {
+        return Err(format!("{order:?} XC-MISC reported event/error bases"));
+    }
+    Ok(major)
 }
 
 /// `QueryExtension` for an exact name (C-10).
@@ -192,6 +237,44 @@ impl Client {
         let mut bytes = vec![0u8; 32];
         read_exact(&mut self.stream, &mut bytes).expect("read event");
         bytes
+    }
+
+    /// Read one event while pumping. A disconnect-driven notification can
+    /// arrive after the current dispatch pass, so the caller cannot assume a
+    /// single `run_until_idle` delivered it.
+    pub fn wait_event(&mut self, server: &mut Server) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut bytes = vec![0u8; 32];
+        let mut filled = 0;
+        loop {
+            server.run_until_idle();
+            self.stream
+                .set_read_timeout(Some(Duration::from_millis(10)))
+                .expect("set event timeout");
+            while filled < bytes.len() {
+                match self.stream.read(&mut bytes[filled..]) {
+                    Ok(0) => panic!("connection closed while waiting for an event"),
+                    Ok(count) => filled += count,
+                    Err(error)
+                        if error.kind() == ErrorKind::WouldBlock
+                            || error.kind() == ErrorKind::TimedOut =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("read event: {error}"),
+                }
+            }
+            if filled == bytes.len() {
+                self.stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("restore event timeout");
+                return bytes;
+            }
+            if Instant::now() > deadline {
+                panic!("timed out waiting for an event");
+            }
+            sleep(Duration::from_millis(2));
+        }
     }
 
     pub fn eof(&mut self) -> bool {

@@ -4,7 +4,7 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G5a**. G1 is the reproducible
+This repository currently contains **G1 through G5b**. G1 is the reproducible
 generator and its wire-byte proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
 tree, software fills and read-back, disconnect cleanup, and explicit extension
@@ -13,7 +13,8 @@ leases, popup input and seat cancellation, and a headless C test host. G4 adds
 a real wlroots compositor example that embeds the library through the C ABI and
 runs native Wayland clients together with X11 clients in one scene inside a
 clean nested session. G5a adds version 2 of `xsv_config` so a host selects
-extension profiles per instance; the default stays core-only.
+extension profiles per instance; the default stays core-only. G5b adds the
+standard XC-MISC 1.1 profile with its XID grants over the same artifact.
 
 ## Status
 
@@ -30,6 +31,10 @@ extension profiles per instance; the default stays core-only.
   artifact does not link return `XSV_INVALID`. Version 1 records keep their v0
   behavior. The default profile advertises no extension; the test build
   registers `LIBXSERVER-TEST` with its `Echo32` request.
+- The `xc-misc` profile registers the standard `XC-MISC` extension:
+  `GetVersion` reports 1.1, `GetXIDRange` and `GetXIDList` return IDs from the
+  connection's setup allocation, and grants are bounded per connection and by
+  the configured output size.
 - G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
@@ -46,8 +51,8 @@ commit `12caf1df061affab8c1f07a95901afa9412570f2` (`01-scope`, `02-contracts`,
 `03-acceptance`, and `ADR-001`). G1 covers C-1–C-3 and AC-1–AC-5
 (TC-1–TC-10); G2 covers C-4–C-13 and AC-6–AC-11 (TC-11–TC-19); G3 covers
 C-14–C-27 and AC-12–AC-19 (TC-20–TC-33); G4 covers AC-20–AC-21 (TC-34,
-TC-35). G5a is pinned to the same repository at
-`10844118a97ec01be3ec9016714d5e82c8173d3a` (C-32, C-33; AC-22–AC-24;
+TC-35). G5a and G5b are pinned to the same repository at
+`10844118a97ec01be3ec9016714d5e82c8173d3a` (C-32–C-35; AC-22–AC-31;
 ADR-002). The declared and locked wire subset
 is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
@@ -67,7 +72,8 @@ mismatch. `<import>` elements resolve only inside the locked release, so
 generation is offline and independent of the build location. Upstream XML is
 never modified.
 
-The separate extension input lives in `extensions/` and uses the same upstream
+The separate extension inputs are `extensions/libxserver-test.xml` and the
+locked `vendor/xcb-proto-1.17.0/src/xc_misc.xml`; both use the same upstream
 schema. `codegen/selection.txt` names the core and extension requests to emit
 plus the explicit multi-reply terminator policy.
 
@@ -79,10 +85,13 @@ or Wayland development packages. The G4 example separately needs wlroots 0.20.2
 plus Wayland, xkbcommon and pixman development packages, and the UAT needs
 weston 15.0.1 as the nested-session parent; see `example/deps.lock`.
 
+The TC-47 XCB fixture additionally needs the libxcb development headers; they
+are client-side test inputs, not runtime dependencies of the library.
+
 ```sh
 cargo build --workspace
 cargo test --workspace      # G1/G2 framework tests
-tests/acceptance/run-all.sh # build + framework tests + G3 C-host carriers
+tests/acceptance/run-all.sh # build + framework tests + G3/G5b C-host carriers
 ```
 
 G1 and G2 assertions are framework tests under `crates/acceptance/tests/`.

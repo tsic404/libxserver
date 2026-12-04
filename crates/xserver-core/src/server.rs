@@ -23,7 +23,12 @@ use xserver_wire::generated::core::{
     ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, GC_BACKGROUND,
     GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
 };
-use xserver_wire::generated::extension::{decode_echo32_request, encode_echo32_reply, Echo32Reply};
+use xserver_wire::generated::extension::{
+    decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
+    decode_get_xidrange_request, encode_echo32_reply, encode_get_version_reply,
+    encode_get_xidlist_reply, encode_get_xidrange_reply, Echo32Reply, GetVersionReply,
+    GetXIDListReply, GetXIDRangeReply,
+};
 use xserver_wire::semantics::encode_error;
 use xserver_wire::{
     ByteOrder, FrameDecoder, FramePoll, SetupPoll, WireErrorKind, ADVERTISED_REQUEST_UNITS,
@@ -44,6 +49,10 @@ pub(crate) const SUPPORTED_CW: u32 =
 pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND | GC_BACKGROUND;
 const XID_MASK: u32 = 0x0003_FFFF;
 const XID_BASE_START: u32 = 0x0100_0000;
+/// Unconsumed XC-MISC grants per connection (C-35).
+const XID_GRANT_LIMIT: usize = 4096;
+/// Most IDs one XC-MISC reply may grant (C-35).
+const XID_GRANT_PER_REPLY: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientState {
     AwaitingSetup,
@@ -70,6 +79,9 @@ pub(crate) struct Client {
     pub(crate) wants_write: bool,
     /// `EPOLLIN` interest is currently enabled for this client.
     pub(crate) wants_read: bool,
+    /// IDs reserved by XC-MISC replies that no successful create consumed.
+    /// Dropping the client drops them with its allocation (C-35).
+    pub(crate) grants: BTreeSet<u32>,
 }
 
 pub(crate) struct Window {
@@ -139,6 +151,9 @@ pub struct ServerConfig {
     pub root_height: u16,
     pub max_request_units: u16,
     pub max_clients: usize,
+    /// Allocation mask advertised in setup.  The core default is the 18-bit
+    /// mask; shrinking it lets tests reach allocation exhaustion.
+    pub xid_mask: u32,
     /// Host-facing limits; only the embedded mode uses them.
     pub limits: Limits,
     pub embedded: bool,
@@ -153,6 +168,7 @@ impl ServerConfig {
             root_height: 480,
             max_request_units: ADVERTISED_REQUEST_UNITS,
             max_clients: 64,
+            xid_mask: XID_MASK,
             limits: Limits::default(),
             embedded: false,
         }
@@ -207,6 +223,7 @@ pub struct Server {
     pub(crate) root_height: u16,
     pub(crate) max_request_units: u16,
     pub(crate) max_clients: usize,
+    pub(crate) xid_mask: u32,
     pub(crate) windows: BTreeMap<u32, Window>,
     pub(crate) pixmaps: BTreeMap<u32, Pixmap>,
     pub(crate) gcs: BTreeMap<u32, GcResource>,
@@ -277,6 +294,7 @@ impl Server {
             root_height: height,
             max_request_units: config.max_request_units,
             max_clients: config.max_clients,
+            xid_mask: config.xid_mask,
             windows,
             pixmaps: BTreeMap::new(),
             gcs: BTreeMap::new(),
@@ -317,7 +335,9 @@ impl Server {
         }
         let id = self.next_client_id;
         let used: BTreeSet<u32> = self.clients.values().map(|client| client.base).collect();
-        let Some(slot) = (0..64u32).find(|slot| !used.contains(&(XID_BASE_START | (slot << 18))))
+        let shift = 32 - self.xid_mask.leading_zeros();
+        let Some(slot) =
+            (0..64u32).find(|slot| !used.contains(&(XID_BASE_START | (slot << shift))))
         else {
             return Err((stream, ServerError::TooManyClients));
         };
@@ -328,7 +348,7 @@ impl Server {
             }
         }
         self.next_client_id += 1;
-        let base = XID_BASE_START | (slot << 18);
+        let base = XID_BASE_START | (slot << shift);
         self.clients.insert(
             id,
             Client {
@@ -340,11 +360,12 @@ impl Server {
                 sequence: 1,
                 last_sequence: 0,
                 base,
-                mask: XID_MASK,
+                mask: self.xid_mask,
                 state: ClientState::AwaitingSetup,
                 overflow: false,
                 wants_write: false,
                 wants_read: true,
+                grants: BTreeSet::new(),
             },
         );
         Ok(id)
@@ -676,7 +697,187 @@ impl Server {
                 }
                 Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
             },
+            ExtensionKind::XcMisc => self.handle_xc_misc(id, order, sequence, opcode, minor, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
+        }
+    }
+
+    fn handle_xc_misc(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        match minor {
+            0 => match decode_get_version_request(order, frame) {
+                Ok(_) => {
+                    let reply = GetVersionReply {
+                        server_major_version: 1,
+                        server_minor_version: 1,
+                    };
+                    match encode_get_version_reply(order, sequence, &reply) {
+                        Ok(bytes) => self.queue(id, bytes),
+                        Err(error) => {
+                            self.send_wire_error(id, order, sequence, opcode, minor, error)
+                        }
+                    }
+                }
+                Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
+            },
+            1 => match decode_get_xidrange_request(order, frame) {
+                Ok(_) => self.xc_misc_range(id, order, sequence, opcode),
+                Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
+            },
+            2 => match decode_get_xidlist_request(order, frame) {
+                Ok(request) => self.xc_misc_list(id, order, sequence, opcode, request.count),
+                Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
+            },
+            _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
+        }
+    }
+
+    /// Bytes this client can still queue before its configured bound.
+    fn output_remaining(&self, id: ClientId) -> Option<usize> {
+        let client = self.clients.get(&id)?;
+        Some(
+            self.host
+                .limits
+                .max_output_bytes
+                .saturating_sub(client.output.len()),
+        )
+    }
+
+    /// A grantable ID is nonzero, inside this connection's setup allocation,
+    /// and neither live nor already reserved by another XC-MISC reply (C-35).
+    fn xid_eligible(&self, id: ClientId, xid: u32) -> bool {
+        let Some(client) = self.clients.get(&id) else {
+            return false;
+        };
+        owns_xid(client, xid) && !self.resource_used(xid) && !client.grants.contains(&xid)
+    }
+
+    fn grant_credit(&self, id: ClientId) -> usize {
+        let Some(client) = self.clients.get(&id) else {
+            return 0;
+        };
+        XID_GRANT_LIMIT
+            .saturating_sub(client.grants.len())
+            .min(XID_GRANT_PER_REPLY)
+    }
+
+    fn xc_misc_range(&mut self, id: ClientId, order: ByteOrder, sequence: u16, opcode: u8) {
+        let Some(remaining) = self.output_remaining(id) else {
+            return;
+        };
+        let (base, mask) = {
+            let Some(client) = self.clients.get(&id) else {
+                return;
+            };
+            (client.base, client.mask)
+        };
+        let mut start = 0;
+        let mut count = 0;
+        if remaining >= 32 {
+            let credit = self.grant_credit(id);
+            let end = base | mask;
+            if credit > 0 {
+                if let Some(first) = (base..=end).find(|xid| self.xid_eligible(id, *xid)) {
+                    start = first;
+                    count = 1;
+                    while count < credit {
+                        let next = first + count as u32;
+                        if !self.xid_eligible(id, next) {
+                            break;
+                        }
+                        count += 1;
+                    }
+                }
+            }
+        }
+        let reply = GetXIDRangeReply {
+            start_id: start,
+            count: count as u32,
+        };
+        let bytes = match encode_get_xidrange_reply(order, sequence, &reply) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 1, error);
+                return;
+            }
+        };
+        if bytes.len() > remaining {
+            self.queue(id, bytes);
+            return;
+        }
+        self.queue(id, bytes);
+        if let Some(client) = self.clients.get_mut(&id) {
+            for xid in start..start + count as u32 {
+                client.grants.insert(xid);
+            }
+        }
+    }
+
+    fn xc_misc_list(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        demand: u32,
+    ) {
+        let Some(remaining) = self.output_remaining(id) else {
+            return;
+        };
+        let (base, mask) = {
+            let Some(client) = self.clients.get(&id) else {
+                return;
+            };
+            (client.base, client.mask)
+        };
+        let by_output = remaining.saturating_sub(32) / 4;
+        let wanted = (demand as usize)
+            .min(XID_GRANT_PER_REPLY)
+            .min(self.grant_credit(id))
+            .min(by_output);
+        let mut ids = Vec::with_capacity(wanted);
+        if wanted > 0 {
+            let end = base | mask;
+            for xid in base..=end {
+                if ids.len() == wanted {
+                    break;
+                }
+                if self.xid_eligible(id, xid) {
+                    ids.push(xid);
+                }
+            }
+        }
+        let reply = GetXIDListReply { ids };
+        let bytes = match encode_get_xidlist_reply(order, sequence, &reply) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 2, error);
+                return;
+            }
+        };
+        if bytes.len() > remaining {
+            self.queue(id, bytes);
+            return;
+        }
+        let granted = reply.ids;
+        self.queue(id, bytes);
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.grants.extend(granted);
+        }
+    }
+
+    /// A successful create consumes the grant for its ID in the same commit;
+    /// a failed create leaves it intact (C-35).
+    fn consume_grant(&mut self, id: ClientId, xid: u32) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.grants.remove(&xid);
         }
     }
 
@@ -789,6 +990,7 @@ impl Server {
             parent.children.push(request.wid);
         }
         self.windows.insert(request.wid, window);
+        self.consume_grant(id, request.wid);
         let mut targets = Vec::new();
         if let Some(parent) = self.windows.get(&request.parent) {
             for (client, mask) in &parent.selections {
@@ -1100,6 +1302,7 @@ impl Server {
                 pixels: vec![0; request.width as usize * request.height as usize],
             },
         );
+        self.consume_grant(id, request.pid);
     }
 
     fn free_pixmap(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -1171,6 +1374,7 @@ impl Server {
             }
         };
         self.gcs.insert(request.cid, GcResource { owner: id, gc });
+        self.consume_grant(id, request.cid);
     }
 
     fn change_gc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {

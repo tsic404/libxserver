@@ -5,13 +5,22 @@
 //! built C host, so its per-case executable carriers stay under
 //! `tests/acceptance/` and this crate only provides the driver.
 
+pub mod allocation_exhaustion;
+pub mod allocation_reuse;
 pub mod chost;
 pub mod core_only_profile;
 pub mod echo32_dispatch;
 pub mod extension_discovery;
 pub mod extension_errors;
 pub mod extension_requirements;
+pub mod grant_exhaustion;
+pub mod grant_isolation;
+pub mod grant_reply_limits;
+pub mod granted_ids;
 pub mod harness;
+pub mod output_admission;
+pub mod pixel_budget;
+pub mod profile_selection;
 pub mod session;
 pub mod tc01;
 pub mod tc02;
@@ -33,3 +42,6 @@ pub mod tc17;
 pub mod tc18;
 pub mod tc19;
 pub mod wirebytes;
+pub mod xc_misc;
+pub mod xc_misc_versions;
+pub mod xcb_grant_fixture;

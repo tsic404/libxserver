@@ -624,6 +624,38 @@ static uint8_t *query_keymap(xclient *client)
     return reply;
 }
 
+static uint8_t *list_extensions(xclient *client, size_t *total)
+{
+    uint8_t bytes[4];
+    bytes[0] = 99;
+    bytes[1] = 0;
+    put16(client, bytes + 2, 1);
+    client_send(client, bytes, sizeof(bytes));
+    client->sequence++;
+    return client_reply_alloc(client, total);
+}
+
+static uint8_t *query_extension(xclient *client, const char *name)
+{
+    size_t length = strlen(name);
+    size_t units = (8 + length + 3) / 4;
+    uint8_t *bytes = calloc(1, units * 4);
+    CHECK(bytes != NULL, "QueryExtension alloc");
+    bytes[0] = 98;
+    bytes[1] = 0;
+    put16(client, bytes + 2, (uint16_t)units);
+    put16(client, bytes + 4, (uint16_t)length);
+    put16(client, bytes + 6, 0);
+    memcpy(bytes + 8, name, length);
+    client_send(client, bytes, units * 4);
+    client->sequence++;
+    free(bytes);
+    uint8_t *reply = calloc(1, 32);
+    CHECK(reply != NULL, "QueryExtension reply alloc");
+    client_reply(client, reply);
+    return reply;
+}
+
 /* Consume one 32-byte packet if one is ready; return its type or -1.
  * Replies here have no trailing data, so every packet is 32 bytes. */
 static int poll_packet(xclient *client, int timeout_ms)
@@ -1747,10 +1779,65 @@ static void scenario_33(void)
     printf("PASS TC-33\n");
 }
 
+/* AC-31: the same installed host selects core-only, XC-MISC, then core-only
+ * through version 2 of the existing configuration record. */
+static void scenario_52(void)
+{
+    const uint32_t selections[3] = { 0, XSV_EXTENSION_XC_MISC, 0 };
+    for (int index = 0; index < 3; index++) {
+        xsv_config config;
+        config_default(&config);
+        config.abi_version = XSV_CONFIG_VERSION_EXTENSIONS;
+        config.size = XSV_CONFIG_V2_BYTES;
+        config.enabled_extensions = selections[index];
+        instance_create(&config);
+
+        xclient client;
+        client_open(&client, 0);
+        uint8_t *geometry = get_geometry(&client, client.root);
+        CHECK(geometry[0] == 1 && be16(0, geometry + 16) == client.width &&
+                  be16(0, geometry + 18) == client.height,
+              "selection %u core geometry failed", selections[index]);
+        free(geometry);
+
+        int selected = selections[index] != 0;
+        size_t total = 0;
+        uint8_t *list = list_extensions(&client, &total);
+        CHECK(total == (size_t)(32 + (selected ? 8 : 0)),
+              "selection %u ListExtensions length %zu", selections[index], total);
+        CHECK(list[0] == 1 && list[1] == (uint8_t)(selected ? 1 : 0),
+              "selection %u names_len %u", selections[index], list[1]);
+        if (selected) {
+            CHECK(list[32] == 7 && memcmp(list + 33, "XC-MISC", 7) == 0,
+                  "selection %u listed name", selections[index]);
+        }
+        free(list);
+
+        uint8_t *query = query_extension(&client, "XC-MISC");
+        CHECK(query[0] == 1 && query[8] == (uint8_t)(selected ? 1 : 0),
+              "selection %u XC-MISC present %u", selections[index], query[8]);
+        if (selected) {
+            CHECK(query[9] >= 128 && query[10] == 0 && query[11] == 0,
+                  "selection %u XC-MISC opcode/bases %u/%u/%u", selections[index],
+                  query[9], query[10], query[11]);
+        } else {
+            CHECK(query[9] == 0 && query[10] == 0 && query[11] == 0,
+                  "selection %u zeroed miss %u/%u/%u", selections[index], query[9],
+                  query[10], query[11]);
+        }
+        free(query);
+
+        close(client.fd);
+        dispatch_all();
+        finish_instance();
+    }
+    printf("PASS TC-52\n");
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s TC-20..TC-33\n", argv[0]);
+        fprintf(stderr, "usage: %s TC-20..TC-33|TC-52\n", argv[0]);
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -1783,6 +1870,8 @@ int main(int argc, char **argv)
         scenario_32();
     } else if (strcmp(argv[1], "TC-33") == 0) {
         scenario_33();
+    } else if (strcmp(argv[1], "TC-52") == 0) {
+        scenario_52();
     } else {
         fprintf(stderr, "unknown scenario %s\n", argv[1]);
         return 2;

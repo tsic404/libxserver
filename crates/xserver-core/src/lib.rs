@@ -24,8 +24,8 @@ pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
 pub use profile::{ProfileError, ENABLED_XC_MISC};
 pub use registry::{
-    test_extension, test_registry, ExtensionDescriptor, ExtensionKind, ExtensionRegistry,
-    RegisteredExtension, RegistryError,
+    test_extension, test_registry, xc_misc_extension, ExtensionDescriptor, ExtensionKind,
+    ExtensionRegistry, RegisteredExtension, RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};
