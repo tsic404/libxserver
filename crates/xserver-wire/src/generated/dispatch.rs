@@ -56,6 +56,23 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
         ],
     },
     ExtensionCodec {
+        xname: "RENDER",
+        name: "Render",
+        major_version: 0,
+        minor_version: 11,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "CreatePicture", major_opcode: None, minor_opcode: Some(4), codec_only: true },
+            RequestCodec { name: "ChangePicture", major_opcode: None, minor_opcode: Some(5), codec_only: true },
+            RequestCodec { name: "SetPictureClipRectangles", major_opcode: None, minor_opcode: Some(6), codec_only: true },
+            RequestCodec { name: "FreePicture", major_opcode: None, minor_opcode: Some(7), codec_only: true },
+            RequestCodec { name: "Composite", major_opcode: None, minor_opcode: Some(8), codec_only: true },
+            RequestCodec { name: "Trapezoids", major_opcode: None, minor_opcode: Some(10), codec_only: true },
+            RequestCodec { name: "FillRectangles", major_opcode: None, minor_opcode: Some(26), codec_only: true },
+            RequestCodec { name: "CreateSolidFill", major_opcode: None, minor_opcode: Some(33), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
         xname: "SHAPE",
         name: "Shape",
         major_version: 1,

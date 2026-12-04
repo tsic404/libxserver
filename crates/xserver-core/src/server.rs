@@ -39,6 +39,7 @@ use crate::draw::{fill_arcs, fill_rectangles, Arc, Gc, Rect, PIXEL_MASK};
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
 use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
+use crate::render::{Picture, RetiredPixmap};
 use crate::setup;
 use crate::shape::ShapeState;
 
@@ -150,7 +151,7 @@ pub(crate) struct ClipRect {
 }
 
 impl ClipRect {
-    fn contains(self, x: i32, y: i32) -> bool {
+    pub(crate) fn contains(self, x: i32, y: i32) -> bool {
         x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
     }
 }
@@ -239,6 +240,11 @@ pub struct Server {
     pub(crate) windows: BTreeMap<u32, Window>,
     pub(crate) pixmaps: BTreeMap<u32, Pixmap>,
     pub(crate) gcs: BTreeMap<u32, GcResource>,
+    /// RENDER pictures by owner XID (C-64).
+    pub(crate) pictures: BTreeMap<u32, Picture>,
+    /// Pixmaps freed while a picture still names their pixels (C-64).
+    pub(crate) retired_pixmaps: BTreeMap<u64, RetiredPixmap>,
+    pub(crate) next_retired_pixmap: u64,
     pub(crate) clients: BTreeMap<ClientId, Client>,
     pub(crate) next_client_id: ClientId,
     /// Host-facing surfaces, events, leases, and seat state.
@@ -311,6 +317,9 @@ impl Server {
             windows,
             pixmaps: BTreeMap::new(),
             gcs: BTreeMap::new(),
+            pictures: BTreeMap::new(),
+            retired_pixmaps: BTreeMap::new(),
+            next_retired_pixmap: 1,
             clients: BTreeMap::new(),
             next_client_id: 0,
             host: HostState::new(config.limits, config.embedded),
@@ -618,6 +627,7 @@ impl Server {
             self.root_width,
             self.root_height,
             self.max_request_units,
+            self.render_enabled(),
         );
         if let Some(client) = self.clients.get_mut(&id) {
             client.order = Some(order);
@@ -713,6 +723,7 @@ impl Server {
             },
             ExtensionKind::XcMisc => self.handle_xc_misc(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Shape => self.handle_shape(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::Render => self.handle_render(id, order, sequence, opcode, minor, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
         }
     }
@@ -890,7 +901,7 @@ impl Server {
 
     /// A successful create consumes the grant for its ID in the same commit;
     /// a failed create leaves it intact (C-35).
-    fn consume_grant(&mut self, id: ClientId, xid: u32) {
+    pub(crate) fn consume_grant(&mut self, id: ClientId, xid: u32) {
         if let Some(client) = self.clients.get_mut(&id) {
             client.grants.remove(&xid);
         }
@@ -1294,8 +1305,11 @@ impl Server {
             self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 53, 0);
             return;
         }
-        if request.depth != 24 && request.depth != 1 {
-            self.send_error(id, ERROR_MATCH, sequence, request.depth as u32, 53, 0);
+        // Depth 1 and 24 are always offered; RENDER adds 8 and 32 (C-61).
+        let depth_supported = matches!(request.depth, 1 | 24)
+            || (self.render_enabled() && matches!(request.depth, 8 | 32));
+        if !depth_supported {
+            self.send_error(id, ERROR_VALUE, sequence, request.depth as u32, 53, 0);
             return;
         }
         if request.width == 0 || request.height == 0 {
@@ -1305,11 +1319,11 @@ impl Server {
         // Preflight the request size before allocating either storage form so
         // an outsized request cannot force a large allocation ahead of
         // `BadAlloc` (C-25, C-36). Depth-1 bitmaps are charged by their padded
-        // scanline storage; the budget counts real bytes in either depth.
-        let requested_bytes: u64 = if request.depth == 1 {
-            Bitmap::storage_bytes(request.width, request.height) as u64
-        } else {
-            request.width as u64 * request.height as u64 * 4
+        // scanline storage; every other depth keeps one `u32` per pixel and is
+        // charged the bytes it actually allocates.
+        let requested_bytes: u64 = match request.depth {
+            1 => Bitmap::storage_bytes(request.width, request.height) as u64,
+            _ => request.width as u64 * request.height as u64 * 4,
         };
         let budget_left = self
             .host
@@ -1353,6 +1367,10 @@ impl Server {
                 return;
             }
         };
+        // A picture keeps the pixels charged until the last one goes (C-64).
+        if self.retire_pixmap_if_referenced(request.pixmap) {
+            return;
+        }
         if let Some(pixmap) = self.pixmaps.remove(&request.pixmap) {
             self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(pixmap.bytes);
         } else {
@@ -1594,6 +1612,11 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, gc_id, major, 0);
             return None;
         }
+        // Core drawing is not extended to the RENDER-added depths (C-61).
+        if matches!(drawable_depth, 8 | 32) {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, drawable, major, 0);
+            return None;
+        }
         Some(gc)
     }
 
@@ -1827,8 +1850,18 @@ impl Server {
                 return;
             }
         }
-        let mut data = Vec::with_capacity(request.width as usize * request.height as usize * 4);
+        // Depth 8 uses one byte per pixel with 32-bit row padding; the other
+        // depths store four bytes per pixel (C-61).
+        let bytes_per_pixel = if depth == 8 { 1 } else { 4 };
+        let stride = (request.width as usize * bytes_per_pixel).div_ceil(4) * 4;
+        let mut data = vec![0u8; stride * request.height as usize];
+        let depth_mask = match depth {
+            8 => 0xFF,
+            24 => PIXEL_MASK,
+            _ => 0xFFFF_FFFF,
+        };
         for y in y0..y1 {
+            let row = (y - y0) as usize * stride;
             for x in x0..x1 {
                 let pixel = if is_window {
                     self.window_pixel(request.drawable, x, y).unwrap_or(0)
@@ -1839,8 +1872,10 @@ impl Server {
                 };
                 // The setup reply fixes the image byte order to LSBFirst, so
                 // pixel bytes never follow the connection order (C-4, C-13).
-                let value = pixel & request.plane_mask & PIXEL_MASK;
-                data.extend_from_slice(&value.to_le_bytes());
+                let value = pixel & request.plane_mask & depth_mask;
+                let offset = row + (x - x0) as usize * bytes_per_pixel;
+                data[offset..offset + bytes_per_pixel]
+                    .copy_from_slice(&value.to_le_bytes()[..bytes_per_pixel]);
             }
         }
         let reply = GetImageReply {
@@ -1993,10 +2028,11 @@ impl Server {
         }
     }
 
-    fn resource_used(&self, xid: u32) -> bool {
+    pub(crate) fn resource_used(&self, xid: u32) -> bool {
         self.windows.contains_key(&xid)
             || self.pixmaps.contains_key(&xid)
             || self.gcs.contains_key(&xid)
+            || self.pictures.contains_key(&xid)
     }
 
     /// A window is viewable when it and every ancestor through the root are
@@ -2036,7 +2072,7 @@ impl Server {
 
     /// Pixels covered by mapped `InputOutput` children clip parent fills; the
     /// extent includes the child border (C-13).
-    fn child_clip_rects(&self, window_id: u32) -> Vec<ClipRect> {
+    pub(crate) fn child_clip_rects(&self, window_id: u32) -> Vec<ClipRect> {
         let Some(window) = self.windows.get(&window_id) else {
             return Vec::new();
         };
@@ -2126,6 +2162,7 @@ impl Server {
     }
 
     fn destroy_window_tree(&mut self, window_id: u32, current: Option<(ClientId, u16)>) {
+        self.retire_window_pictures(window_id);
         let children = self
             .windows
             .get(&window_id)
@@ -2185,14 +2222,22 @@ impl Server {
             window.selections.remove(&id);
             window.shape.selected.remove(&id);
         }
-        let freed: usize = self
+        self.release_client_pictures(id);
+        let owned_pixmaps: Vec<u32> = self
             .pixmaps
-            .values()
-            .filter(|pixmap| pixmap.owner == id)
-            .map(|pixmap| pixmap.bytes)
-            .sum();
-        self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(freed);
-        self.pixmaps.retain(|_, pixmap| pixmap.owner != id);
+            .iter()
+            .filter(|(_, pixmap)| pixmap.owner == id)
+            .map(|(pixmap, _)| *pixmap)
+            .collect();
+        for pixmap in owned_pixmaps {
+            // Another owner's picture keeps the pixels charged (C-64).
+            if self.retire_pixmap_if_referenced(pixmap) {
+                continue;
+            }
+            if let Some(record) = self.pixmaps.remove(&pixmap) {
+                self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(record.bytes);
+            }
+        }
         self.gcs.retain(|_, gc| gc.owner != id);
         self.clients.remove(&id);
         self.host_client_gone(id);
@@ -2219,7 +2264,7 @@ fn frame_mask(order: ByteOrder, frame: &[u8], offset: usize) -> Option<u32> {
     Some(order.u32([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn owns_xid(client: &Client, xid: u32) -> bool {
+pub(crate) fn owns_xid(client: &Client, xid: u32) -> bool {
     xid != 0 && (xid & !client.mask) == client.base
 }
 

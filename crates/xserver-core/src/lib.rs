@@ -18,6 +18,7 @@ pub mod poll;
 pub mod profile;
 pub mod region;
 pub mod registry;
+pub mod render;
 pub mod server;
 pub mod setup;
 pub mod shape;
@@ -26,11 +27,11 @@ pub use bitmap::Bitmap;
 pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
-pub use profile::{ProfileError, ENABLED_SHAPE, ENABLED_XC_MISC};
+pub use profile::{ProfileError, ENABLED_RENDER, ENABLED_SHAPE, ENABLED_XC_MISC};
 pub use region::{Region, RegionRect};
 pub use registry::{
-    shape_extension, test_extension, test_registry, xc_misc_extension, ExtensionDescriptor,
-    ExtensionKind, ExtensionRegistry, RegisteredExtension, RegistryError,
+    render_extension, shape_extension, test_extension, test_registry, xc_misc_extension,
+    ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegisteredExtension, RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

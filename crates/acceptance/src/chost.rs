@@ -210,3 +210,71 @@ pub fn run_shape_demo() -> Result<(), String> {
     print!("{stdout}");
     Ok(())
 }
+
+/// Build and run the TC-119 render-demo carrier: an independent C host with
+/// the installed library, the exported ABI, and `x11-app --render-demo`.
+pub fn run_render_demo() -> Result<(), String> {
+    let root = repo_root();
+    let tc = "TC-119";
+    let lib = library_path(&root);
+    ensure!(
+        lib.is_file(),
+        "{tc}: {} is missing; build `-p xserver-abi` first",
+        lib.display()
+    );
+    let work = case_dir(&root, tc);
+    reset_dir(&work);
+    fs::copy(&lib, work.join("libxserver.so"))
+        .map_err(|error| format!("{tc}: install library: {error}"))?;
+    let host = work.join("xsv_render_demo");
+    let host_output = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-I"])
+        .arg(root.join("include"))
+        .arg(root.join("tests/c/xsv_render_demo.c"))
+        .args(["-L"])
+        .arg(&work)
+        .args(["-lxserver", "-Wl,-rpath,$ORIGIN", "-o"])
+        .arg(&host)
+        .current_dir(&root)
+        .output()
+        .map_err(|error| format!("{tc}: cc host: {error}"))?;
+    ensure!(
+        host_output.status.success(),
+        "{tc}: demo host failed to build: {}",
+        String::from_utf8_lossy(&host_output.stderr)
+    );
+    let app = work.join("x11-app");
+    let app_output = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-o"])
+        .arg(&app)
+        .arg(root.join("example/src/x11-app.c"))
+        .current_dir(&root)
+        .output()
+        .map_err(|error| format!("{tc}: cc x11-app: {error}"))?;
+    ensure!(
+        app_output.status.success(),
+        "{tc}: x11-app failed to build: {}",
+        String::from_utf8_lossy(&app_output.stderr)
+    );
+    let output = Command::new(&host)
+        .arg(&app)
+        .current_dir(&work)
+        .env("LD_LIBRARY_PATH", &work)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_RUNTIME_DIR", work.join("runtime"))
+        .output()
+        .map_err(|error| format!("{tc}: run host: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success(),
+        "{tc}: demo host failed: {stdout}{stderr}"
+    );
+    ensure!(
+        stdout.contains("PASS TC-119"),
+        "{tc}: host did not report a pass: {stdout}{stderr}"
+    );
+    print!("{stdout}");
+    Ok(())
+}

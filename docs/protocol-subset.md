@@ -175,6 +175,45 @@ state. Unmatched releases are ignored.
   `Echo32` request (minor 1) returns its `CARD32` argument. The profile is
   test-only; builds that do not register it advertise no extension.
 
+## RENDER 0.11
+
+`xsv_config` version 2 with `XSV_EXTENSION_RENDER` (`0x4`) registers the
+standard `RENDER` extension at major version 0, minor version 11. The selection
+is independent of SHAPE and XC-MISC; `ListExtensions` reports the selected
+names in bytewise name order. RENDER reserves error offsets 0–4 and no
+ordinary events. The subset covers
+`QueryVersion` (0), `QueryPictFormats` (1), `CreatePicture` (4),
+`ChangePicture` (5), `SetPictureClipRectangles` (6), `FreePicture` (7),
+`Composite` (8), `Trapezoids` (10), `FillRectangles` (26), and
+`CreateSolidFill` (33); other well-framed minors are `BadRequest`.
+
+- `QueryVersion` caps the reply at 0.11, comparing major then minor. Setup in a
+  RENDER profile adds depth-8 and depth-32 pixmap formats without visuals;
+  depth-8 read-back uses one byte per pixel with 32-bit row padding.
+- `QueryPictFormats` returns A1, A8, XRGB24, and ARGB32 as Direct formats with
+  instance-stable IDs and `Colormap=None`, one screen with ARGB32 fallback,
+  depths 1/8/24/32, only the root visual mapped to XRGB24, and subpixel order
+  `Unknown`.
+- Pictures are owner-scoped XIDs over a live drawable or a solid color and
+  share drawable pixels while keeping separate attributes. `FreePixmap` keeps
+  the pixels charged until the last picture of that pixmap is gone; destroying
+  a window retires all its pictures. Exactly `Src` and `Over` are supported,
+  with premultiplied 16-bit channels masked by the mask picture's alpha and
+  one rounding to the destination code. Source and mask reads snapshot before
+  the destination changes.
+- Picture clips are the rectangle union at their origin; `ChangePicture` can
+  move the origin or remove the clip with `ClipMask=None`. `Repeat=Normal`
+  tiles pixmaps; unsupported protocol-legal attributes are
+  `BadImplementation`, unknown bits or invalid enums are `BadValue`.
+- `Trapezoids` samples A1 at the pixel center and A8 on a centered 17×15 grid.
+  A1/A8 coverage saturates across the list before one composite; with mask
+  format `None` each trap composites once in order using `PolyEdge`.
+  Horizontal or crossed sides are `BadValue` before any write. Missing
+  drawables, `InputOnly`, and format mismatches use `BadDrawable`/`BadMatch`;
+  unknown formats, pictures, and operators use the RENDER error offsets.
+- Window pictures respect visibility, stacking, and the SHAPE clip. Writes
+  commit before read-back and contribute damage to a later host frame.
+
 ## SHAPE 1.1
 
 `xsv_config` version 2 with `XSV_EXTENSION_SHAPE` (`0x2`) registers the standard

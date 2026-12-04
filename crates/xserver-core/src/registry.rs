@@ -17,6 +17,7 @@ pub enum ExtensionKind {
     TestEcho32,
     XcMisc,
     Shape,
+    Render,
 }
 
 impl ExtensionKind {
@@ -28,6 +29,9 @@ impl ExtensionKind {
             Self::TestEcho32 => minors.iter().all(|minor| *minor == 1),
             Self::XcMisc => minors.iter().all(|minor| *minor <= 2),
             Self::Shape => minors.iter().all(|minor| *minor <= 8),
+            Self::Render => minors
+                .iter()
+                .all(|minor| matches!(minor, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 10 | 26 | 33)),
         }
     }
 }
@@ -90,6 +94,24 @@ pub fn shape_extension() -> ExtensionDescriptor {
     descriptor.minor_version = 1;
     // ShapeNotify is relative event 0; SHAPE declares no error codes.
     descriptor.event_range = 1;
+    descriptor
+}
+
+/// The standard RENDER 0.11 subset (C-62).  `QueryVersion`,
+/// `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
+/// `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
+/// `FillRectangles` and `CreateSolidFill` are minors 0, 1, 4-8, 10, 26 and 33.
+pub fn render_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "RENDER",
+        &[0, 1, 4, 5, 6, 7, 8, 10, 26, 33],
+        ExtensionKind::Render,
+    );
+    descriptor.major_version = 0;
+    descriptor.minor_version = 11;
+    // PictFormat, Picture, PictOp, GlyphSet and Glyph occupy offsets 0-4; the
+    // subset only emits the first three (C-62, C-70).
+    descriptor.error_range = 5;
     descriptor
 }
 

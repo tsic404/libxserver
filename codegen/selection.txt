@@ -35,7 +35,7 @@ extension GetXIDRange
 extension GetXIDList
 
 # Standard SHAPE 1.1 (vendor/xcb-proto-1.17.0/src/shape.xml).
-extension QueryVersion
+extension SHAPE:QueryVersion
 extension Rectangles
 extension Mask
 extension Combine
@@ -44,6 +44,19 @@ extension QueryExtents
 extension SelectInput
 extension InputSelected
 extension GetRectangles
+
+# Standard RENDER 0.11 (vendor/xcb-proto-1.17.0/src/render.xml).  The
+# QueryPictFormats reply nests counted struct lists, so its reply is encoded by
+# the handler instead of the flat generator.
+extension RENDER:QueryVersion
+extension CreatePicture
+extension ChangePicture
+extension SetPictureClipRectangles
+extension FreePicture
+extension Composite
+extension Trapezoids
+extension FillRectangles
+extension CreateSolidFill
 
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).

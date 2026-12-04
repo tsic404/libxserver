@@ -35,6 +35,7 @@ extern "C" {
 /* xsv_config version 2 enabled_extensions bits (C-32). */
 #define XSV_EXTENSION_XC_MISC (1u << 0)
 #define XSV_EXTENSION_SHAPE (1u << 1)
+#define XSV_EXTENSION_RENDER (1u << 2)
 
 typedef struct xsv_instance xsv_instance;
 
