@@ -1,0 +1,60 @@
+[mi] Extension "XInputExtension" can not be disabled
+ Only the following extensions can be run-time enabled/disabled:
+	Generic Event Extension
+	MIT-SHM
+	XTEST
+	SECURITY
+	XINERAMA
+	XFIXES
+	RENDER
+	RANDR
+	COMPOSITE
+	DAMAGE
+	MIT-SCREEN-SAVER
+	DOUBLE-BUFFER
+	RECORD
+	DPMS
+	X-Resource
+	XVideo
+	XVideo-MotionCompensation
+	GLX
+[mi] Extension "XKEYBOARD" can not be disabled
+ Only the following extensions can be run-time enabled/disabled:
+	Generic Event Extension
+	MIT-SHM
+	XTEST
+	SECURITY
+	XINERAMA
+	XFIXES
+	RENDER
+	RANDR
+	COMPOSITE
+	DAMAGE
+	MIT-SCREEN-SAVER
+	DOUBLE-BUFFER
+	RECORD
+	DPMS
+	X-Resource
+	XVideo
+	XVideo-MotionCompensation
+	GLX
+[mi] Extension "SYNC" can not be disabled
+ Only the following extensions can be run-time enabled/disabled:
+	Generic Event Extension
+	MIT-SHM
+	XTEST
+	SECURITY
+	XINERAMA
+	XFIXES
+	RENDER
+	RANDR
+	COMPOSITE
+	DAMAGE
+	MIT-SCREEN-SAVER
+	DOUBLE-BUFFER
+	RECORD
+	DPMS
+	X-Resource
+	XVideo
+	XVideo-MotionCompensation
+	GLX

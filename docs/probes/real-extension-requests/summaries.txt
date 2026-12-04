@@ -1,0 +1,393 @@
+### sessions/xlib-baseline-xvfb-all.trace (18 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+
+### sessions/gtk3-xvfb-all.trace (456 lines; client connections: 000, 001)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L108  RANDR                    present  reply L109
+  L110  Generic Event Extension  present  reply L111
+  L134  GLX                      present  reply L135
+  L136  GLX                      present  reply L137
+  L138  GLX                      present  reply L139
+  L144  GLX                      present  reply L145
+  L146  GLX                      present  reply L147
+  L150  DRI3                     absent   reply L152
+  L151  Present                  present  reply L153
+  L154  MIT-SHM                  present  reply L155
+  L156  MIT-SHM                  present  reply L157
+  L186  XInputExtension          present  reply L187
+  L188  XInputExtension          present  reply L189
+  L192  XInputExtension          present  reply L193
+  L253  XFIXES                   present  reply L257
+  L260  Composite                present  reply L261
+  L264  DAMAGE                   present  reply L265
+  L268  SHAPE                    present  reply L269
+  L288  SYNC                     present  reply L289
+  L292  SYNC                     present  reply L293
+  L299  BIG-REQUESTS             present  reply L300
+  L306  XKEYBOARD                present  reply L307
+  L415  RENDER                   present  reply L416
+  L421  MIT-SHM                  present  reply L422
+  L431  MIT-SHM                  present  reply L432
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L114  RANDR            QueryVersion major-version=1 minor-version=6
+  L117  RANDR            SelectInput window=0x0000021f enable=ScreenChangeNotifyMask,OutputPropertyNotifyMask
+  L118  RANDR            GetScreenResourcesCurrent window=0x0000021f
+  L120  RANDR            GetMonitors opcode=0x8c opcode2=0x2a unparsed-data=0x1f,0x02,0x00,0x00,0x01,0x08,0x00,0x00;
+  L122  RANDR            GetOutputInfo output=0x0000003c config-timestamp=0x0bffd3b2
+  L124  RANDR            GetCrtcInfo crtc=0x0000003b config-timestamp=0x0bffd3b2
+  L128  RANDR            GetOutputProperty output=0x0000003c property=0x118("EDID") type=any(0x0) offset=0x00000000 length=0x00000080 delete=false(0x00) pending=false(0x00)
+  L158  MIT-SHM          Detach shmseg=0x00000000
+  L162  MIT-SHM          Attach shmseg=0x00200002 shmid=0x00000000 readonly=false(0x00)
+  L165  MIT-SHM          Detach shmseg=0x00200002
+  L190  XInputExtension  GetExtensionVersion name='XInputExtension'
+  L194  XInputExtension  GetExtensionVersion name='XInputExtension'
+  L196  XInputExtension  XIQueryVersion major=2 minor=4
+  L198  XInputExtension  XIQueryDevice device=AllDevices(0x0000)
+  L202  XInputExtension  XIGetProperty device=2 delete=false(0x00) property=0x11a("libinput Tapping Enabled") type=0x13("INTEGER") offset=0 len=1
+  L220  XInputExtension  XIGetProperty device=4 delete=false(0x00) property=0x11a("libinput Tapping Enabled") type=0x13("INTEGER") offset=0 len=1
+  L226  XInputExtension  XIGetProperty device=6 delete=false(0x00) property=0x11a("libinput Tapping Enabled") type=0x13("INTEGER") offset=0 len=1
+  L232  XInputExtension  XISelectEvents win=0x0000021f masks={device=0 mask=0x00001802;};
+  L249  XInputExtension  XISelectEvents win=0x00200001 masks={device=1 mask=0xf81c01f0,0x00000001;};
+  L262  Composite        QueryVersion majorVersion=0 minorVersion=4
+  L281  XKEYBOARD        SelectEvents opcode=0x87 opcode2=0x01 unparsed-data=0x00,0x01,0x07,0x00,0x00,0x00,0x07,0x00,0xff,0x00,0xff,0x00;
+  L283  XKEYBOARD        SelectEvents opcode=0x87 opcode2=0x01 unparsed-data=0x00,0x01,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0x3f,0x11,0x00;
+  L285  XKEYBOARD        PerClientFlags opcode=0x87 opcode2=0x15 unparsed-data=0x00,0x01,0x07,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00;
+  L290  SYNC             Initialize major-version=3 minor-version=1
+  L308  XKEYBOARD        UseExtension major=1 minor=0
+  L334  XInputExtension  XISelectEvents win=0x00200005 masks={device=1 mask=0x0000060c,0x00000000;};
+  L351  SYNC             CreateCounter counter=0x00200006 initial-value=0
+  L353  SYNC             CreateCounter counter=0x00200007 initial-value=0
+  L357  SYNC             SetCounter counter=0x00200007 value=1
+  L363  XInputExtension  XISelectEvents win=0x00200004 masks={device=1 mask=0xf81c07fc,0x00000001;};
+  L423  MIT-SHM          QueryVersion 
+  L427  MIT-SHM          Attach shmseg=0x00200008 shmid=0x00000001 readonly=false(0x00)
+  L428  MIT-SHM          Detach shmseg=0x00200008
+  L436  MIT-SHM          Attach shmseg=0x0020000a shmid=0x00000002 readonly=false(0x00)
+  L438  MIT-SHM          Detach shmseg=0x0020000a
+  L452  SYNC             SetCounter counter=0x00200007 value=2
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L112  Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L113  Reply to QueryVersion: major version=1 minor version=0
+  L114  RANDR-Request(140,0): QueryVersion major-version=1 minor-version=6
+  L115  Reply to QueryVersion: major-version=1 minor-version=6
+  L190  XInputExtension-Request(131,1): GetExtensionVersion name='XInputExtension'
+  L191  Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L194  XInputExtension-Request(131,1): GetExtensionVersion name='XInputExtension'
+  L195  Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L196  XInputExtension-Request(131,47): XIQueryVersion major=2 minor=4
+  L197  Reply to XIQueryVersion: major=2 minor=4
+  L258  XFIXES-Request(138,0): QueryVersion major version=6 minor version=0
+  L259  Reply to QueryVersion: major version=6 minor version=0
+  L262  Composite-Request(142,0): QueryVersion majorVersion=0 minorVersion=4
+  L263  Reply to QueryVersion: majorVersion=0 minorVersion=4
+  L266  DAMAGE-Request(143,0): QueryVersion major version=1 minor version=1
+  L267  Reply to QueryVersion: major version=1 minor version=1
+  L270  SHAPE-Request(129,0): QueryVersion 
+  L271  Reply to QueryVersion: major version=1 minor version=1
+  L290  SYNC-Request(134,0): Initialize major-version=3 minor-version=1
+  L291  Reply to Initialize: major-version=3 minor-version=1
+  L308  XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L309  Reply to UseExtension: major=1 minor=0
+  L417  RENDER-Request(139,0): QueryVersion majorVersion=0 minorVersion=11
+  L419  Reply to QueryVersion: majorVersion=0 minorVersion=11
+  L423  MIT-SHM-Request(130,0): QueryVersion 
+  L424  Reply to QueryVersion: major-version=1 minor-version=2 uid=1000 gid=1000 pixmap-format=ZPixmap(0x02)
+
+### sessions/cairo-xvfb-all.trace (68 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L20   RENDER                   present  reply L21
+  L26   MIT-SHM                  present  reply L27
+  L28   Generic Event Extension  present  reply L29
+  L40   MIT-SHM                  present  reply L41
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L32   MIT-SHM          QueryVersion 
+  L36   MIT-SHM          Attach shmseg=0x00200002 shmid=0x00000003 readonly=false(0x00)
+  L37   MIT-SHM          Detach shmseg=0x00200002
+  L45   MIT-SHM          Attach shmseg=0x00200004 shmid=0x00000004 readonly=false(0x00)
+  L47   MIT-SHM          Detach shmseg=0x00200004
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L22   RENDER-Request(139,0): QueryVersion majorVersion=0 minorVersion=11
+  L24   Reply to QueryVersion: majorVersion=0 minorVersion=11
+  L30   Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L31   Reply to QueryVersion: major version=1 minor version=0
+  L32   MIT-SHM-Request(130,0): QueryVersion 
+  L33   Reply to QueryVersion: major-version=1 minor-version=2 uid=1000 gid=1000 pixmap-format=ZPixmap(0x02)
+
+### sessions/xev-xvfb-all.trace (60 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L46   RANDR                    present  reply L47
+  L48   Generic Event Extension  present  reply L49
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L52   RANDR            QueryVersion major-version=1 minor-version=6
+  L54   RANDR            SelectInput window=0x00200001 enable=ScreenChangeNotifyMask,OutputChangeNotifyMask,OutputPropertyNotifyMask
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L50   Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L51   Reply to QueryVersion: major version=1 minor version=0
+  L52   RANDR-Request(140,0): QueryVersion major-version=1 minor-version=6
+  L53   Reply to QueryVersion: major-version=1 minor-version=6
+
+### sessions/xinput-xvfb-all.trace (42 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L14   XInputExtension          present  reply L15
+  L16   XInputExtension          present  reply L17
+  L20   XInputExtension          present  reply L21
+  L22   Generic Event Extension  present  reply L23
+  L32   XWAYLAND                 absent   reply L33
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L18   XInputExtension  GetExtensionVersion name='XInputExtension'
+  L26   XInputExtension  GetExtensionVersion name='XInputExtension'
+  L28   XInputExtension  GetExtensionVersion name='XInputExtension'
+  L30   XInputExtension  XIQueryVersion major=2 minor=2
+  L34   XInputExtension  ListInputDevices 
+  L36   XInputExtension  XIQueryDevice device=AllDevices(0x0000)
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L18   XInputExtension-Request(131,1): GetExtensionVersion name='XInputExtension'
+  L19   Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L24   Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L25   Reply to QueryVersion: major version=1 minor version=0
+  L26   XInputExtension-Request(131,1): GetExtensionVersion name='XInputExtension'
+  L27   Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L28   XInputExtension-Request(131,1): GetExtensionVersion name='XInputExtension'
+  L29   Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L30   XInputExtension-Request(131,47): XIQueryVersion major=2 minor=2
+  L31   Reply to XIQueryVersion: major=2 minor=2
+
+### sessions/xrandr-xvfb-all.trace (39 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L14   XWAYLAND                 absent   reply L15
+  L16   RANDR                    present  reply L17
+  L18   Generic Event Extension  present  reply L19
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L22   RANDR            QueryVersion major-version=1 minor-version=6
+  L24   RANDR            GetScreenSizeRange window=0x0000021f
+  L26   RANDR            GetScreenResources window=0x0000021f
+  L28   RANDR            GetCrtcInfo crtc=0x0000003b config-timestamp=0x0c021493
+  L30   RANDR            GetPanning crtc=0x0000003b
+  L32   RANDR            GetCrtcTransform crtc=0x0000003b
+  L34   RANDR            GetOutputInfo output=0x0000003c config-timestamp=0x0c021493
+  L36   RANDR            GetCrtcGamma crtc=0x0000003b
+  L38   RANDR            GetOutputPrimary window=0x0000021f
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L20   Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L21   Reply to QueryVersion: major version=1 minor version=0
+  L22   RANDR-Request(140,0): QueryVersion major-version=1 minor-version=6
+  L23   Reply to QueryVersion: major-version=1 minor-version=6
+
+### sessions/xcompmgr-xvfb-all.trace (79 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L14   RENDER                   present  reply L15
+  L16   Composite                present  reply L17
+  L18   Composite                present  reply L19
+  L22   DAMAGE                   present  reply L23
+  L26   XFIXES                   present  reply L27
+  L30   SHAPE                    present  reply L31
+  L32   Generic Event Extension  present  reply L33
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L20   Composite        QueryVersion majorVersion=0 minorVersion=4
+  L78   Composite        RedirectSubwindows window=0x0000021f update=Automatic(0x00)
+Version negotiation:
+  L12   XKEYBOARD-Request(135,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L20   Composite-Request(142,0): QueryVersion majorVersion=0 minorVersion=4
+  L21   Reply to QueryVersion: majorVersion=0 minorVersion=4
+  L24   DAMAGE-Request(143,0): QueryVersion major version=1 minor version=1
+  L25   Reply to QueryVersion: major version=1 minor version=1
+  L28   XFIXES-Request(138,0): QueryVersion major version=6 minor version=0
+  L29   Reply to QueryVersion: major version=6 minor version=0
+  L34   Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L35   Reply to QueryVersion: major version=1 minor version=0
+  L68   RENDER-Request(139,0): QueryVersion majorVersion=0 minorVersion=11
+  L70   Reply to QueryVersion: majorVersion=0 minorVersion=11
+
+### sessions/gtk3-xvfb-no-randr-shm-composite.trace (408 lines; client connections: 000, 001)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L108  RANDR                    absent   reply L109
+  L113  GLX                      present  reply L114
+  L115  GLX                      present  reply L116
+  L117  GLX                      present  reply L118
+  L123  GLX                      present  reply L124
+  L125  GLX                      present  reply L126
+  L129  DRI3                     absent   reply L131
+  L130  Present                  present  reply L132
+  L133  MIT-SHM                  absent   reply L134
+  L155  XInputExtension          present  reply L156
+  L157  XInputExtension          present  reply L158
+  L161  XInputExtension          present  reply L162
+  L163  Generic Event Extension  present  reply L164
+  L227  XFIXES                   present  reply L230
+  L233  Composite                absent   reply L234
+  L235  DAMAGE                   present  reply L236
+  L239  SHAPE                    present  reply L240
+  L259  SYNC                     present  reply L260
+  L263  SYNC                     present  reply L264
+  L270  BIG-REQUESTS             present  reply L271
+  L277  XKEYBOARD                present  reply L278
+  L386  RENDER                   present  reply L387
+  L392  MIT-SHM                  absent   reply L393
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+  L159  XInputExtension  GetExtensionVersion name='XInputExtension'
+  L167  XInputExtension  GetExtensionVersion name='XInputExtension'
+  L169  XInputExtension  XIQueryVersion major=2 minor=4
+  L171  XInputExtension  XIQueryDevice device=AllDevices(0x0000)
+  L175  XInputExtension  XIGetProperty device=2 delete=false(0x00) property=0x118("libinput Tapping Enabled") type=0x13("INTEGER") offset=0 len=1
+  L193  XInputExtension  XIGetProperty device=4 delete=false(0x00) property=0x118("libinput Tapping Enabled") type=0x13("INTEGER") offset=0 len=1
+  L199  XInputExtension  XIGetProperty device=6 delete=false(0x00) property=0x118("libinput Tapping Enabled") type=0x13("INTEGER") offset=0 len=1
+  L205  XInputExtension  XISelectEvents win=0x000001f6 masks={device=0 mask=0x00001802;};
+  L223  XInputExtension  XISelectEvents win=0x00200001 masks={device=1 mask=0xf81c01f0,0x00000001;};
+  L252  XKEYBOARD        SelectEvents opcode=0x86 opcode2=0x01 unparsed-data=0x00,0x01,0x07,0x00,0x00,0x00,0x07,0x00,0xff,0x00,0xff,0x00;
+  L254  XKEYBOARD        SelectEvents opcode=0x86 opcode2=0x01 unparsed-data=0x00,0x01,0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xff,0x3f,0x11,0x00;
+  L256  XKEYBOARD        PerClientFlags opcode=0x86 opcode2=0x15 unparsed-data=0x00,0x01,0x07,0x00,0x01,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00;
+  L261  SYNC             Initialize major-version=3 minor-version=1
+  L279  XKEYBOARD        UseExtension major=1 minor=0
+  L309  XInputExtension  XISelectEvents win=0x00200004 masks={device=1 mask=0x0000060c,0x00000000;};
+  L327  SYNC             CreateCounter counter=0x00200005 initial-value=0
+  L330  SYNC             CreateCounter counter=0x00200006 initial-value=0
+  L333  SYNC             SetCounter counter=0x00200006 value=1
+  L336  XInputExtension  XISelectEvents win=0x00200003 masks={device=1 mask=0xf81c07fc,0x00000001;};
+  L404  SYNC             SetCounter counter=0x00200006 value=2
+Version negotiation:
+  L12   XKEYBOARD-Request(134,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L159  XInputExtension-Request(130,1): GetExtensionVersion name='XInputExtension'
+  L160  Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L165  Generic Event Extension-Request(128,0): QueryVersion major version=1 minor version=0
+  L166  Reply to QueryVersion: major version=1 minor version=0
+  L167  XInputExtension-Request(130,1): GetExtensionVersion name='XInputExtension'
+  L168  Reply to GetExtensionVersion: major_version=2 minor_version=4 present=true(0x01)
+  L169  XInputExtension-Request(130,47): XIQueryVersion major=2 minor=4
+  L170  Reply to XIQueryVersion: major=2 minor=4
+  L231  XFIXES-Request(137,0): QueryVersion major version=6 minor version=0
+  L232  Reply to QueryVersion: major version=6 minor version=0
+  L237  DAMAGE-Request(139,0): QueryVersion major version=1 minor version=1
+  L238  Reply to QueryVersion: major version=1 minor version=1
+  L241  SHAPE-Request(129,0): QueryVersion 
+  L242  Reply to QueryVersion: major version=1 minor version=1
+  L261  SYNC-Request(133,0): Initialize major-version=3 minor-version=1
+  L262  Reply to Initialize: major-version=3 minor-version=1
+  L279  XKEYBOARD-Request(134,0): UseExtension major=1 minor=0
+  L280  Reply to UseExtension: major=1 minor=0
+  L388  RENDER-Request(138,0): QueryVersion majorVersion=0 minorVersion=11
+  L390  Reply to QueryVersion: majorVersion=0 minorVersion=11
+
+### sessions/gtk3-all-extensions-denied.trace (295 lines; client connections: 000, 001)
+QueryExtension requests:
+  L3    BIG-REQUESTS             absent   reply L4
+  L8    XKEYBOARD                absent   reply L9
+  L104  RANDR                    absent   reply L105
+  L109  GLX                      absent   reply L110
+  L121  XInputExtension          absent   reply L122
+  L139  XFIXES                   absent   reply L146
+  L147  Composite                absent   reply L148
+  L149  DAMAGE                   absent   reply L150
+  L151  SHAPE                    absent   reply L152
+  L160  XKEYBOARD                absent   reply L166
+  L167  SYNC                     absent   reply L168
+  L169  SYNC                     absent   reply L170
+  L175  BIG-REQUESTS             absent   reply L176
+  L180  XKEYBOARD                absent   reply L181
+  L278  RENDER                   absent   reply L279
+  L280  MIT-SHM                  absent   reply L281
+Extension requests:
+Version negotiation:
+
+### sessions/cairo-xvfb-no-mitshm.trace (44 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L20   RENDER                   present  reply L21
+  L26   MIT-SHM                  absent   reply L27
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+Version negotiation:
+  L12   XKEYBOARD-Request(134,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+  L22   RENDER-Request(138,0): QueryVersion majorVersion=0 minorVersion=11
+  L24   Reply to QueryVersion: majorVersion=0 minorVersion=11
+
+### sessions/cairo-all-extensions-denied.trace (41 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             absent   reply L4
+  L8    XKEYBOARD                absent   reply L9
+  L16   RENDER                   absent   reply L17
+  L18   MIT-SHM                  absent   reply L19
+Extension requests:
+Version negotiation:
+
+### sessions/xinput-all-extensions-denied.trace (14 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             absent   reply L4
+  L8    XKEYBOARD                absent   reply L9
+  L10   XInputExtension          absent   reply L11
+Extension requests:
+Version negotiation:
+
+### sessions/xev-all-extensions-denied.trace (49 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             absent   reply L4
+  L8    XKEYBOARD                absent   reply L9
+  L42   RANDR                    absent   reply L43
+Extension requests:
+Version negotiation:
+
+### sessions/xcompmgr-xvfb-no-composite.trace (17 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L14   RENDER                   present  reply L15
+  L16   Composite                absent   reply L17
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+Version negotiation:
+  L12   XKEYBOARD-Request(134,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+
+### sessions/xrandr-xvfb-no-randr.trace (17 lines; client connections: 000)
+QueryExtension requests:
+  L3    BIG-REQUESTS             present  reply L4
+  L10   XKEYBOARD                present  reply L11
+  L14   XWAYLAND                 absent   reply L15
+  L16   RANDR                    absent   reply L17
+Extension requests:
+  L12   XKEYBOARD        UseExtension major=1 minor=0
+Version negotiation:
+  L12   XKEYBOARD-Request(134,0): UseExtension major=1 minor=0
+  L13   Reply to UseExtension: major=1 minor=0
+

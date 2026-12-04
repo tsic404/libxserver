@@ -1,0 +1,24 @@
+Host: Arch Linux, kernel 7.3.6-zen1-2-zen, x86_64
+Reference X server: Xvfb 21.1.26-1 (xorg-server 21.1.26-1), X.Org 21.1.26
+Tracer: xtrace 1.4.0-2 (AUR), installed command /usr/bin/x11trace
+  /usr/bin/xtrace is glibc 2.44's exec tracer and is not the X protocol tracer
+Client libraries and tools:
+  gtk3 1:3.24.52-2 (pkg-config gtk+-3.0 = 3.24.52)
+  cairo 1.18.6-1
+  xev 1.2.7-1 (installed for this probe; not present initially)
+  xinput 1.6.4-2
+  xrandr 1.5.4-1
+  xcompmgr 1.1.10-2
+
+Display :99 (all extensions):
+  Xvfb :99 -screen 0 1024x768x24 -ac -nolisten tcp
+  23 extensions; see xdpyinfo-xvfb-all.txt
+
+Display :98 (restricted):
+  Xvfb :98 -screen 0 1024x768x24 -ac -nolisten tcp \
+    -extension RANDR -extension MIT-SHM -extension Composite
+  19 extensions; see xdpyinfo-xvfb-restricted.txt
+  Xvfb 21.1.26 logs "can not be disabled" for XKEYBOARD, XInputExtension,
+  and SYNC; those three remain present on :98. See xvfb-restricted.log.
+
+No Wayland compositor, WAYLAND_DISPLAY, or Wayland socket is involved.
