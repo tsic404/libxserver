@@ -14,6 +14,7 @@ pub mod embed;
 pub mod host;
 pub mod input;
 pub mod poll;
+pub mod profile;
 pub mod registry;
 pub mod server;
 pub mod setup;
@@ -21,6 +22,7 @@ pub mod setup;
 pub use draw::{Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
+pub use profile::{ProfileError, ENABLED_XC_MISC};
 pub use registry::{
     test_extension, test_registry, ExtensionDescriptor, ExtensionKind, ExtensionRegistry,
     RegisteredExtension, RegistryError,

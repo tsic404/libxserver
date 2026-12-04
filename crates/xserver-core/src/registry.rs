@@ -8,12 +8,23 @@
 use core::fmt;
 
 /// How the server dispatches a registered extension's requests. G2 ships the
-/// `LIBXSERVER-TEST` handler; metadata-only extensions are still advertised and
-/// discovered but dispatch no request.
+/// `LIBXSERVER-TEST` handler; a metadata-only descriptor names an extension
+/// without a handler and cannot be served (C-9, C-33).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtensionKind {
     MetadataOnly,
     TestEcho32,
+}
+
+impl ExtensionKind {
+    /// Whether this handler set covers every declared request minor.  A
+    /// metadata-only descriptor has no handler at all.
+    pub fn handles_all(&self, minors: &[u8]) -> bool {
+        match self {
+            Self::MetadataOnly => false,
+            Self::TestEcho32 => minors.iter().all(|minor| *minor == 1),
+        }
+    }
 }
 
 /// One complete extension implementation offered before service starts.
@@ -44,6 +55,12 @@ impl ExtensionDescriptor {
             kind,
         }
     }
+
+    /// A complete implementation reports a handler for its declared requests.
+    /// Advertising an incomplete descriptor is forbidden (C-9, C-33).
+    pub fn is_complete(&self) -> bool {
+        self.kind.handles_all(&self.request_minors)
+    }
 }
 
 /// The G2 test extension. `Echo32` is request minor 1 (C-10).
@@ -72,6 +89,7 @@ pub enum RegistryError {
     DuplicateRequestMinor { name: String, minor: u8 },
     EventRangeTooLarge { name: String, range: u8 },
     ErrorRangeTooLarge { name: String, range: u8 },
+    IncompleteImplementation { name: String },
     MajorOpcodesExhausted,
     EventRangesExhausted { name: String },
     ErrorRangesExhausted { name: String },
@@ -98,6 +116,9 @@ impl fmt::Display for RegistryError {
             }
             Self::ErrorRangesExhausted { name } => {
                 write!(f, "error range 128-255 is exhausted for `{name}`")
+            }
+            Self::IncompleteImplementation { name } => {
+                write!(f, "extension `{name}` has no complete request handler")
             }
         }
     }

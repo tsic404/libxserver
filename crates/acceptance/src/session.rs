@@ -20,6 +20,26 @@ pub fn test_server() -> Server {
     Server::new(ServerConfig::new(COOKIE).with_test_extension()).expect("test profile starts")
 }
 
+/// `QueryExtension` for an exact name (C-10).
+pub fn query_extension_request(order: Order, name: &[u8]) -> Vec<u8> {
+    let padded = (4 - name.len() % 4) % 4;
+    let units = (8 + name.len() + padded) / 4;
+    Raw::new()
+        .u8(98)
+        .u8(0)
+        .u16(order, units as u16)
+        .u16(order, name.len() as u16)
+        .u16(order, 0)
+        .raw(name)
+        .pad(padded)
+        .done()
+}
+
+/// `ListExtensions` with its fixed one-unit frame.
+pub fn list_extensions_request(order: Order) -> Vec<u8> {
+    Raw::new().u8(99).u8(0).u16(order, 1).done()
+}
+
 pub fn pump(server: &mut Server) {
     server.run_until_idle();
 }
