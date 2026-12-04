@@ -23,6 +23,8 @@ pub mod harness;
 pub mod output_admission;
 pub mod pixel_budget;
 pub mod profile_selection;
+pub mod render_protocol;
+pub mod render_wire;
 pub mod session;
 pub mod shape_protocol;
 pub mod shape_rendering;

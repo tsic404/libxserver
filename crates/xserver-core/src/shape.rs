@@ -14,10 +14,10 @@ use xserver_wire::generated::core::{
 use xserver_wire::generated::extension::{
     decode_combine_request, decode_get_rectangles_request, decode_input_selected_request,
     decode_mask_request, decode_offset_request, decode_query_extents_request,
-    decode_query_version_request, decode_rectangles_request, decode_select_input_request,
+    decode_rectangles_request, decode_select_input_request, decode_shape_query_version_request,
     encode_get_rectangles_reply, encode_input_selected_reply, encode_query_extents_reply,
-    encode_query_version_reply, GetRectanglesReply, InputSelectedReply, QueryExtentsReply,
-    QueryVersionReply, RECTANGLE,
+    encode_shape_query_version_reply, GetRectanglesReply, InputSelectedReply, QueryExtentsReply,
+    ShapeQueryVersionReply, RECTANGLE,
 };
 use xserver_wire::ByteOrder;
 
@@ -183,13 +183,13 @@ impl Server {
         frame: &[u8],
     ) {
         match minor {
-            0 => match decode_query_version_request(order, frame) {
+            0 => match decode_shape_query_version_request(order, frame) {
                 Ok(_) => {
-                    let reply = QueryVersionReply {
+                    let reply = ShapeQueryVersionReply {
                         major_version: 1,
                         minor_version: 1,
                     };
-                    match encode_query_version_reply(order, sequence, &reply) {
+                    match encode_shape_query_version_reply(order, sequence, &reply) {
                         Ok(bytes) => self.queue(id, bytes),
                         Err(error) => {
                             self.send_wire_error(id, order, sequence, opcode, minor, error)

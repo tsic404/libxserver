@@ -4,7 +4,7 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G6**. G1 is the reproducible
+This repository currently contains **G1 through G7**. G1 is the reproducible
 generator and its wire-byte proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
 tree, software fills and read-back, disconnect cleanup, and explicit extension
@@ -17,7 +17,9 @@ extension profiles per instance; the default stays core-only. G5b adds the
 standard XC-MISC 1.1 profile with its XID grants over the same artifact. G6
 adds depth-1 bitmaps with `XYBitmap` read-back and arc fills, plus the standard
 SHAPE 1.1 profile with client regions, effective clip/input, notifications,
-and shape-aware frames.
+and shape-aware frames. G7 adds the standard RENDER 0.11 subset: picture
+formats, per-owner pictures with clips, software compositing and trapezoid
+coverage, depth-8/32 pixmaps, and RENDER writes in host frames.
 
 ## Status
 
@@ -41,6 +43,11 @@ and shape-aware frames.
 - Every profile advertises depth 1 alongside the depth-24 root: depth-1
   pixmaps accept `PolyFillRectangle`/`PolyFillArc` and read back as
   `XYBitmap`; `ZPixmap` stays depth-24 only.
+- The `render` profile registers the standard `RENDER` 0.11 subset:
+  `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
+  `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
+  `FillRectangles`, and `CreateSolidFill`, with A1/A8/XRGB24/ARGB32 formats,
+  depth-8/32 pixmaps, and `Src`/`Over` compositing.
 - The `shape` profile registers the standard `SHAPE` 1.1 extension: client
   bounding/clip/input regions, effective clipping of frames and pointer hits,
   per-connection `ShapeNotify`, and protocol-ordered rejection of invalid
@@ -118,8 +125,11 @@ The G3 headless C-host cases remain per-case executable carriers because they
 install the built `libxserver.so`, compile `tests/c/xsv_host.c` independently
 against the public header, and run one scenario per case with no Wayland
 session. The G6 UAT carrier (`TC-78`) additionally builds `x11-app` and its
-`xsv_shape_demo` host to drive the SHAPE demo end to end. `run-abi.sh` runs
-them all; each case is also executable on its own:
+`xsv_shape_demo` host to drive the SHAPE demo end to end. The G7 UAT carrier
+(`TC-119`) builds `x11-app --render-demo` and its `xsv_render_demo` host to
+compare the blue and drawn frames with X11 read-back, then restarts the demo on
+the default profile. `run-abi.sh` runs them all; each case is also executable
+on its own:
 
 ```sh
 tests/acceptance/TC-20/run.sh

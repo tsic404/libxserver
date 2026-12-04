@@ -163,7 +163,7 @@ pub fn unavailable_or_unknown_selections_fail_before_service() -> Result<(), Str
         "combined selection accepted an unlinked SHAPE"
     );
     ensure!(
-        matches!(select(0x4), Err(ProfileError::UnknownBits(0x4))),
+        matches!(select(0x8), Err(ProfileError::UnknownBits(0x8))),
         "unknown selection bit was accepted"
     );
 

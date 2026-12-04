@@ -1,6 +1,6 @@
 //! Deterministic Rust code emission for the selected G1 definitions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -102,6 +102,10 @@ struct Selected<'a> {
     extension: bool,
     /// Index into the extension schema list; zero for core requests.
     schema_index: usize,
+    /// Rust base name for the request and reply. Two extension schemas may
+    /// declare the same protocol name with different wire shapes; the later
+    /// one gets its extension name as a prefix so both codecs coexist.
+    emit_base: String,
 }
 
 pub fn emit(
@@ -149,13 +153,23 @@ pub fn emit(
             reply_shape,
             extension: false,
             schema_index: 0,
+            emit_base: definition.name.clone(),
         });
     }
-    for name in &selection.extension {
+    for entry in &selection.extension {
+        let (qualifier, name) = match entry.split_once(':') {
+            Some((qualifier, name)) => (Some(qualifier), name),
+            None => (None, entry.as_str()),
+        };
         let matches = extensions
             .iter()
             .enumerate()
             .filter_map(|(index, schema)| {
+                if let Some(qualifier) = qualifier {
+                    if schema.extension_xname.as_deref() != Some(qualifier) {
+                        return None;
+                    }
+                }
                 schema
                     .requests
                     .get(name)
@@ -172,7 +186,10 @@ pub fn emit(
                 &extensions[matches[0].0].file,
                 matches[0].1.line,
                 "request",
-                format!("extension request `{name}` is defined by multiple inputs: {inputs}"),
+                format!(
+                    "extension request `{name}` is defined by multiple inputs ({inputs}); \
+                     qualify it as `<extension-xname>:<request>`"
+                ),
             ));
         }
         let Some((schema_index, definition)) = matches.first().copied() else {
@@ -180,7 +197,7 @@ pub fn emit(
                 core_file,
                 0,
                 "selection",
-                format!("selected extension request `{name}` is not defined"),
+                format!("selected extension request `{entry}` is not defined"),
             ));
         };
         let schema = extensions[schema_index];
@@ -202,9 +219,11 @@ pub fn emit(
             reply_shape,
             extension: true,
             schema_index,
+            emit_base: definition.name.clone(),
         });
     }
 
+    assign_unique_emit_bases(&mut selected);
     validate_streams(core, core_file, selection)?;
 
     let mut core_types = BTreeSet::new();
@@ -252,6 +271,38 @@ pub fn emit(
                 .to_owned(),
         ),
     ])
+}
+
+/// Give same-named requests from different extension schemas distinct Rust
+/// names.  The first selection keeps the protocol name; later ones (in the
+/// fixed extension-input order) gain their extension name as a prefix.
+fn assign_unique_emit_bases(selected: &mut [Selected<'_>]) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in selected.iter().filter(|item| item.extension) {
+        *counts.entry(item.definition.name.clone()).or_default() += 1;
+    }
+    for item in selected.iter_mut().filter(|item| item.extension) {
+        let clashes = counts
+            .get(&item.definition.name)
+            .copied()
+            .is_some_and(|count| count > 1);
+        if clashes {
+            let xname = item
+                .schema
+                .extension_xname
+                .as_deref()
+                .unwrap_or("extension");
+            let mut prefix = String::new();
+            for (index, character) in xname.chars().enumerate() {
+                if index == 0 {
+                    prefix.push(character.to_ascii_uppercase());
+                } else {
+                    prefix.push(character.to_ascii_lowercase());
+                }
+            }
+            item.emit_base = format!("{prefix}{}", item.definition.name);
+        }
+    }
 }
 
 fn analyze(
@@ -626,8 +677,15 @@ fn emit_struct(out: &mut String, schema: &Schema, name: &str, fields: &[Node]) -
     for node in fields {
         match node {
             Node::Field(field) => {
-                let read = read_expr(schema, &field.ty)
-                    .map_err(|message| GenError::new(&schema.file, field.line, "field", message))?;
+                // `c` is already a `&mut Cursor`, so a nested struct decoder
+                // takes it without reborrowing.
+                let read = if resolve_struct(schema, &field.ty).is_some() {
+                    format!("decode_{}(c)?", snake_case(&field.ty))
+                } else {
+                    read_expr(schema, &field.ty).map_err(|message| {
+                        GenError::new(&schema.file, field.line, "field", message)
+                    })?
+                };
                 let _ = writeln!(out, "    let {} = {read};", safe_ident(&field.name));
             }
             Node::Pad(bytes) => {
@@ -651,12 +709,14 @@ fn emit_struct(out: &mut String, schema: &Schema, name: &str, fields: &[Node]) -
     for node in fields {
         match node {
             Node::Field(field) => {
-                let statement = write_stmt(
-                    schema,
-                    &field.ty,
-                    &format!("value.{}", safe_ident(&field.name)),
-                )
-                .map_err(|message| GenError::new(&schema.file, field.line, "field", message))?;
+                let value = format!("value.{}", safe_ident(&field.name));
+                let statement = if resolve_struct(schema, &field.ty).is_some() {
+                    format!("encode_{}(w, &{value})?;", snake_case(&field.ty))
+                } else {
+                    write_stmt(schema, &field.ty, &value).map_err(|message| {
+                        GenError::new(&schema.file, field.line, "field", message)
+                    })?
+                };
                 let _ = writeln!(out, "    {statement}");
             }
             Node::Pad(bytes) => {
@@ -672,7 +732,7 @@ fn emit_struct(out: &mut String, schema: &Schema, name: &str, fields: &[Node]) -
 fn emit_request(out: &mut String, item: &Selected<'_>) -> GenResult<()> {
     let schema = item.schema;
     let definition = item.definition;
-    let base = definition.name.clone();
+    let base = item.emit_base.clone();
     let snake = snake_case(&base);
 
     emit_request_struct(out, schema, item)?;
@@ -743,7 +803,7 @@ fn emit_request(out: &mut String, item: &Selected<'_>) -> GenResult<()> {
 }
 
 fn emit_request_struct(out: &mut String, schema: &Schema, item: &Selected<'_>) -> GenResult<()> {
-    let base = &item.definition.name;
+    let base = &item.emit_base;
     let mut nested = String::new();
     out.push_str("#[derive(Debug, Clone, PartialEq, Eq, Default)]\n");
     let _ = writeln!(out, "pub struct {base}Request {{");
@@ -955,7 +1015,7 @@ fn emit_reply(
     reply: &[Node],
     shape: &WireShape,
 ) -> GenResult<()> {
-    let base = &item.definition.name;
+    let base = &item.emit_base;
     let snake = snake_case(base);
     let fixed_end = reply_fixed_end(schema, reply)?;
     let minimum = fixed_end.max(32);
@@ -1455,52 +1515,78 @@ fn emit_extension(
     let mut out = String::new();
     out.push_str("// @generated by xcbproto-gen from the locked xcb-proto schema and the separate extension inputs; do not edit.\n");
     out.push_str("use crate::{ByteOrder, Cursor, WireError, WireResult, Writer};\n\n");
-    let mut seen = BTreeSet::new();
+    // Imported core definitions reach every extension schema, so the same type
+    // can be collected from more than one input.  Emit it once when both
+    // definitions agree; a real conflict still fails generation.
+    let mut emitted = BTreeMap::new();
     for (schema, names) in extensions.iter().zip(types) {
         for name in names {
-            if !seen.insert(name.clone()) {
-                return Err(GenError::new(
-                    &schema.file,
-                    0,
-                    "type",
-                    format!("extension type `{name}` is defined by more than one input"),
-                ));
+            let mut snippet = String::new();
+            if let Some(fields) = schema.struct_fields(name) {
+                emit_struct(&mut snippet, schema, name, fields)?;
+            } else {
+                let single = BTreeSet::from([name.clone()]);
+                emit_aliases(&mut snippet, schema, &single)?;
             }
-        }
-        emit_aliases(&mut out, schema, names)?;
-    }
-    let mut seen = BTreeSet::new();
-    for (schema, names) in extensions.iter().zip(enums) {
-        for name in names {
-            if !seen.insert(name.clone()) {
-                return Err(GenError::new(
-                    &schema.file,
-                    0,
-                    "enum",
-                    format!("extension enum `{name}` is defined by more than one input"),
-                ));
-            }
-            if let Some(items) = schema.enum_items(name) {
-                for item in items {
-                    let _ = writeln!(
-                        out,
-                        "pub const {}_{}: u32 = {};",
-                        upper_snake(name),
-                        upper_snake(&item.name),
-                        if item.bit {
-                            1u32 << item.value
-                        } else {
-                            item.value
-                        }
-                    );
+            match emitted.get(name) {
+                None => {
+                    out.push_str(&snippet);
+                    emitted.insert(name.clone(), snippet);
+                }
+                Some(previous) if previous == &snippet => {}
+                Some(_) => {
+                    return Err(GenError::new(
+                        &schema.file,
+                        0,
+                        "type",
+                        format!("extension type `{name}` conflicts between inputs"),
+                    ))
                 }
             }
         }
     }
-    for (schema, names) in extensions.iter().zip(types) {
+    let mut emitted_enums = BTreeMap::new();
+    for (schema, names) in extensions.iter().zip(enums) {
         for name in names {
-            if let Some(fields) = schema.struct_fields(name) {
-                emit_struct(&mut out, schema, name, fields)?;
+            let mut snippet = String::new();
+            if let Some(items) = schema.enum_items(name) {
+                let mut mask = 0u32;
+                for item in items {
+                    let value = if item.bit {
+                        1u32 << item.value
+                    } else {
+                        item.value
+                    };
+                    mask |= value;
+                    let _ = writeln!(
+                        snippet,
+                        "pub const {}_{}: u32 = {};",
+                        upper_snake(name),
+                        upper_snake(&item.name),
+                        value
+                    );
+                }
+                let _ = writeln!(
+                    snippet,
+                    "pub const {}_MASK_DEFINED: u32 = {};",
+                    upper_snake(name),
+                    mask
+                );
+            }
+            match emitted_enums.get(name) {
+                None => {
+                    out.push_str(&snippet);
+                    emitted_enums.insert(name.clone(), snippet);
+                }
+                Some(previous) if previous == &snippet => {}
+                Some(_) => {
+                    return Err(GenError::new(
+                        &schema.file,
+                        0,
+                        "enum",
+                        format!("extension enum `{name}` conflicts between inputs"),
+                    ))
+                }
             }
         }
     }

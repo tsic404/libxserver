@@ -1,0 +1,1851 @@
+//! RENDER 0.11 subset: formats, pictures, software compositing, trapezoids
+//! (C-60 - C-71).
+//!
+//! Pixel storage stays in the core drawables.  A picture is a per-owner view
+//! of a drawable (or a solid color) carrying its own repeat, clip and poly
+//! attributes.  Every draw snapshots its source and mask samples before it
+//! mutates the destination, so a source that aliases the destination reads the
+//! pixels from before the request (C-67).
+
+use xserver_wire::generated::core::{
+    ERROR_ALLOC, ERROR_DRAWABLE, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_MATCH, ERROR_REQUEST,
+    ERROR_VALUE,
+};
+use xserver_wire::generated::extension::{
+    decode_change_picture_request, decode_composite_request, decode_create_picture_request,
+    decode_create_solid_fill_request, decode_fill_rectangles_request, decode_free_picture_request,
+    decode_render_query_version_request, decode_set_picture_clip_rectangles_request,
+    decode_trapezoids_request, encode_render_query_version_reply, ChangePictureRequest,
+    ChangePictureValueList, CompositeRequest, CreatePictureRequest, CreatePictureValueList,
+    FillRectanglesRequest, RenderQueryVersionReply, SetPictureClipRectanglesRequest,
+    TrapezoidsRequest, COLOR, CP_ALPHA_MAP, CP_ALPHA_XORIGIN, CP_ALPHA_YORIGIN, CP_CLIP_MASK,
+    CP_CLIP_XORIGIN, CP_CLIP_YORIGIN, CP_COMPONENT_ALPHA, CP_DITHER, CP_GRAPHICS_EXPOSURE,
+    CP_MASK_DEFINED, CP_POLY_EDGE, CP_POLY_MODE, CP_REPEAT, CP_SUBWINDOW_MODE, TRAPEZOID,
+};
+use xserver_wire::ByteOrder;
+
+use crate::draw::{Rect, PIXEL_MASK};
+use crate::region::{Region, RegionRect};
+use crate::server::{ClientId, Pixmap, Server};
+
+/// Error-base offsets (C-70).
+const PICT_FORMAT_OFFSET: u8 = 0;
+const PICTURE_OFFSET: u8 = 1;
+const PICT_OP_OFFSET: u8 = 2;
+
+const OP_SRC: u8 = 1;
+const OP_OVER: u8 = 3;
+
+const REPEAT_NONE: u32 = 0;
+const REPEAT_NORMAL: u32 = 1;
+const SUBWINDOW_CLIP_BY_CHILDREN: u32 = 0;
+const POLY_MODE_PRECISE: u32 = 0;
+
+/// Attribute slots shared by `CreatePicture` and `ChangePicture`; the two
+/// generated switch structs carry the same fields.
+#[derive(Default)]
+struct AttributeValues {
+    repeat: Option<u32>,
+    alphamap: Option<u32>,
+    alphaxorigin: Option<i32>,
+    alphayorigin: Option<i32>,
+    clipxorigin: Option<i32>,
+    clipyorigin: Option<i32>,
+    clipmask: Option<u32>,
+    graphicsexposure: Option<u32>,
+    subwindowmode: Option<u32>,
+    polyedge: Option<u32>,
+    polymode: Option<u32>,
+    dither: Option<u32>,
+    componentalpha: Option<u32>,
+}
+
+impl From<&CreatePictureValueList> for AttributeValues {
+    fn from(list: &CreatePictureValueList) -> Self {
+        Self {
+            repeat: list.repeat,
+            alphamap: list.alphamap,
+            alphaxorigin: list.alphaxorigin,
+            alphayorigin: list.alphayorigin,
+            clipxorigin: list.clipxorigin,
+            clipyorigin: list.clipyorigin,
+            clipmask: list.clipmask,
+            graphicsexposure: list.graphicsexposure,
+            subwindowmode: list.subwindowmode,
+            polyedge: list.polyedge,
+            polymode: list.polymode,
+            dither: list.dither,
+            componentalpha: list.componentalpha,
+        }
+    }
+}
+
+impl From<&ChangePictureValueList> for AttributeValues {
+    fn from(list: &ChangePictureValueList) -> Self {
+        Self {
+            repeat: list.repeat,
+            alphamap: list.alphamap,
+            alphaxorigin: list.alphaxorigin,
+            alphayorigin: list.alphayorigin,
+            clipxorigin: list.clipxorigin,
+            clipyorigin: list.clipyorigin,
+            clipmask: list.clipmask,
+            graphicsexposure: list.graphicsexposure,
+            subwindowmode: list.subwindowmode,
+            polyedge: list.polyedge,
+            polymode: list.polymode,
+            dither: list.dither,
+            componentalpha: list.componentalpha,
+        }
+    }
+}
+
+/// Server-side picture records one connection may hold (C-25).
+pub(crate) const PICTURE_LIMIT: usize = 4096;
+
+// Pict format identifiers are instance-stable and distinct (C-63).
+pub(crate) const FORMAT_A1_ID: u32 = 1;
+pub(crate) const FORMAT_A8_ID: u32 = 2;
+pub(crate) const FORMAT_XRGB24_ID: u32 = 3;
+pub(crate) const FORMAT_ARGB32_ID: u32 = 4;
+
+/// The four direct formats the subset advertises (C-63).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderFormat {
+    A1,
+    A8,
+    Xrgb24,
+    Argb32,
+}
+
+impl RenderFormat {
+    pub(crate) fn from_id(id: u32) -> Option<Self> {
+        match id {
+            FORMAT_A1_ID => Some(Self::A1),
+            FORMAT_A8_ID => Some(Self::A8),
+            FORMAT_XRGB24_ID => Some(Self::Xrgb24),
+            FORMAT_ARGB32_ID => Some(Self::Argb32),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn depth(self) -> u8 {
+        match self {
+            Self::A1 => 1,
+            Self::A8 => 8,
+            Self::Xrgb24 => 24,
+            Self::Argb32 => 32,
+        }
+    }
+}
+
+/// One premultiplied sample with 16-bit channels (C-67).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sample {
+    pub(crate) red: u16,
+    pub(crate) green: u16,
+    pub(crate) blue: u16,
+    pub(crate) alpha: u16,
+}
+
+impl Sample {
+    const TRANSPARENT: Self = Self {
+        red: 0,
+        green: 0,
+        blue: 0,
+        alpha: 0,
+    };
+
+    fn decode(format: RenderFormat, pixel: u32) -> Self {
+        let channel = |value: u32| (value as u16).wrapping_mul(0x101);
+        match format {
+            RenderFormat::A1 => Self {
+                alpha: if pixel & 1 != 0 { 0xFFFF } else { 0 },
+                ..Self::TRANSPARENT
+            },
+            RenderFormat::A8 => Self {
+                alpha: channel(pixel & 0xFF),
+                ..Self::TRANSPARENT
+            },
+            RenderFormat::Xrgb24 => Self {
+                red: channel((pixel >> 16) & 0xFF),
+                green: channel((pixel >> 8) & 0xFF),
+                blue: channel(pixel & 0xFF),
+                alpha: 0xFFFF,
+            },
+            RenderFormat::Argb32 => Self {
+                red: channel((pixel >> 16) & 0xFF),
+                green: channel((pixel >> 8) & 0xFF),
+                blue: channel(pixel & 0xFF),
+                alpha: channel((pixel >> 24) & 0xFF),
+            },
+        }
+    }
+
+    fn channel_code(value: u64) -> u32 {
+        // One rounding from the composed rational to the destination code.
+        (((value * 255) + WIDE_DENOMINATOR / 2) / WIDE_DENOMINATOR).min(255) as u32
+    }
+}
+
+/// Composed channels keep full precision until the destination code is
+/// chosen: one rounding, ties up (C-67).
+struct Wide {
+    red: u64,
+    green: u64,
+    blue: u64,
+    alpha: u64,
+}
+
+const WIDE_DENOMINATOR: u64 = 65535 * 65535 * 65535;
+
+impl Wide {
+    fn encode(&self, format: RenderFormat) -> u32 {
+        let code = Sample::channel_code;
+        match format {
+            RenderFormat::A1 => u32::from(self.alpha >= WIDE_DENOMINATOR / 2),
+            RenderFormat::A8 => code(self.alpha),
+            RenderFormat::Xrgb24 => {
+                (code(self.red) << 16) | (code(self.green) << 8) | code(self.blue)
+            }
+            RenderFormat::Argb32 => {
+                (code(self.alpha) << 24)
+                    | (code(self.red) << 16)
+                    | (code(self.green) << 8)
+                    | code(self.blue)
+            }
+        }
+    }
+}
+
+/// Apply `Src` or `Over` to a masked source sample (C-67).
+fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
+    let mask = u64::from(mask);
+    let wide = |channel: u16| u64::from(channel) * mask * 65535;
+    // `src.a * mask` is the inverse-coverage numerator over 65535^2.
+    let source_alpha = u64::from(source.alpha) * mask;
+    let squared = 65535u64 * 65535;
+    let inverse = squared - source_alpha;
+    let over = |channel: u16, destination: u16| wide(channel) + u64::from(destination) * inverse;
+    match op {
+        OP_SRC => Wide {
+            red: wide(source.red),
+            green: wide(source.green),
+            blue: wide(source.blue),
+            alpha: wide(source.alpha),
+        },
+        _ => Wide {
+            red: over(source.red, destination.red),
+            green: over(source.green, destination.green),
+            blue: over(source.blue, destination.blue),
+            alpha: over(source.alpha, destination.alpha),
+        },
+    }
+}
+
+/// Whether a `PictOp` value is defined by the locked enum.  Defined but
+/// unsupported operators are `BadImplementation`; undefined ones are
+/// `BadPictOp` (C-70).
+fn operator_defined(op: u8) -> bool {
+    op <= 13 || (16..=27).contains(&op) || (32..=43).contains(&op) || (48..=62).contains(&op)
+}
+
+/// The source a picture reads from (C-64, C-68).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PictureSource {
+    Window(u32),
+    LivePixmap(u32),
+    RetiredPixmap(u64),
+    Solid(Sample),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PictureClip {
+    pub(crate) rects: Vec<RegionRect>,
+    pub(crate) origin_x: i16,
+    pub(crate) origin_y: i16,
+}
+
+impl PictureClip {
+    fn region(&self) -> Region {
+        Region::from_rects(self.rects.iter().map(|rect| {
+            RegionRect::new(
+                rect.x + self.origin_x as i32,
+                rect.y + self.origin_y as i32,
+                rect.width,
+                rect.height,
+            )
+        }))
+    }
+}
+
+/// One owned picture record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Picture {
+    pub(crate) owner: ClientId,
+    pub(crate) format: RenderFormat,
+    pub(crate) source: PictureSource,
+    pub(crate) repeat_normal: bool,
+    pub(crate) clip: Option<PictureClip>,
+    pub(crate) poly_smooth: bool,
+}
+
+/// A retired pixmap whose pixels a picture still retains (C-64).
+pub(crate) struct RetiredPixmap {
+    pub(crate) pixmap: Pixmap,
+}
+
+impl Server {
+    pub(crate) fn render_enabled(&self) -> bool {
+        self.registry.find_name(b"RENDER").is_some()
+    }
+
+    fn render_error_base(&self) -> u8 {
+        self.registry
+            .find_name(b"RENDER")
+            .and_then(|extension| extension.error_base)
+            .unwrap_or(128)
+    }
+
+    fn render_error(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        offset: u8,
+        bad_value: u32,
+        major: u8,
+        minor: u16,
+    ) {
+        let code = self.render_error_base() + offset;
+        self.send_error(id, code, sequence, bad_value, major, minor);
+    }
+
+    fn picture_count(&self, owner: ClientId) -> usize {
+        self.pictures
+            .values()
+            .filter(|picture| picture.owner == owner)
+            .count()
+    }
+
+    /// Drop the pictures a window owned, then release retained pixels (C-64).
+    pub(crate) fn retire_window_pictures(&mut self, window: u32) {
+        let owned: Vec<u32> = self
+            .pictures
+            .iter()
+            .filter(|(_, picture)| picture.source == PictureSource::Window(window))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in owned {
+            if let Some(picture) = self.pictures.remove(&id) {
+                self.release_retained_pixmap(&picture);
+            }
+        }
+    }
+
+    /// Drop every picture an owner held and release retained pixels.
+    pub(crate) fn release_client_pictures(&mut self, owner: ClientId) {
+        let owned: Vec<u32> = self
+            .pictures
+            .iter()
+            .filter(|(_, picture)| picture.owner == owner)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in owned {
+            if let Some(picture) = self.pictures.remove(&id) {
+                self.release_retained_pixmap(&picture);
+            }
+        }
+    }
+
+    /// Drop retained pixels once no picture names them any more (C-64).
+    fn release_retained_pixmap(&mut self, picture: &Picture) {
+        let PictureSource::RetiredPixmap(key) = picture.source else {
+            return;
+        };
+        if self
+            .pictures
+            .values()
+            .any(|other| other.source == PictureSource::RetiredPixmap(key))
+        {
+            return;
+        }
+        if let Some(retired) = self.retired_pixmaps.remove(&key) {
+            self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(retired.pixmap.bytes);
+        }
+    }
+
+    /// Move a freed pixmap to the retained set when a picture still names it.
+    pub(crate) fn retire_pixmap_if_referenced(&mut self, id: u32) -> bool {
+        if !self
+            .pictures
+            .values()
+            .any(|picture| picture.source == PictureSource::LivePixmap(id))
+        {
+            return false;
+        }
+        let Some(pixmap) = self.pixmaps.remove(&id) else {
+            return false;
+        };
+        let key = self.next_retired_pixmap;
+        self.next_retired_pixmap += 1;
+        for picture in self.pictures.values_mut() {
+            if picture.source == PictureSource::LivePixmap(id) {
+                picture.source = PictureSource::RetiredPixmap(key);
+            }
+        }
+        self.retired_pixmaps.insert(key, RetiredPixmap { pixmap });
+        true
+    }
+
+    fn picture_pixmap(&self, source: PictureSource) -> Option<&Pixmap> {
+        match source {
+            PictureSource::LivePixmap(id) => self.pixmaps.get(&id),
+            PictureSource::RetiredPixmap(key) => {
+                self.retired_pixmaps.get(&key).map(|entry| &entry.pixmap)
+            }
+            _ => None,
+        }
+    }
+
+    fn picture_pixmap_mut(&mut self, source: PictureSource) -> Option<&mut Pixmap> {
+        match source {
+            PictureSource::LivePixmap(id) => self.pixmaps.get_mut(&id),
+            PictureSource::RetiredPixmap(key) => self
+                .retired_pixmaps
+                .get_mut(&key)
+                .map(|entry| &mut entry.pixmap),
+            _ => None,
+        }
+    }
+
+    /// One sample from a source picture.  `None` repeat makes missing pixels
+    /// transparent; `Normal` tiles a pixmap (C-67).
+    fn sample_picture(&self, picture: &Picture, x: i32, y: i32) -> Sample {
+        if let Some(clip) = &picture.clip {
+            if !clip.region().contains(x, y) {
+                return Sample::TRANSPARENT;
+            }
+        }
+        match picture.source {
+            PictureSource::Solid(sample) => sample,
+            PictureSource::Window(window) => {
+                let Some(record) = self.windows.get(&window) else {
+                    return Sample::TRANSPARENT;
+                };
+                if x < 0 || y < 0 || x >= record.width as i32 || y >= record.height as i32 {
+                    return Sample::TRANSPARENT;
+                }
+                self.window_pixel(window, x, y)
+                    .map(|pixel| Sample::decode(RenderFormat::Xrgb24, pixel))
+                    .unwrap_or(Sample::TRANSPARENT)
+            }
+            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
+                let Some(pixmap) = self.picture_pixmap(source) else {
+                    return Sample::TRANSPARENT;
+                };
+                let (width, height) = (pixmap.width as i32, pixmap.height as i32);
+                let (mut sample_x, mut sample_y) = (x, y);
+                if picture.repeat_normal {
+                    sample_x = sample_x.rem_euclid(width.max(1));
+                    sample_y = sample_y.rem_euclid(height.max(1));
+                } else if sample_x < 0 || sample_y < 0 || sample_x >= width || sample_y >= height {
+                    return Sample::TRANSPARENT;
+                }
+                if let Some(bitmap) = pixmap.bitmap.as_ref() {
+                    return Sample::decode(
+                        RenderFormat::A1,
+                        u32::from(bitmap.get(sample_x, sample_y)),
+                    );
+                }
+                let index = sample_y as usize * pixmap.width as usize + sample_x as usize;
+                let pixel = pixmap.pixels.get(index).copied().unwrap_or(0);
+                Sample::decode(picture.format, pixel)
+            }
+        }
+    }
+
+    fn snapshot_source(
+        &self,
+        picture: &Picture,
+        origin_x: i32,
+        origin_y: i32,
+        width: u16,
+        height: u16,
+    ) -> Vec<Sample> {
+        let mut samples = Vec::with_capacity(width as usize * height as usize);
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                samples.push(self.sample_picture(picture, origin_x + x, origin_y + y));
+            }
+        }
+        samples
+    }
+
+    fn snapshot_mask(
+        &self,
+        picture: Option<&Picture>,
+        origin_x: i32,
+        origin_y: i32,
+        width: u16,
+        height: u16,
+    ) -> Vec<u16> {
+        let count = width as usize * height as usize;
+        let Some(picture) = picture else {
+            return vec![0xFFFF; count];
+        };
+        let mut alphas = Vec::with_capacity(count);
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                alphas.push(
+                    self.sample_picture(picture, origin_x + x, origin_y + y)
+                        .alpha,
+                );
+            }
+        }
+        alphas
+    }
+
+    /// Compose sampled pixels into a drawable picture and report damage.
+    #[allow(clippy::too_many_arguments)]
+    fn composite_into<F>(
+        &mut self,
+        destination: &Picture,
+        destination_format: RenderFormat,
+        destination_rect: (i32, i32, u16, u16),
+        op: u8,
+        samples: &[Sample],
+        mask_alphas: &[u16],
+        clip: &F,
+    ) -> Vec<Rect>
+    where
+        F: Fn(i32, i32) -> bool,
+    {
+        let (dst_x, dst_y, width, height) = destination_rect;
+        let mut damage = Vec::new();
+        let mut changed: Vec<(i32, i32)> = Vec::new();
+        match destination.source {
+            PictureSource::Window(window) => {
+                if !self.window_viewable(window) {
+                    return damage;
+                }
+                let Some(record) = self.windows.get(&window) else {
+                    return damage;
+                };
+                let (window_width, window_height) = (record.width as i32, record.height as i32);
+                for y in 0..height as i32 {
+                    for x in 0..width as i32 {
+                        let px = dst_x + x;
+                        let py = dst_y + y;
+                        if px < 0 || py < 0 || px >= window_width || py >= window_height {
+                            continue;
+                        }
+                        if !clip(px, py) {
+                            continue;
+                        }
+                        let index = py as usize * window_width as usize + px as usize;
+                        let Some(current) = self
+                            .windows
+                            .get(&window)
+                            .and_then(|record| record.pixels.get(index))
+                            .copied()
+                        else {
+                            continue;
+                        };
+                        let alpha = mask_alphas[y as usize * width as usize + x as usize];
+                        let result = compose(
+                            op,
+                            samples[y as usize * width as usize + x as usize],
+                            alpha,
+                            Sample::decode(destination_format, current),
+                        )
+                        .encode(destination_format);
+                        if let Some(record) = self.windows.get_mut(&window) {
+                            record.pixels[index] = result;
+                        }
+                        if result & PIXEL_MASK != current & PIXEL_MASK {
+                            changed.push((px, py));
+                        }
+                    }
+                }
+                push_row_damage(&mut damage, &changed);
+                if !damage.is_empty() {
+                    self.host_draw_window(window, &damage);
+                }
+            }
+            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
+                let Some(pixmap) = self.picture_pixmap(source) else {
+                    return damage;
+                };
+                let (pixmap_width, pixmap_height) = (pixmap.width as i32, pixmap.height as i32);
+                let is_bitmap = pixmap.bitmap.is_some();
+                // `(index, x, y, value)`; depth-1 destinations address bits.
+                let mut updates: Vec<(usize, i32, i32, u32)> = Vec::new();
+                for y in 0..height as i32 {
+                    for x in 0..width as i32 {
+                        let px = dst_x + x;
+                        let py = dst_y + y;
+                        if px < 0 || py < 0 || px >= pixmap_width || py >= pixmap_height {
+                            continue;
+                        }
+                        if !clip(px, py) {
+                            continue;
+                        }
+                        let index = py as usize * pixmap_width as usize + px as usize;
+                        let current = self.picture_pixmap(source).and_then(|pixmap| {
+                            if let Some(bitmap) = pixmap.bitmap.as_ref() {
+                                Some(u32::from(bitmap.get(px, py)))
+                            } else {
+                                pixmap.pixels.get(index).copied()
+                            }
+                        });
+                        let Some(current) = current else {
+                            continue;
+                        };
+                        let alpha = mask_alphas[y as usize * width as usize + x as usize];
+                        let result = compose(
+                            op,
+                            samples[y as usize * width as usize + x as usize],
+                            alpha,
+                            Sample::decode(destination_format, current),
+                        )
+                        .encode(destination_format);
+                        updates.push((index, px, py, result));
+                        if result != current {
+                            changed.push((px, py));
+                        }
+                    }
+                }
+                if let Some(pixmap) = self.picture_pixmap_mut(source) {
+                    if is_bitmap {
+                        if let Some(bitmap) = pixmap.bitmap.as_mut() {
+                            for (_, x, y, value) in updates {
+                                bitmap.set(x, y, value & 1 != 0);
+                            }
+                        }
+                    } else {
+                        for (index, _, _, value) in updates {
+                            pixmap.pixels[index] = value;
+                        }
+                    }
+                }
+                push_row_damage(&mut damage, &changed);
+            }
+            PictureSource::Solid(_) => {}
+        }
+        damage
+    }
+
+    /// Dispatch one RENDER request (C-62).
+    pub(crate) fn handle_render(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        match minor {
+            0 => self.render_query_version(id, order, sequence, opcode, frame),
+            1 => self.render_query_formats(id, order, sequence, opcode, frame),
+            4 => self.render_create_picture(id, order, sequence, opcode, frame),
+            5 => self.render_change_picture(id, order, sequence, opcode, frame),
+            6 => self.render_set_clip(id, order, sequence, opcode, frame),
+            7 => self.render_free_picture(id, order, sequence, opcode, frame),
+            8 => self.render_composite(id, order, sequence, opcode, frame),
+            10 => self.render_trapezoids(id, order, sequence, opcode, frame),
+            26 => self.render_fill_rectangles(id, order, sequence, opcode, frame),
+            33 => self.render_create_solid_fill(id, order, sequence, opcode, frame),
+            _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
+        }
+    }
+
+    fn render_query_version(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_render_query_version_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 0, error);
+                return;
+            }
+        };
+        // Cap at 0.11: a newer client gets the server version; an older minor
+        // gets its own (C-62).
+        let (major, minor) = if request.client_major_version == 0 {
+            (0u32, request.client_minor_version.min(11))
+        } else {
+            (0u32, 11u32)
+        };
+        let reply = RenderQueryVersionReply {
+            major_version: major,
+            minor_version: u32::from(minor),
+        };
+        match encode_render_query_version_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, opcode, 0, error),
+        }
+    }
+
+    fn render_query_formats(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        if frame.len() != 4 || frame[1] != 1 || order.u16([frame[2], frame[3]]) != 1 {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 1);
+            return;
+        }
+        self.queue(id, pict_formats_reply(order, sequence));
+    }
+
+    /// Validate and decode the shared attribute switch.  `None` means the
+    /// request was already rejected.
+    #[allow(clippy::too_many_arguments)]
+    fn picture_attributes(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        mask: u32,
+        values: &AttributeValues,
+        drawable_is_pixmap: bool,
+    ) -> Option<PictureAttributes> {
+        if mask & !CP_MASK_DEFINED != 0 {
+            self.send_error(id, ERROR_VALUE, sequence, mask, opcode, minor);
+            return None;
+        }
+        let mut attributes = PictureAttributes::default();
+        let bad = |server: &mut Self, code: u8, value: u32| {
+            server.send_error(id, code, sequence, value, opcode, minor);
+        };
+        if mask & CP_REPEAT != 0 {
+            match values.repeat {
+                Some(REPEAT_NONE) | None => attributes.repeat_normal = false,
+                Some(REPEAT_NORMAL) if drawable_is_pixmap => attributes.repeat_normal = true,
+                Some(REPEAT_NORMAL) => {
+                    bad(self, ERROR_IMPLEMENTATION, REPEAT_NORMAL);
+                    return None;
+                }
+                Some(value) if value <= 3 => {
+                    bad(self, ERROR_IMPLEMENTATION, value);
+                    return None;
+                }
+                Some(value) => {
+                    bad(self, ERROR_VALUE, value);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_ALPHA_MAP != 0 {
+            match values.alphamap {
+                Some(0) | None => {}
+                Some(_) => {
+                    bad(self, ERROR_IMPLEMENTATION, 0);
+                    return None;
+                }
+            }
+        }
+        for (bit, value) in [
+            (CP_ALPHA_XORIGIN, values.alphaxorigin),
+            (CP_ALPHA_YORIGIN, values.alphayorigin),
+        ] {
+            if mask & bit != 0 {
+                match value {
+                    Some(0) | None => {}
+                    Some(value) => {
+                        bad(self, ERROR_IMPLEMENTATION, value as u32);
+                        return None;
+                    }
+                }
+            }
+        }
+        for (bit, value) in [
+            (CP_CLIP_XORIGIN, values.clipxorigin),
+            (CP_CLIP_YORIGIN, values.clipyorigin),
+        ] {
+            if mask & bit != 0 {
+                if let Some(value) = value {
+                    if i16::try_from(value).is_err() {
+                        bad(self, ERROR_VALUE, value as u32);
+                        return None;
+                    }
+                    if bit == CP_CLIP_XORIGIN {
+                        attributes.clip_origin.0 = value as i16;
+                    } else {
+                        attributes.clip_origin.1 = value as i16;
+                    }
+                }
+            }
+        }
+        if mask & CP_CLIP_MASK != 0 {
+            match values.clipmask {
+                Some(0) | None => {}
+                Some(_) => {
+                    bad(self, ERROR_IMPLEMENTATION, 0);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_GRAPHICS_EXPOSURE != 0 {
+            if let Some(value) = values.graphicsexposure {
+                if value > 1 {
+                    bad(self, ERROR_VALUE, value);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_SUBWINDOW_MODE != 0 {
+            match values.subwindowmode {
+                Some(SUBWINDOW_CLIP_BY_CHILDREN) | None => {}
+                Some(1) => {
+                    bad(self, ERROR_IMPLEMENTATION, 1);
+                    return None;
+                }
+                Some(value) => {
+                    bad(self, ERROR_VALUE, value);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_POLY_EDGE != 0 {
+            match values.polyedge {
+                Some(0) | None => attributes.poly_smooth = false,
+                Some(1) => attributes.poly_smooth = true,
+                Some(value) => {
+                    bad(self, ERROR_VALUE, value);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_POLY_MODE != 0 {
+            match values.polymode {
+                Some(POLY_MODE_PRECISE) | None => {}
+                Some(1) => {
+                    bad(self, ERROR_IMPLEMENTATION, 1);
+                    return None;
+                }
+                Some(value) => {
+                    bad(self, ERROR_VALUE, value);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_DITHER != 0 {
+            match values.dither {
+                Some(0) | None => {}
+                Some(_) => {
+                    bad(self, ERROR_IMPLEMENTATION, 0);
+                    return None;
+                }
+            }
+        }
+        if mask & CP_COMPONENT_ALPHA != 0 {
+            match values.componentalpha {
+                Some(0) | None => {}
+                Some(1) => {
+                    bad(self, ERROR_IMPLEMENTATION, 1);
+                    return None;
+                }
+                Some(value) => {
+                    bad(self, ERROR_VALUE, value);
+                    return None;
+                }
+            }
+        }
+        Some(attributes)
+    }
+
+    fn render_create_picture(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        // The switch slot count depends on the mask, so classify an unknown
+        // bit before the generated decoder reads the slots (C-65, C-70).
+        if frame.len() >= 20 {
+            let mask = order.u32([frame[16], frame[17], frame[18], frame[19]]);
+            if mask & !CP_MASK_DEFINED != 0 {
+                self.send_error(id, ERROR_VALUE, sequence, mask, opcode, 4);
+                return;
+            }
+        }
+        let request = match decode_create_picture_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 4, error);
+                return;
+            }
+        };
+        self.create_picture(id, sequence, opcode, &request);
+    }
+
+    fn create_picture(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &CreatePictureRequest,
+    ) {
+        let Some(format) = RenderFormat::from_id(request.format) else {
+            self.render_error(id, sequence, PICT_FORMAT_OFFSET, request.format, opcode, 4);
+            return;
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !crate::server::owns_xid(client, request.pid) || self.resource_used(request.pid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.pid, opcode, 4);
+            return;
+        }
+        if self.picture_count(id) >= PICTURE_LIMIT {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 4);
+            return;
+        }
+        let (source, drawable_is_pixmap, drawable_depth) =
+            if let Some(window) = self.windows.get(&request.drawable) {
+                if window.input_only {
+                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, opcode, 4);
+                    return;
+                }
+                if format != RenderFormat::Xrgb24 {
+                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, opcode, 4);
+                    return;
+                }
+                (PictureSource::Window(request.drawable), false, window.depth)
+            } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
+                (
+                    PictureSource::LivePixmap(request.drawable),
+                    true,
+                    pixmap.depth,
+                )
+            } else {
+                self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, opcode, 4);
+                return;
+            };
+        if format.depth() != drawable_depth {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, opcode, 4);
+            return;
+        }
+        let Some(attributes) = self.picture_attributes(
+            id,
+            sequence,
+            opcode,
+            4,
+            request.value_mask,
+            &AttributeValues::from(&request.value_list),
+            drawable_is_pixmap,
+        ) else {
+            return;
+        };
+        self.pictures.insert(
+            request.pid,
+            Picture {
+                owner: id,
+                format,
+                source,
+                repeat_normal: attributes.repeat_normal,
+                clip: None,
+                poly_smooth: attributes.poly_smooth,
+            },
+        );
+        self.consume_grant(id, request.pid);
+    }
+
+    fn render_change_picture(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        if frame.len() >= 12 {
+            let mask = order.u32([frame[8], frame[9], frame[10], frame[11]]);
+            if mask & !CP_MASK_DEFINED != 0 {
+                self.send_error(id, ERROR_VALUE, sequence, mask, opcode, 5);
+                return;
+            }
+        }
+        let request = match decode_change_picture_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 5, error);
+                return;
+            }
+        };
+        self.change_picture(id, sequence, opcode, &request);
+    }
+
+    fn change_picture(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &ChangePictureRequest,
+    ) {
+        let Some(picture) = self.pictures.get(&request.picture) else {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 5);
+            return;
+        };
+        if picture.owner != id {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 5);
+            return;
+        }
+        if matches!(picture.source, PictureSource::Solid(_)) {
+            // A solid has no attributes; naming it as a target is `BadMatch`
+            // (C-68).
+            self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 5);
+            return;
+        }
+        let drawable_is_pixmap = matches!(
+            picture.source,
+            PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)
+        );
+        let Some(attributes) = self.picture_attributes(
+            id,
+            sequence,
+            opcode,
+            5,
+            request.value_mask,
+            &AttributeValues::from(&request.value_list),
+            drawable_is_pixmap,
+        ) else {
+            return;
+        };
+        let Some(picture) = self.pictures.get_mut(&request.picture) else {
+            return;
+        };
+        if request.value_mask & CP_REPEAT != 0 {
+            picture.repeat_normal = attributes.repeat_normal;
+        }
+        if request.value_mask & CP_POLY_EDGE != 0 {
+            picture.poly_smooth = attributes.poly_smooth;
+        }
+        if request.value_mask & CP_CLIP_MASK != 0 {
+            // `ClipMask=None` removes the clip (C-66).
+            picture.clip = None;
+        }
+        if request.value_mask & (CP_CLIP_XORIGIN | CP_CLIP_YORIGIN) != 0 {
+            if let Some(clip) = picture.clip.as_mut() {
+                if request.value_mask & CP_CLIP_XORIGIN != 0 {
+                    clip.origin_x = attributes.clip_origin.0;
+                }
+                if request.value_mask & CP_CLIP_YORIGIN != 0 {
+                    clip.origin_y = attributes.clip_origin.1;
+                }
+            }
+        }
+    }
+
+    fn render_set_clip(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_set_picture_clip_rectangles_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 6, error);
+                return;
+            }
+        };
+        self.set_picture_clip(id, sequence, opcode, &request);
+    }
+
+    fn set_picture_clip(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &SetPictureClipRectanglesRequest,
+    ) {
+        let Some(picture) = self.pictures.get(&request.picture) else {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 6);
+            return;
+        };
+        if picture.owner != id {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 6);
+            return;
+        }
+        if matches!(picture.source, PictureSource::Solid(_)) {
+            self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 6);
+            return;
+        }
+        let clip = PictureClip {
+            rects: request
+                .rectangles
+                .iter()
+                .map(|rect| {
+                    RegionRect::new(
+                        rect.x as i32,
+                        rect.y as i32,
+                        rect.width as u32,
+                        rect.height as u32,
+                    )
+                })
+                .collect(),
+            origin_x: request.clip_x_origin,
+            origin_y: request.clip_y_origin,
+        };
+        if let Some(picture) = self.pictures.get_mut(&request.picture) {
+            picture.clip = Some(clip);
+        }
+    }
+
+    fn render_free_picture(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_free_picture_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 7, error);
+                return;
+            }
+        };
+        match self.pictures.get(&request.picture) {
+            Some(picture) if picture.owner == id => {}
+            _ => {
+                self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 7);
+                return;
+            }
+        }
+        if let Some(picture) = self.pictures.remove(&request.picture) {
+            self.release_retained_pixmap(&picture);
+        }
+    }
+
+    fn render_create_solid_fill(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_create_solid_fill_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 33, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !crate::server::owns_xid(client, request.picture) || self.resource_used(request.picture)
+        {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.picture, opcode, 33);
+            return;
+        }
+        if self.picture_count(id) >= PICTURE_LIMIT {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 33);
+            return;
+        }
+        self.pictures.insert(
+            request.picture,
+            Picture {
+                owner: id,
+                format: RenderFormat::Argb32,
+                source: PictureSource::Solid(color_sample(&request.color)),
+                repeat_normal: false,
+                clip: None,
+                poly_smooth: false,
+            },
+        );
+        self.consume_grant(id, request.picture);
+    }
+
+    fn render_composite(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_composite_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 8, error);
+                return;
+            }
+        };
+        self.composite(id, sequence, opcode, &request);
+    }
+
+    fn composite(&mut self, id: ClientId, sequence: u16, opcode: u8, request: &CompositeRequest) {
+        let Some(op) = self.validate_operator(id, sequence, opcode, 8, request.op) else {
+            return;
+        };
+        let Some(src) = self.owned_picture(id, sequence, opcode, 8, request.src) else {
+            return;
+        };
+        let mask = if request.mask == 0 {
+            None
+        } else {
+            match self.owned_picture(id, sequence, opcode, 8, request.mask) {
+                Some(picture) => Some(picture),
+                None => return,
+            }
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, 8, request.dst) else {
+            return;
+        };
+        if matches!(dst.source, PictureSource::Solid(_)) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
+            return;
+        }
+        if request.width == 0 || request.height == 0 {
+            return;
+        }
+        if !self.raster_allowed(request.width, request.height) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 8);
+            return;
+        }
+        let clip = self.destination_clip(&dst);
+        let samples = self.snapshot_source(
+            &src,
+            request.src_x as i32,
+            request.src_y as i32,
+            request.width,
+            request.height,
+        );
+        let mask_alphas = self.snapshot_mask(
+            mask.as_ref(),
+            request.mask_x as i32,
+            request.mask_y as i32,
+            request.width,
+            request.height,
+        );
+        let _ = self.composite_into(
+            &dst,
+            dst.format,
+            (
+                request.dst_x as i32,
+                request.dst_y as i32,
+                request.width,
+                request.height,
+            ),
+            op,
+            &samples,
+            &mask_alphas,
+            &clip,
+        );
+    }
+
+    fn render_fill_rectangles(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_fill_rectangles_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 26, error);
+                return;
+            }
+        };
+        self.fill_rectangles(id, sequence, opcode, &request);
+    }
+
+    fn fill_rectangles(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &FillRectanglesRequest,
+    ) {
+        let Some(op) = self.validate_operator(id, sequence, opcode, 26, request.op) else {
+            return;
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, 26, request.dst) else {
+            return;
+        };
+        if matches!(dst.source, PictureSource::Solid(_)) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 26);
+            return;
+        }
+        let mut total_area: u64 = 0;
+        for rect in &request.rects {
+            total_area = total_area.saturating_add(u64::from(rect.width) * u64::from(rect.height));
+        }
+        if !self.raster_bytes_allowed(total_area) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 26);
+            return;
+        }
+        let clip = self.destination_clip(&dst);
+        let color = color_sample(&request.color);
+        for rect in &request.rects {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let count = rect.width as usize * rect.height as usize;
+            let samples = vec![color; count];
+            let mask_alphas = vec![0xFFFF; count];
+            let _ = self.composite_into(
+                &dst,
+                dst.format,
+                (rect.x as i32, rect.y as i32, rect.width, rect.height),
+                op,
+                &samples,
+                &mask_alphas,
+                &clip,
+            );
+        }
+    }
+
+    fn render_trapezoids(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_trapezoids_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 10, error);
+                return;
+            }
+        };
+        self.trapezoids(id, sequence, opcode, &request);
+    }
+
+    fn trapezoids(&mut self, id: ClientId, sequence: u16, opcode: u8, request: &TrapezoidsRequest) {
+        let Some(op) = self.validate_operator(id, sequence, opcode, 10, request.op) else {
+            return;
+        };
+        let mask_format = if request.mask_format == 0 {
+            None
+        } else {
+            match RenderFormat::from_id(request.mask_format) {
+                Some(format @ (RenderFormat::A1 | RenderFormat::A8)) => Some(format),
+                Some(_) => {
+                    self.send_error(
+                        id,
+                        ERROR_IMPLEMENTATION,
+                        sequence,
+                        request.mask_format,
+                        opcode,
+                        10,
+                    );
+                    return;
+                }
+                None => {
+                    self.render_error(
+                        id,
+                        sequence,
+                        PICT_FORMAT_OFFSET,
+                        request.mask_format,
+                        opcode,
+                        10,
+                    );
+                    return;
+                }
+            }
+        };
+        let Some(src) = self.owned_picture(id, sequence, opcode, 10, request.src) else {
+            return;
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, 10, request.dst) else {
+            return;
+        };
+        if matches!(dst.source, PictureSource::Solid(_)) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 10);
+            return;
+        }
+        // Validate every record before touching pixels (C-69, C-70).
+        let mut traps = Vec::with_capacity(request.traps.len());
+        for trap in &request.traps {
+            match Trap::parse(trap) {
+                Ok(Some(parsed)) => traps.push(parsed),
+                Ok(None) => {}
+                Err(()) => {
+                    self.send_error(id, ERROR_VALUE, sequence, 0, opcode, 10);
+                    return;
+                }
+            }
+        }
+        if traps.is_empty() {
+            return;
+        }
+        let Some(drawable_bounds) = self.drawable_bounds(&dst) else {
+            return;
+        };
+        let origin_x = traps[0].left_at(traps[0].top).floor() as i32;
+        let origin_y = traps[0].top.floor() as i32;
+        let mut bounds: Option<Bounds> = None;
+        for trap in &traps {
+            match bounds.as_mut() {
+                Some(current) => current.include(trap.bounds()),
+                None => bounds = Some(trap.bounds()),
+            }
+        }
+        let Some(bounds) = bounds else {
+            return;
+        };
+        let Some(bounds) = bounds.intersect(drawable_bounds) else {
+            return;
+        };
+        if !self.raster_bytes_allowed(bounds.area()) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 10);
+            return;
+        }
+        let width = (bounds.right - bounds.left) as u16;
+        let height = (bounds.bottom - bounds.top) as u16;
+        let clip = self.destination_clip(&dst);
+        // The request names the source coordinate of the first trap's floored
+        // upper-left; every pixel maps there plus its offset from that origin.
+        // The snapshot is indexed from the union bounds, which may start left
+        // of (or above) the first trap (C-69).
+        let source_x = request.src_x as i32 + (bounds.left - origin_x);
+        let source_y = request.src_y as i32 + (bounds.top - origin_y);
+        let samples = self.snapshot_source(&src, source_x, source_y, width, height);
+        match mask_format {
+            Some(format) => {
+                let mut coverage = vec![0u16; width as usize * height as usize];
+                for trap in &traps {
+                    trap.accumulate(format, &bounds, width, &mut coverage);
+                }
+                let _ = self.composite_into(
+                    &dst,
+                    dst.format,
+                    (bounds.left, bounds.top, width, height),
+                    op,
+                    &samples,
+                    &coverage,
+                    &clip,
+                );
+            }
+            None => {
+                // Each trap composites once, in list order; PolyEdge selects
+                // Sharp (center) or Smooth (17x15) coverage (C-69).
+                let format = if src.poly_smooth {
+                    RenderFormat::A8
+                } else {
+                    RenderFormat::A1
+                };
+                for trap in &traps {
+                    let mut coverage = vec![0u16; width as usize * height as usize];
+                    trap.accumulate(format, &bounds, width, &mut coverage);
+                    let _ = self.composite_into(
+                        &dst,
+                        dst.format,
+                        (bounds.left, bounds.top, width, height),
+                        op,
+                        &samples,
+                        &coverage,
+                        &clip,
+                    );
+                }
+            }
+        }
+    }
+
+    fn validate_operator(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        op: u8,
+    ) -> Option<u8> {
+        if !operator_defined(op) {
+            self.render_error(id, sequence, PICT_OP_OFFSET, u32::from(op), opcode, minor);
+            return None;
+        }
+        match op {
+            OP_SRC | OP_OVER => Some(op),
+            _ => {
+                self.send_error(
+                    id,
+                    ERROR_IMPLEMENTATION,
+                    sequence,
+                    u32::from(op),
+                    opcode,
+                    minor,
+                );
+                None
+            }
+        }
+    }
+
+    fn owned_picture(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        picture: u32,
+    ) -> Option<Picture> {
+        match self.pictures.get(&picture) {
+            Some(record) if record.owner == id => Some(record.clone()),
+            _ => {
+                self.render_error(id, sequence, PICTURE_OFFSET, picture, opcode, minor);
+                None
+            }
+        }
+    }
+
+    /// Destination bounds, picture clip, stacking and SHAPE visibility
+    /// (C-66, C-71).
+    fn destination_clip(&self, picture: &Picture) -> impl Fn(i32, i32) -> bool {
+        let picture_clip = picture.clip.as_ref().map(PictureClip::region);
+        let window_clip = match picture.source {
+            PictureSource::Window(window) => Some((
+                self.effective_clip_region(window),
+                self.child_clip_rects(window),
+            )),
+            _ => None,
+        };
+        move |x: i32, y: i32| {
+            if let Some(region) = &picture_clip {
+                if !region.contains(x, y) {
+                    return false;
+                }
+            }
+            if let Some((region, children)) = &window_clip {
+                if !region.contains(x, y) {
+                    return false;
+                }
+                if children.iter().any(|clip| clip.contains(x, y)) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    fn drawable_bounds(&self, picture: &Picture) -> Option<(i32, i32)> {
+        match picture.source {
+            PictureSource::Window(window) => self
+                .windows
+                .get(&window)
+                .map(|record| (record.width as i32, record.height as i32)),
+            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => self
+                .picture_pixmap(source)
+                .map(|pixmap| (pixmap.width as i32, pixmap.height as i32)),
+            PictureSource::Solid(_) => None,
+        }
+    }
+
+    fn raster_allowed(&self, width: u16, height: u16) -> bool {
+        self.raster_bytes_allowed(u64::from(width) * u64::from(height))
+    }
+
+    fn raster_bytes_allowed(&self, pixels: u64) -> bool {
+        pixels.saturating_mul(4) <= self.host.limits.max_pixmap_bytes as u64
+    }
+}
+
+struct PictureAttributes {
+    repeat_normal: bool,
+    clip_origin: (i16, i16),
+    poly_smooth: bool,
+}
+
+impl Default for PictureAttributes {
+    fn default() -> Self {
+        Self {
+            repeat_normal: false,
+            clip_origin: (0, 0),
+            poly_smooth: false,
+        }
+    }
+}
+
+fn color_sample(color: &COLOR) -> Sample {
+    Sample {
+        red: color.red,
+        green: color.green,
+        blue: color.blue,
+        alpha: color.alpha,
+    }
+}
+
+fn push_row_damage(damage: &mut Vec<Rect>, changed: &[(i32, i32)]) {
+    if changed.is_empty() {
+        return;
+    }
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for (x, y) in changed {
+        min_x = min_x.min(*x);
+        max_x = max_x.max(*x);
+        min_y = min_y.min(*y);
+        max_y = max_y.max(*y);
+    }
+    damage.push(Rect {
+        x: min_x as i16,
+        y: min_y as i16,
+        width: (max_x - min_x + 1) as u16,
+        height: (max_y - min_y + 1) as u16,
+    });
+}
+
+/// Trapezoid geometry in pixel coordinates (16.16 fixed point reduced to
+/// floats).  Endpoints may be reversed; `top`/`bottom` are absolute (C-69).
+struct Trap {
+    top: f64,
+    bottom: f64,
+    left_x1: f64,
+    left_y1: f64,
+    left_x2: f64,
+    left_y2: f64,
+    right_x1: f64,
+    right_y1: f64,
+    right_x2: f64,
+    right_y2: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Bounds {
+    fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.left = self.left.min(other.left);
+        self.top = self.top.min(other.top);
+        self.right = self.right.max(other.right);
+        self.bottom = self.bottom.max(other.bottom);
+    }
+
+    fn intersect(self, other: (i32, i32)) -> Option<Self> {
+        let left = self.left.max(0);
+        let top = self.top.max(0);
+        let right = self.right.min(other.0);
+        let bottom = self.bottom.min(other.1);
+        (right > left && bottom > top).then(|| Self::new(left, top, right, bottom))
+    }
+
+    fn area(self) -> u64 {
+        (self.right - self.left).max(0) as u64 * (self.bottom - self.top).max(0) as u64
+    }
+}
+
+impl Trap {
+    /// Decode one record; `Ok(None)` is an empty trap that does not draw.
+    fn parse(trap: &TRAPEZOID) -> Result<Option<Self>, ()> {
+        let coordinate = |value: i32| value as f64 / 65536.0;
+        let top = coordinate(trap.top);
+        let bottom = coordinate(trap.bottom);
+        if top >= bottom {
+            return Ok(None);
+        }
+        let point = |x: i32, y: i32| (coordinate(x), coordinate(y));
+        let (left_x1, left_y1) = point(trap.left.p1.x, trap.left.p1.y);
+        let (left_x2, left_y2) = point(trap.left.p2.x, trap.left.p2.y);
+        let (right_x1, right_y1) = point(trap.right.p1.x, trap.right.p1.y);
+        let (right_x2, right_y2) = point(trap.right.p2.x, trap.right.p2.y);
+        if left_y1 == left_y2 || right_y1 == right_y2 {
+            return Err(());
+        }
+        let parsed = Self {
+            top,
+            bottom,
+            left_x1,
+            left_y1,
+            left_x2,
+            left_y2,
+            right_x1,
+            right_y1,
+            right_x2,
+            right_y2,
+        };
+        if parsed.left_at(top) > parsed.right_at(top)
+            || parsed.left_at(bottom) > parsed.right_at(bottom)
+        {
+            return Err(());
+        }
+        if parsed.left_at(top) == parsed.right_at(top)
+            && parsed.left_at(bottom) == parsed.right_at(bottom)
+        {
+            return Ok(None);
+        }
+        Ok(Some(parsed))
+    }
+
+    fn left_at(&self, y: f64) -> f64 {
+        interpolate(self.left_x1, self.left_y1, self.left_x2, self.left_y2, y)
+    }
+
+    fn right_at(&self, y: f64) -> f64 {
+        interpolate(
+            self.right_x1,
+            self.right_y1,
+            self.right_x2,
+            self.right_y2,
+            y,
+        )
+    }
+
+    fn bounds(&self) -> Bounds {
+        let mut left = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        for y in [self.top, self.bottom] {
+            left = left.min(self.left_at(y));
+            right = right.max(self.right_at(y));
+        }
+        Bounds::new(
+            left.floor() as i32,
+            self.top.floor() as i32,
+            right.ceil() as i32,
+            self.bottom.ceil() as i32,
+        )
+    }
+
+    /// Add this trap's coverage to the mask grid.  A1 samples the pixel
+    /// centre; A8 counts hits on the centred 17x15 Precise grid (C-69).
+    fn accumulate(&self, format: RenderFormat, bounds: &Bounds, width: u16, coverage: &mut [u16]) {
+        let (grid_x, grid_y) = match format {
+            RenderFormat::A1 => (1u32, 1u32),
+            _ => (17u32, 15u32),
+        };
+        let total = u64::from(grid_x) * u64::from(grid_y);
+        for py in bounds.top..bounds.bottom {
+            for px in bounds.left..bounds.right {
+                let mut hits = 0u64;
+                for sample_y in 0..grid_y {
+                    let y = py as f64 + (sample_y as f64 + 0.5) / grid_y as f64;
+                    if y < self.top || y >= self.bottom {
+                        continue;
+                    }
+                    let left = self.left_at(y);
+                    let right = self.right_at(y);
+                    for sample_x in 0..grid_x {
+                        let x = px as f64 + (sample_x as f64 + 0.5) / grid_x as f64;
+                        if x >= left && x < right {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits == 0 {
+                    continue;
+                }
+                let value = ((hits * 0xFFFF + total / 2) / total) as u16;
+                let index =
+                    (py - bounds.top) as usize * width as usize + (px - bounds.left) as usize;
+                coverage[index] = coverage[index].saturating_add(value);
+            }
+        }
+    }
+}
+
+fn interpolate(x1: f64, y1: f64, x2: f64, y2: f64, y: f64) -> f64 {
+    if y1 == y2 {
+        return x1;
+    }
+    x1 + (x2 - x1) * (y - y1) / (y2 - y1)
+}
+
+/// `QueryPictFormats` reply built directly: the flat generator cannot express
+/// the counted `PICTSCREEN`/`PICTDEPTH` nesting (C-63).
+fn pict_formats_reply(order: ByteOrder, sequence: u16) -> Vec<u8> {
+    let mut formats = Vec::new();
+    let mut push_format = |id: u32,
+                           depth: u8,
+                           red: (u16, u16),
+                           green: (u16, u16),
+                           blue: (u16, u16),
+                           alpha: (u16, u16)| {
+        formats.extend_from_slice(&order.put_u32(id));
+        formats.push(1); // PictType Direct
+        formats.push(depth);
+        formats.extend_from_slice(&[0, 0]);
+        for (shift, mask) in [red, green, blue, alpha] {
+            formats.extend_from_slice(&order.put_u16(shift));
+            formats.extend_from_slice(&order.put_u16(mask));
+        }
+        formats.extend_from_slice(&order.put_u32(0)); // colormap None
+    };
+    push_format(FORMAT_A1_ID, 1, (0, 0), (0, 0), (0, 0), (0, 0x1));
+    push_format(FORMAT_A8_ID, 8, (0, 0), (0, 0), (0, 0), (0, 0xFF));
+    push_format(
+        FORMAT_XRGB24_ID,
+        24,
+        (16, 0xFF),
+        (8, 0xFF),
+        (0, 0xFF),
+        (0, 0),
+    );
+    push_format(
+        FORMAT_ARGB32_ID,
+        32,
+        (16, 0xFF),
+        (8, 0xFF),
+        (0, 0xFF),
+        (24, 0xFF),
+    );
+
+    let mut screens = Vec::new();
+    screens.extend_from_slice(&order.put_u32(4)); // num_depths
+    screens.extend_from_slice(&order.put_u32(FORMAT_ARGB32_ID)); // fallback
+    let mut push_depth = |depth: u8, visuals: &[(u32, u32)]| {
+        screens.push(depth);
+        screens.push(0);
+        screens.extend_from_slice(&order.put_u16(visuals.len() as u16));
+        screens.extend_from_slice(&[0; 4]);
+        for (visual, format) in visuals {
+            screens.extend_from_slice(&order.put_u32(*visual));
+            screens.extend_from_slice(&order.put_u32(*format));
+        }
+    };
+    push_depth(1, &[]);
+    push_depth(8, &[]);
+    push_depth(24, &[(crate::setup::ROOT_VISUAL, FORMAT_XRGB24_ID)]);
+    push_depth(32, &[]);
+
+    let total = 32 + formats.len() + screens.len() + 4;
+    let units = ((total - 32) / 4) as u32;
+    let mut reply = Vec::with_capacity(total);
+    reply.push(1);
+    reply.push(0);
+    reply.extend_from_slice(&order.put_u16(sequence));
+    reply.extend_from_slice(&order.put_u32(units));
+    reply.extend_from_slice(&order.put_u32(4)); // num_formats
+    reply.extend_from_slice(&order.put_u32(1)); // num_screens
+    reply.extend_from_slice(&order.put_u32(4)); // num_depths
+    reply.extend_from_slice(&order.put_u32(1)); // num_visuals
+    reply.extend_from_slice(&order.put_u32(1)); // num_subpixel
+    reply.extend_from_slice(&[0; 4]);
+    reply.extend_from_slice(&formats);
+    reply.extend_from_slice(&screens);
+    reply.extend_from_slice(&order.put_u32(0)); // SubPixel Unknown
+    reply
+}

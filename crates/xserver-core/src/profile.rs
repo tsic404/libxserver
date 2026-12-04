@@ -10,8 +10,10 @@ use crate::registry::ExtensionDescriptor;
 pub const ENABLED_XC_MISC: u32 = 0x1;
 /// `enabled_extensions` bit for SHAPE 1.1 (C-32).
 pub const ENABLED_SHAPE: u32 = 0x2;
+/// `enabled_extensions` bit for RENDER 0.11 (C-32).
+pub const ENABLED_RENDER: u32 = 0x4;
 
-const KNOWN_BITS: u32 = ENABLED_XC_MISC | ENABLED_SHAPE;
+const KNOWN_BITS: u32 = ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -50,6 +52,12 @@ pub fn select_with_linked(
             return Err(ProfileError::Unavailable("SHAPE"));
         }
         selected.push(crate::registry::shape_extension());
+    }
+    if enabled & ENABLED_RENDER != 0 {
+        if linked & ENABLED_RENDER == 0 {
+            return Err(ProfileError::Unavailable("RENDER"));
+        }
+        selected.push(crate::registry::render_extension());
     }
     Ok(selected)
 }

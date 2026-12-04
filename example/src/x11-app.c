@@ -49,6 +49,16 @@
 #define SHAPE_OP_SET 0
 #define SHAPE_KIND_BOUNDING 0
 
+/* RENDER 0.11 minors in the declared subset. */
+#define RENDER_QUERY_VERSION 0
+#define RENDER_QUERY_PICT_FORMATS 1
+#define RENDER_CREATE_PICTURE 4
+#define RENDER_TRAPEZOIDS 10
+#define RENDER_FILL_RECTANGLES 26
+#define RENDER_CREATE_SOLID_FILL 33
+#define RENDER_OP_SRC 1
+#define RENDER_OP_OVER 3
+
 #define EVENT_KEY_PRESS 2
 #define EVENT_KEY_RELEASE 3
 #define EVENT_BUTTON_PRESS 4
@@ -621,6 +631,316 @@ static int shape_demo_loop(struct client *client, int width, int height, int ins
     return 0;
 }
 
+
+/* ------------------------------------------------------------ render demo */
+
+static void write_request(struct client *client, const uint8_t *request,
+                          size_t length) {
+    if (!write_all(client->fd, request, length)) {
+        fprintf(stderr, "x11-app: write failed\n");
+    }
+}
+
+static bool render_query_version(struct client *client, uint8_t major,
+                                 uint32_t *reply_major,
+                                 uint32_t *reply_minor) {
+    uint8_t request[12];
+    memset(request, 0, sizeof(request));
+    request[0] = major;
+    request[1] = RENDER_QUERY_VERSION;
+    put16(request + 2, 3);
+    put32(request + 4, 0);
+    put32(request + 8, 11);
+    write_request(client, request, sizeof(request));
+    uint8_t reply[64];
+    if (read_packet(client, reply, sizeof(reply)) != 1) {
+        return false;
+    }
+    *reply_major = get32(reply + 8);
+    *reply_minor = get32(reply + 12);
+    return true;
+}
+
+struct pict_formats {
+    uint32_t xrgb24;
+    uint32_t a8;
+};
+
+static bool render_query_formats(struct client *client, uint8_t major,
+                                 struct pict_formats *formats) {
+    uint8_t request[4] = {major, RENDER_QUERY_PICT_FORMATS, 1, 0};
+    write_request(client, request, sizeof(request));
+    static uint8_t reply[4096];
+    if (read_packet(client, reply, sizeof(reply)) != 1) {
+        return false;
+    }
+    uint32_t num_formats = get32(reply + 8);
+    size_t cursor = 32;
+    uint32_t a8 = 0;
+    for (uint32_t index = 0; index < num_formats; index++) {
+        uint32_t id = get32(reply + cursor);
+        uint8_t depth = reply[cursor + 5];
+        uint16_t red_mask = (uint16_t)(reply[cursor + 10] |
+                                       (reply[cursor + 11] << 8));
+        uint16_t alpha_mask = (uint16_t)(reply[cursor + 22] |
+                                         (reply[cursor + 23] << 8));
+        if (depth == 8 && alpha_mask == 0xffu) {
+            a8 = id;
+        }
+        if (depth == 24 && red_mask == 0xffu && alpha_mask == 0 && red_mask != 0) {
+            /* XRGB24 is confirmed through the screen visual mapping below. */
+        }
+        cursor += 28;
+    }
+    /* Screens follow the format table: depth 24 maps the root visual. */
+    uint32_t num_depths = get32(reply + cursor);
+    cursor += 8; /* num_depths and fallback */
+    uint32_t xrgb24 = 0;
+    for (uint32_t depth_index = 0; depth_index < num_depths; depth_index++) {
+        uint8_t depth = reply[cursor];
+        uint16_t visuals = (uint16_t)(reply[cursor + 2] |
+                                      (reply[cursor + 3] << 8));
+        cursor += 8;
+        for (uint16_t visual_index = 0; visual_index < visuals; visual_index++) {
+            uint32_t visual = get32(reply + cursor);
+            uint32_t format = get32(reply + cursor + 4);
+            if (depth == 24 && visual == 0x21u) {
+                xrgb24 = format;
+            }
+            cursor += 8;
+        }
+    }
+    if (xrgb24 == 0 || a8 == 0) {
+        return false;
+    }
+    formats->xrgb24 = xrgb24;
+    formats->a8 = a8;
+    return true;
+}
+
+static void render_create_picture(struct client *client, uint8_t major,
+                                  uint32_t picture, uint32_t drawable,
+                                  uint32_t format) {
+    uint8_t request[20];
+    memset(request, 0, sizeof(request));
+    request[0] = major;
+    request[1] = RENDER_CREATE_PICTURE;
+    put16(request + 2, 5);
+    put32(request + 4, picture);
+    put32(request + 8, drawable);
+    put32(request + 12, format);
+    put32(request + 16, 0);
+    write_request(client, request, sizeof(request));
+}
+
+static void render_fill_rectangles(struct client *client, uint8_t major,
+                                   uint32_t picture, uint32_t color,
+                                   int16_t x, int16_t y, uint16_t width,
+                                   uint16_t height) {
+    uint8_t request[28];
+    memset(request, 0, sizeof(request));
+    request[0] = major;
+    request[1] = RENDER_FILL_RECTANGLES;
+    put16(request + 2, 7);
+    request[4] = RENDER_OP_SRC;
+    put32(request + 8, picture);
+    /* COLOR is premultiplied CARD16 channels. */
+    put16(request + 12, (uint16_t)(((color >> 16) & 0xffu) * 257u));
+    put16(request + 14, (uint16_t)(((color >> 8) & 0xffu) * 257u));
+    put16(request + 16, (uint16_t)((color & 0xffu) * 257u));
+    put16(request + 18, 0xffffu);
+    put16(request + 20, (uint16_t)x);
+    put16(request + 22, (uint16_t)y);
+    put16(request + 24, width);
+    put16(request + 26, height);
+    write_request(client, request, sizeof(request));
+}
+
+static void render_create_solid(struct client *client, uint8_t major,
+                                uint32_t picture, uint16_t red, uint16_t green,
+                                uint16_t blue, uint16_t alpha) {
+    uint8_t request[16];
+    memset(request, 0, sizeof(request));
+    request[0] = major;
+    request[1] = RENDER_CREATE_SOLID_FILL;
+    put16(request + 2, 4);
+    put32(request + 4, picture);
+    put16(request + 8, red);
+    put16(request + 10, green);
+    put16(request + 12, blue);
+    put16(request + 14, alpha);
+    write_request(client, request, sizeof(request));
+}
+
+static int32_t fixed16(double value) {
+    return (int32_t)(value * 65536.0);
+}
+
+static void render_trapezoid(struct client *client, uint8_t major, uint32_t src,
+                             uint32_t dst, uint32_t a8_format) {
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    request[0] = major;
+    request[1] = RENDER_TRAPEZOIDS;
+    put16(request + 2, 16); /* header plus one 40-byte trap */
+    request[4] = RENDER_OP_OVER;
+    put32(request + 8, src);
+    put32(request + 12, dst);
+    put32(request + 16, a8_format);
+    put16(request + 20, 2); /* src_x: floored upper-left of the first trap */
+    put16(request + 22, 2); /* src_y */
+    const double values[10] = {
+        2.0, 9.0,                             /* top, bottom */
+        2.0 + 33.0 / 64.0, 2.0,               /* left p1 */
+        2.0 + 33.0 / 64.0, 9.0,               /* left p2 */
+        12.0, 2.0,                            /* right p1 */
+        10.0, 9.0,                            /* right p2 */
+    };
+    for (int index = 0; index < 10; index++) {
+        put32(request + 24 + (size_t)index * 4, (uint32_t)fixed16(values[index]));
+    }
+    write_request(client, request, sizeof(request));
+}
+
+static uint32_t render_get_pixel(struct client *client, uint32_t window, int16_t x,
+                              int16_t y) {
+    uint8_t request[20];
+    memset(request, 0, sizeof(request));
+    request[0] = 73; /* GetImage */
+    request[1] = 2;  /* ZPixmap */
+    put16(request + 2, 5);
+    put32(request + 4, window);
+    put16(request + 8, (uint16_t)x);
+    put16(request + 10, (uint16_t)y);
+    put16(request + 12, 1);
+    put16(request + 14, 1);
+    put32(request + 16, 0xffffffffu);
+    write_request(client, request, sizeof(request));
+    static uint8_t reply[64];
+    if (read_packet(client, reply, sizeof(reply)) != 1) {
+        return 0xffffffffu;
+    }
+    return get32(reply + 32);
+}
+
+static int render_demo_loop(struct client *client, int exit_after_ms) {
+    uint8_t major = 0;
+    if (!shape_query_extensions(client, "RENDER", &major)) {
+        log_event(client, "\"event\":\"render_unavailable\"");
+        uint64_t start = now_ms();
+        while (now_ms() - start < (uint64_t)exit_after_ms) {
+            struct pollfd fds[2] = {{.fd = client->fd, .events = POLLIN},
+                                    {.fd = STDIN_FILENO, .events = POLLIN}};
+            int ready = poll(fds, 2, 20);
+            if (ready <= 0) {
+                continue;
+            }
+            if (fds[1].revents & (POLLIN | POLLHUP)) {
+                return 0;
+            }
+            if (fds[0].revents & POLLIN) {
+                uint8_t packet[256];
+                int type = read_packet(client, packet, sizeof(packet));
+                if (type < 0) {
+                    return 0;
+                }
+                if (type == 0) {
+                    log_event(client, "\"event\":\"error\",\"code\":%u,"
+                                      "\"request\":%u",
+                              packet[1],
+                              (uint16_t)(packet[10] | (packet[11] << 8)));
+                }
+            }
+        }
+        return 0;
+    }
+    uint32_t version_major = 0;
+    uint32_t version_minor = 0;
+    if (!render_query_version(client, major, &version_major, &version_minor) ||
+        version_major != 0 || version_minor != 11) {
+        log_event(client, "\"event\":\"render_version_mismatch\"");
+        return 1;
+    }
+    struct pict_formats formats = {0};
+    if (!render_query_formats(client, major, &formats)) {
+        log_event(client, "\"event\":\"render_formats_missing\"");
+        return 1;
+    }
+    uint32_t window = new_id(client);
+    uint32_t picture = new_id(client);
+    uint32_t background = 0;
+    create_window(client, window, client->root, 0, 0, 16, 12, 0, 1, 0,
+                  CW_BACK_PIXEL, &background, 1);
+    map_window(client, window);
+    render_create_picture(client, major, picture, window, formats.xrgb24);
+    render_fill_rectangles(client, major, picture, 0x0000ffu, 0, 0, 16, 12);
+    client->main_window = window;
+    log_event(client, "\"event\":\"render_ready\",\"window\":%u,\"picture\":%u,"
+                      "\"xrgb24\":%u,\"a8\":%u",
+              window, picture, formats.xrgb24, formats.a8);
+    log_event(client, "\"event\":\"render_readback\",\"phase\":\"before\","
+                      "\"p0\":%u,\"p2\":%u,\"p4\":%u",
+              render_get_pixel(client, window, 0, 4),
+              render_get_pixel(client, window, 2, 4),
+              render_get_pixel(client, window, 4, 4));
+
+    uint64_t start = now_ms();
+    bool applied = false;
+    while (now_ms() - start < (uint64_t)exit_after_ms) {
+        struct pollfd fds[2] = {{.fd = client->fd, .events = POLLIN},
+                                {.fd = STDIN_FILENO, .events = POLLIN}};
+        int ready = poll(fds, 2, 20);
+        if (ready <= 0) {
+            continue;
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP)) {
+            char line[64];
+            ssize_t got = read(STDIN_FILENO, line, sizeof(line) - 1);
+            if (got <= 0) {
+                break;
+            }
+            line[got] = '\0';
+            if (!applied && strstr(line, "apply") != NULL) {
+                uint32_t solid = new_id(client);
+                render_create_solid(client, major, solid, 0xffffu, 0, 0, 0xffffu);
+                render_trapezoid(client, major, solid, picture, formats.a8);
+                applied = true;
+                log_event(client, "\"event\":\"render_applied\",\"solid\":%u",
+                          solid);
+                log_event(client, "\"event\":\"render_readback\",\"phase\":\"after\","
+                                  "\"p0\":%u,\"p2\":%u,\"p4\":%u",
+                          render_get_pixel(client, window, 0, 4),
+                          render_get_pixel(client, window, 2, 4),
+                          render_get_pixel(client, window, 4, 4));
+            } else if (strstr(line, "quit") != NULL) {
+                break;
+            }
+        }
+        if (fds[0].revents & POLLIN) {
+            uint8_t packet[256];
+            int type = read_packet(client, packet, sizeof(packet));
+            if (type < 0) {
+                break;
+            }
+            if (type == 0) {
+                log_event(client, "\"event\":\"error\",\"code\":%u,"
+                                  "\"request\":%u",
+                          packet[1], (uint16_t)(packet[10] | (packet[11] << 8)));
+            }
+        }
+    }
+    if (!applied) {
+        log_event(client, "\"event\":\"render_not_applied\"");
+        return 1;
+    }
+    log_event(client, "\"event\":\"closing\"");
+    close(client->fd);
+    if (client->log != NULL) {
+        fclose(client->log);
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     struct client client = {0};
     const char *socket_path = NULL;
@@ -656,10 +976,12 @@ int main(int argc, char *argv[]) {
         {"shape-demo", no_argument, NULL, 'S'},
         {"shape-inset", required_argument, NULL, 'i'},
         {"shape-size", required_argument, NULL, 'z'},
+        {"render-demo", no_argument, NULL, 'R'},
         {NULL, 0, NULL, 0},
     };
     bool make_popup = true;
     bool shape_demo = false;
+    bool render_demo = false;
     int shape_inset = 20;
     int shape_width = 200;
     int shape_height = 200;
@@ -680,6 +1002,7 @@ int main(int argc, char *argv[]) {
         case 'S': shape_demo = true; break;
         case 'i': shape_inset = atoi(optarg); break;
         case 'z': sscanf(optarg, "%d,%d", &shape_width, &shape_height); break;
+        case 'R': render_demo = true; break;
         default: return 2;
         }
     }
@@ -708,6 +1031,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     client.next_id = 1;
+    if (render_demo) {
+        return render_demo_loop(&client, 30000);
+    }
     if (shape_demo) {
         return shape_demo_loop(&client, shape_width, shape_height, shape_inset, 30000);
     }

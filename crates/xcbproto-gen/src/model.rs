@@ -244,7 +244,10 @@ impl Schema {
 pub fn load(path: &Path, import_root: &Path) -> GenResult<Schema> {
     let mut schema = Schema::default();
     let mut visiting = Vec::new();
-    load_into(path, import_root, &mut schema, &mut visiting)?;
+    // Imported documents contribute types, enums and errors only.  Extension
+    // XML may reuse a core request name in its own minor-opcode namespace
+    // (RENDER renames CreateCursor), so imported requests are not merged.
+    load_into(path, import_root, &mut schema, &mut visiting, true)?;
     Ok(schema)
 }
 
@@ -253,6 +256,7 @@ fn load_into(
     import_root: &Path,
     schema: &mut Schema,
     visiting: &mut Vec<PathBuf>,
+    is_root: bool,
 ) -> GenResult<()> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if visiting.contains(&canonical) {
@@ -323,7 +327,7 @@ fn load_into(
                         ),
                     ));
                 }
-                load_into(&import_path, import_root, schema, visiting)?;
+                load_into(&import_path, import_root, schema, visiting, false)?;
             }
             "struct" => {
                 let name = required_attr(child, "name", &file)?;
@@ -451,7 +455,7 @@ fn load_into(
                     },
                 );
             }
-            "request" => {
+            "request" if is_root => {
                 let name = required_attr(child, "name", &file)?;
                 let opcode = parse_attr::<u8>(child, "opcode", &file)?.ok_or_else(|| {
                     GenError::new(
@@ -485,6 +489,7 @@ fn load_into(
                     },
                 );
             }
+            "request" => {}
             "union" => {
                 let name = required_attr(child, "name", &file)?;
                 insert_type(

@@ -129,6 +129,7 @@ fn config_for(base: &Path) -> GenConfig {
             base.join("extensions/libxserver-test.xml"),
             base.join("vendor/xcb-proto-1.17.0/src/xc_misc.xml"),
             base.join("vendor/xcb-proto-1.17.0/src/shape.xml"),
+            base.join("vendor/xcb-proto-1.17.0/src/render.xml"),
         ],
         selection_file: base.join("selection.txt"),
         lock_file: base.join("lock/xcb-proto-1.17.0.sha256"),

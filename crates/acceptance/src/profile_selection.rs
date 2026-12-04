@@ -31,7 +31,7 @@ pub fn run() -> Result<(), String> {
         "unlinked XC-MISC selection was accepted"
     );
     ensure!(
-        matches!(select(0x4), Err(ProfileError::UnknownBits(0x4))),
+        matches!(select(0x8), Err(ProfileError::UnknownBits(0x8))),
         "unknown selection bit was accepted"
     );
 
