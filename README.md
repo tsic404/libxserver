@@ -75,20 +75,27 @@ weston 15.0.1 as the nested-session parent; see `example/deps.lock`.
 
 ```sh
 cargo build --workspace
-tests/acceptance/run-all.sh
+cargo test --workspace      # G1/G2 framework tests
+tests/acceptance/run-all.sh # build + framework tests + G3 C-host carriers
 ```
 
-Each case is executable on its own:
+G1 and G2 assertions are framework tests under `crates/acceptance/tests/`.
+Each test is named for its observable result and keeps the design TC in a
+comment. Filter one case with, for example:
 
 ```sh
-tests/acceptance/TC-03/run.sh
-tests/acceptance/TC-20/run.sh
+cargo test -p acceptance get_geometry_request_reply
 ```
 
-G3 cases install the built `libxserver.so`, compile `tests/c/xsv_host.c`
-independently against the public header, and run one scenario per case with no
-Wayland session. `TC-21` also checks the exported entry points and the dynamic
-dependencies of the shared library.
+The G3 headless C-host cases remain per-case executable carriers because they
+install the built `libxserver.so`, compile `tests/c/xsv_host.c` independently
+against the public header, and run one scenario per case with no Wayland
+session. `tests/acceptance/run-abi.sh` runs them all; each case is also
+executable on its own:
+
+```sh
+tests/acceptance/TC-20/run.sh
+```
 
 The G4 real-compositor UAT runs separately because it needs a nested Wayland
 session:
@@ -110,8 +117,8 @@ generator at build time. Regenerate it with:
 cargo run --offline -p xcbproto-gen
 ```
 
-TC-01 regenerates twice in separate clean locations, compares the artifacts
-byte for byte, and checks them against the checked-in copy. The G2
+The generator test regenerates twice in separate clean locations, compares the
+artifacts byte for byte, and checks them against the checked-in copy. The G2
 `ListExtensions` reply is written by the extension registry because the
 upstream schema expresses it as a list of variable-length `STR` records; the
 `GetImage` reply data is a rest-of-frame byte list from the same schema.
@@ -125,10 +132,10 @@ crates/xserver-core/     sessions, resources, drawing, extension registry,
                          embedded surfaces, frames, and seat input
 crates/xserver-abi/      the `libxserver.so` C ABI
 include/libxserver.h     public declarations, records, and numeric values
-crates/acceptance/       TC-1..TC-33 assertions and drivers
+crates/acceptance/       G1/G2 framework tests and the G3 C-host driver
 tests/c/xsv_host.c       headless C host for abort, frames, and input
 example/                 real wlroots compositor host and its UAT clients
-tests/acceptance/        one executable carrier per TC
+tests/acceptance/        G3 per-case carriers and G4 UAT carriers
 docs/                    declared protocol subset and behavior notes
 vendor/                  unmodified locked xcb-proto 1.17.0 input
 extensions/              separate extension XML input
