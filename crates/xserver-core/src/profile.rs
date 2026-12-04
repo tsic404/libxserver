@@ -8,8 +8,10 @@ use crate::registry::ExtensionDescriptor;
 
 /// `enabled_extensions` bit for XC-MISC 1.1 (C-32).
 pub const ENABLED_XC_MISC: u32 = 0x1;
+/// `enabled_extensions` bit for SHAPE 1.1 (C-32).
+pub const ENABLED_SHAPE: u32 = 0x2;
 
-const KNOWN_BITS: u32 = ENABLED_XC_MISC;
+const KNOWN_BITS: u32 = ENABLED_XC_MISC | ENABLED_SHAPE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -42,6 +44,12 @@ pub fn select_with_linked(
             return Err(ProfileError::Unavailable("XC-MISC"));
         }
         selected.push(crate::registry::xc_misc_extension());
+    }
+    if enabled & ENABLED_SHAPE != 0 {
+        if linked & ENABLED_SHAPE == 0 {
+            return Err(ProfileError::Unavailable("SHAPE"));
+        }
+        selected.push(crate::registry::shape_extension());
     }
     Ok(selected)
 }

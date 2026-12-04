@@ -13,6 +13,7 @@ core CreateGC
 core ChangeGC
 core FreeGC
 core PolyFillRectangle
+core PolyFillArc
 core GetImage
 core UnmapWindow
 core GrabPointer
@@ -32,6 +33,17 @@ extension Echo32
 extension GetVersion
 extension GetXIDRange
 extension GetXIDList
+
+# Standard SHAPE 1.1 (vendor/xcb-proto-1.17.0/src/shape.xml).
+extension QueryVersion
+extension Rectangles
+extension Mask
+extension Combine
+extension Offset
+extension QueryExtents
+extension SelectInput
+extension InputSelected
+extension GetRectangles
 
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).

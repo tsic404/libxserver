@@ -1,10 +1,12 @@
-# Declared protocol subset (G2, G3, G5a, G5b)
+# Declared protocol subset (G2, G3, G5a, G5b, G6)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
-(C-4–C-27, AC-6–AC-19, TC-11–TC-33), its G5a addendum, and its G5b addendum at
+(C-4–C-27, AC-6–AC-19, TC-11–TC-33), its G5a addendum, its G5b addendum at
 `tsic/libxserver-design@10844118a97ec01be3ec9016714d5e82c8173d3a`
-(C-32–C-35; AC-22–AC-31). Codecs come from the locked upstream
+(C-32–C-35; AC-22–AC-31), and the G6 addendum at
+`tsic/libxserver-design@186f107c2042c2cd523e1f7795ddcef7c1d6a021`
+(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
 design-contract change, not an implementation detail.
@@ -15,10 +17,11 @@ design-contract change, not an implementation detail.
   the configured cookie. Each authentication field is padded independently.
 - Setup failure uses the setup failure envelope; setup never advances the
   request sequence. The advertised request cap is 4,096 four-byte units.
-- One depth-24 TrueColor root (`0x25`), one screen, one pixmap format
-  (24/32/32), and one visual (`0x21`). Image and bitmap orders are fixed
-  `LSBFirst`, independent of the connection order. Root size comes from the
-  host configuration.
+- One depth-24 TrueColor root (`0x25`), one screen, one visual (`0x21`), and
+  two depths: 24 with one visual and a 24/32/32 pixmap format, plus depth 1
+  with no visuals and a 1/1/32 pixmap format (C-36). Image and bitmap orders
+  are fixed `LSBFirst`, independent of the connection order. Root size comes
+  from the host configuration.
 - Each client receives a disjoint XID base and the 18-bit mask `0x3FFFF`.
 
 ## Core requests
@@ -40,13 +43,14 @@ design-contract change, not an implementation detail.
 | `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
 | `QueryKeymap` | 44 | 32 bytes of pressed keycodes; all zero while the seat is inactive |
 | `ListFontsWithInfo` | 50 | No fonts: exactly one 60-byte terminator with `name_len = 0` |
-| `CreatePixmap` | 53 | Depth 24, pixel storage initialized to zero, `BadAlloc` over the configured budget |
+| `CreatePixmap` | 53 | Depths 24 and 1, storage initialized to zero, `BadAlloc` over the configured budget |
 | `FreePixmap` | 54 | Release the resource |
-| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background` |
+| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`; the GC depth comes from its drawable |
 | `ChangeGC` | 56 | Same four values |
 | `FreeGC` | 60 | Release the resource |
-| `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent |
-| `GetImage` | 73 | Viewable windows and pixmaps, `ZPixmap` depth 24, rectangle fully on screen for windows, `plane_mask` applied, child subtree and border bands composed, pixmap visual `None`, data always LSBFirst |
+| `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent, depth-1 fills use plane-mask bit 0 and the foreground bit (C-46) |
+| `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps |
+| `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` only at depth 24; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at both depths; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
 
@@ -146,7 +150,8 @@ state. Unmatched releases are ignored.
 - Unknown windows/drawables/GCs and cross-client creation -> `BadWindow`,
   `BadDrawable`, `BadGC`, or `BadIDChoice` as applicable.
 - `InputOnly` draw destinations, depth/class mismatches, out-of-bounds
-  `GetImage`, and unsupported `XYBitmap` -> `BadMatch`/`BadImplementation`.
+  `GetImage`, `XYPixmap`, and `ZPixmap` at depth 1 -> `BadMatch` or
+  `BadImplementation` as applicable; `XYBitmap` on depth 24 -> `BadValue`.
 - Configure/reparent/properties/atoms/colormaps/other visuals, font loading,
   keyboard mapping requests, pointer warping, passive grabs, and cursor
   objects are outside the subset.
@@ -169,6 +174,43 @@ state. Unmatched releases are ignored.
 - The test profile registers `LIBXSERVER-TEST` (major 1, minor 0). Its
   `Echo32` request (minor 1) returns its `CARD32` argument. The profile is
   test-only; builds that do not register it advertise no extension.
+
+## SHAPE 1.1
+
+`xsv_config` version 2 with `XSV_EXTENSION_SHAPE` (`0x2`) registers the standard
+`SHAPE` extension (major version 1, minor version 1). The selection is
+independent of XC-MISC; `0x3` enables both and `ListExtensions` reports them in
+bytewise name order. SHAPE adds one ordinary event (`ShapeNotify` at relative
+0) and no error codes.
+
+- `QueryVersion` (minor 0) takes no arguments and returns 1.1. Minor 1–4 are
+  `Rectangles`, `Mask`, `Combine`, and `Offset`; minors 5–8 are
+  `QueryExtents`, `SelectInput`, `InputSelected`, and `GetRectangles`.
+- Client `Bounding`, `Clip`, and `Input` regions use the window's interior
+  origin. `Rectangles` installs the union of its list (possibly empty); `Mask`
+  installs set bits of a depth-1 pixmap and `None` removes the region; `Offset`
+  moves an existing region and leaves an absent one absent.
+- Every source is translated by the request offset before the operation.
+  `Set` installs the source; with an explicit destination `Union` and
+  `Intersect` combine both, `Subtract` removes the source from the
+  destination, and `Invert` removes the destination from the source. An absent
+  destination leaves `Union` absent, installs the source for `Intersect`,
+  subtracts from the default for `Subtract`, and becomes empty for `Invert`.
+- `QueryExtents` and `GetRectangles` report client regions without effective
+  clipping; an absent region reports the window default and a false shaped
+  flag. Effective bounding intersects the client bounding with the default;
+  effective clip and input also intersect effective bounding. Effective clip
+  limits output and child visibility, and pointer hit testing skips windows
+  outside effective input.
+- A visible shape change damages the affected surface and zeroes pixels
+  outside effective bounding; areas inside bounding but outside clip show
+  `BorderPixel`. `ShapeNotify` follows each connection's own `SelectInput`
+  selection and uses its byte order and sequence.
+- Invalid kinds, operations, ordering values, and selection booleans are
+  `BadValue`; a false ordering claim, a `Clip` operation on `InputOnly`, a
+  wrong-depth mask, or an `InputOnly` clip source is `BadMatch`; missing
+  windows and non-`None` pixmaps report `BadWindow` and `BadPixmap`. Root
+  bounding edits are ignored without changing the root.
 
 ## XC-MISC 1.1
 

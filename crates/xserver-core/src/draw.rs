@@ -28,6 +28,17 @@ pub struct Rect {
     pub height: u16,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Arc {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    /// Degrees times 64, counterclockwise from the positive x axis.
+    pub angle1: i16,
+    pub angle2: i16,
+}
+
 pub const PIXEL_MASK: u32 = 0x00FF_FFFF;
 
 /// Fill each rectangle in request order, drawing overlap once per covering
@@ -86,4 +97,75 @@ pub fn gx(function: u8, source: u32, destination: u32) -> u32 {
         _ => !0,
     };
     value & PIXEL_MASK
+}
+
+/// Pixels covered by one `ArcPieSlice` arc (C-46).  Angles are in 1/64 degree
+/// units; a sweep of one full turn or more keeps the whole ellipse.
+pub fn arc_pixels(arc: &Arc, drawable_width: u32, drawable_height: u32) -> Vec<(i32, i32)> {
+    let mut covered = Vec::new();
+    if arc.width == 0 || arc.height == 0 {
+        return covered;
+    }
+    let center_x = arc.x as f64 + arc.width as f64 / 2.0;
+    let center_y = arc.y as f64 + arc.height as f64 / 2.0;
+    let radius_x = arc.width as f64 / 2.0;
+    let radius_y = arc.height as f64 / 2.0;
+    let start = arc.angle1 as f64 / 64.0;
+    let sweep = (arc.angle2 as f64 - arc.angle1 as f64) / 64.0;
+    let full = sweep.abs() >= 360.0;
+    let x0 = (arc.x as i32).max(0);
+    let y0 = (arc.y as i32).max(0);
+    let x1 = (arc.x as i32 + arc.width as i32).min(drawable_width as i32);
+    let y1 = (arc.y as i32 + arc.height as i32).min(drawable_height as i32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let dx = (x as f64 + 0.5 - center_x) / radius_x;
+            // Screen y grows downward; negate to keep X11's counterclockwise
+            // angle convention.
+            let dy = (center_y - (y as f64 + 0.5)) / radius_y;
+            if dx * dx + dy * dy > 1.0 {
+                continue;
+            }
+            if !full {
+                let angle = dy.atan2(dx).to_degrees();
+                let relative = (angle - start).rem_euclid(360.0);
+                let inside = if sweep >= 0.0 {
+                    relative <= sweep
+                } else {
+                    (360.0 - relative).rem_euclid(360.0) <= -sweep
+                };
+                if !inside {
+                    continue;
+                }
+            }
+            covered.push((x, y));
+        }
+    }
+    covered
+}
+
+/// Depth-24 solid arc fill under the GC function, plane mask, and foreground
+/// (C-13, C-46).
+pub fn fill_arcs<F>(
+    pixels: &mut [u32],
+    drawable_width: u16,
+    drawable_height: u16,
+    gc: &Gc,
+    arcs: &[Arc],
+    covered: F,
+) where
+    F: Fn(i32, i32) -> bool,
+{
+    let source = gc.foreground & gc.plane_mask;
+    for arc in arcs {
+        for (x, y) in arc_pixels(arc, drawable_width as u32, drawable_height as u32) {
+            if covered(x, y) {
+                continue;
+            }
+            let index = y as usize * drawable_width as usize + x as usize;
+            let destination = pixels[index];
+            let result = gx(gc.function, source, destination);
+            pixels[index] = (result & gc.plane_mask) | (destination & !gc.plane_mask) & PIXEL_MASK;
+        }
+    }
 }

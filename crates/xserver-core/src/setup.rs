@@ -70,9 +70,10 @@ pub fn failure(order: ByteOrder, reason: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Setup success reply advertising one depth-24 TrueColor screen, the request
-/// cap, and this client's XID allocation. Image and bitmap orders are fixed
-/// independently of the connection order (C-4).
+/// Setup success reply advertising one TrueColor root at depth 24 plus the
+/// depth-1 bitmaps every profile offers (C-4, C-36), the request cap, and this
+/// client's XID allocation.  Image and bitmap orders are fixed independently
+/// of the connection order.
 pub fn success(
     order: ByteOrder,
     base: u32,
@@ -104,7 +105,7 @@ pub fn success(
     push_u16(&mut body, VENDOR.len() as u16);
     push_u16(&mut body, max_request_units);
     body.push(1); // roots
-    body.push(1); // pixmap formats
+    body.push(2); // pixmap formats
     body.push(0); // image byte order: LSBFirst
     body.push(0); // bitmap bit order: LSBFirst
     body.push(32); // bitmap scanline unit
@@ -118,6 +119,7 @@ pub fn success(
     }
     // One FORMAT: depth, bits per pixel, scanline pad, five pad bytes.
     body.extend_from_slice(&[24, 32, 32, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(&[1, 1, 32, 0, 0, 0, 0, 0]);
     // SCREEN.
     push_u32(&mut body, ROOT_WINDOW);
     push_u32(&mut body, ROOT_COLORMAP);
@@ -134,7 +136,7 @@ pub fn success(
     body.push(0); // backing stores
     body.push(0); // save unders
     body.push(24); // root depth
-    body.push(1); // allowed depths
+    body.push(2); // allowed depths
                   // DEPTH: depth, pad, visuals count, four pad bytes.
     body.push(24);
     body.push(0);
@@ -149,6 +151,8 @@ pub fn success(
     push_u32(&mut body, 0x0000_FF00);
     push_u32(&mut body, 0x0000_00FF);
     body.extend_from_slice(&[0; 4]);
+    // DEPTH 1: no visuals, eight-byte record.
+    body.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
 
     let units = (body.len() - 8) / 4;
     body[6..8].copy_from_slice(&order.put_u16(units as u16));

@@ -9,23 +9,28 @@
 //! leases, seat input and focus, and a bounded dispatch loop behind the C ABI
 //! exported by `xserver-abi`.
 
+pub mod bitmap;
 pub mod draw;
 pub mod embed;
 pub mod host;
 pub mod input;
 pub mod poll;
 pub mod profile;
+pub mod region;
 pub mod registry;
 pub mod server;
 pub mod setup;
+pub mod shape;
 
-pub use draw::{Gc, Rect};
+pub use bitmap::Bitmap;
+pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
-pub use profile::{ProfileError, ENABLED_XC_MISC};
+pub use profile::{ProfileError, ENABLED_SHAPE, ENABLED_XC_MISC};
+pub use region::{Region, RegionRect};
 pub use registry::{
-    test_extension, test_registry, xc_misc_extension, ExtensionDescriptor, ExtensionKind,
-    ExtensionRegistry, RegisteredExtension, RegistryError,
+    shape_extension, test_extension, test_registry, xc_misc_extension, ExtensionDescriptor,
+    ExtensionKind, ExtensionRegistry, RegisteredExtension, RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

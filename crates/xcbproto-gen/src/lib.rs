@@ -40,6 +40,7 @@ impl GenConfig {
             extension_files: vec![
                 root.join("extensions/libxserver-test.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/xc_misc.xml"),
+                root.join("vendor/xcb-proto-1.17.0/src/shape.xml"),
             ],
             selection_file: root.join("codegen/selection.txt"),
             lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),

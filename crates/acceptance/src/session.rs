@@ -123,6 +123,8 @@ pub struct Client {
     pub max_request_units: u16,
     pub image_byte_order: u8,
     pub bitmap_bit_order: u8,
+    /// Bytes already read from the stream while checking for pending data.
+    pending: Vec<u8>,
 }
 
 impl Client {
@@ -162,6 +164,7 @@ impl Client {
             max_request_units: 0,
             image_byte_order: 0,
             bitmap_bit_order: 0,
+            pending: Vec::new(),
         };
         if head[0] == 1 {
             client
@@ -219,7 +222,8 @@ impl Client {
 
     pub fn packet(&mut self) -> Vec<u8> {
         let mut head = [0u8; 8];
-        read_exact(&mut self.stream, &mut head).expect("read packet header");
+        self.read_exact_bytes(&mut head)
+            .expect("read packet header");
         let kind = head[0];
         let mut packet = head.to_vec();
         let rest = if kind == 1 {
@@ -228,15 +232,48 @@ impl Client {
             24
         };
         let mut body = vec![0u8; rest];
-        read_exact(&mut self.stream, &mut body).expect("read packet body");
+        self.read_exact_bytes(&mut body).expect("read packet body");
         packet.extend_from_slice(&body);
         packet
     }
 
     pub fn event(&mut self) -> Vec<u8> {
         let mut bytes = vec![0u8; 32];
-        read_exact(&mut self.stream, &mut bytes).expect("read event");
+        self.read_exact_bytes(&mut bytes).expect("read event");
         bytes
+    }
+
+    fn read_exact_bytes(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        let mut filled = 0;
+        if !self.pending.is_empty() {
+            let take = out.len().min(self.pending.len());
+            out[..take].copy_from_slice(&self.pending[..take]);
+            self.pending.drain(..take);
+            filled = take;
+        }
+        read_exact(&mut self.stream, &mut out[filled..])
+    }
+
+    /// Read any bytes already waiting on the socket into `pending`.
+    fn fill_pending(&mut self) {
+        self.stream.set_nonblocking(true).expect("set nonblocking");
+        let mut buffer = [0u8; 4096];
+        loop {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => self.pending.extend_from_slice(&buffer[..count]),
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock
+                        || error.kind() == ErrorKind::TimedOut =>
+                {
+                    break
+                }
+                Err(_) => break,
+            }
+        }
+        self.stream
+            .set_nonblocking(false)
+            .expect("restore blocking");
     }
 
     /// Read one event while pumping. A disconnect-driven notification can
@@ -278,6 +315,9 @@ impl Client {
     }
 
     pub fn eof(&mut self) -> bool {
+        if !self.pending.is_empty() {
+            return false;
+        }
         let mut byte = [0u8; 1];
         matches!(self.stream.read(&mut byte), Ok(0))
     }
@@ -340,5 +380,57 @@ pub fn parse_error(order: Order, bytes: &[u8]) -> ErrorPacket {
         bad_value: order.u32(&bytes[4..8]),
         minor: order.u16(&bytes[8..10]),
         major: bytes[10],
+    }
+}
+
+/// A profile registry built from the host's selection bits, before service.
+pub fn server_with_extensions(enabled: u32) -> Server {
+    server_with_extensions_embedded(enabled, false)
+}
+
+/// The same selected profile behind the embedded host drive loop.
+pub fn server_with_extensions_embedded(enabled: u32, embedded: bool) -> Server {
+    let descriptors =
+        xserver_core::profile::select(enabled).expect("linked selection is available");
+    let mut registry = ExtensionRegistry::new();
+    for descriptor in descriptors {
+        registry
+            .register(descriptor)
+            .expect("selected descriptor is complete");
+    }
+    let mut config = ServerConfig::new(COOKIE);
+    config.registry = registry;
+    config.embedded = embedded;
+    Server::new(config).expect("selected profile starts")
+}
+
+/// Send one request that must fail and decode its 32-byte error envelope.
+pub fn expect_error(client: &mut Client, server: &mut Server, request: &[u8]) -> ErrorPacket {
+    client.send_and_pump(server, request);
+    let packet = client.packet();
+    parse_error(client.order, &packet)
+}
+
+/// Discover one extension name and return `(major, first_event, first_error)`.
+pub fn extension_identity(
+    client: &mut Client,
+    server: &mut Server,
+    order: Order,
+    name: &[u8],
+) -> Option<(u8, u8, u8)> {
+    let reply = client.roundtrip(server, &query_extension_request(order, name));
+    if reply[0] != 1 || reply[8] != 1 {
+        return None;
+    }
+    Some((reply[9], reply[10], reply[11]))
+}
+
+impl Client {
+    /// Whether the connection already holds unread bytes (an event or error).
+    pub fn has_pending(&mut self) -> bool {
+        if self.pending.is_empty() {
+            self.fill_pending();
+        }
+        !self.pending.is_empty()
     }
 }

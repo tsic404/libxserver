@@ -42,6 +42,13 @@
 #define GC_PLANE_MASK (1u << 1)
 #define GC_FOREGROUND (1u << 2)
 
+#define OP_CREATE_PIXMAP 53
+#define OP_POLY_FILL_ARC 71
+#define OP_QUERY_EXTENSION 98
+
+#define SHAPE_OP_SET 0
+#define SHAPE_KIND_BOUNDING 0
+
 #define EVENT_KEY_PRESS 2
 #define EVENT_KEY_RELEASE 3
 #define EVENT_BUTTON_PRESS 4
@@ -267,6 +274,71 @@ static uint32_t pack_color(const double rgb[3]) {
     return (r << 16) | (g << 8) | b;
 }
 
+/* ------------------------------------------------------------- shape demo */
+
+static void create_pixmap(struct client *client, uint32_t pixmap, uint32_t drawable,
+                          uint16_t width, uint16_t height) {
+    uint8_t request[16];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CREATE_PIXMAP;
+    request[1] = 1; /* depth */
+    put16(request + 2, 4);
+    put32(request + 4, pixmap);
+    put32(request + 8, drawable);
+    put16(request + 12, width);
+    put16(request + 14, height);
+    write_all(client->fd, request, sizeof(request));
+}
+
+static void create_gc_values(struct client *client, uint32_t gc, uint32_t drawable,
+                             uint32_t mask, const uint32_t *values, size_t count) {
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    request[0] = 55; /* CreateGC */
+    put16(request + 2, (uint16_t)(4 + count));
+    put32(request + 4, gc);
+    put32(request + 8, drawable);
+    put32(request + 12, mask);
+    for (size_t i = 0; i < count; i++) {
+        put32(request + 16 + i * 4, values[i]);
+    }
+    write_all(client->fd, request, 16 + count * 4);
+}
+
+static void poly_fill_arc(struct client *client, uint32_t drawable, uint32_t gc,
+                          int16_t x, int16_t y, uint16_t width, uint16_t height,
+                          int16_t angle1, int16_t angle2) {
+    uint8_t request[24];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_POLY_FILL_ARC;
+    put16(request + 2, 6);
+    put32(request + 4, drawable);
+    put32(request + 8, gc);
+    put16(request + 12, (uint16_t)x);
+    put16(request + 14, (uint16_t)y);
+    put16(request + 16, width);
+    put16(request + 18, height);
+    put16(request + 20, (uint16_t)angle1);
+    put16(request + 22, (uint16_t)angle2);
+    write_all(client->fd, request, 24);
+}
+
+static void shape_mask(struct client *client, uint8_t major, uint32_t window,
+                       uint32_t pixmap) {
+    uint8_t request[20];
+    memset(request, 0, sizeof(request));
+    request[0] = major;
+    request[1] = 2; /* Mask */
+    put16(request + 2, 5);
+    request[4] = SHAPE_OP_SET;
+    request[5] = SHAPE_KIND_BOUNDING;
+    put32(request + 8, window);
+    put16(request + 12, 0);
+    put16(request + 14, 0);
+    put32(request + 16, pixmap);
+    write_all(client->fd, request, sizeof(request));
+}
+
 /* ------------------------------------------------------------------ setup */
 
 static bool connect_display(struct client *client, const char *socket_path,
@@ -423,6 +495,132 @@ static void parse_color(const char *text, double rgb[3]) {
     rgb[2] = (value & 0xffu) / 255.0;
 }
 
+static bool shape_query_extensions(struct client *client, const char *name,
+                                   uint8_t *major) {
+    uint8_t request[24];
+    memset(request, 0, sizeof(request));
+    size_t length = strlen(name);
+    size_t padded = (length + 3u) & ~3u;
+    request[0] = OP_QUERY_EXTENSION;
+    put16(request + 2, (uint16_t)(2 + padded / 4));
+    put16(request + 4, (uint16_t)length);
+    memcpy(request + 8, name, length);
+    if (!write_all(client->fd, request, 8 + padded)) {
+        return false;
+    }
+    uint8_t reply[64];
+    if (read_packet(client, reply, sizeof(reply)) != 1) {
+        return false;
+    }
+    if (reply[8] != 1) {
+        return false;
+    }
+    *major = reply[9];
+    return true;
+}
+
+static void shape_demo_apply(struct client *client, uint8_t major, int width,
+                             int height, int inset) {
+    uint32_t pixmap = new_id(client);
+    uint32_t gc = new_id(client);
+    create_pixmap(client, pixmap, client->root, (uint16_t)width, (uint16_t)height);
+    uint32_t gc_values[2] = {3u, 1u};
+    create_gc_values(client, gc, pixmap, GC_FUNCTION | GC_FOREGROUND, gc_values, 2);
+    poly_fill_arc(client, pixmap, gc, (int16_t)inset, (int16_t)inset,
+                  (uint16_t)(width - 2 * inset), (uint16_t)(height - 2 * inset), 0,
+                  360 * 64);
+    shape_mask(client, major, client->main_window, pixmap);
+    log_event(client,
+              "\"event\":\"shape_applied\",\"window\":%u,\"pixmap\":%u,"
+              "\"inset\":%d",
+              client->main_window, pixmap, inset);
+}
+
+static int shape_demo_loop(struct client *client, int width, int height, int inset,
+                           int exit_after_ms) {
+    uint8_t major = 0;
+    if (!shape_query_extensions(client, "SHAPE", &major)) {
+        log_event(client, "\"event\":\"shape_missing\"");
+        return 1;
+    }
+    uint32_t back = new_id(client);
+    uint32_t front = new_id(client);
+    uint32_t back_gc = new_id(client);
+    uint32_t front_gc = new_id(client);
+    uint32_t back_color = 0x00337744u;
+    uint32_t front_color = 0x002233CCu;
+    uint32_t back_values[2] = {back_color, WATCH_MASK};
+    uint32_t front_values[2] = {front_color, WATCH_MASK};
+    create_window(client, back, client->root, 0, 0, (uint16_t)width,
+                  (uint16_t)height, 0, 1, 0, CW_BACK_PIXEL | CW_EVENT_MASK,
+                  back_values, 2);
+    create_window(client, front, client->root, 0, 0, (uint16_t)width,
+                  (uint16_t)height, 0, 1, 0, CW_BACK_PIXEL | CW_EVENT_MASK,
+                  front_values, 2);
+    create_gc(client, back_gc, back, back_color);
+    create_gc(client, front_gc, front, front_color);
+    poly_fill(client, back, back_gc, 0, 0, (uint16_t)width, (uint16_t)height);
+    poly_fill(client, front, front_gc, 0, 0, (uint16_t)width, (uint16_t)height);
+    map_window(client, back);
+    map_window(client, front);
+    client->main_window = front;
+    log_event(client,
+              "\"event\":\"shape_setup\",\"root\":%u,\"back\":%u,\"front\":%u,"
+              "\"geometry\":\"%d,%d\"",
+              client->root, back, front, width, height);
+    log_event(client, "\"event\":\"mapped\",\"back\":%u,\"front\":%u", back,
+              front);
+
+    uint64_t start = now_ms();
+    bool running = true;
+    while (running && now_ms() - start < (uint64_t)exit_after_ms) {
+        struct pollfd fds[2] = {{.fd = client->fd, .events = POLLIN},
+                                {.fd = STDIN_FILENO, .events = POLLIN}};
+        int ready = poll(fds, 2, 20);
+        if (ready <= 0) {
+            continue;
+        }
+        if (fds[1].revents & (POLLIN | POLLHUP)) {
+            char line[64];
+            ssize_t got = read(STDIN_FILENO, line, sizeof(line) - 1);
+            if (got <= 0) {
+                running = false;
+                continue;
+            }
+            line[got] = '\0';
+            if (strstr(line, "apply") != NULL) {
+                shape_demo_apply(client, major, width, height, inset);
+            } else if (strstr(line, "quit") != NULL) {
+                running = false;
+            }
+        }
+        if (fds[0].revents & POLLIN) {
+            uint8_t packet[256];
+            int type = read_packet(client, packet, sizeof(packet));
+            if (type < 0) {
+                log_event(client, "\"event\":\"connection_closed\"");
+                break;
+            }
+            if (type == 0) {
+                log_event(client, "\"event\":\"error\",\"code\":%u,"
+                                  "\"request\":%u",
+                          packet[1], (uint16_t)(packet[10] | (packet[11] << 8)));
+                continue;
+            }
+            if (type == 1) {
+                continue;
+            }
+            event_from_bytes(client, packet);
+        }
+    }
+    log_event(client, "\"event\":\"closing\"");
+    close(client->fd);
+    if (client->log != NULL) {
+        fclose(client->log);
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     struct client client = {0};
     const char *socket_path = NULL;
@@ -455,9 +653,16 @@ int main(int argc, char *argv[]) {
         {"popup-delay-ms", required_argument, NULL, 'd'},
         {"exit-after-ms", required_argument, NULL, 'e'},
         {"no-popup", no_argument, NULL, 'n'},
+        {"shape-demo", no_argument, NULL, 'S'},
+        {"shape-inset", required_argument, NULL, 'i'},
+        {"shape-size", required_argument, NULL, 'z'},
         {NULL, 0, NULL, 0},
     };
     bool make_popup = true;
+    bool shape_demo = false;
+    int shape_inset = 20;
+    int shape_width = 200;
+    int shape_height = 200;
     int option = 0;
     while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
         switch (option) {
@@ -472,6 +677,9 @@ int main(int argc, char *argv[]) {
         case 'd': popup_delay_ms = atoi(optarg); break;
         case 'e': exit_after_ms = atoi(optarg); break;
         case 'n': make_popup = false; break;
+        case 'S': shape_demo = true; break;
+        case 'i': shape_inset = atoi(optarg); break;
+        case 'z': sscanf(optarg, "%d,%d", &shape_width, &shape_height); break;
         default: return 2;
         }
     }
@@ -500,6 +708,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     client.next_id = 1;
+    if (shape_demo) {
+        return shape_demo_loop(&client, shape_width, shape_height, shape_inset, 30000);
+    }
     client.main_window = new_id(&client);
     client.popup_window = new_id(&client);
     client.main_gc = new_id(&client);

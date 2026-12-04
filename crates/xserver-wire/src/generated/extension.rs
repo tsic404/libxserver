@@ -3,6 +3,63 @@ use crate::{ByteOrder, Cursor, WireError, WireResult, Writer};
 
 
 
+pub type KIND = u8;
+pub type OP = u8;
+pub type PIXMAP = u32;
+pub type WINDOW = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RECTANGLE {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn decode_rectangle(c: &mut Cursor<'_>) -> WireResult<RECTANGLE> {
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    Ok(RECTANGLE { x, y, width, height })
+}
+
+pub fn encode_rectangle(w: &mut Writer, value: &RECTANGLE) -> WireResult<()> {
+    w.write_i16(value.x)?;
+    w.write_i16(value.y)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CombineRequest {
+    pub operation: u8,
+    pub destination_kind: u8,
+    pub source_kind: u8,
+    pub destination_window: u32,
+    pub x_offset: i16,
+    pub y_offset: i16,
+    pub source_window: u32,
+}
+
+pub fn decode_combine_request(order: ByteOrder, frame: &[u8]) -> WireResult<CombineRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(3, true)?;
+    c.require_units(5)?;
+    let operation = c.read_u8()?;
+    let destination_kind = c.read_u8()?;
+    let source_kind = c.read_u8()?;
+    c.skip(1)?;
+    let destination_window = c.read_u32()?;
+    let x_offset = c.read_i16()?;
+    let y_offset = c.read_i16()?;
+    let source_window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(CombineRequest { operation, destination_kind, source_kind, destination_window, x_offset, y_offset, source_window })
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Echo32Request {
     pub value: u32,
@@ -38,6 +95,57 @@ pub fn decode_echo32_reply(order: ByteOrder, frame: &[u8]) -> WireResult<Echo32R
 pub fn encode_echo32_reply(order: ByteOrder, sequence: u16, value: &Echo32Reply) -> WireResult<Vec<u8>> {
     let mut w = Writer::reply(order, 0, sequence, 32)?;
     w.write_u32(value.value)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetRectanglesRequest {
+    pub window: u32,
+    pub source_kind: u8,
+}
+
+pub fn decode_get_rectangles_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetRectanglesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(8, true)?;
+    c.require_units(3)?;
+    let window = c.read_u32()?;
+    let source_kind = c.read_u8()?;
+    c.skip(3)?;
+    c.expect_end()?;
+    Ok(GetRectanglesRequest { window, source_kind })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetRectanglesReply {
+    pub ordering: u8,
+    pub rectangles: Vec<RECTANGLE>,
+}
+
+pub const GET_RECTANGLES_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_rectangles_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetRectanglesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let ordering = header.data;
+    let rectangles_len = c.read_u32()? as usize;
+    c.skip(20)?;
+    let mut rectangles = Vec::with_capacity(rectangles_len);
+    for _ in 0..rectangles_len {
+        rectangles.push(decode_rectangle(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(GetRectanglesReply { ordering, rectangles })
+}
+
+
+pub fn encode_get_rectangles_reply(order: ByteOrder, sequence: u16, value: &GetRectanglesReply) -> WireResult<Vec<u8>> {
+    let rectangles_len = value.rectangles.len();
+    let mut w = Writer::reply(order, value.ordering, sequence, (32) + rectangles_len * 8)?;
+    w.write_u32(rectangles_len as u32)?;
+    w.pad(20)?;
+    for item in &value.rectangles {
+        encode_rectangle(&mut w, item)?;
+    }
     Ok(w.finish())
 }
 
@@ -168,4 +276,248 @@ pub fn encode_get_xidrange_reply(order: ByteOrder, sequence: u16, value: &GetXID
     w.write_u32(value.count)?;
     Ok(w.finish())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputSelectedRequest {
+    pub destination_window: u32,
+}
+
+pub fn decode_input_selected_request(order: ByteOrder, frame: &[u8]) -> WireResult<InputSelectedRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(7, true)?;
+    c.require_units(2)?;
+    let destination_window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(InputSelectedRequest { destination_window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputSelectedReply {
+    pub enabled: u8,
+}
+
+pub const INPUT_SELECTED_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_input_selected_reply(order: ByteOrder, frame: &[u8]) -> WireResult<InputSelectedReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("InputSelectedReply", header.extra_units)); }
+    let enabled = header.data;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(InputSelectedReply { enabled })
+}
+
+
+pub fn encode_input_selected_reply(order: ByteOrder, sequence: u16, value: &InputSelectedReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.enabled, sequence, 32)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MaskRequest {
+    pub operation: u8,
+    pub destination_kind: u8,
+    pub destination_window: u32,
+    pub x_offset: i16,
+    pub y_offset: i16,
+    pub source_bitmap: u32,
+}
+
+pub fn decode_mask_request(order: ByteOrder, frame: &[u8]) -> WireResult<MaskRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(5)?;
+    let operation = c.read_u8()?;
+    let destination_kind = c.read_u8()?;
+    c.skip(2)?;
+    let destination_window = c.read_u32()?;
+    let x_offset = c.read_i16()?;
+    let y_offset = c.read_i16()?;
+    let source_bitmap = c.read_u32()?;
+    c.expect_end()?;
+    Ok(MaskRequest { operation, destination_kind, destination_window, x_offset, y_offset, source_bitmap })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OffsetRequest {
+    pub destination_kind: u8,
+    pub destination_window: u32,
+    pub x_offset: i16,
+    pub y_offset: i16,
+}
+
+pub fn decode_offset_request(order: ByteOrder, frame: &[u8]) -> WireResult<OffsetRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(4)?;
+    let destination_kind = c.read_u8()?;
+    c.skip(3)?;
+    let destination_window = c.read_u32()?;
+    let x_offset = c.read_i16()?;
+    let y_offset = c.read_i16()?;
+    c.expect_end()?;
+    Ok(OffsetRequest { destination_kind, destination_window, x_offset, y_offset })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryExtentsRequest {
+    pub destination_window: u32,
+}
+
+pub fn decode_query_extents_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryExtentsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(5, true)?;
+    c.require_units(2)?;
+    let destination_window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(QueryExtentsRequest { destination_window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryExtentsReply {
+    pub bounding_shaped: u8,
+    pub clip_shaped: u8,
+    pub bounding_shape_extents_x: i16,
+    pub bounding_shape_extents_y: i16,
+    pub bounding_shape_extents_width: u16,
+    pub bounding_shape_extents_height: u16,
+    pub clip_shape_extents_x: i16,
+    pub clip_shape_extents_y: i16,
+    pub clip_shape_extents_width: u16,
+    pub clip_shape_extents_height: u16,
+}
+
+pub const QUERY_EXTENTS_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_extents_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryExtentsReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("QueryExtentsReply", header.extra_units)); }
+    let bounding_shaped = c.read_u8()?;
+    let clip_shaped = c.read_u8()?;
+    c.skip(2)?;
+    let bounding_shape_extents_x = c.read_i16()?;
+    let bounding_shape_extents_y = c.read_i16()?;
+    let bounding_shape_extents_width = c.read_u16()?;
+    let bounding_shape_extents_height = c.read_u16()?;
+    let clip_shape_extents_x = c.read_i16()?;
+    let clip_shape_extents_y = c.read_i16()?;
+    let clip_shape_extents_width = c.read_u16()?;
+    let clip_shape_extents_height = c.read_u16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(QueryExtentsReply { bounding_shaped, clip_shaped, bounding_shape_extents_x, bounding_shape_extents_y, bounding_shape_extents_width, bounding_shape_extents_height, clip_shape_extents_x, clip_shape_extents_y, clip_shape_extents_width, clip_shape_extents_height })
+}
+
+
+pub fn encode_query_extents_reply(order: ByteOrder, sequence: u16, value: &QueryExtentsReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u8(value.bounding_shaped)?;
+    w.write_u8(value.clip_shaped)?;
+    w.pad(2)?;
+    w.write_i16(value.bounding_shape_extents_x)?;
+    w.write_i16(value.bounding_shape_extents_y)?;
+    w.write_u16(value.bounding_shape_extents_width)?;
+    w.write_u16(value.bounding_shape_extents_height)?;
+    w.write_i16(value.clip_shape_extents_x)?;
+    w.write_i16(value.clip_shape_extents_y)?;
+    w.write_u16(value.clip_shape_extents_width)?;
+    w.write_u16(value.clip_shape_extents_height)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryVersionRequest {
+}
+
+pub fn decode_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(QueryVersionRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryVersionReply {
+    pub major_version: u16,
+    pub minor_version: u16,
+}
+
+pub const QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("QueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u16()?;
+    let minor_version = c.read_u16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(QueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_query_version_reply(order: ByteOrder, sequence: u16, value: &QueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.major_version)?;
+    w.write_u16(value.minor_version)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RectanglesRequest {
+    pub operation: u8,
+    pub destination_kind: u8,
+    pub ordering: u8,
+    pub destination_window: u32,
+    pub x_offset: i16,
+    pub y_offset: i16,
+    pub rectangles: Vec<RECTANGLE>,
+}
+
+pub fn decode_rectangles_request(order: ByteOrder, frame: &[u8]) -> WireResult<RectanglesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(1, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let operation = c.read_u8()?;
+    let destination_kind = c.read_u8()?;
+    let ordering = c.read_u8()?;
+    c.skip(1)?;
+    let destination_window = c.read_u32()?;
+    let x_offset = c.read_i16()?;
+    let y_offset = c.read_i16()?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("rectangles", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut rectangles = Vec::with_capacity(count);
+    for _ in 0..count {
+        rectangles.push(decode_rectangle(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(RectanglesRequest { operation, destination_kind, ordering, destination_window, x_offset, y_offset, rectangles })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelectInputRequest {
+    pub destination_window: u32,
+    pub enable: u8,
+}
+
+pub fn decode_select_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<SelectInputRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(6, true)?;
+    c.require_units(3)?;
+    let destination_window = c.read_u32()?;
+    let enable = c.read_u8()?;
+    c.skip(3)?;
+    c.expect_end()?;
+    Ok(SelectInputRequest { destination_window, enable })
+}
+
 
