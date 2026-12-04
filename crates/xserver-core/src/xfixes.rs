@@ -1,0 +1,517 @@
+//! XFIXES 2.0 region resources and GC region clips (C-72–C-76).
+//!
+//! Regions are owned values: an operand must name a live region of the
+//! requesting connection, and a GC clip keeps a snapshot so destroying the
+//! source region never changes the installed clip.  Geometry is evaluated
+//! before clipping to the pixman 16-bit domain `[-32768, 32767)`.
+
+use xserver_wire::generated::core::{ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_REQUEST};
+use xserver_wire::generated::extension::{
+    decode_copy_region_request, decode_create_region_request, decode_destroy_region_request,
+    decode_fetch_region_request, decode_intersect_region_request, decode_region_extents_request,
+    decode_set_gcclip_region_request, decode_subtract_region_request,
+    decode_translate_region_request, decode_union_region_request,
+    decode_xfixes_query_version_request, encode_fetch_region_reply,
+    encode_xfixes_query_version_reply, FetchRegionReply, XfixesQueryVersionReply, RECTANGLE,
+};
+use xserver_wire::ByteOrder;
+
+use crate::region::{Region, RegionRect};
+use crate::server::{ClientId, GcRegionClip, Server};
+
+/// Exclusive upper edge of the pixman 16-bit region domain.
+const DOMAIN_LIMIT: i32 = 32767;
+/// Inclusive lower edge of the pixman 16-bit region domain.
+const DOMAIN_MIN: i32 = -32768;
+
+pub(crate) struct RegionResource {
+    pub(crate) owner: ClientId,
+    pub(crate) region: Region,
+}
+
+/// The pixman 16-bit region domain as one rectangle (C-73).
+fn domain_region() -> Region {
+    Region::from_rect(RegionRect::new(
+        DOMAIN_MIN,
+        DOMAIN_MIN,
+        (DOMAIN_LIMIT - DOMAIN_MIN) as u32,
+        (DOMAIN_LIMIT - DOMAIN_MIN) as u32,
+    ))
+}
+
+fn clip_to_domain(region: Region) -> Region {
+    region.intersect(&domain_region())
+}
+
+fn wire_rect(rect: &RECTANGLE) -> RegionRect {
+    RegionRect::new(
+        rect.x as i32,
+        rect.y as i32,
+        rect.width as u32,
+        rect.height as u32,
+    )
+}
+
+fn to_wire_rect(rect: RegionRect) -> RECTANGLE {
+    RECTANGLE {
+        x: rect.x as i16,
+        y: rect.y as i16,
+        width: rect.width as u16,
+        height: rect.height as u16,
+    }
+}
+
+impl Server {
+    fn xfixes_error_code(&self) -> u8 {
+        self.registry
+            .find_name(b"XFIXES")
+            .and_then(|extension| extension.error_base)
+            .unwrap_or(128)
+    }
+
+    pub(crate) fn bad_region(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        bad: u32,
+        opcode: u8,
+        minor: u16,
+    ) {
+        let code = self.xfixes_error_code();
+        self.send_error(id, code, sequence, bad, opcode, minor);
+    }
+
+    /// A region operand must be live and owned by the requesting connection
+    /// (C-75). `None` is only accepted where a request explicitly allows it.
+    pub(crate) fn region_owned(&self, id: ClientId, region: u32) -> bool {
+        self.regions
+            .get(&region)
+            .map(|resource| resource.owner == id)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn region_value(&self, region: u32) -> Option<Region> {
+        self.regions
+            .get(&region)
+            .map(|resource| resource.region.clone())
+    }
+
+    fn xfixes_region_ready(&self, id: ClientId) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|client| client.xfixes_version)
+            .map(|(major, _)| major >= 2)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn handle_xfixes(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        match minor {
+            0 => self.xfixes_query_version(id, order, sequence, opcode, minor, frame),
+            5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 => {
+                if !self.xfixes_region_ready(id) {
+                    // Region requests are part of the 2.0 declaration (C-72).
+                    self.send_error(id, ERROR_REQUEST, sequence, 0, opcode, minor);
+                    return;
+                }
+                match minor {
+                    5 => self.xfixes_create_region(id, order, sequence, opcode, frame),
+                    10 => self.xfixes_destroy_region(id, order, sequence, opcode, frame),
+                    12 => self.xfixes_copy_region(id, order, sequence, opcode, frame),
+                    13 => self.xfixes_union_region(id, order, sequence, opcode, frame),
+                    14 => self.xfixes_intersect_region(id, order, sequence, opcode, frame),
+                    15 => self.xfixes_subtract_region(id, order, sequence, opcode, frame),
+                    17 => self.xfixes_translate_region(id, order, sequence, opcode, frame),
+                    18 => self.xfixes_region_extents(id, order, sequence, opcode, frame),
+                    19 => self.xfixes_fetch_region(id, order, sequence, opcode, frame),
+                    _ => self.xfixes_set_gc_clip_region(id, order, sequence, opcode, frame),
+                }
+            }
+            _ => self.send_error(id, ERROR_REQUEST, sequence, 0, opcode, minor),
+        }
+    }
+
+    fn xfixes_query_version(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_xfixes_query_version_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, minor, error);
+                return;
+            }
+        };
+        // Cap the offered pair at 2.0 in major/minor order (C-72).
+        let (major, version_minor) = if request.client_major_version < 2 {
+            (
+                request.client_major_version,
+                request.client_minor_version.min(u16::MAX as u32),
+            )
+        } else {
+            (2, 0)
+        };
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.xfixes_version = Some((major as u16, version_minor as u16));
+        }
+        let reply = XfixesQueryVersionReply {
+            major_version: major,
+            minor_version: version_minor,
+        };
+        match encode_xfixes_query_version_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
+        }
+    }
+
+    fn xfixes_create_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_create_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 5, error);
+                return;
+            }
+        };
+        let claimed = self
+            .clients
+            .get(&id)
+            .map(|client| owns_xid(client, request.region) && !self.resource_used(request.region))
+            .unwrap_or(false);
+        if !claimed {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.region, opcode, 5);
+            return;
+        }
+        let region = clip_to_domain(Region::from_rects(request.rectangles.iter().map(wire_rect)));
+        self.regions
+            .insert(request.region, RegionResource { owner: id, region });
+        self.consume_grant(id, request.region);
+    }
+
+    fn xfixes_destroy_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_destroy_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 10, error);
+                return;
+            }
+        };
+        if !self.region_owned(id, request.region) {
+            self.bad_region(id, sequence, request.region, opcode, 10);
+            return;
+        }
+        self.regions.remove(&request.region);
+    }
+
+    fn xfixes_copy_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_copy_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 12, error);
+                return;
+            }
+        };
+        if !self.region_owned(id, request.source) {
+            self.bad_region(id, sequence, request.source, opcode, 12);
+            return;
+        }
+        if !self.region_owned(id, request.destination) {
+            self.bad_region(id, sequence, request.destination, opcode, 12);
+            return;
+        }
+        // The source is read before the destination is replaced, so an alias
+        // copies the pre-request value (C-74).
+        let source = self.region_value(request.source).unwrap_or_default();
+        if let Some(resource) = self.regions.get_mut(&request.destination) {
+            resource.region = source;
+        }
+    }
+
+    /// Validate the two sources and the destination, then run `operation` on
+    /// snapshots before replacing the destination (C-74).
+    fn xfixes_binary_region(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        source1: u32,
+        source2: u32,
+        destination: u32,
+        operation: fn(&Region, &Region) -> Region,
+    ) {
+        if !self.region_owned(id, source1) {
+            self.bad_region(id, sequence, source1, opcode, minor);
+            return;
+        }
+        if !self.region_owned(id, source2) {
+            self.bad_region(id, sequence, source2, opcode, minor);
+            return;
+        }
+        if !self.region_owned(id, destination) {
+            self.bad_region(id, sequence, destination, opcode, minor);
+            return;
+        }
+        let left = self.region_value(source1).unwrap_or_default();
+        let right = self.region_value(source2).unwrap_or_default();
+        let result = operation(&left, &right);
+        if let Some(resource) = self.regions.get_mut(&destination) {
+            resource.region = result;
+        }
+    }
+
+    fn xfixes_union_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_union_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 13, error);
+                return;
+            }
+        };
+        self.xfixes_binary_region(
+            id,
+            sequence,
+            opcode,
+            13,
+            request.source1,
+            request.source2,
+            request.destination,
+            Region::union,
+        );
+    }
+
+    fn xfixes_intersect_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_intersect_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 14, error);
+                return;
+            }
+        };
+        self.xfixes_binary_region(
+            id,
+            sequence,
+            opcode,
+            14,
+            request.source1,
+            request.source2,
+            request.destination,
+            Region::intersect,
+        );
+    }
+
+    fn xfixes_subtract_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_subtract_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 15, error);
+                return;
+            }
+        };
+        self.xfixes_binary_region(
+            id,
+            sequence,
+            opcode,
+            15,
+            request.source1,
+            request.source2,
+            request.destination,
+            Region::subtract,
+        );
+    }
+
+    fn xfixes_translate_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_translate_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 17, error);
+                return;
+            }
+        };
+        if !self.region_owned(id, request.region) {
+            self.bad_region(id, sequence, request.region, opcode, 17);
+            return;
+        }
+        let moved = self
+            .region_value(request.region)
+            .unwrap_or_default()
+            .translate(request.dx as i32, request.dy as i32);
+        let clipped = clip_to_domain(moved);
+        if let Some(resource) = self.regions.get_mut(&request.region) {
+            resource.region = clipped;
+        }
+    }
+
+    fn xfixes_region_extents(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_region_extents_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 18, error);
+                return;
+            }
+        };
+        if !self.region_owned(id, request.source) {
+            self.bad_region(id, sequence, request.source, opcode, 18);
+            return;
+        }
+        if !self.region_owned(id, request.destination) {
+            self.bad_region(id, sequence, request.destination, opcode, 18);
+            return;
+        }
+        let source = self.region_value(request.source).unwrap_or_default();
+        let extents = match source.extents() {
+            Some(rect) => Region::from_rect(rect),
+            None => Region::empty(),
+        };
+        if let Some(resource) = self.regions.get_mut(&request.destination) {
+            resource.region = extents;
+        }
+    }
+
+    fn xfixes_fetch_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_fetch_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 19, error);
+                return;
+            }
+        };
+        if !self.region_owned(id, request.region) {
+            self.bad_region(id, sequence, request.region, opcode, 19);
+            return;
+        }
+        let region = self.region_value(request.region).unwrap_or_default();
+        let extents = region.extents().map(to_wire_rect).unwrap_or(RECTANGLE {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
+        let reply = FetchRegionReply {
+            extents,
+            rectangles: region.rects().iter().copied().map(to_wire_rect).collect(),
+        };
+        match encode_fetch_region_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, opcode, 19, error),
+        }
+    }
+
+    fn xfixes_set_gc_clip_region(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_set_gcclip_region_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 20, error);
+                return;
+            }
+        };
+        let gc_owner = self.gcs.get(&request.gc).map(|resource| resource.owner);
+        if gc_owner != Some(id) {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, opcode, 20);
+            return;
+        }
+        if request.region == 0 {
+            if let Some(resource) = self.gcs.get_mut(&request.gc) {
+                resource.region_clip = None;
+            }
+            return;
+        }
+        if !self.region_owned(id, request.region) {
+            self.bad_region(id, sequence, request.region, opcode, 20);
+            return;
+        }
+        let region = self.region_value(request.region).unwrap_or_default();
+        if let Some(resource) = self.gcs.get_mut(&request.gc) {
+            resource.region_clip = Some(GcRegionClip {
+                region,
+                x: request.x_origin as i32,
+                y: request.y_origin as i32,
+            });
+        }
+    }
+}
+
+fn owns_xid(client: &crate::server::Client, xid: u32) -> bool {
+    xid != 0 && (xid & !client.mask) == client.base
+}

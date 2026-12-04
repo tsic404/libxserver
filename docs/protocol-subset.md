@@ -1,4 +1,4 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6)
+# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
@@ -6,7 +6,9 @@ against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
 `tsic/libxserver-design@10844118a97ec01be3ec9016714d5e82c8173d3a`
 (C-32–C-35; AC-22–AC-31), and the G6 addendum at
 `tsic/libxserver-design@186f107c2042c2cd523e1f7795ddcef7c1d6a021`
-(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). Codecs come from the locked upstream
+(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78), and the G8 addendum at
+`tsic/libxserver-design@d7db6e81491f9d8d5061ca698218f126d934ce02`
+(C-72–C-84; AC-73–AC-84; TC-121–TC-142). Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
 design-contract change, not an implementation detail.
@@ -163,8 +165,10 @@ state. Unmatched releases are ignored.
   `QueryExtension` reports `present = 0` with zero bases, and extension-range
   opcodes yield `BadRequest`.
 - `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
-  unknown bits or selections this artifact does not link return `XSV_INVALID`
-  without creating an instance. Version 1 records keep their v0 behavior and
+  bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), and `0x8` (XFIXES plus
+  DAMAGE as a pair) are selectable; unknown bits or selections this artifact
+  does not link return
+  `XSV_INVALID` without creating an instance. Version 1 records keep their v0 behavior and
   ignore trailing bytes. The profile is fixed per instance.
 - Registration is complete before the first client; a descriptor without a
   handler for every declared request prevents service. Major opcodes use
@@ -269,6 +273,70 @@ and `QueryExtension` reports a dynamic major in 128–255 with zero bases.
   reserved, and list length is also bounded by `max_output_bytes` with a
   32-byte header and four bytes per ID.
 - A grant counts only when its reply is queued. A successful window, pixmap,
-  or GC create consumes that ID's grant in the same commit; a failed create
-  leaves it intact. Freeing the resource or closing the connection makes the
+  GC, XFIXES region, or DAMAGE create consumes that ID's grant in the same
+  commit; a failed create leaves it intact. Freeing the resource or closing the connection makes the
   ID eligible again. A reply that cannot be admitted commits no grant.
+
+## XFIXES 2.0 regions
+
+`xsv_config` version 2 with `XSV_EXTENSION_XFIXES_DAMAGE` (`0x8`) registers the
+standard `XFIXES` extension together with `DAMAGE` 1.1. Either both are present
+or the selection fails; a partial pair never creates an instance. XFIXES
+declares no ordinary events and `BadRegion` at relative error 0.
+
+- `QueryVersion` (minor 0) caps the offered pair at 2.0 in major/minor order,
+  per connection. Region requests require a negotiated major of at least 2.
+  Excluded and out-of-set minors yield `BadRequest`.
+- `CreateRegion` (minor 5) claims an ID and installs the union of its
+  rectangles; `DestroyRegion` (10) releases it. Origins are signed, sizes are
+  unsigned, zero-area rectangles contribute nothing, and geometry is clipped
+  to the pixman 16-bit domain `[-32768, 32767)` without wrapping.
+- `CopyRegion` (12), `UnionRegion` (13), `IntersectRegion` (14), and
+  `SubtractRegion` (15) replace an existing destination from snapshots of the
+  sources; `TranslateRegion` (17) moves a region and re-clips it;
+  `RegionExtents` (18) writes the tight bounding rectangle or an empty region.
+- `FetchRegion` (19) returns tight extents and nonoverlapping YX-banded
+  rectangles, with two four-byte reply units per rectangle and no separate
+  count. An empty region has zero extents and no rectangles.
+- `SetGCClipRegion` (20) stores a snapshot of the region with a signed origin,
+  or `None` to remove it. Core fills intersect that clip, translated by the
+  origin, with drawable bounds, child visibility, and the effective SHAPE
+  clip. An empty snapshot suppresses drawing; moving or destroying the source
+  region never changes an installed clip.
+- Region operands must be live and owned by the requesting connection; absent,
+  foreign, wrong-type, or forbidden `None` operands yield `BadRegion`. Only a
+  GC's owner may install its clip; a missing or foreign GC yields `BadGC`.
+
+## DAMAGE 1.1
+
+The pair selection also registers `DAMAGE` (major 1, minor 1) with
+`DamageNotify` at relative event 0 and `BadDamage` at relative error 0.
+
+- `QueryVersion` (minor 0) caps the pair at 1.1 per connection. `Create` (1),
+  `Destroy` (2), and `Subtract` (3) require a negotiated version; `Add` (4)
+  requires 1.1. Requests before negotiation and excluded minors yield
+  `BadRequest`.
+- `Create` claims a monitor ID for one drawable and report level. Only the
+  owner may use or destroy the monitor. A viewable window starts with its
+  visible interior as initial damage; a pixmap or unmapped window starts
+  empty. Destroying the window or freeing the pixmap ends its monitors, and
+  reused drawable IDs never resume old monitors.
+- Each level keeps its own accumulation: `RawRectangles` reports every
+  nonempty source, `DeltaRectangles` reports only new coverage,
+  `BoundingBox` reports the accumulated extents when they grow, and
+  `NonEmpty` reports the empty-to-nonempty transition with the whole drawable.
+  Multi-rectangle reports set the `0x80` more bit on all but the last event.
+- `Subtract` removes the intersection of `repair` and the accumulation
+  (`None` removes all), writes what was removed into `parts` when present, and
+  immediately reports a nonempty remainder in the monitor's form. With no
+  remainder no event is sent. `RawRectangles` validates operands without
+  changing `parts` or reporting.
+- Damage comes from committed X pixel writes and from `Add`, clipped to the
+  drawable. Host frames and visibility changes add no X damage; events do not
+  wait for frame presentation. Events carry the recipient's byte order and
+  sequence, the watched and monitor XIDs, level and more bit, drawable-local
+  `area`, screen-relative interior `geometry` for windows, `(0, 0)` origin for
+  pixmaps, and one timestamp per report.
+- Absent, foreign, or wrong-type monitor IDs yield `BadDamage`; missing or
+  wrong-type drawables yield `BadDrawable`; `InputOnly` drawables yield
+  `BadMatch`; undefined levels yield `BadValue`.

@@ -127,6 +127,12 @@ pub fn encode_trapezoid(w: &mut Writer, value: &TRAPEZOID) -> WireResult<()> {
     Ok(())
 }
 
+pub type GCONTEXT = u32;
+
+pub type REGION = u32;
+
+pub type DAMAGE = u32;
+
 pub const CP_REPEAT: u32 = 1;
 pub const CP_ALPHA_MAP: u32 = 2;
 pub const CP_ALPHA_XORIGIN: u32 = 4;
@@ -141,6 +147,23 @@ pub const CP_POLY_MODE: u32 = 1024;
 pub const CP_DITHER: u32 = 2048;
 pub const CP_COMPONENT_ALPHA: u32 = 4096;
 pub const CP_MASK_DEFINED: u32 = 8191;
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AddRequest {
+    pub drawable: u32,
+    pub region: u32,
+}
+
+pub fn decode_add_request(order: ByteOrder, frame: &[u8]) -> WireResult<AddRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(3)?;
+    let drawable = c.read_u32()?;
+    let region = c.read_u32()?;
+    c.expect_end()?;
+    Ok(AddRequest { drawable, region })
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangePictureRequest {
     pub picture: u32,
@@ -286,6 +309,43 @@ pub fn decode_composite_request(order: ByteOrder, frame: &[u8]) -> WireResult<Co
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CopyRegionRequest {
+    pub source: u32,
+    pub destination: u32,
+}
+
+pub fn decode_copy_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<CopyRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(12, true)?;
+    c.require_units(3)?;
+    let source = c.read_u32()?;
+    let destination = c.read_u32()?;
+    c.expect_end()?;
+    Ok(CopyRegionRequest { source, destination })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateRequest {
+    pub damage: u32,
+    pub drawable: u32,
+    pub level: u8,
+}
+
+pub fn decode_create_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(1, true)?;
+    c.require_units(4)?;
+    let damage = c.read_u32()?;
+    let drawable = c.read_u32()?;
+    let level = c.read_u8()?;
+    c.skip(3)?;
+    c.expect_end()?;
+    Ok(CreateRequest { damage, drawable, level })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreatePictureRequest {
     pub pid: u32,
     pub drawable: u32,
@@ -368,6 +428,30 @@ pub fn decode_create_picture_request(order: ByteOrder, frame: &[u8]) -> WireResu
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateRegionRequest {
+    pub region: u32,
+    pub rectangles: Vec<RECTANGLE>,
+}
+
+pub fn decode_create_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(5, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let region = c.read_u32()?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("rectangles", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut rectangles = Vec::with_capacity(count);
+    for _ in 0..count {
+        rectangles.push(decode_rectangle(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(CreateRegionRequest { region, rectangles })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateSolidFillRequest {
     pub picture: u32,
     pub color: COLOR,
@@ -381,6 +465,81 @@ pub fn decode_create_solid_fill_request(order: ByteOrder, frame: &[u8]) -> WireR
     let color = decode_color(&mut c)?;
     c.expect_end()?;
     Ok(CreateSolidFillRequest { picture, color })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DamageQueryVersionRequest {
+    pub client_major_version: u32,
+    pub client_minor_version: u32,
+}
+
+pub fn decode_damage_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<DamageQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(3)?;
+    let client_major_version = c.read_u32()?;
+    let client_minor_version = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DamageQueryVersionRequest { client_major_version, client_minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DamageQueryVersionReply {
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+pub const DAMAGE_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_damage_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<DamageQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("DamageQueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u32()?;
+    let minor_version = c.read_u32()?;
+    c.skip(16)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(DamageQueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_damage_query_version_reply(order: ByteOrder, sequence: u16, value: &DamageQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.major_version)?;
+    w.write_u32(value.minor_version)?;
+    w.pad(16)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DestroyRequest {
+    pub damage: u32,
+}
+
+pub fn decode_destroy_request(order: ByteOrder, frame: &[u8]) -> WireResult<DestroyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(2)?;
+    let damage = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DestroyRequest { damage })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DestroyRegionRequest {
+    pub region: u32,
+}
+
+pub fn decode_destroy_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<DestroyRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(10, true)?;
+    c.require_units(2)?;
+    let region = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DestroyRegionRequest { region })
 }
 
 
@@ -419,6 +578,56 @@ pub fn decode_echo32_reply(order: ByteOrder, frame: &[u8]) -> WireResult<Echo32R
 pub fn encode_echo32_reply(order: ByteOrder, sequence: u16, value: &Echo32Reply) -> WireResult<Vec<u8>> {
     let mut w = Writer::reply(order, 0, sequence, 32)?;
     w.write_u32(value.value)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FetchRegionRequest {
+    pub region: u32,
+}
+
+pub fn decode_fetch_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<FetchRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(19, true)?;
+    c.require_units(2)?;
+    let region = c.read_u32()?;
+    c.expect_end()?;
+    Ok(FetchRegionRequest { region })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FetchRegionReply {
+    pub extents: RECTANGLE,
+    pub rectangles: Vec<RECTANGLE>,
+}
+
+pub const FETCH_REGION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_fetch_region_reply(order: ByteOrder, frame: &[u8]) -> WireResult<FetchRegionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let extents = decode_rectangle(&mut c)?;
+    c.skip(16)?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("rectangles", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut rectangles = Vec::with_capacity(count);
+    for _ in 0..count {
+        rectangles.push(decode_rectangle(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(FetchRegionReply { extents, rectangles })
+}
+
+
+pub fn encode_fetch_region_reply(order: ByteOrder, sequence: u16, value: &FetchRegionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, (32) + value.rectangles.len() * 8)?;
+    encode_rectangle(&mut w, &value.extents)?;
+    w.pad(16)?;
+    for item in &value.rectangles {
+        encode_rectangle(&mut w, item)?;
+    }
     Ok(w.finish())
 }
 
@@ -683,6 +892,25 @@ pub fn encode_input_selected_reply(order: ByteOrder, sequence: u16, value: &Inpu
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IntersectRegionRequest {
+    pub source1: u32,
+    pub source2: u32,
+    pub destination: u32,
+}
+
+pub fn decode_intersect_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<IntersectRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(14, true)?;
+    c.require_units(4)?;
+    let source1 = c.read_u32()?;
+    let source2 = c.read_u32()?;
+    let destination = c.read_u32()?;
+    c.expect_end()?;
+    Ok(IntersectRegionRequest { source1, source2, destination })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MaskRequest {
     pub operation: u8,
     pub destination_kind: u8,
@@ -878,6 +1106,23 @@ pub fn decode_rectangles_request(order: ByteOrder, frame: &[u8]) -> WireResult<R
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RegionExtentsRequest {
+    pub source: u32,
+    pub destination: u32,
+}
+
+pub fn decode_region_extents_request(order: ByteOrder, frame: &[u8]) -> WireResult<RegionExtentsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(18, true)?;
+    c.require_units(3)?;
+    let source = c.read_u32()?;
+    let destination = c.read_u32()?;
+    c.expect_end()?;
+    Ok(RegionExtentsRequest { source, destination })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShapeQueryVersionRequest {
 }
 
@@ -935,6 +1180,27 @@ pub fn decode_select_input_request(order: ByteOrder, frame: &[u8]) -> WireResult
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetGCClipRegionRequest {
+    pub gc: u32,
+    pub region: u32,
+    pub x_origin: i16,
+    pub y_origin: i16,
+}
+
+pub fn decode_set_gcclip_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetGCClipRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(20, true)?;
+    c.require_units(4)?;
+    let gc = c.read_u32()?;
+    let region = c.read_u32()?;
+    let x_origin = c.read_i16()?;
+    let y_origin = c.read_i16()?;
+    c.expect_end()?;
+    Ok(SetGCClipRegionRequest { gc, region, x_origin, y_origin })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SetPictureClipRectanglesRequest {
     pub picture: u32,
     pub clip_x_origin: i16,
@@ -959,6 +1225,63 @@ pub fn decode_set_picture_clip_rectangles_request(order: ByteOrder, frame: &[u8]
     }
     c.expect_end()?;
     Ok(SetPictureClipRectanglesRequest { picture, clip_x_origin, clip_y_origin, rectangles })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubtractRequest {
+    pub damage: u32,
+    pub repair: u32,
+    pub parts: u32,
+}
+
+pub fn decode_subtract_request(order: ByteOrder, frame: &[u8]) -> WireResult<SubtractRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(3, true)?;
+    c.require_units(4)?;
+    let damage = c.read_u32()?;
+    let repair = c.read_u32()?;
+    let parts = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SubtractRequest { damage, repair, parts })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubtractRegionRequest {
+    pub source1: u32,
+    pub source2: u32,
+    pub destination: u32,
+}
+
+pub fn decode_subtract_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<SubtractRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(15, true)?;
+    c.require_units(4)?;
+    let source1 = c.read_u32()?;
+    let source2 = c.read_u32()?;
+    let destination = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SubtractRegionRequest { source1, source2, destination })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranslateRegionRequest {
+    pub region: u32,
+    pub dx: i16,
+    pub dy: i16,
+}
+
+pub fn decode_translate_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<TranslateRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(17, true)?;
+    c.require_units(3)?;
+    let region = c.read_u32()?;
+    let dx = c.read_i16()?;
+    let dy = c.read_i16()?;
+    c.expect_end()?;
+    Ok(TranslateRegionRequest { region, dx, dy })
 }
 
 
@@ -996,4 +1319,68 @@ pub fn decode_trapezoids_request(order: ByteOrder, frame: &[u8]) -> WireResult<T
     Ok(TrapezoidsRequest { op, src, dst, mask_format, src_x, src_y, traps })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnionRegionRequest {
+    pub source1: u32,
+    pub source2: u32,
+    pub destination: u32,
+}
+
+pub fn decode_union_region_request(order: ByteOrder, frame: &[u8]) -> WireResult<UnionRegionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(13, true)?;
+    c.require_units(4)?;
+    let source1 = c.read_u32()?;
+    let source2 = c.read_u32()?;
+    let destination = c.read_u32()?;
+    c.expect_end()?;
+    Ok(UnionRegionRequest { source1, source2, destination })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XfixesQueryVersionRequest {
+    pub client_major_version: u32,
+    pub client_minor_version: u32,
+}
+
+pub fn decode_xfixes_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<XfixesQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(3)?;
+    let client_major_version = c.read_u32()?;
+    let client_minor_version = c.read_u32()?;
+    c.expect_end()?;
+    Ok(XfixesQueryVersionRequest { client_major_version, client_minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XfixesQueryVersionReply {
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+pub const XFIXES_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_xfixes_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XfixesQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("XfixesQueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u32()?;
+    let minor_version = c.read_u32()?;
+    c.skip(16)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(XfixesQueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_xfixes_query_version_reply(order: ByteOrder, sequence: u16, value: &XfixesQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.major_version)?;
+    w.write_u32(value.minor_version)?;
+    w.pad(16)?;
+    Ok(w.finish())
+}
 

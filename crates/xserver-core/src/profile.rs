@@ -1,4 +1,4 @@
-//! Host-selected extension profiles (C-32, C-33).
+//! Host-selected extension profiles (C-32, C-33, C-84).
 //!
 //! Build options decide what is linked; this table decides what a selection
 //! enables.  The capability layer never advertises: a selection produces
@@ -12,33 +12,48 @@ pub const ENABLED_XC_MISC: u32 = 0x1;
 pub const ENABLED_SHAPE: u32 = 0x2;
 /// `enabled_extensions` bit for RENDER 0.11 (C-32).
 pub const ENABLED_RENDER: u32 = 0x4;
+/// `enabled_extensions` bit selecting XFIXES and DAMAGE together (C-84).
+pub const ENABLED_XFIXES_DAMAGE: u32 = 0x8;
 
-const KNOWN_BITS: u32 = ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER;
+/// Linked-implementation bits.  The public mask selects extensions, while
+/// these name the implementations a build carries.  XFIXES and DAMAGE share
+/// one public bit but are separate implementations, so a build missing either
+/// half must refuse the pair (C-84).
+pub const LINKED_XFIXES: u32 = 0x8;
+pub const LINKED_DAMAGE: u32 = 0x10;
+
+/// Bits a host may select.  Anything else is an unknown selection (C-32).
+const SELECTABLE_BITS: u32 =
+    ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER | ENABLED_XFIXES_DAMAGE;
+
+/// Every implementation this artifact carries.
+const LINKED_BITS: u32 =
+    ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER | LINKED_XFIXES | LINKED_DAMAGE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
     /// A bit outside the public selection set (C-32).
     UnknownBits(u32),
     /// A known selection this artifact was not built with, or whose required
-    /// dependency is absent (C-33).
+    /// dependency is absent (C-33, C-84).
     Unavailable(&'static str),
 }
 
 /// Turn a version 2 `enabled_extensions` selection into the complete
 /// implementations it enables.  `0` is core-only.
 pub fn select(enabled: u32) -> Result<Vec<ExtensionDescriptor>, ProfileError> {
-    select_with_linked(enabled, KNOWN_BITS)
+    select_with_linked(enabled, LINKED_BITS)
 }
 
-/// The same selection against an explicit set of linked extension bits.
-/// `select` passes every bit this artifact links; a build that omits an
-/// implementation reports that selection as unavailable (C-33).
+/// The same selection against an explicit set of linked implementation bits.
+/// `select` passes every implementation this artifact links; a build that
+/// omits an implementation reports that selection as unavailable (C-33).
 pub fn select_with_linked(
     enabled: u32,
     linked: u32,
 ) -> Result<Vec<ExtensionDescriptor>, ProfileError> {
-    if enabled & !KNOWN_BITS != 0 {
-        return Err(ProfileError::UnknownBits(enabled & !KNOWN_BITS));
+    if enabled & !SELECTABLE_BITS != 0 {
+        return Err(ProfileError::UnknownBits(enabled & !SELECTABLE_BITS));
     }
     let mut selected = Vec::new();
     if enabled & ENABLED_XC_MISC != 0 {
@@ -59,5 +74,40 @@ pub fn select_with_linked(
         }
         selected.push(crate::registry::render_extension());
     }
+    if enabled & ENABLED_XFIXES_DAMAGE != 0 {
+        // The pair is all-or-nothing: a build missing either request set
+        // refuses the selection instead of advertising half of it (C-84).
+        if linked & LINKED_XFIXES == 0 {
+            return Err(ProfileError::Unavailable("XFIXES"));
+        }
+        if linked & LINKED_DAMAGE == 0 {
+            return Err(ProfileError::Unavailable("DAMAGE"));
+        }
+        let xfixes = crate::registry::xfixes_extension();
+        let damage = crate::registry::damage_extension();
+        if !request_sets_complete(&xfixes, &damage) {
+            return Err(ProfileError::Unavailable("XFIXES"));
+        }
+        selected.push(damage);
+        selected.push(xfixes);
+    }
     Ok(selected)
+}
+
+/// The pair's declared request sets, event ranges, and error ranges must be
+/// exactly the contract's (C-72, C-77, C-84). A partial implementation, such
+/// as one missing only `SetGCClipRegion`, never reaches service.
+pub fn request_sets_complete(xfixes: &ExtensionDescriptor, damage: &ExtensionDescriptor) -> bool {
+    let mut xfixes_minors = xfixes.request_minors.clone();
+    xfixes_minors.sort_unstable();
+    let mut damage_minors = damage.request_minors.clone();
+    damage_minors.sort_unstable();
+    xfixes.name == "XFIXES"
+        && xfixes_minors == [0, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20]
+        && xfixes.event_range == 0
+        && xfixes.error_range == 1
+        && damage.name == "DAMAGE"
+        && damage_minors == [0, 1, 2, 3, 4]
+        && damage.event_range == 1
+        && damage.error_range == 1
 }

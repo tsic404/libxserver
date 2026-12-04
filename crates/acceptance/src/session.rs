@@ -125,6 +125,8 @@ pub struct Client {
     pub bitmap_bit_order: u8,
     /// Bytes already read from the stream while checking for pending data.
     pending: Vec<u8>,
+    /// Events read while waiting for a reply; delivered before new bytes.
+    buffered_events: Vec<Vec<u8>>,
 }
 
 impl Client {
@@ -165,6 +167,7 @@ impl Client {
             image_byte_order: 0,
             bitmap_bit_order: 0,
             pending: Vec::new(),
+            buffered_events: Vec::new(),
         };
         if head[0] == 1 {
             client
@@ -238,9 +241,17 @@ impl Client {
     }
 
     pub fn event(&mut self) -> Vec<u8> {
+        if !self.buffered_events.is_empty() {
+            return self.buffered_events.remove(0);
+        }
         let mut bytes = vec![0u8; 32];
         self.read_exact_bytes(&mut bytes).expect("read event");
         bytes
+    }
+
+    /// Preserve one ordinary event read while synchronizing on a reply.
+    pub fn buffer_event(&mut self, bytes: Vec<u8>) {
+        self.buffered_events.push(bytes);
     }
 
     fn read_exact_bytes(&mut self, out: &mut [u8]) -> std::io::Result<()> {
@@ -363,6 +374,7 @@ fn align4(value: usize) -> usize {
 }
 
 /// Error payload decoded from a 32-byte error envelope.
+#[derive(Debug)]
 pub struct ErrorPacket {
     pub code: u8,
     pub sequence: u16,
@@ -428,6 +440,9 @@ pub fn extension_identity(
 impl Client {
     /// Whether the connection already holds unread bytes (an event or error).
     pub fn has_pending(&mut self) -> bool {
+        if !self.buffered_events.is_empty() {
+            return true;
+        }
         if self.pending.is_empty() {
             self.fill_pending();
         }

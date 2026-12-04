@@ -4,7 +4,7 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G7**. G1 is the reproducible
+This repository currently contains **G1 through G8**. G1 is the reproducible
 generator and its wire-byte proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
 tree, software fills and read-back, disconnect cleanup, and explicit extension
@@ -19,7 +19,10 @@ adds depth-1 bitmaps with `XYBitmap` read-back and arc fills, plus the standard
 SHAPE 1.1 profile with client regions, effective clip/input, notifications,
 and shape-aware frames. G7 adds the standard RENDER 0.11 subset: picture
 formats, per-owner pictures with clips, software compositing and trapezoid
-coverage, depth-8/32 pixmaps, and RENDER writes in host frames.
+coverage, depth-8/32 pixmaps, and RENDER writes in host frames. G8 adds the
+standard XFIXES 2.0 region subset with `SetGCClipRegion` and DAMAGE 1.1 on one
+paired profile: region geometry and GC clips restrict core fills, and
+committed writes produce owner-scoped `DamageNotify` reports at four levels.
 
 ## Status
 
@@ -52,6 +55,9 @@ coverage, depth-8/32 pixmaps, and RENDER writes in host frames.
   bounding/clip/input regions, effective clipping of frames and pointer hits,
   per-connection `ShapeNotify`, and protocol-ordered rejection of invalid
   edits.
+- The `xfixes_damage` profile registers XFIXES and DAMAGE together: owned
+  region values, pixman-domain geometry, snapshot GC clips, and DAMAGE
+  monitors whose reports follow committed writes rather than host frames.
 - G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
@@ -71,7 +77,9 @@ C-14–C-27 and AC-12–AC-19 (TC-20–TC-33); G4 covers AC-20–AC-21 (TC-34,
 TC-35). G5a and G5b are pinned to the same repository at
 `10844118a97ec01be3ec9016714d5e82c8173d3a` (C-32–C-35; AC-22–AC-31;
 ADR-002). G6 is pinned at `186f107c2042c2cd523e1f7795ddcef7c1d6a021`
-(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). The declared and locked wire subset
+(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). G8 is pinned at
+`d7db6e81491f9d8d5061ca698218f126d934ce02` (C-72–C-84; AC-73–AC-84;
+TC-121–TC-142). The declared and locked wire subset
 is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
 
@@ -91,15 +99,18 @@ generation is offline and independent of the build location. Upstream XML is
 never modified.
 
 The separate extension inputs are `extensions/libxserver-test.xml` and the
-vendored `vendor/xcb-proto-1.17.0/src/xc_misc.xml` and
-`vendor/xcb-proto-1.17.0/src/shape.xml`; all use the same upstream schema.
+vendored `vendor/xcb-proto-1.17.0/src/xc_misc.xml`, `shape.xml`, `render.xml`,
+`xfixes.xml`, and `damage.xml`; all use the same upstream schema, and selection entries are
+qualified by extension name.
 `codegen/selection.txt` names the core and extension requests to emit plus the
 explicit multi-reply terminator policy.
 
 ## Build and test
 
 Requirements: a Rust toolchain, `cargo`, and a C compiler (`cc`) for the G3
-host. The library itself has no external crates and no system X11, XCB, Xorg,
+host. The XFIXES/DAMAGE acceptance tests also use the pixman development
+package as an independent region oracle; pixman is never linked into the
+library. The library itself has no external crates and no system X11, XCB, Xorg,
 or Wayland development packages. The G4 example separately needs wlroots 0.20.2
 plus Wayland, xkbcommon and pixman development packages, and the UAT needs
 weston 15.0.1 as the nested-session parent; see `example/deps.lock`.

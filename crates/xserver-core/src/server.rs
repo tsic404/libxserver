@@ -85,6 +85,10 @@ pub(crate) struct Client {
     /// IDs reserved by XC-MISC replies that no successful create consumed.
     /// Dropping the client drops them with its allocation (C-35).
     pub(crate) grants: BTreeSet<u32>,
+    /// Last `XFIXES` version this connection negotiated (C-72).
+    pub(crate) xfixes_version: Option<(u16, u16)>,
+    /// Last `DAMAGE` version this connection negotiated (C-77).
+    pub(crate) damage_version: Option<(u16, u16)>,
 }
 
 pub(crate) struct Window {
@@ -129,6 +133,15 @@ pub(crate) struct GcResource {
     /// Drawable depth the GC was created with; drawing elsewhere yields
     /// `BadMatch` (C-36).
     pub(crate) depth: u8,
+    /// Snapshot installed by `SetGCClipRegion` with its signed origin (C-76).
+    pub(crate) region_clip: Option<GcRegionClip>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GcRegionClip {
+    pub(crate) region: crate::region::Region,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
 }
 
 pub(crate) struct CreateWindowEvent {
@@ -253,6 +266,10 @@ pub struct Server {
     pub(crate) poll: Option<PollSet>,
     /// Window and pixmap pixel storage in bytes (C-25).
     pub(crate) pixel_bytes_used: usize,
+    /// XFIXES region values owned by their creating connection (C-73, C-75).
+    pub(crate) regions: BTreeMap<u32, crate::xfixes::RegionResource>,
+    /// DAMAGE monitors, including their per-level accumulation (C-78–C-81).
+    pub(crate) damage_monitors: BTreeMap<u32, crate::damage::DamageMonitor>,
 }
 
 impl Server {
@@ -325,6 +342,8 @@ impl Server {
             host: HostState::new(config.limits, config.embedded),
             poll,
             pixel_bytes_used: width as usize * height as usize * 4,
+            regions: BTreeMap::new(),
+            damage_monitors: BTreeMap::new(),
         })
     }
 
@@ -388,6 +407,8 @@ impl Server {
                 wants_write: false,
                 wants_read: true,
                 grants: BTreeSet::new(),
+                xfixes_version: None,
+                damage_version: None,
             },
         );
         Ok(id)
@@ -724,7 +745,11 @@ impl Server {
             ExtensionKind::XcMisc => self.handle_xc_misc(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Shape => self.handle_shape(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Render => self.handle_render(id, order, sequence, opcode, minor, frame),
-            _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
+            ExtensionKind::XFixes => self.handle_xfixes(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::Damage => self.handle_damage(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
+                self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
+            }
         }
     }
 
@@ -1319,8 +1344,7 @@ impl Server {
         // Preflight the request size before allocating either storage form so
         // an outsized request cannot force a large allocation ahead of
         // `BadAlloc` (C-25, C-36). Depth-1 bitmaps are charged by their padded
-        // scanline storage; every other depth keeps one `u32` per pixel and is
-        // charged the bytes it actually allocates.
+        // scanline storage; the budget counts real bytes in either depth.
         let requested_bytes: u64 = match request.depth {
             1 => Bitmap::storage_bytes(request.width, request.height) as u64,
             _ => request.width as u64 * request.height as u64 * 4,
@@ -1367,6 +1391,11 @@ impl Server {
                 return;
             }
         };
+        // Removing the core pixmap ends its monitors even when a picture keeps
+        // the pixels charged (C-78, C-64).
+        if self.pixmaps.contains_key(&request.pixmap) {
+            self.drop_damage_monitors(request.pixmap);
+        }
         // A picture keeps the pixels charged until the last one goes (C-64).
         if self.retire_pixmap_if_referenced(request.pixmap) {
             return;
@@ -1445,6 +1474,7 @@ impl Server {
                 owner: id,
                 gc,
                 depth: drawable_depth,
+                region_clip: None,
             },
         );
         self.consume_grant(id, request.cid);
@@ -1520,7 +1550,8 @@ impl Server {
                 return;
             }
         };
-        let Some(gc) = self.fill_gc(id, sequence, request.drawable, request.gc, 70) else {
+        let Some((gc, gc_clip)) = self.fill_gc(id, sequence, request.drawable, request.gc, 70)
+        else {
             return;
         };
         let rectangles: Vec<Rect> = request
@@ -1538,6 +1569,7 @@ impl Server {
             sequence,
             request.drawable,
             &gc,
+            gc_clip.as_ref(),
             70,
             FillShape::Rectangles(&rectangles),
         );
@@ -1551,7 +1583,8 @@ impl Server {
                 return;
             }
         };
-        let Some(gc) = self.fill_gc(id, sequence, request.drawable, request.gc, 71) else {
+        let Some((gc, gc_clip)) = self.fill_gc(id, sequence, request.drawable, request.gc, 71)
+        else {
             return;
         };
         let arcs: Vec<Arc> = request
@@ -1571,6 +1604,7 @@ impl Server {
             sequence,
             request.drawable,
             &gc,
+            gc_clip.as_ref(),
             71,
             FillShape::Arcs(&arcs),
         );
@@ -1584,13 +1618,14 @@ impl Server {
         drawable: u32,
         gc_id: u32,
         major: u8,
-    ) -> Option<Gc> {
+    ) -> Option<(Gc, Option<GcRegionClip>)> {
         let Some(resource) = self.gcs.get(&gc_id) else {
             self.send_error(id, ERROR_GCONTEXT, sequence, gc_id, major, 0);
             return None;
         };
         let gc = resource.gc;
         let gc_depth = resource.depth;
+        let region_clip = resource.region_clip.clone();
         let window = self.windows.get(&drawable);
         let drawable_depth = match window {
             Some(window) => {
@@ -1617,16 +1652,76 @@ impl Server {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, drawable, major, 0);
             return None;
         }
-        Some(gc)
+        Some((gc, region_clip))
     }
 
-    /// Solid fill under the GC and the drawable's effective clip (C-13, C-46).
+    /// The pixels a fill may touch: its geometry intersected with the drawable
+    /// bounds, the drawable's effective clip, and the GC region clip (C-76).
+    fn fill_damage_region(
+        &self,
+        drawable: u32,
+        gc_clip: Option<&GcRegionClip>,
+        shape: &FillShape<'_>,
+        clips: &[ClipRect],
+        clip_region: Option<&crate::region::Region>,
+    ) -> crate::region::Region {
+        let Some(bounds) = self.damage_bounds(drawable) else {
+            return crate::region::Region::empty();
+        };
+        let geometry: Vec<crate::region::RegionRect> = match shape {
+            FillShape::Rectangles(rectangles) => rectangles
+                .iter()
+                .map(|rect| {
+                    crate::region::RegionRect::new(
+                        rect.x as i32,
+                        rect.y as i32,
+                        rect.width as u32,
+                        rect.height as u32,
+                    )
+                })
+                .collect(),
+            FillShape::Arcs(arcs) => arcs
+                .iter()
+                .map(|arc| {
+                    crate::region::RegionRect::new(
+                        arc.x as i32,
+                        arc.y as i32,
+                        arc.width as u32,
+                        arc.height as u32,
+                    )
+                })
+                .collect(),
+        };
+        let mut region = crate::region::Region::from_rects(geometry).intersect(&bounds);
+        if let Some(clip_region) = clip_region {
+            region = region.intersect(clip_region);
+        }
+        if let Some(clip) = gc_clip {
+            region = region.intersect(&clip.region.clone().translate(clip.x, clip.y));
+        }
+        if !clips.is_empty() {
+            let cover = crate::region::Region::from_rects(clips.iter().map(|clip| {
+                crate::region::RegionRect::new(
+                    clip.x0,
+                    clip.y0,
+                    (clip.x1 - clip.x0) as u32,
+                    (clip.y1 - clip.y0) as u32,
+                )
+            }));
+            region = region.subtract(&cover);
+        }
+        region
+    }
+
+    /// Solid fill under the GC, the GC region clip, and the drawable's
+    /// effective clip (C-13, C-46, C-76).
     fn fill_drawable(
         &mut self,
         id: ClientId,
         sequence: u16,
         drawable: u32,
         gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
         major: u8,
         shape: FillShape<'_>,
     ) {
@@ -1635,11 +1730,16 @@ impl Server {
             .windows
             .contains_key(&drawable)
             .then(|| self.effective_clip_region(drawable));
+        let damage_region =
+            self.fill_damage_region(drawable, gc_clip, &shape, &clips, clip_region.as_ref());
         let covered = |x: i32, y: i32| {
             clips.iter().any(|clip| clip.contains(x, y))
                 || clip_region
                     .as_ref()
                     .map(|region| !region.contains(x, y))
+                    .unwrap_or(false)
+                || gc_clip
+                    .map(|clip| !clip.region.contains(x - clip.x, y - clip.y))
                     .unwrap_or(false)
         };
         if let Some(window) = self.windows.get_mut(&drawable) {
@@ -1666,6 +1766,7 @@ impl Server {
                 FillShape::Arcs(arcs) => arcs.iter().map(arc_bounding_rect).collect(),
             };
             self.host_draw_window(drawable, &damage);
+            self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
             return;
         }
         let Some(pixmap) = self.pixmaps.get_mut(&drawable) else {
@@ -1675,9 +1776,9 @@ impl Server {
         if let Some(bitmap) = pixmap.bitmap.as_mut() {
             match shape {
                 FillShape::Rectangles(rectangles) => {
-                    bitmap.fill_rectangles(gc, rectangles, |_, _| false)
+                    bitmap.fill_rectangles(gc, rectangles, covered)
                 }
-                FillShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, |_, _| false),
+                FillShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, covered),
             }
         } else {
             match shape {
@@ -1687,7 +1788,7 @@ impl Server {
                     pixmap.height,
                     gc,
                     rectangles,
-                    |_, _| false,
+                    covered,
                 ),
                 FillShape::Arcs(arcs) => fill_arcs(
                     &mut pixmap.pixels,
@@ -1695,10 +1796,11 @@ impl Server {
                     pixmap.height,
                     gc,
                     arcs,
-                    |_, _| false,
+                    covered,
                 ),
             }
         }
+        self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
     }
 
     fn get_image(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -2033,6 +2135,8 @@ impl Server {
             || self.pixmaps.contains_key(&xid)
             || self.gcs.contains_key(&xid)
             || self.pictures.contains_key(&xid)
+            || self.regions.contains_key(&xid)
+            || self.damage_monitors.contains_key(&xid)
     }
 
     /// A window is viewable when it and every ancestor through the root are
@@ -2203,6 +2307,7 @@ impl Server {
         if let Some(parent) = self.windows.get_mut(&window.parent) {
             parent.children.retain(|child| *child != window_id);
         }
+        self.drop_damage_monitors(window_id);
         self.host_destroyed_window(window_id, window.surface, window.mapped, window.parent);
     }
 
@@ -2230,6 +2335,7 @@ impl Server {
             .map(|(pixmap, _)| *pixmap)
             .collect();
         for pixmap in owned_pixmaps {
+            self.drop_damage_monitors(pixmap);
             // Another owner's picture keeps the pixels charged (C-64).
             if self.retire_pixmap_if_referenced(pixmap) {
                 continue;
@@ -2239,6 +2345,8 @@ impl Server {
             }
         }
         self.gcs.retain(|_, gc| gc.owner != id);
+        self.regions.retain(|_, region| region.owner != id);
+        self.drop_client_damage(id);
         self.clients.remove(&id);
         self.host_client_gone(id);
     }

@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn version_2_unknown_bits__return_invalid_without_instance() {
         let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
-        cfg.enabled_extensions = 0x8;
+        cfg.enabled_extensions = 0x10;
         assert!(matches!(
             create(&cfg),
             Err(code) if code == status(Status::Invalid)

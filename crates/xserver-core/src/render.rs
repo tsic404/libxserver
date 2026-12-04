@@ -635,6 +635,84 @@ impl Server {
         damage
     }
 
+    /// Report committed RENDER writes to the destination drawable's DAMAGE
+    /// monitors in drawable-local coordinates (C-79, C-82).
+    fn report_render_damage(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        destination: &Picture,
+        written: Vec<RegionRect>,
+    ) {
+        if written.is_empty() {
+            return;
+        }
+        let drawable = match destination.source {
+            PictureSource::Window(window) => window,
+            PictureSource::LivePixmap(pixmap) => pixmap,
+            _ => return,
+        };
+        let region = Region::from_rects(written);
+        self.damage_drawable(drawable, &region, Some((id, sequence)));
+    }
+
+    /// Pixels a RENDER request commits: its rectangle inside the drawable and
+    /// the destination clip, whether or not the composited values differ from
+    /// the pixels already stored.  A repeated identical fill still writes
+    /// (C-79), and `RawRectangles` reports each nonempty input region (C-80).
+    fn render_write_spans<F>(
+        &self,
+        destination: &Picture,
+        destination_rect: (i32, i32, u16, u16),
+        clip: &F,
+    ) -> Vec<RegionRect>
+    where
+        F: Fn(i32, i32) -> bool,
+    {
+        let (width, height) = match destination.source {
+            PictureSource::Window(window) => {
+                if !self.window_viewable(window) {
+                    return Vec::new();
+                }
+                match self.windows.get(&window) {
+                    Some(record) => (record.width as i32, record.height as i32),
+                    None => return Vec::new(),
+                }
+            }
+            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
+                match self.picture_pixmap(source) {
+                    Some(pixmap) => (pixmap.width as i32, pixmap.height as i32),
+                    None => return Vec::new(),
+                }
+            }
+            PictureSource::Solid(_) => return Vec::new(),
+        };
+        let (dst_x, dst_y, request_width, request_height) = destination_rect;
+        let mut spans = Vec::new();
+        for y in 0..request_height as i32 {
+            let py = dst_y + y;
+            if py < 0 || py >= height {
+                continue;
+            }
+            let mut run: Option<i32> = None;
+            for x in 0..request_width as i32 {
+                let px = dst_x + x;
+                if px >= 0 && px < width && clip(px, py) {
+                    if run.is_none() {
+                        run = Some(px);
+                    }
+                } else if let Some(start) = run.take() {
+                    spans.push(RegionRect::new(start, py, (px - start) as u32, 1));
+                }
+            }
+            if let Some(start) = run {
+                let end = (dst_x + request_width as i32).min(width);
+                spans.push(RegionRect::new(start, py, (end - start) as u32, 1));
+            }
+        }
+        spans
+    }
+
     /// Dispatch one RENDER request (C-62).
     pub(crate) fn handle_render(
         &mut self,
@@ -1220,6 +1298,16 @@ impl Server {
             return;
         }
         let clip = self.destination_clip(&dst);
+        let written = self.render_write_spans(
+            &dst,
+            (
+                request.dst_x as i32,
+                request.dst_y as i32,
+                request.width,
+                request.height,
+            ),
+            &clip,
+        );
         let samples = self.snapshot_source(
             &src,
             request.src_x as i32,
@@ -1248,6 +1336,7 @@ impl Server {
             &mask_alphas,
             &clip,
         );
+        self.report_render_damage(id, sequence, &dst, written);
     }
 
     fn render_fill_rectangles(
@@ -1295,6 +1384,7 @@ impl Server {
         }
         let clip = self.destination_clip(&dst);
         let color = color_sample(&request.color);
+        let mut written = Vec::new();
         for rect in &request.rects {
             if rect.width == 0 || rect.height == 0 {
                 continue;
@@ -1302,6 +1392,11 @@ impl Server {
             let count = rect.width as usize * rect.height as usize;
             let samples = vec![color; count];
             let mask_alphas = vec![0xFFFF; count];
+            written.extend(self.render_write_spans(
+                &dst,
+                (rect.x as i32, rect.y as i32, rect.width, rect.height),
+                &clip,
+            ));
             let _ = self.composite_into(
                 &dst,
                 dst.format,
@@ -1312,6 +1407,7 @@ impl Server {
                 &clip,
             );
         }
+        self.report_render_damage(id, sequence, &dst, written);
     }
 
     fn render_trapezoids(
@@ -1415,6 +1511,8 @@ impl Server {
         let width = (bounds.right - bounds.left) as u16;
         let height = (bounds.bottom - bounds.top) as u16;
         let clip = self.destination_clip(&dst);
+        let written =
+            self.render_write_spans(&dst, (bounds.left, bounds.top, width, height), &clip);
         // The request names the source coordinate of the first trap's floored
         // upper-left; every pixel maps there plus its offset from that origin.
         // The snapshot is indexed from the union bounds, which may start left
@@ -1461,6 +1559,7 @@ impl Server {
                 }
             }
         }
+        self.report_render_damage(id, sequence, &dst, written);
     }
 
     fn validate_operator(
