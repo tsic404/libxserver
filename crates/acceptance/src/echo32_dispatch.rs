@@ -1,3 +1,5 @@
+//! TC-39 / AC-24: discovery and Echo32 follow the allocated major.
+
 use xserver_core::{
     test_extension, ExtensionDescriptor, ExtensionKind, ExtensionRegistry, Server, ServerConfig,
 };

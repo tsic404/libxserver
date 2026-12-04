@@ -6,6 +6,11 @@
 //! `tests/acceptance/` and this crate only provides the driver.
 
 pub mod chost;
+pub mod core_only_profile;
+pub mod echo32_dispatch;
+pub mod extension_discovery;
+pub mod extension_errors;
+pub mod extension_requirements;
 pub mod harness;
 pub mod session;
 pub mod tc01;
@@ -27,9 +32,4 @@ pub mod tc16;
 pub mod tc17;
 pub mod tc18;
 pub mod tc19;
-pub mod tc37;
-pub mod tc38;
-pub mod tc39;
-pub mod tc40;
-pub mod tc51;
 pub mod wirebytes;

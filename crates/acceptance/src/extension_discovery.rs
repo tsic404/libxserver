@@ -1,3 +1,5 @@
+//! TC-37 / AC-23: discovery lists only the selected, complete, exact name.
+
 use crate::ensure;
 use crate::session::{
     default_server, list_extensions_request, query_extension_request, test_server, Client,

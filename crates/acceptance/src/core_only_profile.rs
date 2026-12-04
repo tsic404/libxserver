@@ -1,3 +1,5 @@
+//! TC-51 / AC-22: selection 0 keeps the frozen core-only profile.
+
 use crate::ensure;
 use crate::session::{
     default_server, list_extensions_request, parse_error, query_extension_request, Client,

@@ -1,3 +1,5 @@
+//! TC-40 / AC-24: framed errors keep opcode, minor, sequence and session.
+
 use crate::ensure;
 use crate::session::{
     default_server, list_extensions_request, parse_error, query_extension_request, test_server,
