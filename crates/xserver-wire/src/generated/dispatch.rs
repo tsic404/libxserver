@@ -47,6 +47,19 @@ pub struct ExtensionCodec {
 
 pub static EXTENSIONS: &[ExtensionCodec] = &[
     ExtensionCodec {
+        xname: "DAMAGE",
+        name: "Damage",
+        major_version: 1,
+        minor_version: 1,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "Create", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+            RequestCodec { name: "Destroy", major_opcode: None, minor_opcode: Some(2), codec_only: true },
+            RequestCodec { name: "Subtract", major_opcode: None, minor_opcode: Some(3), codec_only: true },
+            RequestCodec { name: "Add", major_opcode: None, minor_opcode: Some(4), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
         xname: "LIBXSERVER-TEST",
         name: "LibXserverTest",
         major_version: 1,
@@ -98,6 +111,25 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
             RequestCodec { name: "GetVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
             RequestCodec { name: "GetXIDRange", major_opcode: None, minor_opcode: Some(1), codec_only: true },
             RequestCodec { name: "GetXIDList", major_opcode: None, minor_opcode: Some(2), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
+        xname: "XFIXES",
+        name: "XFixes",
+        major_version: 6,
+        minor_version: 0,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "CreateRegion", major_opcode: None, minor_opcode: Some(5), codec_only: true },
+            RequestCodec { name: "DestroyRegion", major_opcode: None, minor_opcode: Some(10), codec_only: true },
+            RequestCodec { name: "CopyRegion", major_opcode: None, minor_opcode: Some(12), codec_only: true },
+            RequestCodec { name: "UnionRegion", major_opcode: None, minor_opcode: Some(13), codec_only: true },
+            RequestCodec { name: "IntersectRegion", major_opcode: None, minor_opcode: Some(14), codec_only: true },
+            RequestCodec { name: "SubtractRegion", major_opcode: None, minor_opcode: Some(15), codec_only: true },
+            RequestCodec { name: "TranslateRegion", major_opcode: None, minor_opcode: Some(17), codec_only: true },
+            RequestCodec { name: "RegionExtents", major_opcode: None, minor_opcode: Some(18), codec_only: true },
+            RequestCodec { name: "FetchRegion", major_opcode: None, minor_opcode: Some(19), codec_only: true },
+            RequestCodec { name: "SetGCClipRegion", major_opcode: None, minor_opcode: Some(20), codec_only: true },
         ],
     },
 ];

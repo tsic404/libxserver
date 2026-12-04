@@ -18,6 +18,8 @@ pub enum ExtensionKind {
     XcMisc,
     Shape,
     Render,
+    XFixes,
+    Damage,
 }
 
 impl ExtensionKind {
@@ -32,6 +34,10 @@ impl ExtensionKind {
             Self::Render => minors
                 .iter()
                 .all(|minor| matches!(minor, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 10 | 26 | 33)),
+            Self::XFixes => minors
+                .iter()
+                .all(|minor| matches!(minor, 0 | 5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20)),
+            Self::Damage => minors.iter().all(|minor| *minor <= 4),
         }
     }
 }
@@ -112,6 +118,32 @@ pub fn render_extension() -> ExtensionDescriptor {
     // PictFormat, Picture, PictOp, GlyphSet and Glyph occupy offsets 0-4; the
     // subset only emits the first three (C-62, C-70).
     descriptor.error_range = 5;
+    descriptor
+}
+
+/// The XFIXES 2.0 region subset plus `SetGCClipRegion` (C-72).  Region minors
+/// are 5, 10, 12-15, 17-20; `BadRegion` is relative error 0 and the selected
+/// implementation declares no events.
+pub fn xfixes_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "XFIXES",
+        &[0, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20],
+        ExtensionKind::XFixes,
+    );
+    descriptor.major_version = 2;
+    descriptor.minor_version = 0;
+    descriptor.error_range = 1;
+    descriptor
+}
+
+/// The standard DAMAGE 1.1 request set (C-77).  `DamageNotify` is relative
+/// event 0 and `BadDamage` is relative error 0.
+pub fn damage_extension() -> ExtensionDescriptor {
+    let mut descriptor =
+        ExtensionDescriptor::new("DAMAGE", &[0, 1, 2, 3, 4], ExtensionKind::Damage);
+    descriptor.minor_version = 1;
+    descriptor.event_range = 1;
+    descriptor.error_range = 1;
     descriptor
 }
 

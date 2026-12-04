@@ -26,6 +26,9 @@ core GetInputFocus
 core QueryKeymap
 core QueryExtension
 
+# Standard extensions qualify each request with the input's extension-xname.
+# XFIXES imports SHAPE and DAMAGE imports XFIXES, so several inputs declare a
+# `QueryVersion`; the qualifier names the input that admits the request.
 # G2 test extension (extensions/libxserver-test.xml).
 extension Echo32
 
@@ -44,6 +47,26 @@ extension QueryExtents
 extension SelectInput
 extension InputSelected
 extension GetRectangles
+
+# XFIXES region subset and SetGCClipRegion (vendor/xcb-proto-1.17.0/src/xfixes.xml).
+extension XFIXES:QueryVersion
+extension CreateRegion
+extension DestroyRegion
+extension CopyRegion
+extension UnionRegion
+extension IntersectRegion
+extension SubtractRegion
+extension TranslateRegion
+extension RegionExtents
+extension FetchRegion
+extension SetGCClipRegion
+
+# DAMAGE 1.1 (vendor/xcb-proto-1.17.0/src/damage.xml).
+extension DAMAGE:QueryVersion
+extension Create
+extension Destroy
+extension Subtract
+extension Add
 
 # Standard RENDER 0.11 (vendor/xcb-proto-1.17.0/src/render.xml).  The
 # QueryPictFormats reply nests counted struct lists, so its reply is encoded by

@@ -101,7 +101,9 @@ impl Region {
                 .map(|(start, end)| (start as i32, end as i32))
                 .collect();
             match bands.last_mut() {
-                Some(last) if last.2 == spans => last.1 = bottom,
+                // Bands merge only when they touch; an empty band between two
+                // spans must not bridge them.
+                Some(last) if last.1 == top && last.2 == spans => last.1 = bottom,
                 _ => bands.push((top, bottom, spans)),
             }
         }
@@ -275,6 +277,17 @@ mod tests {
     fn overlapping_rectangles__coalesce_into_one_band() {
         let region = Region::from_rects([rect(0, 0, 4, 4), rect(2, 0, 4, 4)]);
         assert_eq!(region.rects(), &[rect(0, 0, 6, 4)]);
+    }
+
+    #[test]
+    fn disjoint_bands_with_equal_spans__stay_separate() {
+        let region = Region::from_rects([rect(0, 0, 10, 4), rect(0, 6, 10, 4)]);
+        assert_eq!(
+            region.rects(),
+            &[rect(0, 0, 10, 4), rect(0, 6, 10, 4)],
+            "an empty band was bridged"
+        );
+        assert!(!region.contains(5, 4));
     }
 
     #[test]

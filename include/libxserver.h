@@ -32,10 +32,12 @@ extern "C" {
 #define XSV_CONFIG_VERSION 1u
 #define XSV_CONFIG_VERSION_EXTENSIONS 2u
 
-/* xsv_config version 2 enabled_extensions bits (C-32). */
+/* xsv_config version 2 enabled_extensions bits (C-32, C-84). */
 #define XSV_EXTENSION_XC_MISC (1u << 0)
 #define XSV_EXTENSION_SHAPE (1u << 1)
 #define XSV_EXTENSION_RENDER (1u << 2)
+/* XFIXES and DAMAGE are selected as a pair (C-84). */
+#define XSV_EXTENSION_XFIXES_DAMAGE (1u << 3)
 
 typedef struct xsv_instance xsv_instance;
 

@@ -286,20 +286,20 @@ fn load_into(
             "expected an <xcb> root",
         ));
     }
-    if schema.file.is_empty() {
+    if is_root {
         schema.file = display(path);
-    }
-    if let Some(xname) = root.attr("extension-xname") {
-        schema.extension_xname = Some(xname.to_owned());
-    }
-    if let Some(name) = root.attr("extension-name") {
-        schema.extension_name = Some(name.to_owned());
-    }
-    if let Some(version) = parse_attr(&root, "major-version", &display(path))? {
-        schema.major_version = version;
-    }
-    if let Some(version) = parse_attr(&root, "minor-version", &display(path))? {
-        schema.minor_version = version;
+        if let Some(xname) = root.attr("extension-xname") {
+            schema.extension_xname = Some(xname.to_owned());
+        }
+        if let Some(name) = root.attr("extension-name") {
+            schema.extension_name = Some(name.to_owned());
+        }
+        if let Some(version) = parse_attr(&root, "major-version", &display(path))? {
+            schema.major_version = version;
+        }
+        if let Some(version) = parse_attr(&root, "minor-version", &display(path))? {
+            schema.minor_version = version;
+        }
     }
 
     for child in &root.children {
@@ -365,14 +365,6 @@ fn load_into(
             }
             "enum" => {
                 let name = required_attr(child, "name", &file)?;
-                if schema.enums.contains_key(name) || schema.types.contains_key(name) {
-                    return Err(GenError::new(
-                        &file,
-                        child.line,
-                        "enum",
-                        format!("conflicting definition `{name}`"),
-                    ));
-                }
                 let mut items = Vec::new();
                 let mut item_names = BTreeSet::new();
                 for item in child.children_named("item") {
@@ -421,13 +413,7 @@ fn load_into(
                         "enum has no items",
                     ));
                 }
-                schema.enums.insert(
-                    name.to_owned(),
-                    EnumDef {
-                        name: name.to_owned(),
-                        items,
-                    },
-                );
+                insert_enum(schema, &file, child, name, items)?;
             }
             "error" | "errorcopy" => {
                 let name = required_attr(child, "name", &file)?;
@@ -439,21 +425,7 @@ fn load_into(
                         format!("error `{name}` has no number"),
                     )
                 })?;
-                if schema.errors.contains_key(name) {
-                    return Err(GenError::new(
-                        &file,
-                        child.line,
-                        &child.name,
-                        format!("conflicting error `{name}`"),
-                    ));
-                }
-                schema.errors.insert(
-                    name.to_owned(),
-                    ErrorDef {
-                        name: name.to_owned(),
-                        number,
-                    },
-                );
+                insert_error(schema, &file, child, name, number)?;
             }
             "request" if is_root => {
                 let name = required_attr(child, "name", &file)?;
@@ -515,6 +487,12 @@ fn load_into(
     Ok(())
 }
 
+/// Insert one type, accepting an identical redeclaration.
+///
+/// A standard extension imports shared bases (`xproto`, `render`, `shape`)
+/// directly and through another import, so one upstream definition can be
+/// visited more than once. An identical definition is still one definition; a
+/// name that resolves differently stays a hard conflict.
 fn insert_type(
     schema: &mut Schema,
     file: &str,
@@ -522,10 +500,18 @@ fn insert_type(
     name: &str,
     definition: TypeDef,
 ) -> GenResult<()> {
-    if schema.types.contains_key(name)
-        || schema.enums.contains_key(name)
-        || schema.errors.contains_key(name)
-    {
+    if let Some(existing) = schema.types.get(name) {
+        if types_equivalent(existing, &definition) {
+            return Ok(());
+        }
+        return Err(GenError::new(
+            file,
+            element.line,
+            &element.name,
+            format!("conflicting definition `{name}`"),
+        ));
+    }
+    if schema.enums.contains_key(name) || schema.errors.contains_key(name) {
         return Err(GenError::new(
             file,
             element.line,
@@ -535,6 +521,167 @@ fn insert_type(
     }
     schema.types.insert(name.to_owned(), definition);
     Ok(())
+}
+
+fn insert_enum(
+    schema: &mut Schema,
+    file: &str,
+    element: &Element,
+    name: &str,
+    items: Vec<EnumItem>,
+) -> GenResult<()> {
+    if let Some(existing) = schema.enums.get(name) {
+        let identical = existing.items.len() == items.len()
+            && existing.items.iter().zip(&items).all(|(left, right)| {
+                left.name == right.name && left.value == right.value && left.bit == right.bit
+            });
+        if identical {
+            return Ok(());
+        }
+        return Err(GenError::new(
+            file,
+            element.line,
+            "enum",
+            format!("conflicting definition `{name}`"),
+        ));
+    }
+    if schema.types.contains_key(name) {
+        return Err(GenError::new(
+            file,
+            element.line,
+            "enum",
+            format!("conflicting definition `{name}`"),
+        ));
+    }
+    schema.enums.insert(
+        name.to_owned(),
+        EnumDef {
+            name: name.to_owned(),
+            items,
+        },
+    );
+    Ok(())
+}
+
+fn insert_error(
+    schema: &mut Schema,
+    file: &str,
+    element: &Element,
+    name: &str,
+    number: u8,
+) -> GenResult<()> {
+    if let Some(existing) = schema.errors.get(name) {
+        if existing.number == number {
+            return Ok(());
+        }
+        return Err(GenError::new(
+            file,
+            element.line,
+            &element.name,
+            format!("conflicting error `{name}`"),
+        ));
+    }
+    // Error names may repeat enum names upstream (`Window` is both), so only
+    // the error namespace decides a conflict.
+    schema.errors.insert(
+        name.to_owned(),
+        ErrorDef {
+            name: name.to_owned(),
+            number,
+        },
+    );
+    Ok(())
+}
+
+/// Structural equivalence that ignores source line numbers.
+pub fn types_equivalent(left: &TypeDef, right: &TypeDef) -> bool {
+    match (left, right) {
+        (TypeDef::Alias(left), TypeDef::Alias(right)) => left == right,
+        (
+            TypeDef::Struct {
+                fields: left_fields,
+                ..
+            },
+            TypeDef::Struct {
+                fields: right_fields,
+                ..
+            },
+        ) => nodes_equivalent(left_fields, right_fields),
+        (TypeDef::Xid, TypeDef::Xid) => true,
+        (TypeDef::XidUnion(left), TypeDef::XidUnion(right)) => left == right,
+        (TypeDef::Unsupported(left), TypeDef::Unsupported(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn nodes_equivalent(left: &[Node], right: &[Node]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| node_equivalent(left, right))
+}
+
+fn fields_equivalent(left: &FieldDef, right: &FieldDef) -> bool {
+    left.name == right.name && left.ty == right.ty && left.mask == right.mask
+}
+
+fn node_equivalent(left: &Node, right: &Node) -> bool {
+    match (left, right) {
+        (Node::Field(left), Node::Field(right)) => fields_equivalent(left, right),
+        (Node::Pad(left), Node::Pad(right)) => left == right,
+        (Node::AlignPad { align: left, .. }, Node::AlignPad { align: right, .. }) => left == right,
+        (
+            Node::List {
+                ty: left_ty,
+                name: left_name,
+                len_field: left_len,
+                ..
+            },
+            Node::List {
+                ty: right_ty,
+                name: right_name,
+                len_field: right_len,
+                ..
+            },
+        ) => left_ty == right_ty && left_name == right_name && left_len == right_len,
+        (
+            Node::Switch {
+                name: left_name,
+                ref_field: left_ref,
+                cases: left_cases,
+                ..
+            },
+            Node::Switch {
+                name: right_name,
+                ref_field: right_ref,
+                cases: right_cases,
+                ..
+            },
+        ) => {
+            left_name == right_name
+                && left_ref == right_ref
+                && left_cases.len() == right_cases.len()
+                && left_cases.iter().zip(right_cases).all(|(left, right)| {
+                    left.enum_name == right.enum_name
+                        && left.item_name == right.item_name
+                        && fields_equivalent(&left.field, &right.field)
+                })
+        }
+        (
+            Node::Unsupported {
+                tag: left_tag,
+                name: left_name,
+                ..
+            },
+            Node::Unsupported {
+                tag: right_tag,
+                name: right_name,
+                ..
+            },
+        ) => left_tag == right_tag && left_name == right_name,
+        _ => false,
+    }
 }
 
 fn parse_nodes(element: &Element, file: &str, context: &str) -> GenResult<Vec<Node>> {
