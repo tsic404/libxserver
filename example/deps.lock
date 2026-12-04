@@ -1,0 +1,13 @@
+# Locked build/runtime inputs for example/.
+# `make check-deps` requires pkg-config to report exactly WLROOTS_VERSION for
+# wlroots and to provide every module below; the other versions are the ones
+# this checkout was verified against.
+WLROOTS_PC=wlroots-0.20
+WLROOTS_VERSION=0.20.2
+WLROOTS_TAG_OBJECT=7621df59d572696a09979cff03615fa51c893f24
+WLROOTS_COMMIT=d783533489e1f75d6886c2ab5c5960090ef268f8
+WAYLAND=1.26.0
+WAYLAND_PROTOCOLS=1.50
+XKBCOMMON=1.13.2
+PIXMAN=0.46.4
+WESTON_PARENT=15.0.1

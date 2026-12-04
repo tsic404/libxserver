@@ -1,0 +1,1797 @@
+/*
+ * xsv-compositor: a small but real Wayland compositor with an in-process
+ * libxserver instance.
+ *
+ * The window-management, scene-graph, seat and cursor scaffolding is adapted
+ * from wlroots' tinywl example (wlroots 0.20.2, MIT); see example/UPSTREAM.md
+ * for the pinned source and revision.  Everything X11-specific is this
+ * repository's own work: the compositor owns a listening Unix socket, adopts
+ * connected X11 clients through the public C ABI, presents their frames in the
+ * same wlr_scene as native Wayland clients, and routes real seat input into the
+ * X11 server only while the seat authority belongs to it.
+ *
+ * The process also produces the UAT evidence: a JSON-lines trace of surface,
+ * seat and routing transitions and on-demand captures of the rendered output
+ * (SIGUSR1 writes capture-N.ppm).  Captures go through the normal scene render
+ * path with the compositor's own pixman output buffer.
+ */
+#define _GNU_SOURCE
+#include "libxserver.h"
+
+#include <assert.h>
+#include <drm_fourcc.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <wayland-server-core.h>
+#include <wayland-server-protocol.h>
+#include <wlr/backend.h>
+#include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/drm_format_set.h>
+#include <wlr/render/swapchain.h>
+#include <wlr/render/wlr_renderer.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_data_device.h>
+#include <wlr/types/wlr_input_device.h>
+#include <wlr/types/wlr_keyboard.h>
+#include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_output_layout.h>
+#include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_virtual_keyboard_v1.h>
+#include <wlr/types/wlr_virtual_pointer_v1.h>
+#include <wlr/types/wlr_xcursor_manager.h>
+#include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/util/log.h>
+#include <xkbcommon/xkbcommon.h>
+
+#define DEFAULT_WIDTH 1024
+#define DEFAULT_HEIGHT 600
+#define DISPATCH_BUDGET 1024
+#define SURFACE_KIND_X 1
+#define SURFACE_KIND_NATIVE 2
+
+struct server;
+struct xsv_surface;
+struct tiny_toplevel;
+
+/* Scene nodes carry a tag so input hit-testing can tell X11 subtrees from
+ * native ones without guessing from pointers. */
+struct node_tag {
+    int kind;
+    void *owner;
+};
+
+struct tiny_output {
+    struct wl_list link;
+    struct server *server;
+    struct wlr_output *wlr_output;
+    struct wl_listener frame;
+    struct wl_listener request_state;
+    struct wl_listener destroy;
+};
+
+struct tiny_keyboard {
+    struct wl_list link;
+    struct server *server;
+    struct wlr_keyboard *wlr_keyboard;
+    struct wl_listener modifiers;
+    struct wl_listener key;
+    struct wl_listener destroy;
+};
+
+struct tiny_toplevel {
+    struct wl_list link;
+    struct server *server;
+    struct wlr_xdg_toplevel *xdg_toplevel;
+    struct wlr_scene_tree *scene_tree;
+    struct node_tag tag;
+    struct wl_listener map;
+    struct wl_listener unmap;
+    struct wl_listener commit;
+    struct wl_listener destroy;
+    struct wl_listener request_move;
+    struct wl_listener request_resize;
+    struct wl_listener request_maximize;
+    struct wl_listener request_fullscreen;
+};
+
+/* One mapped root-child X11 surface (C-16).  The frame lease is owned by the
+ * wlr_buffer attached to the scene node; when the scene drops it the lease is
+ * returned to the library (C-17). */
+struct xsv_surface {
+    struct wl_list link;
+    struct server *server;
+    uint64_t id;
+    struct wlr_scene_tree *tree;
+    struct wlr_scene_buffer *node;
+    struct node_tag tag;
+    int x;
+    int y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stacking;
+    bool is_override;
+    bool is_mapped;
+    struct wl_event_source *pending_timer;
+    uint64_t pending_token;
+    const uint8_t *pending_pixels;
+    uint32_t pending_width;
+    uint32_t pending_height;
+    uint32_t pending_stride;
+};
+
+/* A delivered frame whose presentation was delayed past the surface lifetime.
+ * The pixels stay valid and the token is returned only when the timer fires
+ * (C-18, C-21, C-25). */
+struct retired_lease {
+    struct wl_list link;
+    struct server *server;
+    uint64_t token;
+    struct wl_event_source *timer;
+};
+
+struct server {
+    struct wl_display *wl_display;
+    struct wlr_backend *backend;
+    struct wlr_renderer *renderer;
+    struct wlr_allocator *allocator;
+    struct wlr_scene *scene;
+    struct wlr_scene_output_layout *scene_layout;
+    struct wlr_output_layout *output_layout;
+
+    struct wlr_xdg_shell *xdg_shell;
+    struct wl_listener new_xdg_toplevel;
+    struct wl_list toplevels;
+    struct tiny_toplevel *focused_native;
+
+    struct wlr_cursor *cursor;
+    struct wlr_xcursor_manager *cursor_mgr;
+    struct wl_listener cursor_motion;
+    struct wl_listener cursor_motion_absolute;
+    struct wl_listener cursor_button;
+    struct wl_listener cursor_axis;
+    struct wl_listener cursor_frame;
+
+    struct wlr_seat *seat;
+    struct wl_listener new_input;
+    struct wl_listener request_cursor;
+    struct wl_listener pointer_focus_change;
+    struct wl_list keyboards;
+
+    struct wl_list outputs;
+    struct wl_listener new_output;
+    struct wl_listener new_virtual_keyboard;
+    struct wl_listener new_virtual_pointer;
+
+    /* libxserver embedding */
+    xsv_instance *xsv;
+    int x_listen_fd;
+    char x_socket[108];
+    struct wlr_scene_tree *x_tree;
+    struct wl_list xsurfaces;
+    struct wl_list retired_leases;
+    size_t x_surface_count;
+    bool seat_active;
+    int x_buttons_down;
+    uint32_t consumed_shortcut_keys[16];
+    size_t consumed_shortcut_key_count;
+
+    /* UAT instrumentation */
+    FILE *trace;
+    char capture_dir[512];
+    int capture_seq;
+    int presentation_delay_ms;
+    struct wlr_swapchain *capture_swapchain;
+    int capture_width;
+    int capture_height;
+
+    /* native window placement policy for this example */
+    int native_x;
+    int native_y;
+    int output_width;
+    int output_height;
+
+    bool terminating;
+};
+
+/* ------------------------------------------------------------------ trace */
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void trace_json(struct server *server, const char *format, ...) {
+    if (server->trace == NULL) {
+        return;
+    }
+    fprintf(server->trace, "{\"t_ms\":%llu,", (unsigned long long)now_ms());
+    va_list args;
+    va_start(args, format);
+    vfprintf(server->trace, format, args);
+    va_end(args);
+    fprintf(server->trace, "}\n");
+    fflush(server->trace);
+}
+
+static const char *status_name(xsv_status status) {
+    switch (status) {
+    case XSV_OK: return "OK";
+    case XSV_AGAIN: return "AGAIN";
+    case XSV_LIMIT: return "LIMIT";
+    case XSV_INVALID: return "INVALID";
+    case XSV_BUSY: return "BUSY";
+    case XSV_STALE: return "STALE";
+    case XSV_NOT_FOUND: return "NOT_FOUND";
+    case XSV_FATAL: return "FATAL";
+    }
+    return "?";
+}
+
+/* -------------------------------------------------------------- xsv buffers */
+
+struct lease_buffer {
+    struct wlr_buffer base;
+    struct server *server;
+    uint64_t token;
+    const uint8_t *pixels;
+    size_t stride;
+};
+
+static void lease_buffer_destroy(struct wlr_buffer *buffer) {
+    struct lease_buffer *lease = wl_container_of(buffer, lease, base);
+    /* Every reader is gone: hand the immutable pixels back to the library
+     * (C-17).  A retired surface reports STALE on this first return (C-18). */
+    xsv_status status = xsv_frame_done(lease->server->xsv, lease->token, XSV_PRESENTED);
+    trace_json(lease->server,
+               "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"PRESENTED\",\"status\":\"%s\"",
+               (unsigned long long)lease->token, status_name(status));
+    wlr_buffer_finish(buffer);
+    free(lease);
+}
+
+static bool lease_buffer_begin_data_ptr_access(struct wlr_buffer *buffer,
+                                               uint32_t flags, void **data,
+                                               uint32_t *format, size_t *stride) {
+    struct lease_buffer *lease = wl_container_of(buffer, lease, base);
+    if ((flags & ~WLR_BUFFER_DATA_PTR_ACCESS_READ) != 0) {
+        return false; /* library pixels are immutable for the host (C-17) */
+    }
+    *data = (void *)lease->pixels;
+    *format = DRM_FORMAT_XRGB8888; /* memory order B, G, R, X */
+    *stride = lease->stride;
+    return true;
+}
+
+static void lease_buffer_end_data_ptr_access(struct wlr_buffer *buffer) {
+    (void)buffer;
+}
+
+static const struct wlr_buffer_impl lease_buffer_impl = {
+    .destroy = lease_buffer_destroy,
+    .begin_data_ptr_access = lease_buffer_begin_data_ptr_access,
+    .end_data_ptr_access = lease_buffer_end_data_ptr_access,
+};
+
+/* ------------------------------------------------------------------ native */
+
+static struct tiny_toplevel *toplevel_from_tag(struct node_tag *tag) {
+    if (tag == NULL || tag->kind != SURFACE_KIND_NATIVE) {
+        return NULL;
+    }
+    return tag->owner;
+}
+
+static void focus_native(struct server *server, struct tiny_toplevel *toplevel) {
+    server->focused_native = toplevel;
+    if (toplevel == NULL) {
+        return;
+    }
+    struct wlr_surface *surface = toplevel->xdg_toplevel->base->surface;
+    struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
+    if (keyboard != NULL) {
+        wlr_seat_keyboard_notify_enter(server->seat, surface,
+                                       keyboard->keycodes, keyboard->num_keycodes,
+                                       &keyboard->modifiers);
+    }
+}
+
+static void focus_toplevel(struct tiny_toplevel *toplevel) {
+    if (toplevel == NULL) {
+        return;
+    }
+    struct server *server = toplevel->server;
+    if (server->seat_active) {
+        /* The X11 session currently owns the seat; remember the native target
+         * but do not steal keyboard focus from the X session. */
+        server->focused_native = toplevel;
+        return;
+    }
+    struct wlr_surface *prev_surface = server->seat->keyboard_state.focused_surface;
+    struct wlr_surface *surface = toplevel->xdg_toplevel->base->surface;
+    if (prev_surface == surface) {
+        return;
+    }
+    if (prev_surface != NULL) {
+        struct wlr_xdg_toplevel *prev = wlr_xdg_toplevel_try_from_wlr_surface(prev_surface);
+        if (prev != NULL) {
+            wlr_xdg_toplevel_set_activated(prev, false);
+        }
+    }
+    wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+    wl_list_remove(&toplevel->link);
+    wl_list_insert(&server->toplevels, &toplevel->link);
+    wlr_xdg_toplevel_set_activated(toplevel->xdg_toplevel, true);
+    focus_native(server, toplevel);
+}
+
+/* --------------------------------------------------------------- X11 input */
+
+static void xsv_pump(struct server *server);
+static void deactivate_seat(struct server *server);
+
+static void trace_stack_order(struct server *server) {
+    if (server->trace == NULL) {
+        return;
+    }
+    fprintf(server->trace, "{\"t_ms\":%llu,\"event\":\"stack\",\"order\":[",
+            (unsigned long long)now_ms());
+    for (uint32_t index = 0;; index++) {
+        struct xsv_surface *found = NULL;
+        for (struct wl_list *item = server->xsurfaces.next;
+             item != &server->xsurfaces; item = item->next) {
+            struct xsv_surface *surface = wl_container_of(item, surface, link);
+            if (surface->is_mapped && surface->stacking == index) {
+                found = surface;
+                break;
+            }
+        }
+        if (found == NULL) {
+            break;
+        }
+        fprintf(server->trace, "%s%llu", index == 0 ? "" : ",",
+                (unsigned long long)found->id);
+        if (index > 64) {
+            break;
+        }
+    }
+    fprintf(server->trace, "]}\n");
+    fflush(server->trace);
+}
+
+static void xsv_surface_bring_to_stacking(struct xsv_surface *surface);
+static void xsv_surface_release_pending(struct xsv_surface *surface, bool present);
+
+static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t token,
+                                      const uint8_t *pixels, uint32_t width,
+                                      uint32_t height, uint32_t stride) {
+    struct lease_buffer *lease = calloc(1, sizeof(*lease));
+    if (lease == NULL) {
+        xsv_frame_done(surface->server->xsv, token, XSV_DROPPED);
+        return;
+    }
+    lease->server = surface->server;
+    lease->token = token;
+    lease->pixels = pixels;
+    lease->stride = stride;
+    wlr_buffer_init(&lease->base, &lease_buffer_impl, (int)width, (int)height);
+    if (surface->node == NULL) {
+        surface->node = wlr_scene_buffer_create(surface->tree, &lease->base);
+        if (surface->node != NULL) {
+            surface->node->node.data = &surface->tag;
+        }
+    } else {
+        wlr_scene_buffer_set_buffer(surface->node, &lease->base);
+    }
+    /* The scene keeps its own reference; drop ours. */
+    wlr_buffer_drop(&lease->base);
+    trace_json(surface->server,
+               "\"event\":\"frame_attach\",\"surface\":%llu,\"width\":%u,\"height\":%u",
+               (unsigned long long)surface->id, width, height);
+}
+
+static int pending_timer_fire(void *data) {
+    struct xsv_surface *surface = data;
+    surface->pending_timer = NULL;
+    if (!surface->is_mapped) {
+        /* The surface disappeared while presentation was delayed: finish the
+         * reader (ourselves) and return the lease now, without touching the
+         * scene (C-18, C-21). */
+        trace_json(surface->server,
+                   "\"event\":\"delayed_frame_retired\",\"surface\":%llu,\"token\":%llu",
+                   (unsigned long long)surface->id,
+                   (unsigned long long)surface->pending_token);
+        xsv_surface_release_pending(surface, false);
+        return 0;
+    }
+    xsv_surface_attach_buffer(surface, surface->pending_token, surface->pending_pixels,
+                              surface->pending_width, surface->pending_height,
+                              surface->pending_stride);
+    surface->pending_token = 0;
+    surface->pending_pixels = NULL;
+    return 0;
+}
+
+static int pending_timer_fire_retired(void *data) {
+    struct retired_lease *retired = data;
+    wl_list_remove(&retired->link);
+    wl_event_source_remove(retired->timer);
+    xsv_status status = xsv_frame_done(retired->server->xsv, retired->token, XSV_DROPPED);
+    trace_json(retired->server,
+               "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"DROPPED\","
+               "\"status\":\"%s\",\"retired\":true",
+               (unsigned long long)retired->token, status_name(status));
+    free(retired);
+    return 0;
+}
+
+static void xsv_surface_release_pending(struct xsv_surface *surface, bool present) {
+    if (surface->pending_token == 0) {
+        return;
+    }
+    if (surface->pending_timer != NULL) {
+        wl_event_source_remove(surface->pending_timer);
+        surface->pending_timer = NULL;
+    }
+    xsv_status status = xsv_frame_done(surface->server->xsv, surface->pending_token,
+                                       present ? XSV_PRESENTED : XSV_DROPPED);
+    trace_json(surface->server,
+               "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"%s\",\"status\":\"%s\"",
+               (unsigned long long)surface->pending_token,
+               present ? "PRESENTED" : "DROPPED", status_name(status));
+    surface->pending_token = 0;
+    surface->pending_pixels = NULL;
+}
+
+static void xsv_surface_present_frame(struct xsv_surface *surface, uint64_t token,
+                                      const uint8_t *pixels, uint32_t width,
+                                      uint32_t height, uint32_t stride) {
+    if (surface->server->presentation_delay_ms <= 0) {
+        xsv_surface_attach_buffer(surface, token, pixels, width, height, stride);
+        return;
+    }
+    /* Delayed presentation: the lease is held, the pixels stay valid and the
+     * compositor keeps running until the timer fires (C-21, C-25). */
+    /* A pending frame that is superseded was never presented. */
+    xsv_surface_release_pending(surface, false);
+    surface->pending_token = token;
+    surface->pending_pixels = pixels;
+    surface->pending_width = width;
+    surface->pending_height = height;
+    surface->pending_stride = stride;
+    surface->pending_timer = wl_event_loop_add_timer(
+        wl_display_get_event_loop(surface->server->wl_display),
+        pending_timer_fire, surface);
+    wl_event_source_timer_update(surface->pending_timer,
+                                 surface->server->presentation_delay_ms);
+    trace_json(surface->server,
+               "\"event\":\"frame_held\",\"surface\":%llu,\"token\":%llu,\"delay_ms\":%d",
+               (unsigned long long)surface->id, (unsigned long long)token,
+               surface->server->presentation_delay_ms);
+}
+
+static void xsv_surface_bring_to_stacking(struct xsv_surface *surface) {
+    /* Reorder the X subtree children in stacking order. */
+    for (uint32_t index = 0;; index++) {
+        struct xsv_surface *candidate = NULL;
+        for (struct wl_list *item = surface->server->xsurfaces.next;
+             item != &surface->server->xsurfaces; item = item->next) {
+            struct xsv_surface *other = wl_container_of(item, other, link);
+            if (other->is_mapped && other->stacking == index) {
+                candidate = other;
+                break;
+            }
+        }
+        if (candidate == NULL) {
+            break;
+        }
+        wlr_scene_node_raise_to_top(&candidate->tree->node);
+        if (index > 64) {
+            break;
+        }
+    }
+}
+
+static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
+                               uint32_t width, uint32_t height, uint32_t stacking,
+                               bool is_override) {
+    struct xsv_surface *surface = NULL;
+    for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
+         item = item->next) {
+        struct xsv_surface *candidate = wl_container_of(item, candidate, link);
+        if (candidate->id == id) {
+            surface = candidate;
+            break;
+        }
+    }
+    if (surface == NULL) {
+        surface = calloc(1, sizeof(*surface));
+        if (surface == NULL) {
+            return;
+        }
+        surface->server = server;
+        surface->id = id;
+        surface->tree = wlr_scene_tree_create(server->x_tree);
+        surface->tag.kind = SURFACE_KIND_X;
+        surface->tag.owner = surface;
+        surface->tree->node.data = &surface->tag;
+        wl_list_insert(server->xsurfaces.prev, &surface->link);
+        server->x_surface_count++;
+    }
+    surface->x = x;
+    surface->y = y;
+    surface->width = width;
+    surface->height = height;
+    surface->stacking = stacking;
+    surface->is_override = is_override;
+    surface->is_mapped = true;
+    wlr_scene_node_set_enabled(&surface->tree->node, true);
+    wlr_scene_node_set_position(&surface->tree->node, x, y);
+    if (surface->node != NULL) {
+        wlr_scene_buffer_set_dest_size(surface->node, (int)width, (int)height);
+    }
+    xsv_surface_bring_to_stacking(surface);
+    trace_json(server,
+               "\"event\":\"upsert\",\"surface\":%llu,\"x\":%d,\"y\":%d,\"width\":%u,"
+               "\"height\":%u,\"stacking\":%u,\"override\":%s",
+               (unsigned long long)id, x, y, width, height, stacking,
+               is_override ? "true" : "false");
+    trace_stack_order(server);
+}
+
+static void xsv_surface_hide(struct server *server, uint64_t id) {
+    for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
+         item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        if (surface->id != id) {
+            continue;
+        }
+        surface->is_mapped = false;
+        wlr_scene_node_set_enabled(&surface->tree->node, false);
+        trace_json(server, "\"event\":\"hide\",\"surface\":%llu",
+                   (unsigned long long)id);
+        trace_stack_order(server);
+        return;
+    }
+}
+
+static void xsv_surface_destroy(struct server *server, uint64_t id) {
+    for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
+         item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        if (surface->id != id) {
+            continue;
+        }
+        wl_list_remove(&surface->link);
+        server->x_surface_count--;
+        surface->is_mapped = false;
+        trace_json(server, "\"event\":\"destroy\",\"surface\":%llu",
+                   (unsigned long long)id);
+        /* Destroying the subtree drops the scene's buffer reference, which
+         * returns the lease (STALE on the first return after retirement). */
+        wlr_scene_node_destroy(&surface->tree->node);
+        if (surface->pending_timer != NULL) {
+            wl_event_source_remove(surface->pending_timer);
+            surface->pending_timer = NULL;
+        }
+        if (surface->pending_token != 0) {
+            /* Delayed presentation: do not return the lease yet.  Retire it
+             * and let the reader finish on the same schedule, proving the
+             * compositor stays responsive while the token is outstanding. */
+            struct retired_lease *retired = calloc(1, sizeof(*retired));
+            if (retired != NULL) {
+                retired->server = server;
+                retired->token = surface->pending_token;
+                retired->timer = wl_event_loop_add_timer(
+                    wl_display_get_event_loop(server->wl_display),
+                    pending_timer_fire_retired, retired);
+                wl_list_insert(&server->retired_leases, &retired->link);
+                wl_event_source_timer_update(retired->timer,
+                                             server->presentation_delay_ms > 0
+                                                 ? server->presentation_delay_ms
+                                                 : 1);
+                trace_json(server,
+                           "\"event\":\"lease_retired\",\"surface\":%llu,"
+                           "\"token\":%llu",
+                           (unsigned long long)id,
+                           (unsigned long long)surface->pending_token);
+            } else {
+                xsv_frame_done(server->xsv, surface->pending_token, XSV_DROPPED);
+            }
+            surface->pending_token = 0;
+            surface->pending_pixels = NULL;
+        }
+        free(surface);
+        trace_stack_order(server);
+        return;
+    }
+}
+
+/* -------------------------------------------------------------- xsv pumps */
+
+static void xsv_drain_events(struct server *server) {
+    xsv_event event;
+    for (;;) {
+        memset(&event, 0, sizeof(event));
+        event.header.size = sizeof(event);
+        event.header.abi_version = xsv_abi_version();
+        xsv_status status = xsv_next_event(server->xsv, &event);
+        if (status == XSV_AGAIN) {
+            return;
+        }
+        if (status != XSV_OK) {
+            trace_json(server, "\"event\":\"xsv_event_error\",\"status\":\"%s\"",
+                       status_name(status));
+            return;
+        }
+        switch (event.header.tag) {
+        case XSV_EVENT_UPSERT:
+            xsv_surface_upsert(server, event.header.surface, event.data.upsert.x,
+                               event.data.upsert.y, event.data.upsert.width,
+                               event.data.upsert.height, event.data.upsert.stacking,
+                               event.data.upsert.is_override_redirect);
+            break;
+        case XSV_EVENT_HIDE:
+            xsv_surface_hide(server, event.header.surface);
+            break;
+        case XSV_EVENT_DESTROY:
+            xsv_surface_destroy(server, event.header.surface);
+            break;
+        case XSV_EVENT_FRAME: {
+            struct xsv_surface *surface = NULL;
+            for (struct wl_list *item = server->xsurfaces.next;
+                 item != &server->xsurfaces; item = item->next) {
+                struct xsv_surface *candidate = wl_container_of(item, candidate, link);
+                if (candidate->id == event.header.surface) {
+                    surface = candidate;
+                    break;
+                }
+            }
+            if (surface == NULL) {
+                xsv_frame_done(server->xsv, event.data.frame.token, XSV_DROPPED);
+                break;
+            }
+            xsv_surface_present_frame(surface, event.data.frame.token,
+                                      event.data.frame.pixels, event.data.frame.width,
+                                      event.data.frame.height, event.data.frame.stride);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+static void xsv_pump(struct server *server) {
+    if (server->xsv == NULL) {
+        return;
+    }
+    xsv_dispatch(server->xsv, DISPATCH_BUDGET);
+    xsv_drain_events(server);
+    if (server->seat_active && server->x_surface_count == 0) {
+        deactivate_seat(server);
+    }
+}
+
+static int handle_x_listen(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    struct server *server = data;
+    for (;;) {
+        int client = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (client < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return 0;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            trace_json(server, "\"event\":\"accept_error\",\"errno\":%d", errno);
+            return 0;
+        }
+        xsv_status status = xsv_adopt_client(server->xsv, client);
+        if (status != XSV_OK) {
+            close(client);
+            trace_json(server, "\"event\":\"adopt\",\"status\":\"%s\"",
+                       status_name(status));
+        } else {
+            trace_json(server, "\"event\":\"adopt\",\"status\":\"OK\"");
+        }
+        xsv_pump(server);
+    }
+}
+
+/* --------------------------------------------------------- seat handoff */
+
+static void deactivate_seat(struct server *server) {
+    if (!server->seat_active) {
+        return;
+    }
+    xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
+        .size = sizeof(xsv_input),
+        .abi_version = xsv_abi_version(),
+        .kind = XSV_INPUT_DEACTIVATE,
+        .x = (int32_t)server->cursor->x,
+        .y = (int32_t)server->cursor->y,
+        .time = now_ms(),
+    });
+    trace_json(server, "\"event\":\"seat\",\"active\":false,\"status\":\"%s\"",
+               status_name(status));
+    server->seat_active = false;
+    /* The library has not committed the cancellation yet; a positive-budget
+     * dispatch does that before anything else (C-21). */
+    xsv_pump(server);
+    focus_native(server, server->focused_native);
+}
+
+static void activate_seat(struct server *server, double x, double y) {
+    if (server->seat_active) {
+        return;
+    }
+    xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
+        .size = sizeof(xsv_input),
+        .abi_version = xsv_abi_version(),
+        .kind = XSV_INPUT_ACTIVATE,
+        .x = (int32_t)x,
+        .y = (int32_t)y,
+        .time = now_ms(),
+    });
+    server->seat_active = true;
+    trace_json(server, "\"event\":\"seat\",\"active\":true,\"x\":%d,\"y\":%d,\"status\":\"%s\"",
+               (int)x, (int)y, status_name(status));
+    /* Commit the activation before ordinary input is accepted (C-23). */
+    xsv_pump(server);
+    wlr_seat_keyboard_notify_clear_focus(server->seat);
+    wlr_seat_pointer_clear_focus(server->seat);
+}
+
+static void inject_pointer(struct server *server, uint32_t kind, uint32_t button,
+                           uint32_t time) {
+    xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
+        .size = sizeof(xsv_input),
+        .abi_version = xsv_abi_version(),
+        .kind = kind,
+        .x = (int32_t)server->cursor->x,
+        .y = (int32_t)server->cursor->y,
+        .button = button,
+        .time = time,
+    });
+    trace_json(server,
+               "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"x\",\"action\":%u,"
+               "\"x\":%d,\"y\":%d,\"button\":%u,\"status\":\"%s\"",
+               kind, (int)server->cursor->x, (int)server->cursor->y, button,
+               status_name(status));
+    xsv_pump(server);
+}
+
+static void inject_key(struct server *server, uint32_t keycode, bool pressed,
+                       uint32_t time) {
+    xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
+        .size = sizeof(xsv_input),
+        .abi_version = xsv_abi_version(),
+        .kind = pressed ? XSV_INPUT_KEY_PRESS : XSV_INPUT_KEY_RELEASE,
+        .x = (int32_t)server->cursor->x,
+        .y = (int32_t)server->cursor->y,
+        .keycode = keycode,
+        .time = time,
+    });
+    trace_json(server,
+               "\"event\":\"route\",\"kind\":\"key\",\"to\":\"x\",\"keycode\":%u,"
+               "\"state\":\"%s\",\"status\":\"%s\"",
+               keycode, pressed ? "press" : "release", status_name(status));
+    xsv_pump(server);
+}
+
+/* --------------------------------------------------------------- hit test */
+
+static struct node_tag *tag_at(struct server *server, double lx, double ly) {
+    double sx = 0;
+    double sy = 0;
+    struct wlr_scene_node *node =
+        wlr_scene_node_at(&server->scene->tree.node, lx, ly, &sx, &sy);
+    while (node != NULL) {
+        if (node->data != NULL) {
+            return node->data;
+        }
+        node = node->parent != NULL ? &node->parent->node : NULL;
+    }
+    return NULL;
+}
+
+static struct wlr_surface *native_surface_at(struct server *server, double lx,
+                                             double ly, double *sx, double *sy) {
+    struct wlr_scene_node *node =
+        wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
+    if (node == NULL || node->type != WLR_SCENE_NODE_BUFFER) {
+        return NULL;
+    }
+    struct wlr_scene_buffer *scene_buffer = wlr_scene_buffer_from_node(node);
+    struct wlr_scene_surface *scene_surface =
+        wlr_scene_surface_try_from_buffer(scene_buffer);
+    if (scene_surface == NULL) {
+        return NULL;
+    }
+    struct wlr_scene_node *current = node;
+    while (current != NULL) {
+        if (current->data != NULL) {
+            struct node_tag *tag = current->data;
+            if (tag->kind != SURFACE_KIND_NATIVE) {
+                return NULL;
+            }
+            return scene_surface->surface;
+        }
+        current = current->parent != NULL ? &current->parent->node : NULL;
+    }
+    return NULL;
+}
+
+/* --------------------------------------------------------------- cursor */
+
+static void handle_cursor_motion(struct server *server, double lx, double ly,
+                                 uint32_t time) {
+    struct node_tag *tag = tag_at(server, lx, ly);
+    if (tag != NULL && tag->kind == SURFACE_KIND_X) {
+        if (!server->seat_active) {
+            activate_seat(server, lx, ly);
+        }
+        inject_pointer(server, XSV_INPUT_MOTION, 0, time);
+        return;
+    }
+    if (server->seat_active) {
+        if (server->x_buttons_down == 0 && tag != NULL &&
+            tag->kind == SURFACE_KIND_NATIVE) {
+            /* No button held: hand the seat back to the native scene. */
+            deactivate_seat(server);
+        } else {
+            /* An active grab keeps pointer motion with X even after the
+             * pointer leaves the X subtree (AC-17); without a grab the X
+             * subtree simply has no hit and X still owns the seat. */
+            inject_pointer(server, XSV_INPUT_MOTION, 0, time);
+            return;
+        }
+    }
+    double sx = 0;
+    double sy = 0;
+    struct wlr_surface *surface = native_surface_at(server, lx, ly, &sx, &sy);
+    if (surface != NULL) {
+        wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
+        wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
+    } else {
+        wlr_seat_pointer_clear_focus(server->seat);
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+    }
+}
+
+static void server_cursor_motion(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_motion);
+    struct wlr_pointer_motion_event *event = data;
+    wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x,
+                    event->delta_y);
+    handle_cursor_motion(server, server->cursor->x, server->cursor->y,
+                         event->time_msec);
+}
+
+static void server_cursor_motion_absolute(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_motion_absolute);
+    struct wlr_pointer_motion_absolute_event *event = data;
+    wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
+    handle_cursor_motion(server, server->cursor->x, server->cursor->y,
+                         event->time_msec);
+}
+
+static void server_cursor_button(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_button);
+    struct wlr_pointer_button_event *event = data;
+    struct node_tag *tag = tag_at(server, server->cursor->x, server->cursor->y);
+    if ((tag != NULL && tag->kind == SURFACE_KIND_X) || server->seat_active) {
+        if (!server->seat_active) {
+            activate_seat(server, server->cursor->x, server->cursor->y);
+        }
+        if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            server->x_buttons_down++;
+        } else if (server->x_buttons_down > 0) {
+            server->x_buttons_down--;
+        }
+        inject_pointer(server,
+                       event->state == WL_POINTER_BUTTON_STATE_PRESSED
+                           ? XSV_INPUT_BUTTON_PRESS
+                           : XSV_INPUT_BUTTON_RELEASE,
+                       event->button, event->time_msec);
+        return;
+    }
+    wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button,
+                                   event->state);
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && tag != NULL) {
+        focus_toplevel(toplevel_from_tag(tag));
+    }
+}
+
+static void server_cursor_axis(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_axis);
+    struct wlr_pointer_axis_event *event = data;
+    if (server->seat_active) {
+        return; /* X11 subset has no axis events */
+    }
+    wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
+                                 event->delta, event->delta_discrete, event->source,
+                                 event->relative_direction);
+}
+
+static void server_cursor_frame(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct server *server = wl_container_of(listener, server, cursor_frame);
+    wlr_seat_pointer_notify_frame(server->seat);
+}
+
+/* ------------------------------------------------------------- keyboard */
+
+static bool handle_shortcut(struct server *server, xkb_keysym_t sym) {
+    switch (sym) {
+    case XKB_KEY_Escape:
+        server->terminating = true;
+        wl_display_terminate(server->wl_display);
+        break;
+    case XKB_KEY_F1: {
+        /* Move native focus to the next native toplevel. */
+        if (wl_list_length(&server->toplevels) < 2) {
+            break;
+        }
+        struct tiny_toplevel *next =
+            wl_container_of(server->toplevels.prev, next, link);
+        if (server->seat_active) {
+            deactivate_seat(server);
+        }
+        focus_toplevel(next);
+        break;
+    }
+    default:
+        return false;
+    }
+    trace_json(server,
+               "\"event\":\"shortcut\",\"sym\":\"%s\",\"routed\":\"compositor\"",
+               sym == XKB_KEY_Escape ? "Escape" : "F1");
+    return true;
+}
+
+static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
+    struct server *server = keyboard->server;
+    wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
+    if (!server->seat_active) {
+        wlr_seat_keyboard_notify_modifiers(server->seat,
+                                           &keyboard->wlr_keyboard->modifiers);
+    }
+}
+
+static void keyboard_handle_key(struct wl_listener *listener, void *data) {
+    struct tiny_keyboard *keyboard = wl_container_of(listener, keyboard, key);
+    struct server *server = keyboard->server;
+    struct wlr_keyboard_key_event *event = data;
+    uint32_t keycode = event->keycode + 8;
+    const xkb_keysym_t *syms = NULL;
+    int nsyms = keyboard->wlr_keyboard->xkb_state != NULL
+                    ? xkb_state_key_get_syms(keyboard->wlr_keyboard->xkb_state,
+                                             keycode, &syms)
+                    : 0;
+    uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
+    bool handled = false;
+    if ((modifiers & WLR_MODIFIER_ALT) != 0 &&
+        event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+        for (int i = 0; i < nsyms; i++) {
+            if (handle_shortcut(server, syms[i])) {
+                handled = true;
+            }
+        }
+    }
+    if (handled) {
+        if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
+            server->consumed_shortcut_key_count <
+                sizeof(server->consumed_shortcut_keys) /
+                    sizeof(server->consumed_shortcut_keys[0])) {
+            server->consumed_shortcut_keys[server->consumed_shortcut_key_count++] =
+                keycode;
+        }
+        return;
+    }
+    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+        /* A consumed shortcut chord releases nothing into X11 either. */
+        for (size_t i = 0; i < server->consumed_shortcut_key_count; i++) {
+            if (server->consumed_shortcut_keys[i] == keycode) {
+                server->consumed_shortcut_keys[i] =
+                    server->consumed_shortcut_keys[--server->consumed_shortcut_key_count];
+                return;
+            }
+        }
+    }
+    if (server->seat_active) {
+        inject_key(server, keycode,
+                   event->state == WL_KEYBOARD_KEY_STATE_PRESSED, event->time_msec);
+        return;
+    }
+    wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
+    wlr_seat_keyboard_notify_key(server->seat, event->time_msec, event->keycode,
+                                 event->state);
+    trace_json(server,
+               "\"event\":\"route\",\"kind\":\"key\",\"to\":\"native\","
+               "\"keycode\":%u,\"state\":\"%s\"",
+               keycode,
+               event->state == WL_KEYBOARD_KEY_STATE_PRESSED ? "press" : "release");
+}
+
+static void update_seat_capabilities(struct server *server) {
+    uint32_t caps = WL_SEAT_CAPABILITY_POINTER;
+    if (!wl_list_empty(&server->keyboards)) {
+        caps |= WL_SEAT_CAPABILITY_KEYBOARD;
+    }
+    wlr_seat_set_capabilities(server->seat, caps);
+}
+
+static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
+    struct server *server = keyboard->server;
+    wl_list_remove(&keyboard->modifiers.link);
+    wl_list_remove(&keyboard->key.link);
+    wl_list_remove(&keyboard->destroy.link);
+    wl_list_remove(&keyboard->link);
+    free(keyboard);
+    update_seat_capabilities(server);
+}
+
+static void add_keyboard(struct server *server, struct wlr_keyboard *wlr_keyboard) {
+    struct tiny_keyboard *keyboard = calloc(1, sizeof(*keyboard));
+    if (keyboard == NULL) {
+        return;
+    }
+    keyboard->server = server;
+    keyboard->wlr_keyboard = wlr_keyboard;
+    keyboard->modifiers.notify = keyboard_handle_modifiers;
+    wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
+    keyboard->key.notify = keyboard_handle_key;
+    wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
+    keyboard->destroy.notify = keyboard_handle_destroy;
+    wl_signal_add(&wlr_keyboard->base.events.destroy, &keyboard->destroy);
+    wlr_seat_set_keyboard(server->seat, wlr_keyboard);
+    wl_list_insert(&server->keyboards, &keyboard->link);
+    update_seat_capabilities(server);
+    /* A keyboard that appears after a native surface was focused must enter
+     * that surface, unless X currently owns the seat. */
+    if (!server->seat_active && server->focused_native != NULL) {
+        focus_native(server, server->focused_native);
+    }
+}
+
+static void server_new_keyboard(struct server *server, struct wlr_input_device *device) {
+    struct wlr_keyboard *wlr_keyboard = wlr_keyboard_from_input_device(device);
+    struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    struct xkb_keymap *keymap =
+        xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (keymap != NULL) {
+        wlr_keyboard_set_keymap(wlr_keyboard, keymap);
+        xkb_keymap_unref(keymap);
+    }
+    xkb_context_unref(context);
+    wlr_keyboard_set_repeat_info(wlr_keyboard, 25, 600);
+    add_keyboard(server, wlr_keyboard);
+}
+
+static void handle_new_virtual_keyboard(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_virtual_keyboard);
+    struct wlr_virtual_keyboard_v1 *virtual_keyboard = data;
+    add_keyboard(server, &virtual_keyboard->keyboard);
+}
+
+static void handle_new_virtual_pointer(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_virtual_pointer);
+    struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
+    wlr_cursor_attach_input_device(server->cursor, &event->new_pointer->pointer.base);
+}
+
+static void server_new_input(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_input);
+    struct wlr_input_device *device = data;
+    switch (device->type) {
+    case WLR_INPUT_DEVICE_KEYBOARD:
+        server_new_keyboard(server, device);
+        break;
+    case WLR_INPUT_DEVICE_POINTER:
+        wlr_cursor_attach_input_device(server->cursor, device);
+        break;
+    default:
+        break;
+    }
+    update_seat_capabilities(server);
+}
+
+static void seat_request_cursor(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, request_cursor);
+    struct wlr_seat_pointer_request_set_cursor_event *event = data;
+    if (server->seat->pointer_state.focused_client == event->seat_client) {
+        wlr_cursor_set_surface(server->cursor, event->surface, event->hotspot_x,
+                               event->hotspot_y);
+    }
+}
+
+static void seat_pointer_focus_change(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, pointer_focus_change);
+    struct wlr_seat_pointer_focus_change_event *event = data;
+    if (event->new_surface == NULL) {
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+    }
+}
+
+/* ---------------------------------------------------------------- output */
+
+static void write_ppm(struct wlr_buffer *buffer, const char *path) {
+    void *data = NULL;
+    uint32_t format = 0;
+    size_t stride = 0;
+    if (!wlr_buffer_begin_data_ptr_access(buffer, WLR_BUFFER_DATA_PTR_ACCESS_READ,
+                                          &data, &format, &stride)) {
+        return;
+    }
+    FILE *file = fopen(path, "wb");
+    if (file != NULL) {
+        fprintf(file, "P6\n%d %d\n255\n", buffer->width, buffer->height);
+        for (int y = 0; y < buffer->height; y++) {
+            const uint8_t *row = (const uint8_t *)data + (size_t)y * stride;
+            for (int x = 0; x < buffer->width; x++) {
+                uint8_t rgb[3] = {row[x * 4 + 2], row[x * 4 + 1], row[x * 4 + 0]};
+                fwrite(rgb, 1, sizeof(rgb), file);
+            }
+        }
+        fclose(file);
+    }
+    wlr_buffer_end_data_ptr_access(buffer);
+}
+
+static void capture_frame(struct server *server, struct wlr_scene_output *scene_output) {
+    struct wlr_output *output = scene_output->output;
+    if (server->capture_swapchain == NULL || server->capture_width != output->width ||
+        server->capture_height != output->height) {
+        if (server->capture_swapchain != NULL) {
+            wlr_swapchain_destroy(server->capture_swapchain);
+            server->capture_swapchain = NULL;
+        }
+        const struct wlr_drm_format_set *formats =
+            wlr_output_get_primary_formats(output, WLR_BUFFER_CAP_DATA_PTR);
+        const struct wlr_drm_format *format = NULL;
+        if (formats != NULL) {
+            format = wlr_drm_format_set_get(formats, output->render_format);
+        }
+        if (format == NULL) {
+            const struct wlr_drm_format_set *texture_formats =
+                wlr_renderer_get_texture_formats(server->renderer,
+                                                 WLR_BUFFER_CAP_DATA_PTR);
+            if (texture_formats != NULL) {
+                format = wlr_drm_format_set_get(texture_formats, DRM_FORMAT_XRGB8888);
+            }
+        }
+        if (format == NULL) {
+            trace_json(server, "\"event\":\"capture_error\",\"reason\":\"no_format\"");
+            return;
+        }
+        server->capture_swapchain = wlr_swapchain_create(
+            server->allocator, output->width, output->height, format);
+        if (server->capture_swapchain == NULL) {
+            trace_json(server, "\"event\":\"capture_error\",\"reason\":\"no_swapchain\"");
+            return;
+        }
+        server->capture_width = output->width;
+        server->capture_height = output->height;
+    }
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    struct wlr_scene_output_state_options options = {
+        .swapchain = server->capture_swapchain,
+    };
+    if (!wlr_scene_output_build_state(scene_output, &state, &options) ||
+        state.buffer == NULL) {
+        wlr_output_state_finish(&state);
+        trace_json(server, "\"event\":\"capture_error\",\"reason\":\"build_state\"");
+        return;
+    }
+    char path[600];
+    snprintf(path, sizeof(path), "%s/frame-%d.ppm", server->capture_dir,
+             ++server->capture_seq);
+    write_ppm(state.buffer, path);
+    wlr_output_state_finish(&state);
+    size_t surfaces = 0;
+    for (struct wl_list *item = server->xsurfaces.next;
+         item != &server->xsurfaces; item = item->next) {
+        surfaces++;
+    }
+    trace_json(server,
+               "\"event\":\"capture\",\"path\":\"%s\",\"width\":%d,\"height\":%d,"
+               "\"x_surfaces\":%zu,\"seat_active\":%s",
+               path, output->width, output->height, surfaces,
+               server->seat_active ? "true" : "false");
+    trace_stack_order(server);
+}
+
+static int handle_sigterm(int signal_number, void *data) {
+    (void)signal_number;
+    struct server *server = data;
+    server->terminating = true;
+    wl_display_terminate(server->wl_display);
+    return 0;
+}
+
+static int handle_sigusr1(int signal_number, void *data) {
+    (void)signal_number;
+    struct server *server = data;
+    if (server->capture_dir[0] == '\0') {
+        return 0;
+    }
+    /* Capture on the next frame so it reflects the current scene. */
+    for (struct wl_list *item = server->outputs.next; item != &server->outputs;
+         item = item->next) {
+        struct tiny_output *output = wl_container_of(item, output, link);
+        struct wlr_scene_output *scene_output =
+            wlr_scene_get_scene_output(server->scene, output->wlr_output);
+        if (scene_output != NULL) {
+            capture_frame(server, scene_output);
+            break;
+        }
+    }
+    return 0;
+}
+
+static void output_frame(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_output *output = wl_container_of(listener, output, frame);
+    struct server *server = output->server;
+    struct wlr_scene_output *scene_output =
+        wlr_scene_get_scene_output(server->scene, output->wlr_output);
+    if (scene_output == NULL) {
+        return;
+    }
+    wlr_scene_output_commit(scene_output, NULL);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    wlr_scene_output_send_frame_done(scene_output, &now);
+}
+
+static void output_request_state(struct wl_listener *listener, void *data) {
+    struct tiny_output *output = wl_container_of(listener, output, request_state);
+    const struct wlr_output_event_request_state *event = data;
+    wlr_output_commit_state(output->wlr_output, event->state);
+}
+
+static void output_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_output *output = wl_container_of(listener, output, destroy);
+    wl_list_remove(&output->frame.link);
+    wl_list_remove(&output->request_state.link);
+    wl_list_remove(&output->destroy.link);
+    wl_list_remove(&output->link);
+    free(output);
+}
+
+static void server_new_output(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_output);
+    struct wlr_output *wlr_output = data;
+    wlr_output_init_render(wlr_output, server->allocator, server->renderer);
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, true);
+    struct wlr_output_mode *mode = wlr_output_preferred_mode(wlr_output);
+    if (mode != NULL) {
+        wlr_output_state_set_mode(&state, mode);
+    } else {
+        wlr_output_state_set_custom_mode(&state, server->output_width,
+                                         server->output_height, 0);
+    }
+    wlr_output_commit_state(wlr_output, &state);
+    wlr_output_state_finish(&state);
+
+    struct tiny_output *output = calloc(1, sizeof(*output));
+    if (output == NULL) {
+        return;
+    }
+    output->wlr_output = wlr_output;
+    output->server = server;
+    output->frame.notify = output_frame;
+    wl_signal_add(&wlr_output->events.frame, &output->frame);
+    output->request_state.notify = output_request_state;
+    wl_signal_add(&wlr_output->events.request_state, &output->request_state);
+    output->destroy.notify = output_destroy;
+    wl_signal_add(&wlr_output->events.destroy, &output->destroy);
+    wl_list_insert(&server->outputs, &output->link);
+    struct wlr_output_layout_output *layout_output =
+        wlr_output_layout_add_auto(server->output_layout, wlr_output);
+    struct wlr_scene_output *scene_output =
+        wlr_scene_output_create(server->scene, wlr_output);
+    wlr_scene_output_layout_add_output(server->scene_layout, layout_output,
+                                       scene_output);
+    trace_json(server, "\"event\":\"output\",\"width\":%d,\"height\":%d",
+               wlr_output->width, wlr_output->height);
+}
+
+/* --------------------------------------------------------------- xdg shell */
+
+static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_toplevel *toplevel = wl_container_of(listener, toplevel, map);
+    wl_list_insert(&toplevel->server->toplevels, &toplevel->link);
+    /* Fixed placement keeps the example deterministic for the UAT. */
+    wlr_scene_node_set_position(&toplevel->scene_tree->node,
+                                toplevel->server->native_x,
+                                toplevel->server->native_y);
+    focus_toplevel(toplevel);
+    trace_json(toplevel->server, "\"event\":\"native_map\"");
+}
+
+static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_toplevel *toplevel = wl_container_of(listener, toplevel, unmap);
+    wl_list_remove(&toplevel->link);
+    if (toplevel->server->focused_native == toplevel) {
+        toplevel->server->focused_native = NULL;
+    }
+    trace_json(toplevel->server, "\"event\":\"native_unmap\"");
+}
+
+static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
+    if (toplevel->xdg_toplevel->base->initial_commit) {
+        wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, 0, 0);
+    }
+}
+
+static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_toplevel *toplevel = wl_container_of(listener, toplevel, destroy);
+    wl_list_remove(&toplevel->map.link);
+    wl_list_remove(&toplevel->unmap.link);
+    wl_list_remove(&toplevel->commit.link);
+    wl_list_remove(&toplevel->destroy.link);
+    wl_list_remove(&toplevel->request_move.link);
+    wl_list_remove(&toplevel->request_resize.link);
+    wl_list_remove(&toplevel->request_maximize.link);
+    wl_list_remove(&toplevel->request_fullscreen.link);
+    free(toplevel);
+}
+
+static void xdg_toplevel_request_move(struct wl_listener *listener, void *data) {
+    (void)listener;
+    (void)data;
+}
+
+static void xdg_toplevel_request_resize(struct wl_listener *listener, void *data) {
+    (void)listener;
+    (void)data;
+}
+
+static void xdg_toplevel_request_maximize(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_toplevel *toplevel =
+        wl_container_of(listener, toplevel, request_maximize);
+    if (toplevel->xdg_toplevel->base->initialized) {
+        wlr_xdg_surface_schedule_configure(toplevel->xdg_toplevel->base);
+    }
+}
+
+static void xdg_toplevel_request_fullscreen(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_toplevel *toplevel =
+        wl_container_of(listener, toplevel, request_fullscreen);
+    if (toplevel->xdg_toplevel->base->initialized) {
+        wlr_xdg_surface_schedule_configure(toplevel->xdg_toplevel->base);
+    }
+}
+
+static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, new_xdg_toplevel);
+    struct wlr_xdg_toplevel *xdg_toplevel = data;
+    struct tiny_toplevel *toplevel = calloc(1, sizeof(*toplevel));
+    if (toplevel == NULL) {
+        return;
+    }
+    toplevel->server = server;
+    toplevel->xdg_toplevel = xdg_toplevel;
+    toplevel->scene_tree =
+        wlr_scene_xdg_surface_create(&server->scene->tree, xdg_toplevel->base);
+    toplevel->tag.kind = SURFACE_KIND_NATIVE;
+    toplevel->tag.owner = toplevel;
+    toplevel->scene_tree->node.data = &toplevel->tag;
+    xdg_toplevel->base->data = toplevel->scene_tree;
+    toplevel->map.notify = xdg_toplevel_map;
+    wl_signal_add(&xdg_toplevel->base->surface->events.map, &toplevel->map);
+    toplevel->unmap.notify = xdg_toplevel_unmap;
+    wl_signal_add(&xdg_toplevel->base->surface->events.unmap, &toplevel->unmap);
+    toplevel->commit.notify = xdg_toplevel_commit;
+    wl_signal_add(&xdg_toplevel->base->surface->events.commit, &toplevel->commit);
+    toplevel->destroy.notify = xdg_toplevel_destroy;
+    wl_signal_add(&xdg_toplevel->events.destroy, &toplevel->destroy);
+    toplevel->request_move.notify = xdg_toplevel_request_move;
+    wl_signal_add(&xdg_toplevel->events.request_move, &toplevel->request_move);
+    toplevel->request_resize.notify = xdg_toplevel_request_resize;
+    wl_signal_add(&xdg_toplevel->events.request_resize, &toplevel->request_resize);
+    toplevel->request_maximize.notify = xdg_toplevel_request_maximize;
+    wl_signal_add(&xdg_toplevel->events.request_maximize, &toplevel->request_maximize);
+    toplevel->request_fullscreen.notify = xdg_toplevel_request_fullscreen;
+    wl_signal_add(&xdg_toplevel->events.request_fullscreen,
+                  &toplevel->request_fullscreen);
+}
+
+/* ---------------------------------------------------------- X11 listener */
+
+static int open_x_socket(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+    unlink(path);
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 8) < 0) {
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+static bool create_xsv(struct server *server, const char *cookie_hex) {
+    uint8_t cookie[64];
+    size_t cookie_len = 0;
+    if (cookie_hex != NULL) {
+        size_t length = strlen(cookie_hex);
+        if (length % 2 != 0 || length / 2 > sizeof(cookie)) {
+            fprintf(stderr, "cookie must be an even-length hex string\n");
+            return false;
+        }
+        for (size_t i = 0; i < length; i += 2) {
+            unsigned int value = 0;
+            if (sscanf(cookie_hex + i, "%2x", &value) != 1) {
+                fprintf(stderr, "invalid cookie hex\n");
+                return false;
+            }
+            cookie[cookie_len++] = (uint8_t)value;
+        }
+    }
+    xsv_config config;
+    memset(&config, 0, sizeof(config));
+    config.size = sizeof(config);
+    config.abi_version = xsv_abi_version();
+    config.root_width = (uint32_t)server->output_width;
+    config.root_height = (uint32_t)server->output_height;
+    config.max_clients = 8;
+    config.max_request_units = 4096;
+    config.max_pixmap_bytes = 64u * 1024u * 1024u;
+    config.max_surfaces = 64;
+    config.frame_credit = 2;
+    config.max_leases = 64;
+    config.max_queued_input = 64;
+    config.max_output_bytes = 1u * 1024u * 1024u;
+    config.cookie = cookie_len > 0 ? cookie : NULL;
+    config.cookie_len = (uint32_t)cookie_len;
+    xsv_status status = xsv_create(&config, &server->xsv);
+    if (status != XSV_OK) {
+        fprintf(stderr, "xsv_create failed: %s\n", status_name(status));
+        return false;
+    }
+    return true;
+}
+
+/* ---------------------------------------------------------------- startup */
+
+static void usage(const char *program) {
+    fprintf(stderr,
+            "usage: %s --x11-socket PATH --cookie HEX [options]\n"
+            "  --socket NAME            Wayland socket name (default xsv-example)\n"
+            "  --width N --height N     output size (default %d x %d)\n"
+            "  --trace PATH             write JSON-lines transitions\n"
+            "  --capture-dir PATH       SIGUSR1 writes frame-N.ppm here\n"
+            "  --present-delay-ms N     hold presented X frames for N ms\n"
+            "  --native-x N --native-y N  native toplevel placement\n",
+            program, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+}
+
+int main(int argc, char *argv[]) {
+    wlr_log_init(WLR_ERROR, NULL);
+    struct server server = {0};
+    server.output_width = DEFAULT_WIDTH;
+    server.output_height = DEFAULT_HEIGHT;
+    server.native_x = 620;
+    server.native_y = 90;
+    const char *wayland_socket = "xsv-example";
+    const char *trace_path = NULL;
+    const char *capture_dir = NULL;
+    const char *cookie_hex = NULL;
+    server.x_socket[0] = '\0';
+
+    static const struct option options[] = {
+        {"socket", required_argument, NULL, 's'},
+        {"width", required_argument, NULL, 'w'},
+        {"height", required_argument, NULL, 'h'},
+        {"x11-socket", required_argument, NULL, 'x'},
+        {"cookie", required_argument, NULL, 'c'},
+        {"trace", required_argument, NULL, 't'},
+        {"capture-dir", required_argument, NULL, 'C'},
+        {"present-delay-ms", required_argument, NULL, 'd'},
+        {"native-x", required_argument, NULL, 'X'},
+        {"native-y", required_argument, NULL, 'Y'},
+        {"help", no_argument, NULL, '?'},
+        {NULL, 0, NULL, 0},
+    };
+    int option = 0;
+    while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
+        switch (option) {
+        case 's': wayland_socket = optarg; break;
+        case 'w': server.output_width = atoi(optarg); break;
+        case 'h': server.output_height = atoi(optarg); break;
+        case 'x': snprintf(server.x_socket, sizeof(server.x_socket), "%s", optarg); break;
+        case 'c': cookie_hex = optarg; break;
+        case 't': trace_path = optarg; break;
+        case 'C': capture_dir = optarg; break;
+        case 'd': server.presentation_delay_ms = atoi(optarg); break;
+        case 'X': server.native_x = atoi(optarg); break;
+        case 'Y': server.native_y = atoi(optarg); break;
+        default: usage(argv[0]); return 2;
+        }
+    }
+    if (server.x_socket[0] == '\0') {
+        usage(argv[0]);
+        return 2;
+    }
+    if (trace_path != NULL) {
+        server.trace = fopen(trace_path, "w");
+        if (server.trace == NULL) {
+            perror("trace");
+            return 1;
+        }
+    }
+    if (capture_dir != NULL) {
+        snprintf(server.capture_dir, sizeof(server.capture_dir), "%s", capture_dir);
+    }
+
+    server.wl_display = wl_display_create();
+    if (server.wl_display == NULL) {
+        fprintf(stderr, "wl_display_create failed\n");
+        return 1;
+    }
+    struct wl_event_loop *loop = wl_display_get_event_loop(server.wl_display);
+    server.backend = wlr_backend_autocreate(loop, NULL);
+    if (server.backend == NULL) {
+        fprintf(stderr, "wlr_backend_autocreate failed\n");
+        return 1;
+    }
+    server.renderer = wlr_renderer_autocreate(server.backend);
+    if (server.renderer == NULL || !wlr_renderer_init_wl_display(server.renderer,
+                                                                 server.wl_display)) {
+        fprintf(stderr, "renderer init failed\n");
+        return 1;
+    }
+    server.allocator = wlr_allocator_autocreate(server.backend, server.renderer);
+    if (server.allocator == NULL) {
+        fprintf(stderr, "allocator init failed\n");
+        return 1;
+    }
+    wlr_compositor_create(server.wl_display, 5, server.renderer);
+    wlr_subcompositor_create(server.wl_display);
+    wlr_data_device_manager_create(server.wl_display);
+    server.output_layout = wlr_output_layout_create(server.wl_display);
+    wl_list_init(&server.outputs);
+    server.new_output.notify = server_new_output;
+    wl_signal_add(&server.backend->events.new_output, &server.new_output);
+    server.scene = wlr_scene_create();
+    server.scene_layout = wlr_scene_attach_output_layout(server.scene,
+                                                         server.output_layout);
+    server.x_tree = wlr_scene_tree_create(&server.scene->tree);
+    wl_list_init(&server.xsurfaces);
+    wl_list_init(&server.retired_leases);
+    wl_list_init(&server.toplevels);
+    server.xdg_shell = wlr_xdg_shell_create(server.wl_display, 3);
+    server.new_xdg_toplevel.notify = server_new_xdg_toplevel;
+    wl_signal_add(&server.xdg_shell->events.new_toplevel, &server.new_xdg_toplevel);
+
+    server.cursor = wlr_cursor_create();
+    wlr_cursor_attach_output_layout(server.cursor, server.output_layout);
+    server.cursor_mgr = wlr_xcursor_manager_create(NULL, 24);
+    wlr_xcursor_manager_load(server.cursor_mgr, 1);
+    server.cursor_motion.notify = server_cursor_motion;
+    wl_signal_add(&server.cursor->events.motion, &server.cursor_motion);
+    server.cursor_motion_absolute.notify = server_cursor_motion_absolute;
+    wl_signal_add(&server.cursor->events.motion_absolute,
+                  &server.cursor_motion_absolute);
+    server.cursor_button.notify = server_cursor_button;
+    wl_signal_add(&server.cursor->events.button, &server.cursor_button);
+    server.cursor_axis.notify = server_cursor_axis;
+    wl_signal_add(&server.cursor->events.axis, &server.cursor_axis);
+    server.cursor_frame.notify = server_cursor_frame;
+    wl_signal_add(&server.cursor->events.frame, &server.cursor_frame);
+
+    wl_list_init(&server.keyboards);
+    server.seat = wlr_seat_create(server.wl_display, "seat0");
+    server.new_input.notify = server_new_input;
+    wl_signal_add(&server.backend->events.new_input, &server.new_input);
+    server.request_cursor.notify = seat_request_cursor;
+    wl_signal_add(&server.seat->events.request_set_cursor, &server.request_cursor);
+    server.pointer_focus_change.notify = seat_pointer_focus_change;
+    wl_signal_add(&server.seat->pointer_state.events.focus_change,
+                  &server.pointer_focus_change);
+
+    /* Real input devices come from the backend.  The virtual input protocols
+     * let a headless UAT driver feed the same seat path with deterministic
+     * events (the compositor's input handlers are identical for both). */
+    struct wlr_virtual_keyboard_manager_v1 *virtual_keyboards =
+        wlr_virtual_keyboard_manager_v1_create(server.wl_display);
+    server.new_virtual_keyboard.notify = handle_new_virtual_keyboard;
+    wl_signal_add(&virtual_keyboards->events.new_virtual_keyboard,
+                  &server.new_virtual_keyboard);
+    struct wlr_virtual_pointer_manager_v1 *virtual_pointers =
+        wlr_virtual_pointer_manager_v1_create(server.wl_display);
+    server.new_virtual_pointer.notify = handle_new_virtual_pointer;
+    wl_signal_add(&virtual_pointers->events.new_virtual_pointer,
+                  &server.new_virtual_pointer);
+
+    if (!create_xsv(&server, cookie_hex)) {
+        return 1;
+    }
+    server.x_listen_fd = open_x_socket(server.x_socket);
+    if (server.x_listen_fd < 0) {
+        fprintf(stderr, "cannot listen on %s: %s\n", server.x_socket,
+                strerror(errno));
+        return 1;
+    }
+
+    int poll_fd = xsv_poll_fd(server.xsv);
+    if (poll_fd < 0) {
+        fprintf(stderr, "xsv_poll_fd failed\n");
+        return 1;
+    }
+
+    wl_event_loop_add_signal(loop, SIGUSR1, handle_sigusr1, &server);
+    wl_event_loop_add_signal(loop, SIGINT, handle_sigterm, &server);
+    wl_event_loop_add_signal(loop, SIGTERM, handle_sigterm, &server);
+
+    const char *socket = wayland_socket;
+    if (wl_display_add_socket(server.wl_display, wayland_socket) != 0) {
+        fprintf(stderr, "cannot add Wayland socket %s\n", wayland_socket);
+        return 1;
+    }
+    if (!wlr_backend_start(server.backend)) {
+        fprintf(stderr, "backend start failed\n");
+        return 1;
+    }
+    trace_json(&server,
+               "\"event\":\"fds\",\"poll\":%d,\"listen\":%d,\"loop\":%d",
+               poll_fd, server.x_listen_fd, wl_event_loop_get_fd(loop));
+    trace_json(&server,
+               "\"event\":\"ready\",\"wayland_socket\":\"%s\",\"x11_socket\":\"%s\","
+               "\"width\":%d,\"height\":%d",
+               socket, server.x_socket, server.output_width, server.output_height);
+    printf("READY %s %s\n", socket, server.x_socket);
+    fflush(stdout);
+
+    /* Explicit owner-thread loop: the wlroots/libwayland event loop (client
+     * sockets, timers, signals) and the libxserver descriptor are polled
+     * together.  The library descriptor is only polled, never read (C-14). */
+    int loop_fd = wl_event_loop_get_fd(loop);
+    while (!server.terminating) {
+        wl_display_flush_clients(server.wl_display);
+        struct pollfd fds[3] = {
+            {.fd = loop_fd, .events = POLLIN},
+            {.fd = poll_fd, .events = POLLIN},
+            {.fd = server.x_listen_fd, .events = POLLIN},
+        };
+        int ready = poll(fds, 3, -1);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        int handled = 0;
+        if ((fds[0].revents & POLLIN) != 0) {
+            wl_event_loop_dispatch(loop, 0);
+            handled++;
+        }
+        if ((fds[2].revents & POLLIN) != 0) {
+            handle_x_listen(server.x_listen_fd, POLLIN, &server);
+            handled++;
+        }
+        /* poll(2) reports an epoll descriptor as readable without filling
+         * revents, so a positive count beyond the other descriptors means the
+         * borrowed library descriptor has work (C-14: poll only, never read). */
+        if (fds[1].revents != 0 || ready > handled) {
+            xsv_pump(&server);
+        }
+    }
+
+    /* Shut down: release the X11 side first so leases are returned while the
+     * scene still exists, then confirm the ABI can destroy the instance. */
+    if (server.xsv != NULL) {
+        close(server.x_listen_fd);
+        unlink(server.x_socket);
+        xsv_stop(server.xsv);
+        for (struct wl_list *item = server.retired_leases.next;
+             item != &server.retired_leases;) {
+            struct retired_lease *retired = wl_container_of(item, retired, link);
+            item = item->next;
+            wl_event_source_remove(retired->timer);
+            xsv_status status =
+                xsv_frame_done(server.xsv, retired->token, XSV_DROPPED);
+            trace_json(&server,
+                       "\"event\":\"frame_done\",\"token\":%llu,"
+                       "\"outcome\":\"DROPPED\",\"status\":\"%s\",\"retired\":true",
+                       (unsigned long long)retired->token, status_name(status));
+            wl_list_remove(&retired->link);
+            free(retired);
+        }
+        for (struct wl_list *item = server.xsurfaces.next;
+             item != &server.xsurfaces;) {
+            struct xsv_surface *surface = wl_container_of(item, surface, link);
+            item = item->next;
+            wlr_scene_node_destroy(&surface->tree->node);
+            if (surface->pending_timer != NULL) {
+                wl_event_source_remove(surface->pending_timer);
+                surface->pending_timer = NULL;
+                xsv_surface_release_pending(surface, false);
+            }
+            wl_list_remove(&surface->link);
+            free(surface);
+        }
+        xsv_status destroy_status = xsv_destroy(server.xsv);
+        trace_json(&server, "\"event\":\"xsv_destroy\",\"status\":\"%s\"",
+                   status_name(destroy_status));
+        if (destroy_status != XSV_OK) {
+            fprintf(stderr, "xsv_destroy returned %s (outstanding leases)\n",
+                    status_name(destroy_status));
+        }
+    }
+    wl_display_destroy_clients(server.wl_display);
+    wl_list_remove(&server.new_xdg_toplevel.link);
+    wl_list_remove(&server.new_virtual_keyboard.link);
+    wl_list_remove(&server.new_virtual_pointer.link);
+    wl_list_remove(&server.cursor_motion.link);
+    wl_list_remove(&server.cursor_motion_absolute.link);
+    wl_list_remove(&server.cursor_button.link);
+    wl_list_remove(&server.cursor_axis.link);
+    wl_list_remove(&server.cursor_frame.link);
+    wl_list_remove(&server.new_input.link);
+    wl_list_remove(&server.request_cursor.link);
+    wl_list_remove(&server.pointer_focus_change.link);
+    wl_list_remove(&server.new_output.link);
+    if (server.capture_swapchain != NULL) {
+        wlr_swapchain_destroy(server.capture_swapchain);
+    }
+    wlr_scene_node_destroy(&server.scene->tree.node);
+    wlr_xcursor_manager_destroy(server.cursor_mgr);
+    wlr_cursor_destroy(server.cursor);
+    wlr_allocator_destroy(server.allocator);
+    wlr_renderer_destroy(server.renderer);
+    wlr_backend_destroy(server.backend);
+    wl_display_destroy(server.wl_display);
+    if (server.trace != NULL) {
+        fclose(server.trace);
+    }
+    return 0;
+}

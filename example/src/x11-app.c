@@ -1,0 +1,591 @@
+/*
+ * x11-app: a real X11 client for the G4 UAT.
+ *
+ * It speaks the declared libxserver subset directly over the compositor's
+ * adopted Unix socket: authenticated setup, window creation, attribute and
+ * event-mask changes, software fills, focus and an active pointer grab.  No
+ * libX11 or libxcb is involved.  Received events are written as JSON lines so
+ * the UAT can verify popup/grab routing, focus changes and that compositor
+ * shortcuts never arrive here.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <getopt.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Request opcodes (declared subset). */
+#define OP_CREATE_WINDOW 1
+#define OP_CHANGE_WINDOW_ATTRIBUTES 2
+#define OP_DESTROY_WINDOW 4
+#define OP_MAP_WINDOW 8
+#define OP_UNMAP_WINDOW 10
+#define OP_GRAB_POINTER 26
+#define OP_UNGRAB_POINTER 27
+#define OP_SET_INPUT_FOCUS 42
+
+#define CW_BACK_PIXEL (1u << 1)
+#define CW_BORDER_PIXEL (1u << 3)
+#define CW_OVERRIDE_REDIRECT (1u << 9)
+#define CW_EVENT_MASK (1u << 11)
+
+#define GC_FUNCTION (1u << 0)
+#define GC_PLANE_MASK (1u << 1)
+#define GC_FOREGROUND (1u << 2)
+
+#define EVENT_KEY_PRESS 2
+#define EVENT_KEY_RELEASE 3
+#define EVENT_BUTTON_PRESS 4
+#define EVENT_BUTTON_RELEASE 5
+#define EVENT_MOTION 6
+#define EVENT_ENTER 7
+#define EVENT_LEAVE 8
+#define EVENT_FOCUS_IN 9
+#define EVENT_FOCUS_OUT 10
+#define EVENT_MAP_NOTIFY 19
+#define EVENT_UNMAP_NOTIFY 18
+#define EVENT_DESTROY_NOTIFY 17
+
+#define INPUT_MASK_KEY_PRESS (1u << 0)
+#define INPUT_MASK_KEY_RELEASE (1u << 1)
+#define INPUT_MASK_BUTTON_PRESS (1u << 2)
+#define INPUT_MASK_BUTTON_RELEASE (1u << 3)
+#define INPUT_MASK_ENTER (1u << 4)
+#define INPUT_MASK_LEAVE (1u << 5)
+#define INPUT_MASK_MOTION (1u << 6)
+#define INPUT_MASK_STRUCTURE (1u << 17)
+#define INPUT_MASK_SUBSTRUCTURE (1u << 19)
+#define INPUT_MASK_FOCUS (1u << 21)
+
+#define GRAB_MASK (INPUT_MASK_BUTTON_PRESS | INPUT_MASK_BUTTON_RELEASE | \
+                   INPUT_MASK_ENTER | INPUT_MASK_LEAVE | INPUT_MASK_MOTION)
+#define WATCH_MASK (INPUT_MASK_KEY_PRESS | INPUT_MASK_KEY_RELEASE | \
+                    INPUT_MASK_BUTTON_PRESS | INPUT_MASK_BUTTON_RELEASE | \
+                    INPUT_MASK_ENTER | INPUT_MASK_LEAVE | INPUT_MASK_MOTION | \
+                    INPUT_MASK_STRUCTURE | INPUT_MASK_SUBSTRUCTURE | \
+                    INPUT_MASK_FOCUS)
+
+struct client {
+    int fd;
+    FILE *log;
+    uint32_t next_id;
+    uint32_t id_base;
+    uint32_t id_mask;
+    uint32_t root;
+    uint32_t main_window;
+    uint32_t popup_window;
+    uint32_t main_gc;
+    uint32_t popup_gc;
+    double main_color[3];
+    double popup_color[3];
+    bool grabbed;
+    bool grab_pending;
+    bool focus_set;
+    bool popup_mapped;
+    int event_lines;
+};
+
+static uint64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void log_event(struct client *client, const char *format, ...) {
+    if (client->log == NULL || client->event_lines > 4000) {
+        return;
+    }
+    client->event_lines++;
+    fprintf(client->log, "{\"t_ms\":%llu,", (unsigned long long)now_ms());
+    va_list args;
+    va_start(args, format);
+    vfprintf(client->log, format, args);
+    va_end(args);
+    fprintf(client->log, "}\n");
+    fflush(client->log);
+}
+
+/* --------------------------------------------------------------- encoding */
+
+static void put16(uint8_t *out, uint16_t value) {
+    out[0] = (uint8_t)(value & 0xffu);
+    out[1] = (uint8_t)(value >> 8);
+}
+
+static void put32(uint8_t *out, uint32_t value) {
+    out[0] = (uint8_t)(value & 0xffu);
+    out[1] = (uint8_t)((value >> 8) & 0xffu);
+    out[2] = (uint8_t)((value >> 16) & 0xffu);
+    out[3] = (uint8_t)((value >> 24) & 0xffu);
+}
+
+static int16_t get16(const uint8_t *in) {
+    return (int16_t)((uint16_t)in[0] | ((uint16_t)in[1] << 8));
+}
+
+static uint32_t get32(const uint8_t *in) {
+    return (uint32_t)in[0] | ((uint32_t)in[1] << 8) | ((uint32_t)in[2] << 16) |
+           ((uint32_t)in[3] << 24);
+}
+
+static bool write_all(int fd, const void *data, size_t size) {
+    const uint8_t *bytes = data;
+    while (size > 0) {
+        ssize_t written = write(fd, bytes, size);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        bytes += written;
+        size -= (size_t)written;
+    }
+    return true;
+}
+
+static bool read_exact(int fd, void *data, size_t size) {
+    uint8_t *bytes = data;
+    while (size > 0) {
+        ssize_t got = read(fd, bytes, size);
+        if (got <= 0) {
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        bytes += got;
+        size -= (size_t)got;
+    }
+    return true;
+}
+
+/* ---------------------------------------------------------------- requests */
+
+static uint32_t new_id(struct client *client) {
+    return client->id_base + client->next_id++;
+}
+
+static void create_window(struct client *client, uint32_t window, uint32_t parent,
+                          int16_t x, int16_t y, uint16_t width, uint16_t height,
+                          uint16_t border, uint16_t class, uint16_t depth,
+                          uint32_t mask, const uint32_t *values, size_t count) {
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CREATE_WINDOW;
+    request[1] = (uint8_t)depth;
+    put16(request + 2, (uint16_t)(8 + count));
+    put32(request + 4, window);
+    put32(request + 8, parent);
+    put16(request + 12, (uint16_t)x);
+    put16(request + 14, (uint16_t)y);
+    put16(request + 16, width);
+    put16(request + 18, height);
+    put16(request + 20, border);
+    put16(request + 22, class);
+    put32(request + 24, 0); /* CopyFromParent visual */
+    put32(request + 28, mask);
+    for (size_t i = 0; i < count; i++) {
+        put32(request + 32 + i * 4, values[i]);
+    }
+    write_all(client->fd, request, 32 + count * 4);
+}
+
+static void create_gc(struct client *client, uint32_t gc, uint32_t drawable,
+                      uint32_t foreground) {
+    uint8_t request[24];
+    memset(request, 0, sizeof(request));
+    request[0] = 55; /* CreateGC */
+    put16(request + 2, 5);
+    put32(request + 4, gc);
+    put32(request + 8, drawable);
+    put32(request + 12, GC_FOREGROUND);
+    put32(request + 16, foreground);
+    write_all(client->fd, request, 20);
+}
+
+static void poly_fill(struct client *client, uint32_t drawable, uint32_t gc, int16_t x,
+                      int16_t y, uint16_t width, uint16_t height) {
+    uint8_t request[24];
+    memset(request, 0, sizeof(request));
+    request[0] = 70; /* PolyFillRectangle */
+    put16(request + 2, 5);
+    put32(request + 4, drawable);
+    put32(request + 8, gc);
+    put16(request + 12, (uint16_t)x);
+    put16(request + 14, (uint16_t)y);
+    put16(request + 16, width);
+    put16(request + 18, height);
+    write_all(client->fd, request, 20);
+}
+
+static void map_window(struct client *client, uint32_t window) {
+    uint8_t request[8] = {OP_MAP_WINDOW, 0, 2, 0, 0, 0, 0, 0};
+    put32(request + 4, window);
+    write_all(client->fd, request, sizeof(request));
+}
+
+static void set_input_focus(struct client *client, uint32_t window, uint8_t revert) {
+    uint8_t request[12] = {OP_SET_INPUT_FOCUS, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    request[1] = revert;
+    put32(request + 4, window);
+    put32(request + 8, 0); /* CurrentTime */
+    write_all(client->fd, request, sizeof(request));
+}
+
+static void grab_pointer(struct client *client, uint32_t window) {
+    uint8_t request[24];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_GRAB_POINTER;
+    request[1] = 0; /* owner_events: no */
+    put16(request + 2, 6);
+    put32(request + 4, window);
+    put16(request + 8, (uint16_t)(GRAB_MASK & 0xffff));
+    request[10] = 1; /* pointer_mode: async */
+    request[11] = 1; /* keyboard_mode: async */
+    write_all(client->fd, request, sizeof(request));
+}
+
+static void ungrab_pointer(struct client *client) {
+    uint8_t request[8] = {OP_UNGRAB_POINTER, 0, 2, 0, 0, 0, 0, 0};
+    write_all(client->fd, request, sizeof(request));
+}
+
+static uint32_t pack_color(const double rgb[3]) {
+    uint32_t r = (uint32_t)(rgb[0] * 255.0 + 0.5) & 0xffu;
+    uint32_t g = (uint32_t)(rgb[1] * 255.0 + 0.5) & 0xffu;
+    uint32_t b = (uint32_t)(rgb[2] * 255.0 + 0.5) & 0xffu;
+    return (r << 16) | (g << 8) | b;
+}
+
+/* ------------------------------------------------------------------ setup */
+
+static bool connect_display(struct client *client, const char *socket_path,
+                            const uint8_t *cookie, size_t cookie_len) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", socket_path);
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        close(fd);
+        return false;
+    }
+    client->fd = fd;
+    static const char auth_name[] = "MIT-MAGIC-COOKIE-1";
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    size_t name_padded = (sizeof(auth_name) + 3u) & ~3u;
+    size_t data_padded = (cookie_len + 3u) & ~3u;
+    size_t total = 12 + name_padded + data_padded;
+    request[0] = 'l';
+    put16(request + 2, 11);
+    put16(request + 4, 0);
+    put16(request + 6, (uint16_t)(sizeof(auth_name) - 1));
+    put16(request + 8, (uint16_t)cookie_len);
+    memcpy(request + 12, auth_name, sizeof(auth_name) - 1);
+    memcpy(request + 12 + name_padded, cookie, cookie_len);
+    if (!write_all(fd, request, total)) {
+        return false;
+    }
+    uint8_t header[8];
+    if (!read_exact(fd, header, sizeof(header))) {
+        return false;
+    }
+    uint16_t length = (uint16_t)((uint16_t)header[6] | ((uint16_t)header[7] << 8));
+    size_t rest = (size_t)length * 4u;
+    uint8_t *message = calloc(1, 8 + rest);
+    if (message == NULL) {
+        return false;
+    }
+    memcpy(message, header, 8);
+    if (rest > 0 && !read_exact(fd, message + 8, rest)) {
+        free(message);
+        return false;
+    }
+    if (message[0] != 1) {
+        fprintf(stderr, "x11-app: setup failed\n");
+        free(message);
+        return false;
+    }
+    client->id_base = get32(message + 12);
+    client->id_mask = get32(message + 16);
+    uint16_t vendor_len = (uint16_t)((uint16_t)message[24] | ((uint16_t)message[25] << 8));
+    size_t vendor_padded = ((size_t)vendor_len + 3u) & ~3u;
+    size_t formats = message[29];
+    size_t screen_start = 40 + vendor_padded + formats * 8u;
+    if (8 + rest < screen_start + 40) {
+        free(message);
+        return false;
+    }
+    client->root = get32(message + screen_start);
+    free(message);
+    return true;
+}
+
+static void event_from_bytes(struct client *client, const uint8_t *event) {
+    uint8_t type = event[0] & 0x7f;
+    switch (type) {
+    case EVENT_KEY_PRESS:
+    case EVENT_KEY_RELEASE:
+        log_event(client, "\"event\":\"key\",\"kind\":\"%s\",\"keycode\":%u,"
+                          "\"event_window\":%u,\"state\":%u",
+                  type == EVENT_KEY_PRESS ? "press" : "release", event[1],
+                  get32(event + 12), (uint16_t)(event[28] | (event[29] << 8)));
+        break;
+    case EVENT_BUTTON_PRESS:
+    case EVENT_BUTTON_RELEASE:
+        log_event(client, "\"event\":\"button\",\"kind\":\"%s\",\"button\":%u,"
+                          "\"event_window\":%u,\"root_x\":%d,\"root_y\":%d,"
+                          "\"event_x\":%d,\"event_y\":%d",
+                  type == EVENT_BUTTON_PRESS ? "press" : "release", event[1],
+                  get32(event + 12), get16(event + 20), get16(event + 22),
+                  get16(event + 24), get16(event + 26));
+        break;
+    case EVENT_MOTION:
+        log_event(client, "\"event\":\"motion\",\"event_window\":%u,"
+                          "\"root_x\":%d,\"root_y\":%d,\"event_x\":%d,\"event_y\":%d",
+                  get32(event + 12), get16(event + 20), get16(event + 22),
+                  get16(event + 24), get16(event + 26));
+        break;
+    case EVENT_ENTER:
+    case EVENT_LEAVE:
+        log_event(client, "\"event\":\"%s\",\"event_window\":%u,\"mode\":%u",
+                  type == EVENT_ENTER ? "enter" : "leave", get32(event + 12),
+                  event[30]);
+        break;
+    case EVENT_FOCUS_IN:
+    case EVENT_FOCUS_OUT:
+        log_event(client, "\"event\":\"%s\",\"event_window\":%u,\"detail\":%u,"
+                          "\"mode\":%u",
+                  type == EVENT_FOCUS_IN ? "focus_in" : "focus_out",
+                  get32(event + 4), event[1], event[8]);
+        break;
+    case EVENT_MAP_NOTIFY:
+        log_event(client, "\"event\":\"map_notify\",\"window\":%u", get32(event + 4));
+        break;
+    case EVENT_UNMAP_NOTIFY:
+        log_event(client, "\"event\":\"unmap_notify\",\"window\":%u", get32(event + 4));
+        break;
+    case EVENT_DESTROY_NOTIFY:
+        log_event(client, "\"event\":\"destroy_notify\",\"window\":%u",
+                  get32(event + 4));
+        break;
+    default:
+        break;
+    }
+}
+
+/* Read exactly one X11 packet; returns the packet type or -1 on EOF. */
+static int read_packet(struct client *client, uint8_t *out, size_t capacity) {
+    if (!read_exact(client->fd, out, 4)) {
+        return -1;
+    }
+    size_t total = 32;
+    size_t have = 4;
+    if (out[0] == 1) {
+        /* Replies put the length in bytes 4..8; it counts 4-byte units past
+         * the first 32 bytes.  Bytes 2..4 are the sequence number. */
+        if (!read_exact(client->fd, out + 4, 4)) {
+            return -1;
+        }
+        have = 8;
+        total = 32 + (size_t)get32(out + 4) * 4u;
+    }
+    if (total > capacity) {
+        return -1;
+    }
+    if (!read_exact(client->fd, out + have, total - have)) {
+        return -1;
+    }
+    return out[0];
+}
+
+/* ---------------------------------------------------------------- colours */
+
+static void parse_color(const char *text, double rgb[3]) {
+    unsigned int value = 0;
+    if (text != NULL) {
+        sscanf(text, "%x", &value);
+    }
+    rgb[0] = ((value >> 16) & 0xffu) / 255.0;
+    rgb[1] = ((value >> 8) & 0xffu) / 255.0;
+    rgb[2] = (value & 0xffu) / 255.0;
+}
+
+int main(int argc, char *argv[]) {
+    struct client client = {0};
+    const char *socket_path = NULL;
+    const char *cookie_hex = NULL;
+    const char *log_path = NULL;
+    int main_x = 80;
+    int main_y = 120;
+    int main_w = 320;
+    int main_h = 240;
+    int popup_x = 200;
+    int popup_y = 220;
+    int popup_w = 160;
+    int popup_h = 120;
+    int popup_delay_ms = 500;
+    int exit_after_ms = 6000;
+    client.main_color[0] = 0.0;
+    client.main_color[1] = 0.3;
+    client.main_color[2] = 0.9;
+    client.popup_color[0] = 0.9;
+    client.popup_color[1] = 0.1;
+    client.popup_color[2] = 0.1;
+    static const struct option options[] = {
+        {"socket", required_argument, NULL, 's'},
+        {"cookie", required_argument, NULL, 'c'},
+        {"log", required_argument, NULL, 'l'},
+        {"main", required_argument, NULL, 'm'},
+        {"popup", required_argument, NULL, 'p'},
+        {"main-color", required_argument, NULL, 'M'},
+        {"popup-color", required_argument, NULL, 'P'},
+        {"popup-delay-ms", required_argument, NULL, 'd'},
+        {"exit-after-ms", required_argument, NULL, 'e'},
+        {"no-popup", no_argument, NULL, 'n'},
+        {NULL, 0, NULL, 0},
+    };
+    bool make_popup = true;
+    int option = 0;
+    while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
+        switch (option) {
+        case 's': socket_path = optarg; break;
+        case 'c': cookie_hex = optarg; break;
+        case 'l': log_path = optarg; break;
+        case 'm': sscanf(optarg, "%d,%d,%d,%d", &main_x, &main_y, &main_w, &main_h); break;
+        case 'p': sscanf(optarg, "%d,%d,%d,%d", &popup_x, &popup_y, &popup_w,
+                         &popup_h); break;
+        case 'M': parse_color(optarg, client.main_color); break;
+        case 'P': parse_color(optarg, client.popup_color); break;
+        case 'd': popup_delay_ms = atoi(optarg); break;
+        case 'e': exit_after_ms = atoi(optarg); break;
+        case 'n': make_popup = false; break;
+        default: return 2;
+        }
+    }
+    if (socket_path == NULL || cookie_hex == NULL) {
+        fprintf(stderr, "usage: x11-app --socket PATH --cookie HEX [options]\n");
+        return 2;
+    }
+    uint8_t cookie[64];
+    size_t cookie_len = 0;
+    size_t hex_len = strlen(cookie_hex);
+    for (size_t i = 0; i + 1 < hex_len; i += 2) {
+        unsigned int value = 0;
+        if (sscanf(cookie_hex + i, "%2x", &value) != 1) {
+            fprintf(stderr, "invalid cookie\n");
+            return 2;
+        }
+        cookie[cookie_len++] = (uint8_t)value;
+    }
+    client.log = log_path != NULL ? fopen(log_path, "w") : NULL;
+    if (client.log == NULL && log_path != NULL) {
+        perror("log");
+        return 1;
+    }
+    if (!connect_display(&client, socket_path, cookie, cookie_len)) {
+        fprintf(stderr, "x11-app: connect/setup failed\n");
+        return 1;
+    }
+    client.next_id = 1;
+    client.main_window = new_id(&client);
+    client.popup_window = new_id(&client);
+    client.main_gc = new_id(&client);
+    client.popup_gc = new_id(&client);
+    log_event(&client, "\"event\":\"setup\",\"root\":%u,\"main\":%u,\"popup\":%u",
+              client.root, client.main_window, client.popup_window);
+
+    uint32_t background = pack_color(client.main_color);
+    uint32_t main_values[2] = {background, WATCH_MASK};
+    create_window(&client, client.main_window, client.root, (int16_t)main_x,
+                  (int16_t)main_y, (uint16_t)main_w, (uint16_t)main_h, 0, 1, 0,
+                  CW_BACK_PIXEL | CW_EVENT_MASK, main_values, 2);
+    map_window(&client, client.main_window);
+    create_gc(&client, client.main_gc, client.main_window, background);
+    poly_fill(&client, client.main_window, client.main_gc, 12, 12,
+              (uint16_t)(main_w - 24), (uint16_t)(main_h - 24));
+    log_event(&client, "\"event\":\"main_mapped\",\"geometry\":\"%d,%d,%d,%d\"",
+              main_x, main_y, main_w, main_h);
+
+    uint64_t start = now_ms();
+    bool popup_pending = make_popup;
+    uint8_t packet[256];
+    while (now_ms() - start < (uint64_t)exit_after_ms) {
+        if (popup_pending && now_ms() - start >= (uint64_t)popup_delay_ms) {
+            popup_pending = false;
+            uint32_t popup_color = pack_color(client.popup_color);
+            uint32_t popup_values[3] = {popup_color, 1u, WATCH_MASK};
+            create_window(&client, client.popup_window, client.root,
+                          (int16_t)popup_x, (int16_t)popup_y, (uint16_t)popup_w,
+                          (uint16_t)popup_h, 0, 1, 0,
+                          CW_BACK_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK,
+                          popup_values, 3);
+            map_window(&client, client.popup_window);
+            create_gc(&client, client.popup_gc, client.popup_window, popup_color);
+            poly_fill(&client, client.popup_window, client.popup_gc, 0, 0,
+                      (uint16_t)popup_w, (uint16_t)popup_h);
+            client.popup_mapped = true;
+            log_event(&client, "\"event\":\"popup_mapped\",\"geometry\":\"%d,%d,%d,%d\"",
+                      popup_x, popup_y, popup_w, popup_h);
+        }
+        struct pollfd pfd = {.fd = client.fd, .events = POLLIN};
+        int timeout = 20;
+        int ready = poll(&pfd, 1, timeout);
+        if (ready <= 0) {
+            continue;
+        }
+        int type = read_packet(&client, packet, sizeof(packet));
+        if (type < 0) {
+            log_event(&client, "\"event\":\"connection_closed\"");
+            break;
+        }
+        if (type == 0) {
+            log_event(&client, "\"event\":\"error\",\"code\":%u,\"request\":%u",
+                      packet[1], (uint16_t)(packet[10] | (packet[11] << 8)));
+            continue;
+        }
+        if (type == 1) {
+            if (client.grab_pending) {
+                client.grab_pending = false;
+                client.grabbed = packet[1] == 0;
+                log_event(&client, "\"event\":\"grab\",\"status\":%u", packet[1]);
+            }
+            continue;
+        }
+        event_from_bytes(&client, packet);
+        if ((packet[0] & 0x7f) == EVENT_ENTER && !client.focus_set) {
+            /* The compositor activated the X11 seat on pointer entry, so the
+             * focus request is admissible now (C-22). */
+            set_input_focus(&client, client.main_window, 2 /* Parent */);
+            client.focus_set = true;
+        }
+        if ((packet[0] & 0x7f) == EVENT_BUTTON_PRESS && !client.grabbed &&
+            !client.grab_pending && get32(packet + 12) == client.popup_window) {
+            client.grab_pending = true;
+            grab_pointer(&client, client.main_window);
+            log_event(&client, "\"event\":\"grab_request\"");
+        } else if ((packet[0] & 0x7f) == EVENT_BUTTON_RELEASE && client.grabbed) {
+            ungrab_pointer(&client);
+            client.grabbed = false;
+            log_event(&client, "\"event\":\"ungrab\"");
+        }
+    }
+    log_event(&client, "\"event\":\"closing\"");
+    close(client.fd);
+    if (client.log != NULL) {
+        fclose(client.log);
+    }
+    return 0;
+}

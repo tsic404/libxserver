@@ -1,0 +1,8 @@
+# The example is not part of the cargo workspace, so keep its build products
+# and generated protocol bindings out of version control.
+/build/
+/xsv-compositor
+/native-app
+/x11-app
+/input-driver
+/ppm-check
