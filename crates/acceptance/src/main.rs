@@ -10,7 +10,7 @@ fn main() -> ExitCode {
     };
     let result = match case.as_str() {
         "TC-20" | "TC-21" | "TC-22" | "TC-23" | "TC-24" | "TC-25" | "TC-26" | "TC-27" | "TC-28"
-        | "TC-29" | "TC-30" | "TC-31" | "TC-32" | "TC-33" => acceptance::chost::tc(&case),
+        | "TC-29" | "TC-30" | "TC-31" | "TC-32" | "TC-33" | "TC-52" => acceptance::chost::tc(&case),
         other => {
             eprintln!("unknown case `{other}`");
             return ExitCode::FAILURE;

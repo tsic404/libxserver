@@ -1,6 +1,6 @@
 //! TC-38 / AC-23: incomplete or unavailable selections fail before service.
 
-use xserver_core::profile::{select, ProfileError, ENABLED_XC_MISC};
+use xserver_core::profile::{select, select_with_linked, ProfileError, ENABLED_XC_MISC};
 use xserver_core::{
     ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegistryError, Server, ServerConfig,
 };
@@ -25,14 +25,25 @@ pub fn run() -> Result<(), String> {
         "selection 0 was not core-only"
     );
 
-    // A known selection whose implementation and dependency are absent is
-    // unavailable (C-32, C-33).
+    // A known selection this artifact links produces its complete descriptor.
     ensure!(
         matches!(
             select(ENABLED_XC_MISC),
+            Ok(selected)
+                if selected.len() == 1
+                    && selected[0].name == "XC-MISC"
+                    && selected[0].is_complete()
+        ),
+        "XC-MISC selection did not produce its complete implementation"
+    );
+    // The same selection against a build that omitted the implementation is
+    // unavailable (C-32, C-33).
+    ensure!(
+        matches!(
+            select_with_linked(ENABLED_XC_MISC, 0),
             Err(ProfileError::Unavailable("XC-MISC"))
         ),
-        "XC-MISC selection was accepted without its implementation"
+        "unlinked XC-MISC selection was accepted"
     );
     ensure!(
         matches!(select(0x2), Err(ProfileError::UnknownBits(0x2))),

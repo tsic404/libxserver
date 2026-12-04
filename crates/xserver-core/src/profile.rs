@@ -21,15 +21,27 @@ pub enum ProfileError {
 }
 
 /// Turn a version 2 `enabled_extensions` selection into the complete
-/// implementations it enables.  `0` is core-only.  XC-MISC's wire requests and
-/// its XID-grant authority belong to the next gate, so this artifact rejects
-/// that selection instead of advertising an incomplete extension (C-33).
+/// implementations it enables.  `0` is core-only.
 pub fn select(enabled: u32) -> Result<Vec<ExtensionDescriptor>, ProfileError> {
+    select_with_linked(enabled, KNOWN_BITS)
+}
+
+/// The same selection against an explicit set of linked extension bits.
+/// `select` passes every bit this artifact links; a build that omits an
+/// implementation reports that selection as unavailable (C-33).
+pub fn select_with_linked(
+    enabled: u32,
+    linked: u32,
+) -> Result<Vec<ExtensionDescriptor>, ProfileError> {
     if enabled & !KNOWN_BITS != 0 {
         return Err(ProfileError::UnknownBits(enabled & !KNOWN_BITS));
     }
+    let mut selected = Vec::new();
     if enabled & ENABLED_XC_MISC != 0 {
-        return Err(ProfileError::Unavailable("XC-MISC"));
+        if linked & ENABLED_XC_MISC == 0 {
+            return Err(ProfileError::Unavailable("XC-MISC"));
+        }
+        selected.push(crate::registry::xc_misc_extension());
     }
-    Ok(Vec::new())
+    Ok(selected)
 }

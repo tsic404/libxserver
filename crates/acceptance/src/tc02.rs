@@ -50,7 +50,7 @@ pub fn run() -> Result<(), String> {
         let config = GenConfig {
             release_dir: root.join("vendor/xcb-proto-1.17.0"),
             proto_file: case_dir.join("input.xml"),
-            extension_file: None,
+            extension_files: Vec::new(),
             selection_file: case_dir.join("selection.txt"),
             lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),
             output_dir: case_dir.join("generated"),
@@ -79,6 +79,57 @@ pub fn run() -> Result<(), String> {
         }
     }
 
+    // One request name defined by two extension inputs is ambiguous. The
+    // selection must fail, name both inputs, and write no artifacts (C-2).
+    let duplicate_dir = work.join("duplicate-extension-request");
+    reset_dir(&duplicate_dir);
+    let extension_a = duplicate_dir.join("ext-a.xml");
+    let extension_b = duplicate_dir.join("ext-b.xml");
+    write(
+        &extension_a,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<xcb header="dup-a" extension-xname="DUP-A" extension-name="DupA"
+    major-version="1" minor-version="0">
+  <request name="SameRequest" opcode="0"></request>
+</xcb>
+"#,
+    );
+    write(
+        &extension_b,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<xcb header="dup-b" extension-xname="DUP-B" extension-name="DupB"
+    major-version="1" minor-version="0">
+  <request name="SameRequest" opcode="0"></request>
+</xcb>
+"#,
+    );
+    write(
+        &duplicate_dir.join("selection.txt"),
+        "extension SameRequest\n",
+    );
+    let config = GenConfig {
+        release_dir: root.join("vendor/xcb-proto-1.17.0"),
+        proto_file: root.join("vendor/xcb-proto-1.17.0/src/xproto.xml"),
+        extension_files: vec![extension_a.clone(), extension_b.clone()],
+        selection_file: duplicate_dir.join("selection.txt"),
+        lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),
+        output_dir: duplicate_dir.join("generated"),
+    };
+    let error = generate(&config).expect_err("duplicate extension request must fail");
+    let message = error.to_string();
+    for token in ["SameRequest", "ext-a.xml", "ext-b.xml"] {
+        ensure!(
+            message.contains(token),
+            "duplicate request error lacks `{token}`: {message}"
+        );
+    }
+    ensure!(
+        names(&config.output_dir).is_empty(),
+        "duplicate request generation wrote {:?}",
+        names(&config.output_dir)
+    );
+    println!("duplicate extension request: rejected -> {message}");
+
     // A selection naming a definition that does not exist fails without output.
     let missing_dir = work.join("missing-selection");
     reset_dir(&missing_dir);
@@ -86,7 +137,7 @@ pub fn run() -> Result<(), String> {
     let config = GenConfig {
         release_dir: root.join("vendor/xcb-proto-1.17.0"),
         proto_file: root.join("vendor/xcb-proto-1.17.0/src/xproto.xml"),
-        extension_file: None,
+        extension_files: Vec::new(),
         selection_file: missing_dir.join("selection.txt"),
         lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),
         output_dir: missing_dir.join("generated"),

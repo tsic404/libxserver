@@ -17,8 +17,8 @@ pub struct GenConfig {
     pub release_dir: PathBuf,
     /// XML input, normally `<release_dir>/src/xproto.xml`.
     pub proto_file: PathBuf,
-    /// Separate extension XML input, using the same upstream schema.
-    pub extension_file: Option<PathBuf>,
+    /// Separate extension XML inputs, each using the same upstream schema.
+    pub extension_files: Vec<PathBuf>,
     pub selection_file: PathBuf,
     pub lock_file: PathBuf,
     pub output_dir: PathBuf,
@@ -37,7 +37,10 @@ impl GenConfig {
         Self {
             release_dir: root.join("vendor/xcb-proto-1.17.0"),
             proto_file: root.join("vendor/xcb-proto-1.17.0/src/xproto.xml"),
-            extension_file: Some(root.join("extensions/libxserver-test.xml")),
+            extension_files: vec![
+                root.join("extensions/libxserver-test.xml"),
+                root.join("vendor/xcb-proto-1.17.0/src/xc_misc.xml"),
+            ],
             selection_file: root.join("codegen/selection.txt"),
             lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),
             output_dir: root.join("crates/xserver-wire/src/generated"),
@@ -53,11 +56,11 @@ pub fn generate(config: &GenConfig) -> GenResult<GenReport> {
     let core = model::load(&config.proto_file, &import_root)
         .map_err(|error| GenError::new(&error.file, error.line, &error.element, error.message))?;
 
-    let extension = match &config.extension_file {
-        Some(path) => Some(model::load(path, &import_root)?),
-        None => None,
-    };
-    if !selection.extension.is_empty() && extension.is_none() {
+    let mut extensions = Vec::with_capacity(config.extension_files.len());
+    for path in &config.extension_files {
+        extensions.push(model::load(path, &import_root)?);
+    }
+    if !selection.extension.is_empty() && extensions.is_empty() {
         return Err(GenError::new(
             &config.selection_file.to_string_lossy(),
             0,
@@ -66,19 +69,12 @@ pub fn generate(config: &GenConfig) -> GenResult<GenReport> {
         ));
     }
 
-    let empty = model::Schema::default();
-    let extension_schema = extension.as_ref().unwrap_or(&empty);
+    let extension_refs = extensions.iter().collect::<Vec<_>>();
     let files = codegen::emit(
         &core,
-        extension_schema,
+        &extension_refs,
         &selection,
         &config.proto_file.to_string_lossy(),
-        config
-            .extension_file
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .as_deref()
-            .unwrap_or("<none>"),
     )?;
 
     let mut artifacts = Vec::new();

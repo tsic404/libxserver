@@ -7,13 +7,15 @@
 
 use core::fmt;
 
-/// How the server dispatches a registered extension's requests. G2 ships the
-/// `LIBXSERVER-TEST` handler; a metadata-only descriptor names an extension
-/// without a handler and cannot be served (C-9, C-33).
+/// How the server dispatches a registered extension's requests.  G2 ships
+/// the `LIBXSERVER-TEST` handler and G5b the standard XC-MISC handler; a
+/// metadata-only descriptor names an extension without a handler and cannot
+/// be served (C-9, C-33).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtensionKind {
     MetadataOnly,
     TestEcho32,
+    XcMisc,
 }
 
 impl ExtensionKind {
@@ -23,6 +25,7 @@ impl ExtensionKind {
         match self {
             Self::MetadataOnly => false,
             Self::TestEcho32 => minors.iter().all(|minor| *minor == 1),
+            Self::XcMisc => minors.iter().all(|minor| *minor <= 2),
         }
     }
 }
@@ -66,6 +69,14 @@ impl ExtensionDescriptor {
 /// The G2 test extension. `Echo32` is request minor 1 (C-10).
 pub fn test_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("LIBXSERVER-TEST", &[1], ExtensionKind::TestEcho32)
+}
+
+/// The standard XC-MISC 1.1 extension (C-34).  `GetVersion`, `GetXIDRange`,
+/// and `GetXIDList` are minors 0, 1, and 2.
+pub fn xc_misc_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new("XC-MISC", &[0, 1, 2], ExtensionKind::XcMisc);
+    descriptor.minor_version = 1;
+    descriptor
 }
 
 /// A descriptor with its allocated wire identity.

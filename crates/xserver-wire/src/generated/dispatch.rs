@@ -44,12 +44,25 @@ pub struct ExtensionCodec {
     pub requests: &'static [RequestCodec],
 }
 
-pub static EXTENSIONS: &[ExtensionCodec] = &[ExtensionCodec {
-    xname: "LIBXSERVER-TEST",
-    name: "LibXserverTest",
-    major_version: 1,
-    minor_version: 0,
-    requests: &[
-        RequestCodec { name: "Echo32", major_opcode: None, minor_opcode: Some(1), codec_only: true },
-    ],
-}];
+pub static EXTENSIONS: &[ExtensionCodec] = &[
+    ExtensionCodec {
+        xname: "LIBXSERVER-TEST",
+        name: "LibXserverTest",
+        major_version: 1,
+        minor_version: 0,
+        requests: &[
+            RequestCodec { name: "Echo32", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
+        xname: "XC-MISC",
+        name: "XCMisc",
+        major_version: 1,
+        minor_version: 1,
+        requests: &[
+            RequestCodec { name: "GetVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "GetXIDRange", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+            RequestCodec { name: "GetXIDList", major_opcode: None, minor_opcode: Some(2), codec_only: true },
+        ],
+    },
+];

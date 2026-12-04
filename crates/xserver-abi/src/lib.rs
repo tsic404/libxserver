@@ -610,13 +610,18 @@ mod tests {
     }
 
     #[test]
-    fn version_2_xc_misc_selection__returns_invalid_without_instance() {
+    fn version_2_xc_misc_selection__creates_instance_with_xc_misc() {
         let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
         cfg.enabled_extensions = ENABLED_XC_MISC;
-        assert!(matches!(
-            create(&cfg),
-            Err(code) if code == status(Status::Invalid)
-        ));
+        let instance = create(&cfg).expect("XC-MISC selection");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        let registry = unsafe { &(*instance).server.registry() };
+        let extensions = registry.extensions();
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0].descriptor.name, "XC-MISC");
+        assert_eq!(extensions[0].descriptor.major_version, 1);
+        assert_eq!(extensions[0].descriptor.minor_version, 1);
+        teardown(instance);
     }
 
     #[test]

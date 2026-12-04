@@ -25,14 +25,14 @@ fn run() -> Result<(), String> {
         match argument.as_str() {
             "--release" => config.release_dir = PathBuf::from(value()?),
             "--proto" => config.proto_file = PathBuf::from(value()?),
-            "--extension" => config.extension_file = Some(PathBuf::from(value()?)),
-            "--no-extension" => config.extension_file = None,
+            "--extension" => config.extension_files.push(PathBuf::from(value()?)),
+            "--no-extension" => config.extension_files.clear(),
             "--selection" => config.selection_file = PathBuf::from(value()?),
             "--lock" => config.lock_file = PathBuf::from(value()?),
             "--out" => config.output_dir = PathBuf::from(value()?),
             "--help" | "-h" => {
                 println!(
-                    "usage: xcbproto-gen [--release DIR] [--proto XML] [--extension XML|--no-extension]\n\
+                    "usage: xcbproto-gen [--release DIR] [--proto XML] [--extension XML ...|--no-extension]\n\
                      \x20      [--selection FILE] [--lock FILE] [--out DIR]"
                 );
                 return Ok(());
