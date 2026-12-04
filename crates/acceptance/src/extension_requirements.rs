@@ -1,3 +1,5 @@
+//! TC-38 / AC-23: incomplete or unavailable selections fail before service.
+
 use xserver_core::profile::{select, ProfileError, ENABLED_XC_MISC};
 use xserver_core::{
     ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegistryError, Server, ServerConfig,

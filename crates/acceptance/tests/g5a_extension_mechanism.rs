@@ -7,29 +7,29 @@
 #[test]
 fn selection_zero_artifact__keeps_core_only_discovery_and_geometry() -> Result<(), String> {
     // TC-51 / AC-22.
-    acceptance::tc51::run()
+    acceptance::core_only_profile::run()
 }
 
 #[test]
 fn test_extension_toggle__lists_only_the_exact_registered_name() -> Result<(), String> {
     // TC-37 / AC-23.
-    acceptance::tc37::run()
+    acceptance::extension_discovery::run()
 }
 
 #[test]
 fn incomplete_or_unavailable_selection__is_rejected_before_service() -> Result<(), String> {
     // TC-38 / AC-23.
-    acceptance::tc38::run()
+    acceptance::extension_requirements::run()
 }
 
 #[test]
 fn discovery_and_echo32__follow_the_dynamically_allocated_major() -> Result<(), String> {
     // TC-39 / AC-24.
-    acceptance::tc39::run()
+    acceptance::echo32_dispatch::run()
 }
 
 #[test]
 fn framed_extension_errors__keep_opcode_minor_and_sequence_and_session() -> Result<(), String> {
     // TC-40 / AC-24.
-    acceptance::tc40::run()
+    acceptance::extension_errors::run()
 }
