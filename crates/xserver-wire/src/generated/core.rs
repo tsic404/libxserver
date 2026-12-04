@@ -225,6 +225,29 @@ pub fn encode_rectangle(w: &mut Writer, value: &RECTANGLE) -> WireResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RGB {
+    pub red: u16,
+    pub green: u16,
+    pub blue: u16,
+}
+
+pub fn decode_rgb(c: &mut Cursor<'_>) -> WireResult<RGB> {
+    let red = c.read_u16()?;
+    let green = c.read_u16()?;
+    let blue = c.read_u16()?;
+    c.skip(2)?;
+    Ok(RGB { red, green, blue })
+}
+
+pub fn encode_rgb(w: &mut Writer, value: &RGB) -> WireResult<()> {
+    w.write_u16(value.red)?;
+    w.write_u16(value.green)?;
+    w.write_u16(value.blue)?;
+    w.pad(2)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeGCRequest {
     pub gc: u32,
@@ -344,6 +367,41 @@ pub fn decode_change_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<Ch
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangePropertyRequest {
+    pub mode: u8,
+    pub window: u32,
+    pub property: u32,
+    pub type_: u32,
+    pub format: u8,
+    pub data_len: u32,
+    pub data: Vec<u8>,
+}
+
+pub fn decode_change_property_request(order: ByteOrder, frame: &[u8]) -> WireResult<ChangePropertyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(18, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let mode = header.data;
+    let window = c.read_u32()?;
+    let property = c.read_u32()?;
+    let type_ = c.read_u32()?;
+    let format = c.read_u8()?;
+    c.skip(3)?;
+    let data_len = c.read_u32()?;
+    if !c.remaining().is_multiple_of(1) {
+        return Err(WireError::bad_length("data", c.remaining() as u32));
+    }
+    let count = c.remaining() / 1;
+    let mut data = Vec::with_capacity(count);
+    for _ in 0..count {
+        data.push(c.read_u8()?);
+    }
+    c.expect_end()?;
+    Ok(ChangePropertyRequest { mode, window, property, type_, format, data_len, data })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeWindowAttributesRequest {
     pub window: u32,
     pub value_mask: u32,
@@ -426,6 +484,31 @@ pub fn decode_change_window_attributes_request(order: ByteOrder, frame: &[u8]) -
     }
     c.expect_end()?;
     Ok(ChangeWindowAttributesRequest { window, value_mask, value_list })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClearAreaRequest {
+    pub exposures: u8,
+    pub window: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn decode_clear_area_request(order: ByteOrder, frame: &[u8]) -> WireResult<ClearAreaRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(61, false)?;
+    c.require_units(4)?;
+    let exposures = header.data;
+    let window = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    c.expect_end()?;
+    Ok(ClearAreaRequest { exposures, window, x, y, width, height })
 }
 
 
@@ -928,6 +1011,66 @@ pub fn encode_get_input_focus_reply(order: ByteOrder, sequence: u16, value: &Get
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetPropertyRequest {
+    pub delete: u8,
+    pub window: u32,
+    pub property: u32,
+    pub type_: u32,
+    pub long_offset: u32,
+    pub long_length: u32,
+}
+
+pub fn decode_get_property_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetPropertyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(20, false)?;
+    c.require_units(6)?;
+    let delete = header.data;
+    let window = c.read_u32()?;
+    let property = c.read_u32()?;
+    let type_ = c.read_u32()?;
+    let long_offset = c.read_u32()?;
+    let long_length = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetPropertyRequest { delete, window, property, type_, long_offset, long_length })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetPropertyReply {
+    pub format: u8,
+    pub type_: u32,
+    pub bytes_after: u32,
+    pub value_len: u32,
+    pub value: Vec<u8>,
+}
+
+pub const GET_PROPERTY_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_property_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetPropertyReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let format = header.data;
+    let type_ = c.read_u32()?;
+    let bytes_after = c.read_u32()?;
+    let value_len = c.read_u32()?;
+    c.skip(12)?;
+    let mut value = vec![0u8; c.remaining()];
+    c.read_exact(&mut value)?;
+    c.expect_end()?;
+    Ok(GetPropertyReply { format, type_, bytes_after, value_len, value })
+}
+
+
+pub fn encode_get_property_reply(order: ByteOrder, sequence: u16, value: &GetPropertyReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.format, sequence, (32) + value.value.len())?;
+    w.write_u32(value.type_)?;
+    w.write_u32(value.bytes_after)?;
+    w.write_u32(value.value_len)?;
+    w.pad(12)?;
+    w.write_bytes(&value.value)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrabKeyboardRequest {
     pub owner_events: u8,
     pub grab_window: u32,
@@ -1021,6 +1164,50 @@ pub fn decode_grab_pointer_reply(order: ByteOrder, frame: &[u8]) -> WireResult<G
 
 pub fn encode_grab_pointer_reply(order: ByteOrder, sequence: u16, value: &GrabPointerReply) -> WireResult<Vec<u8>> {
     let mut w = Writer::reply(order, value.status, sequence, 32)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InternAtomRequest {
+    pub only_if_exists: u8,
+    pub name: Vec<u8>,
+}
+
+pub fn decode_intern_atom_request(order: ByteOrder, frame: &[u8]) -> WireResult<InternAtomRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(16, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let only_if_exists = header.data;
+    let name_len = c.read_u16()? as usize;
+    c.skip(2)?;
+    let mut name = vec![0u8; name_len];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(InternAtomRequest { only_if_exists, name })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InternAtomReply {
+    pub atom: u32,
+}
+
+pub const INTERN_ATOM_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_intern_atom_reply(order: ByteOrder, frame: &[u8]) -> WireResult<InternAtomReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("InternAtomReply", header.extra_units)); }
+    let atom = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(InternAtomReply { atom })
+}
+
+
+pub fn encode_intern_atom_reply(order: ByteOrder, sequence: u16, value: &InternAtomReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.atom)?;
     Ok(w.finish())
 }
 
@@ -1124,6 +1311,21 @@ pub fn encode_list_fonts_with_info_reply(order: ByteOrder, sequence: u16, value:
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MapSubwindowsRequest {
+    pub window: u32,
+}
+
+pub fn decode_map_subwindows_request(order: ByteOrder, frame: &[u8]) -> WireResult<MapSubwindowsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(9, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(MapSubwindowsRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MapWindowRequest {
     pub window: u32,
 }
@@ -1189,6 +1391,103 @@ pub fn decode_poly_fill_rectangle_request(order: ByteOrder, frame: &[u8]) -> Wir
     Ok(PolyFillRectangleRequest { drawable, gc, rectangles })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PutImageRequest {
+    pub format: u8,
+    pub drawable: u32,
+    pub gc: u32,
+    pub width: u16,
+    pub height: u16,
+    pub dst_x: i16,
+    pub dst_y: i16,
+    pub left_pad: u8,
+    pub depth: u8,
+    pub data: Vec<u8>,
+}
+
+pub fn decode_put_image_request(order: ByteOrder, frame: &[u8]) -> WireResult<PutImageRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(72, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let format = header.data;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let dst_x = c.read_i16()?;
+    let dst_y = c.read_i16()?;
+    let left_pad = c.read_u8()?;
+    let depth = c.read_u8()?;
+    c.skip(2)?;
+    if !c.remaining().is_multiple_of(1) {
+        return Err(WireError::bad_length("data", c.remaining() as u32));
+    }
+    let count = c.remaining() / 1;
+    let mut data = Vec::with_capacity(count);
+    for _ in 0..count {
+        data.push(c.read_u8()?);
+    }
+    c.expect_end()?;
+    Ok(PutImageRequest { format, drawable, gc, width, height, dst_x, dst_y, left_pad, depth, data })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryColorsRequest {
+    pub cmap: u32,
+    pub pixels: Vec<u32>,
+}
+
+pub fn decode_query_colors_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryColorsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(91, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let cmap = c.read_u32()?;
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("pixels", c.remaining() as u32));
+    }
+    let count = c.remaining() / 4;
+    let mut pixels = Vec::with_capacity(count);
+    for _ in 0..count {
+        pixels.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(QueryColorsRequest { cmap, pixels })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryColorsReply {
+    pub colors: Vec<RGB>,
+}
+
+pub const QUERY_COLORS_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_colors_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryColorsReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let colors_len = c.read_u16()? as usize;
+    c.skip(22)?;
+    let mut colors = Vec::with_capacity(colors_len);
+    for _ in 0..colors_len {
+        colors.push(decode_rgb(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(QueryColorsReply { colors })
+}
+
+
+pub fn encode_query_colors_reply(order: ByteOrder, sequence: u16, value: &QueryColorsReply) -> WireResult<Vec<u8>> {
+    let colors_len = value.colors.len();
+    if colors_len > u16::MAX as usize { return Err(WireError::value_too_large("colors_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + colors_len * 8)?;
+    w.write_u16(colors_len as u16)?;
+    w.pad(22)?;
+    for item in &value.colors {
+        encode_rgb(&mut w, item)?;
+    }
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryExtensionRequest {

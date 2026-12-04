@@ -1,12 +1,18 @@
 # Selected core requests (xproto.xml). G2: session; G3: input, focus,
-# grabs. ListExtensions has no request fields and its reply is written by the
+# grabs; the native xeyes startup subset: atoms, properties, mapping,
+# clearing, depth-1 upload, and default-map color queries (C-47-C-57).
+# ListExtensions has no request fields and its reply is written by the
 # extension registry (C-10).
 core CreateWindow
 core ConfigureWindow
 core ChangeWindowAttributes
 core DestroyWindow
 core MapWindow
+core MapSubwindows
 core GetGeometry
+core InternAtom
+core ChangeProperty
+core GetProperty
 core ListFontsWithInfo
 core CreatePixmap
 core FreePixmap
@@ -16,6 +22,9 @@ core FreeGC
 core PolyFillRectangle
 core PolyFillArc
 core GetImage
+core ClearArea
+core PutImage
+core QueryColors
 core UnmapWindow
 core GrabPointer
 core UngrabPointer

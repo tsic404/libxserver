@@ -9,6 +9,7 @@
 //! leases, seat input and focus, and a bounded dispatch loop behind the C ABI
 //! exported by `xserver-abi`.
 
+pub mod atoms;
 pub mod bitmap;
 pub mod damage;
 pub mod draw;

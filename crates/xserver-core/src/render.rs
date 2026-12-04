@@ -370,7 +370,9 @@ impl Server {
             return;
         }
         if let Some(retired) = self.retired_pixmaps.remove(&key) {
-            self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(retired.pixmap.bytes);
+            self.retained_bytes_used = self
+                .retained_bytes_used
+                .saturating_sub(retired.pixmap.bytes);
         }
     }
 

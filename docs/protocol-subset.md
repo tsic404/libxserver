@@ -1,4 +1,4 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8)
+# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, native xeyes startup)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
@@ -6,9 +6,15 @@ against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
 `tsic/libxserver-design@10844118a97ec01be3ec9016714d5e82c8173d3a`
 (C-32–C-35; AC-22–AC-31), and the G6 addendum at
 `tsic/libxserver-design@186f107c2042c2cd523e1f7795ddcef7c1d6a021`
-(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78), and the G8 addendum at
+(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78), the G8 addendum at
 `tsic/libxserver-design@d7db6e81491f9d8d5061ca698218f126d934ce02`
-(C-72–C-84; AC-73–AC-84; TC-121–TC-142). Codecs come from the locked upstream
+(C-72–C-84; AC-73–AC-84; TC-121–TC-142), the native xeyes 1.3.1 startup
+addendum at
+`tsic/libxserver-design@536cd848ddf887a233808458c093331e43ed34f4`
+(C-47–C-57; AC-43, AC-50–AC-55; TC-70, TC-79–TC-86), and the ADR-003 landing at
+`tsic/libxserver-design@6aed8215a645762276f75bb0717f2c4740eca8eb`
+(C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144).
+Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
 design-contract change, not an implementation detail.
@@ -19,23 +25,30 @@ design-contract change, not an implementation detail.
   the configured cookie. Each authentication field is padded independently.
 - Setup failure uses the setup failure envelope; setup never advances the
   request sequence. The advertised request cap is 4,096 four-byte units.
-- One depth-24 TrueColor root (`0x25`), one screen, one visual (`0x21`), and
-  two depths: 24 with one visual and a 24/32/32 pixmap format, plus depth 1
-  with no visuals and a 1/1/32 pixmap format (C-36). Image and bitmap orders
-  are fixed `LSBFirst`, independent of the connection order. Root size comes
-  from the host configuration.
+- One depth-24 TrueColor root (`0x25`), one screen, and one visual (`0x21`) at
+  depth 24. The screen lists depths 24, 1, 4, 8 and 32; only depth 24 carries
+  the visual. Each depth has exactly one format: 24/32/32, 1/1/32, 4/8/32,
+  8/8/32 and 32/32/32, all with 32-bit scanline padding (C-36, C-61). Image
+  and bitmap orders are fixed `LSBFirst`, independent of the connection
+  order. Root size comes from the host configuration.
+- The screen names the default colormap `0x20` for the root visual with black
+  pixel `0` and white pixel `0x00FFFFFF` (C-52).
 - Each client receives a disjoint XID base and the 18-bit mask `0x3FFFF`.
 
 ## Core requests
 
 | Request | Opcode | Supported behavior |
 |---|---|---|
-| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing |
-| `ChangeWindowAttributes` | 2 | `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask` |
+| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None`, `Colormap` equal to the setup default map, `BitGravity=NorthWest`, borders and event masks (C-53) |
+| `ChangeWindowAttributes` | 2 | `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`; creation-only startup attributes are rejected here |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
-| `MapWindow` | 8 | Idempotent map state and `MapNotify`; `BadAlloc` when pixel storage or surface identities are exhausted |
+| `MapWindow` | 8 | Idempotent map state and `MapNotify`; a window that becomes viewable, and its newly viewable children, receive `Expose` after the map notifications (C-56); `BadAlloc` when pixel storage or surface identities are exhausted |
+| `MapSubwindows` | 9 | Maps unmapped immediate children from the top of the stacking order without mapping the parent or already mapped children; children under an unmapped parent stay unviewable (C-55) |
 | `UnmapWindow` | 10 | Idempotent unmap with `UnmapNotify`; an active grab on the window ends |
 | `GetGeometry` | 14 | Windows and pixmaps; `InputOnly` reports depth 0 and border 0 |
+| `InternAtom` | 16 | Exact-name lookup; `only-if-exists` returns `None` without creating; predefined names keep their X11 IDs and interned names keep one ID per instance (C-47) |
+| `ChangeProperty` | 18 | `Replace` only: stores the type, format 8/16/32 and payload, preserving `STRING` bytes and decoding format 32 in client order; each commit sends one `PropertyNotify` to `PropertyChange` subscribers (C-49, C-50) |
+| `GetProperty` | 20 | `delete=False`; `long-offset`/`long-length` window, empty reply with type `None` and format 0 for an absent property, and no allocation from the read limit (C-48) |
 | `GrabPointer` | 26 | Active pointer grab while the seat is active; `confine_to` and `cursor` must be zero |
 | `UngrabPointer` | 27 | Ends the pointer grab |
 | `GrabKeyboard` | 31 | Active keyboard grab while the seat is active; `Access` if a grab is already active |
@@ -45,14 +58,17 @@ design-contract change, not an implementation detail.
 | `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
 | `QueryKeymap` | 44 | 32 bytes of pressed keycodes; all zero while the seat is inactive |
 | `ListFontsWithInfo` | 50 | No fonts: exactly one 60-byte terminator with `name_len = 0` |
-| `CreatePixmap` | 53 | Depths 24 and 1, storage initialized to zero, `BadAlloc` over the configured budget |
-| `FreePixmap` | 54 | Release the resource |
-| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`; the GC depth comes from its drawable |
+| `CreatePixmap` | 53 | Depths 1, 4, 8, 24 and 32, storage initialized to zero, `BadAlloc` over the configured budget; another depth with valid operands is `BadValue` (C-36, C-61) |
+| `FreePixmap` | 54 | Release the resource; a second free of a retired XID is `BadPixmap` |
+| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`; the GC binds the drawable's depth and may outlive that drawable |
 | `ChangeGC` | 56 | Same four values |
 | `FreeGC` | 60 | Release the resource |
-| `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent, depth-1 fills use plane-mask bit 0 and the foreground bit (C-46) |
-| `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps |
-| `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` only at depth 24; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at both depths; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
+| `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
+| `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
+| `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
+| `PutImage` | 72 | Depth-1 `XYPixmap` at 48×32, destination (0, 0), `left-pad=0` into a depth-1 pixmap with a depth-1 GC; bits use the setup bitmap order and row padding is ignored (C-51) |
+| `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` at depth 24 and at depths 4, 8 and 32 (one byte per pixel for 4/8, four for 32, zero-padded 32-bit rows, visual `None`, high bits zero), and `BadImplementation` at depth 1; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at every depth; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
+| `QueryColors` | 91 | The setup default map's TrueColor black and white pixels return one 8-byte RGB record each; unknown maps are `BadColor` and out-of-range pixels `BadValue` (C-52) |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
 
@@ -65,6 +81,13 @@ records. All other selected replies are generated.
 Structure events `CreateNotify` (16), `DestroyNotify` (17), `UnmapNotify` (18),
 and `MapNotify` (19) are emitted to `StructureNotify` (1<<17) and
 `SubstructureNotify` (1<<19) selections.
+
+`Expose` (12) is delivered to `Exposure` (1<<15) selections of newly viewable
+windows after their map notifications, with window-local rectangles whose
+contiguous batch ends at `count = 0` (C-56). `PropertyNotify` (28) is delivered
+to `PropertyChange` (1<<22) selections on each committed property replacement,
+before mapping included, with `state = NewValue` and the server time (C-50).
+Both use the recipient connection's byte order and last processed sequence.
 
 The input subset emits `KeyPress` (2), `KeyRelease` (3), `ButtonPress` (4),
 `ButtonRelease` (5), `MotionNotify` (6), `EnterNotify` (7), `LeaveNotify` (8),
@@ -153,8 +176,10 @@ state. Unmatched releases are ignored.
   `BadDrawable`, `BadGC`, or `BadIDChoice` as applicable.
 - `InputOnly` draw destinations, depth/class mismatches, out-of-bounds
   `GetImage`, `XYPixmap`, and `ZPixmap` at depth 1 -> `BadMatch` or
-  `BadImplementation` as applicable; `XYBitmap` on depth 24 -> `BadValue`.
-- Configure/reparent/properties/atoms/colormaps/other visuals, font loading,
+  `BadImplementation` as applicable; `XYBitmap` on depths other than 1 and a
+  `CreatePixmap` depth outside 1/4/8/24/32 -> `BadValue`.
+- Configure/reparent/other visuals, colormap operations beyond the default-map
+  reads, `DeleteProperty`, `Prepend`/`Append` property modes, font loading,
   keyboard mapping requests, pointer warping, passive grabs, and cursor
   objects are outside the subset.
 - No host callbacks, re-entry, threads, GPU sharing, or stable release ABI.
@@ -254,6 +279,27 @@ bytewise name order. SHAPE adds one ordinary event (`ShapeNotify` at relative
   wrong-depth mask, or an `InputOnly` clip source is `BadMatch`; missing
   windows and non-`None` pixmaps report `BadWindow` and `BadPixmap`. Root
   bounding edits are ignored without changing the root.
+
+## Native xeyes core startup
+
+The startup additions serve an unchanged Xt application without adding an
+extension or a host dependency (C-47–C-57).
+
+- Atoms are instance resources: IDs 1–68 keep their X11 names, a new name is
+  created above them once, and the mapping survives every client disconnect.
+  `only-if-exists` never creates, invalid booleans are `BadValue`, and an
+  exhausted table is `BadAlloc`.
+- Properties belong to a window and store the type atom, format, and payload.
+  Format 8 keeps its bytes; format 16 and 32 elements are decoded from the
+  writer's order. `GetProperty` answers with an empty success reply unless the
+  property exists and matches a nonzero requested type, and a large
+  `long-length` only bounds the returned window.
+- `PutImage` copies the frozen 48×32 depth-1 upload without GC color mapping;
+  a payload length that disagrees with the scanline stride is `BadLength`, and
+  a depth-mismatched GC is `BadMatch` without touching the target pixels.
+- `ClearArea` with no background leaves pixels unchanged; `MapSubwindows` and
+  first visibility follow C-55 and C-56, and a depth-24 `PolyFillArc` draws
+  full ellipses inside the parent's effective shape.
 
 ## XC-MISC 1.1
 

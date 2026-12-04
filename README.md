@@ -4,8 +4,9 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G8**. G1 is the reproducible
-generator and its wire-byte proof. G2 adds a minimal X11 core session over
+This repository currently contains **G1 through G8** plus the native `xeyes`
+1.3.1 startup subset. G1 is the reproducible generator and its wire-byte
+proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
 tree, software fills and read-back, disconnect cleanup, and explicit extension
 registration. G3 adds the `libxserver.so` C ABI, host surfaces and CPU frame
@@ -29,6 +30,11 @@ copy subset on the paired profile: version negotiation, `SelectInput`,
 software MSC/UST, and XFIXES/DAMAGE-linked pixel commits with no display
 feedback.
 
+The startup subset adds atom and property requests, the depth-1 `XYPixmap`
+upload, startup window attributes, `ClearArea`, `MapSubwindows`, default-map
+color queries, the `Expose`/`PropertyNotify` timing an unchanged Xt
+application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
+
 ## Status
 
 - One locked upstream `xcb-proto` release is the only protocol description.
@@ -48,9 +54,15 @@ feedback.
   `GetVersion` reports 1.1, `GetXIDRange` and `GetXIDList` return IDs from the
   connection's setup allocation, and grants are bounded per connection and by
   the configured output size.
-- Every profile advertises depth 1 alongside the depth-24 root: depth-1
-  pixmaps accept `PolyFillRectangle`/`PolyFillArc` and read back as
-  `XYBitmap`; `ZPixmap` stays depth-24 only.
+- Every profile advertises depths 1, 4, 8 and 32 alongside the depth-24 root,
+  one format each and no extra visuals. Depth-1 pixmaps accept
+  `PolyFillRectangle`/`PolyFillArc` and read back as `XYBitmap`; depths 4, 8
+  and 32 accept solid `PolyFillRectangle` and read back as `ZPixmap`, which
+  also stays available at depth 24.
+- The startup subset serves atoms, window properties with `PropertyNotify`,
+  `GetProperty`, the depth-1 `XYPixmap` upload, the `ClearArea` /
+  `MapSubwindows` / `Expose` visibility sequence, and default-map color
+  queries; the unit cases live in `tests/native_startup.rs`.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
@@ -91,7 +103,12 @@ TC-35). G5a and G5b are pinned to the same repository at
 ADR-002). G6 is pinned at `186f107c2042c2cd523e1f7795ddcef7c1d6a021`
 (C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). G8 is pinned at
 `d7db6e81491f9d8d5061ca698218f126d934ce02` (C-72–C-84; AC-73–AC-84;
-TC-121–TC-142). The declared and locked wire subset
+TC-121–TC-142). The native `xeyes` startup addendum is pinned at
+`536cd848ddf887a233808458c093331e43ed34f4` (C-47–C-57; AC-43,
+AC-50–AC-55; TC-70, TC-79–TC-86), and ADR-003 landed at
+`6aed8215a645762276f75bb0717f2c4740eca8eb` (C-13, C-36–C-37, C-60–C-61;
+AC-62, AC-85–AC-86; TC-104, TC-143–TC-144). The declared and locked wire
+subset
 is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
 
