@@ -4,13 +4,15 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G3**. G1 is the reproducible
+This repository currently contains **G1 through G4**. G1 is the reproducible
 generator and its wire-byte proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
 tree, software fills and read-back, disconnect cleanup, and explicit extension
 registration. G3 adds the `libxserver.so` C ABI, host surfaces and CPU frame
-leases, popup input and seat cancellation, and a headless C test host. Real
-compositor integration remains G4.
+leases, popup input and seat cancellation, and a headless C test host. G4 adds
+a real wlroots compositor example that embeds the library through the C ABI and
+runs native Wayland clients together with X11 clients in one scene inside a
+clean nested session.
 
 ## Status
 
@@ -29,13 +31,18 @@ compositor integration remains G4.
   dispatches a bounded work budget, and drains versioned surface and frame
   events. Mapped root children get opaque surface identities; frames are
   immutable B, G, R, X CPU leases returned with `xsv_frame_done`.
+- G4 is a real small compositor in `example/` (wlroots 0.20.2, adapted from
+  upstream `tinywl`, MIT) that embeds `libxserver.so`, presents native and X11
+  surfaces in one scene, routes real seat input, and produces the TC-34/TC-35
+  UAT evidence (presented frames, focus/stacking trace, lease reclamation).
 
 The frozen design is
 [`tsic/libxserver-design`](https://gitea.tsic.top/tsic/libxserver-design) at
 commit `12caf1df061affab8c1f07a95901afa9412570f2` (`01-scope`, `02-contracts`,
 `03-acceptance`, and `ADR-001`). G1 covers C-1–C-3 and AC-1–AC-5
 (TC-1–TC-10); G2 covers C-4–C-13 and AC-6–AC-11 (TC-11–TC-19); G3 covers
-C-14–C-27 and AC-12–AC-19 (TC-20–TC-33). The declared and locked wire subset
+C-14–C-27 and AC-12–AC-19 (TC-20–TC-33); G4 covers AC-20–AC-21 (TC-34,
+TC-35). The declared and locked wire subset
 is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
 
@@ -61,8 +68,10 @@ plus the explicit multi-reply terminator policy.
 ## Build and test
 
 Requirements: a Rust toolchain, `cargo`, and a C compiler (`cc`) for the G3
-host. There are no external crates and no system X11, XCB, Xorg, or Wayland
-development packages.
+host. The library itself has no external crates and no system X11, XCB, Xorg,
+or Wayland development packages. The G4 example separately needs wlroots 0.20.2
+plus Wayland, xkbcommon and pixman development packages, and the UAT needs
+weston 15.0.1 as the nested-session parent; see `example/deps.lock`.
 
 ```sh
 cargo build --workspace
@@ -80,6 +89,17 @@ G3 cases install the built `libxserver.so`, compile `tests/c/xsv_host.c`
 independently against the public header, and run one scenario per case with no
 Wayland session. `TC-21` also checks the exported entry points and the dynamic
 dependencies of the shared library.
+
+The G4 real-compositor UAT runs separately because it needs a nested Wayland
+session:
+
+```sh
+make -C example check-deps
+tests/acceptance/TC-34/run.sh
+tests/acceptance/TC-35/run.sh
+```
+
+See `example/README.md` for the architecture and the pinned upstream inputs.
 
 ## Regenerating the codecs
 
@@ -107,6 +127,7 @@ crates/xserver-abi/      the `libxserver.so` C ABI
 include/libxserver.h     public declarations, records, and numeric values
 crates/acceptance/       TC-1..TC-33 assertions and drivers
 tests/c/xsv_host.c       headless C host for abort, frames, and input
+example/                 real wlroots compositor host and its UAT clients
 tests/acceptance/        one executable carrier per TC
 docs/                    declared protocol subset and behavior notes
 vendor/                  unmodified locked xcb-proto 1.17.0 input

@@ -1,0 +1,84 @@
+# Builds the G4 example only.  The library itself is a cargo artifact; this
+# Makefile never becomes part of the cargo workspace and only links against
+# the already built libxserver.so.
+
+REQUIRED_WLROOTS := 0.20.2
+WLROOTS_PC := wlroots-0.20
+XSV_LIB ?= ../target/debug
+
+CC ?= cc
+SCANNER ?= wayland-scanner
+BUILD := build
+
+SERVER_PKGS := $(WLROOTS_PC) wayland-server xkbcommon pixman-1
+CLIENT_PKGS := wayland-client xkbcommon
+
+WARN := -Wall -Wextra -Wno-unused-parameter
+SERVER_CFLAGS := $(WARN) -DWLR_USE_UNSTABLE -I../include -I$(BUILD) \
+	$(shell pkg-config --cflags $(SERVER_PKGS))
+SERVER_LIBS := $(shell pkg-config --libs $(SERVER_PKGS)) \
+	-L$(XSV_LIB) -lxserver -Wl,-rpath,$(abspath $(XSV_LIB))
+CLIENT_CFLAGS := $(WARN) -I$(BUILD) $(shell pkg-config --cflags $(CLIENT_PKGS))
+CLIENT_LIBS := $(shell pkg-config --libs $(CLIENT_PKGS))
+
+PROTOCOLS := \
+	$(BUILD)/xdg-shell-client-protocol.c \
+	$(BUILD)/xdg-shell-client-protocol.h \
+	$(BUILD)/virtual-keyboard-unstable-v1-client-protocol.c \
+	$(BUILD)/virtual-keyboard-unstable-v1-client-protocol.h \
+	$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.c \
+	$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.h
+
+all: check-deps xsv-compositor native-app x11-app input-driver ppm-check
+
+check-deps:
+	@v=$$(pkg-config --modversion $(WLROOTS_PC) 2>/dev/null || true); \
+	if [ "$$v" != "$(REQUIRED_WLROOTS)" ]; then \
+		echo "example: need $(WLROOTS_PC) $(REQUIRED_WLROOTS), found '$$v'" >&2; \
+		exit 1; \
+	fi
+	@for p in $(SERVER_PKGS) $(CLIENT_PKGS); do \
+		pkg-config --exists $$p || { \
+			echo "example: missing pkg-config module $$p" >&2; exit 1; }; \
+	done
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+define PROTOCOL_RULES
+$(BUILD)/$(1)-client-protocol.c: protocol/$(2).xml | $(BUILD)
+	$$(SCANNER) private-code $$< $$@
+$(BUILD)/$(1)-client-protocol.h: protocol/$(2).xml | $(BUILD)
+	$$(SCANNER) client-header $$< $$@
+endef
+
+$(eval $(call PROTOCOL_RULES,xdg-shell,xdg-shell))
+$(eval $(call PROTOCOL_RULES,virtual-keyboard-unstable-v1,virtual-keyboard-unstable-v1))
+$(eval $(call PROTOCOL_RULES,wlr-virtual-pointer-unstable-v1,wlr-virtual-pointer-unstable-v1))
+
+xsv-compositor: src/compositor.c | $(BUILD)
+	$(CC) $(SERVER_CFLAGS) -o $@ src/compositor.c $(SERVER_LIBS)
+
+native-app: src/native-app.c $(BUILD)/xdg-shell-client-protocol.c \
+		$(BUILD)/xdg-shell-client-protocol.h
+	$(CC) $(CLIENT_CFLAGS) -o $@ src/native-app.c \
+		$(BUILD)/xdg-shell-client-protocol.c $(CLIENT_LIBS)
+
+input-driver: src/input-driver.c $(BUILD)/virtual-keyboard-unstable-v1-client-protocol.c \
+		$(BUILD)/virtual-keyboard-unstable-v1-client-protocol.h \
+		$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.c \
+		$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.h
+	$(CC) $(CLIENT_CFLAGS) -o $@ src/input-driver.c \
+		$(BUILD)/virtual-keyboard-unstable-v1-client-protocol.c \
+		$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.c $(CLIENT_LIBS)
+
+x11-app: src/x11-app.c
+	$(CC) $(WARN) -o $@ src/x11-app.c
+
+ppm-check: src/ppm-check.c
+	$(CC) $(WARN) -o $@ src/ppm-check.c
+
+clean:
+	rm -rf $(BUILD) xsv-compositor native-app x11-app input-driver ppm-check
+
+.PHONY: all check-deps clean
