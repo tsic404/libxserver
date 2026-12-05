@@ -20,6 +20,8 @@ pub enum ExtensionKind {
     Render,
     XFixes,
     Damage,
+    GenericEvent,
+    Present,
 }
 
 impl ExtensionKind {
@@ -38,6 +40,8 @@ impl ExtensionKind {
                 .iter()
                 .all(|minor| matches!(minor, 0 | 5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20)),
             Self::Damage => minors.iter().all(|minor| *minor <= 4),
+            Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
+            Self::Present => minors.iter().all(|minor| *minor <= 4),
         }
     }
 }
@@ -145,6 +149,19 @@ pub fn damage_extension() -> ExtensionDescriptor {
     descriptor.event_range = 1;
     descriptor.error_range = 1;
     descriptor
+}
+
+/// The Generic Event Extension 1.0 envelope (C-101).  It declares one
+/// request and no ordinary events or errors; Present records travel as type
+/// 35 with this extension's major opcode (C-102).
+pub fn generic_event_extension() -> ExtensionDescriptor {
+    ExtensionDescriptor::new("Generic Event Extension", &[0], ExtensionKind::GenericEvent)
+}
+
+/// The Present 1.0 software-copy request set (C-103).  `QueryVersion` and
+/// minors 1-4 are the whole declared set; no ordinary events or errors exist.
+pub fn present_extension() -> ExtensionDescriptor {
+    ExtensionDescriptor::new("Present", &[0, 1, 2, 3, 4], ExtensionKind::Present)
 }
 
 /// A descriptor with its allocated wire identity.

@@ -163,8 +163,8 @@ pub fn unavailable_or_unknown_selections_fail_before_service() -> Result<(), Str
         "combined selection accepted an unlinked SHAPE"
     );
     ensure!(
-        matches!(select(0x10), Err(ProfileError::UnknownBits(0x10))),
-        "unknown selection bit was accepted"
+        matches!(select(0x10), Err(ProfileError::Unavailable("Present"))),
+        "the Present bit without its XFIXES/DAMAGE dependency was accepted"
     );
 
     // An incomplete SHAPE handler set must be refused by registration.

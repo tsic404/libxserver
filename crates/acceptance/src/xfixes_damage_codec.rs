@@ -13,7 +13,7 @@ use xserver_wire::generated::extension::{
     decode_translate_region_request, decode_union_region_request,
     decode_xfixes_query_version_request, encode_damage_query_version_reply,
     encode_fetch_region_reply, encode_xfixes_query_version_reply, DamageQueryVersionReply,
-    FetchRegionReply, XfixesQueryVersionReply, RECTANGLE,
+    FetchRegionReply, XFixesQueryVersionReply, RECTANGLE,
 };
 use xserver_wire::WireErrorKind;
 
@@ -48,7 +48,7 @@ pub fn run() -> Result<(), String> {
             decoded.client_major_version == 6 && decoded.client_minor_version == 0,
             "{order:?} XFIXES QueryVersion fields"
         );
-        let reply = XfixesQueryVersionReply {
+        let reply = XFixesQueryVersionReply {
             major_version: 2,
             minor_version: 0,
         };

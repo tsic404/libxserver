@@ -46,8 +46,8 @@ pub fn run() -> Result<(), String> {
         "unlinked XC-MISC selection was accepted"
     );
     ensure!(
-        matches!(select(0x10), Err(ProfileError::UnknownBits(0x10))),
-        "unknown selection bit was accepted"
+        matches!(select(0x10), Err(ProfileError::Unavailable("Present"))),
+        "the Present bit without its XFIXES/DAMAGE dependency was accepted"
     );
 
     // Metadata only: the descriptor names an extension but supplies no

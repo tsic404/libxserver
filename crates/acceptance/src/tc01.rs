@@ -132,6 +132,8 @@ fn config_for(base: &Path) -> GenConfig {
             base.join("vendor/xcb-proto-1.17.0/src/render.xml"),
             base.join("vendor/xcb-proto-1.17.0/src/xfixes.xml"),
             base.join("vendor/xcb-proto-1.17.0/src/damage.xml"),
+            base.join("vendor/xcb-proto-1.17.0/src/ge.xml"),
+            base.join("vendor/xcb-proto-1.17.0/src/present.xml"),
         ],
         selection_file: base.join("selection.txt"),
         lock_file: base.join("lock/xcb-proto-1.17.0.sha256"),

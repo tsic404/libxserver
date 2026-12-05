@@ -8,6 +8,7 @@
 
 use std::io;
 use std::os::unix::io::RawFd;
+use std::time::Duration;
 
 const EPOLL_CTL_ADD: i32 = 1;
 const EPOLL_CTL_MOD: i32 = 3;
@@ -15,6 +16,23 @@ const EPOLLIN: u32 = 0x001;
 const EPOLLOUT: u32 = 0x004;
 const EFD_NONBLOCK: i32 = 0o4000;
 const EFD_CLOEXEC: i32 = 0o2000000;
+const TFD_NONBLOCK: i32 = 0o4000;
+const TFD_CLOEXEC: i32 = 0o2000000;
+const CLOCK_MONOTONIC: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Timespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Itimerspec {
+    interval: Timespec,
+    value: Timespec,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -32,12 +50,15 @@ extern "C" {
     #[link_name = "write"]
     fn sys_write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn timerfd_create(clockid: i32, flags: i32) -> i32;
+    fn timerfd_settime(fd: i32, flags: i32, new: *const Itimerspec, old: *mut Itimerspec) -> i32;
 }
 
 #[derive(Debug)]
 pub struct PollSet {
     epoll: RawFd,
     wake: RawFd,
+    timer: RawFd,
     armed: bool,
 }
 
@@ -56,9 +77,21 @@ impl PollSet {
             unsafe { close(epoll) };
             return Err(error);
         }
+        // SAFETY: same as above; the timer descriptor stays owned here.
+        let timer = unsafe { timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC) };
+        if timer < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: both descriptors were created above and are owned here.
+            unsafe {
+                close(wake);
+                close(epoll);
+            }
+            return Err(error);
+        }
         let set = Self {
             epoll,
             wake,
+            timer,
             armed: false,
         };
         let mut event = EpollEvent {
@@ -67,6 +100,15 @@ impl PollSet {
         };
         // SAFETY: `event` is a live C-layout record for this call.
         let status = unsafe { epoll_ctl(epoll, EPOLL_CTL_ADD, wake, &mut event) };
+        if status < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut timer_event = EpollEvent {
+            events: EPOLLIN,
+            data: 2,
+        };
+        // SAFETY: `timer_event` is a live C-layout record for this call.
+        let status = unsafe { epoll_ctl(epoll, EPOLL_CTL_ADD, timer, &mut timer_event) };
         if status < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -156,7 +198,35 @@ impl PollSet {
                 break;
             }
         }
+        // The timerfd stays readable until its expiration count is read.
+        loop {
+            let count = unsafe { sys_read(self.timer, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count <= 0 {
+                break;
+            }
+        }
         self.armed = false;
+    }
+
+    /// Arm the descriptor for one presentation tick, or disarm it.  A zero
+    /// duration is a deadline that already passed (C-107).
+    pub fn set_timer(&mut self, after: Option<Duration>) -> io::Result<()> {
+        let mut spec = Itimerspec::default();
+        if let Some(after) = after {
+            let nanos = after.as_nanos().max(1).min(i64::MAX as u128) as i64;
+            spec.value = Timespec {
+                seconds: nanos / 1_000_000_000,
+                nanos: nanos % 1_000_000_000,
+            };
+        }
+        // SAFETY: `spec` is a live C-layout record; flags=0 is a relative
+        // one-shot expiration.
+        let status = unsafe { timerfd_settime(self.timer, 0, &spec, std::ptr::null_mut()) };
+        if status < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -164,6 +234,7 @@ impl Drop for PollSet {
     fn drop(&mut self) {
         // SAFETY: both descriptors are owned by this struct and closed once.
         unsafe {
+            close(self.timer);
             close(self.wake);
             close(self.epoll);
         }

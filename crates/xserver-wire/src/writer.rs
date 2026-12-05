@@ -71,6 +71,17 @@ impl Writer {
         self.write_u32(value as u32)
     }
 
+    pub fn write_u64(&mut self, value: u64) -> WireResult<()> {
+        self.need(8)?;
+        self.bytes[self.position..self.position + 8].copy_from_slice(&self.order.put_u64(value));
+        self.position += 8;
+        Ok(())
+    }
+
+    pub fn write_i64(&mut self, value: i64) -> WireResult<()> {
+        self.write_u64(value as u64)
+    }
+
     /// Write zero padding. Unused outbound bytes are zero (C-6).
     pub fn pad(&mut self, count: usize) -> WireResult<()> {
         self.need(count)?;

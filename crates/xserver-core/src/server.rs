@@ -5,23 +5,28 @@
 //! both share the same request handling, so resources, commits, and cleanup
 //! mean the same thing in either mode.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
+use std::time::Instant;
 
 use xserver_wire::generated::core::{
-    decode_change_gc_request, decode_change_window_attributes_request, decode_create_gc_request,
-    decode_create_pixmap_request, decode_create_window_request, decode_destroy_window_request,
-    decode_free_gc_request, decode_free_pixmap_request, decode_get_geometry_request,
-    decode_get_image_request, decode_list_fonts_with_info_request, decode_map_window_request,
-    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request,
-    decode_query_extension_request, decode_unmap_window_request, encode_get_geometry_reply,
-    encode_get_image_reply, encode_list_fonts_with_info_reply, encode_query_extension_reply,
-    CreateGCRequest, GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply,
-    CW_BACK_PIXEL, CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT,
-    ERROR_ALLOC, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
-    ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
-    GC_BACKGROUND, GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
+    decode_change_gc_request, decode_change_window_attributes_request,
+    decode_configure_window_request, decode_create_gc_request, decode_create_pixmap_request,
+    decode_create_window_request, decode_destroy_window_request, decode_free_gc_request,
+    decode_free_pixmap_request, decode_get_geometry_request, decode_get_image_request,
+    decode_list_fonts_with_info_request, decode_map_window_request, decode_poly_fill_arc_request,
+    decode_poly_fill_rectangle_request, decode_query_extension_request,
+    decode_unmap_window_request, encode_get_geometry_reply, encode_get_image_reply,
+    encode_list_fonts_with_info_reply, encode_query_extension_reply, CreateGCRequest,
+    GetGeometryReply, GetImageReply, ListFontsWithInfoReply, QueryExtensionReply,
+    CONFIG_WINDOW_MASK_DEFINED, CONFIG_WINDOW_SIBLING, CONFIG_WINDOW_STACK_MODE, CW_BACK_PIXEL,
+    CW_BORDER_PIXEL, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
+    ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH,
+    ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, GC_BACKGROUND,
+    GC_FOREGROUND, GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -38,6 +43,7 @@ use crate::bitmap::Bitmap;
 use crate::draw::{fill_arcs, fill_rectangles, Arc, Gc, Rect, PIXEL_MASK};
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
+use crate::present::{PresentContext, PresentWork, RetainedSource};
 use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
 use crate::render::{Picture, RetiredPixmap};
 use crate::setup;
@@ -89,9 +95,14 @@ pub(crate) struct Client {
     pub(crate) xfixes_version: Option<(u16, u16)>,
     /// Last `DAMAGE` version this connection negotiated (C-77).
     pub(crate) damage_version: Option<(u16, u16)>,
+    /// Last `Present` version this connection negotiated (C-103).
+    pub(crate) present_version: Option<(u32, u32)>,
 }
 
 pub(crate) struct Window {
+    /// Instance-unique identity; a replacement using the same XID gets a new
+    /// one, so queued deliveries never follow XID reuse (C-110).
+    pub(crate) identity: u64,
     pub(crate) parent: u32,
     pub(crate) owner: Option<ClientId>,
     pub(crate) x: i16,
@@ -119,8 +130,10 @@ pub(crate) struct Pixmap {
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) depth: u8,
-    /// Depth-24 storage; empty for a depth-1 bitmap.
-    pub(crate) pixels: Vec<u32>,
+    /// Depth-24 storage; empty for a depth-1 bitmap.  Shared so a queued
+    /// Present operation keeps reading the admitted pixels after the XID is
+    /// freed or reused (C-108).
+    pub(crate) pixels: Rc<RefCell<Vec<u32>>>,
     /// Depth-1 storage; `None` for a depth-24 pixmap.
     pub(crate) bitmap: Option<Bitmap>,
     /// Bytes charged against the pixel budget.
@@ -258,6 +271,7 @@ pub struct Server {
     /// Pixmaps freed while a picture still names their pixels (C-64).
     pub(crate) retired_pixmaps: BTreeMap<u64, RetiredPixmap>,
     pub(crate) next_retired_pixmap: u64,
+    pub(crate) next_window_identity: u64,
     pub(crate) clients: BTreeMap<ClientId, Client>,
     pub(crate) next_client_id: ClientId,
     /// Host-facing surfaces, events, leases, and seat state.
@@ -270,6 +284,15 @@ pub struct Server {
     pub(crate) regions: BTreeMap<u32, crate::xfixes::RegionResource>,
     /// DAMAGE monitors, including their per-level accumulation (C-78–C-81).
     pub(crate) damage_monitors: BTreeMap<u32, crate::damage::DamageMonitor>,
+    /// Present event selection contexts by client-owned context XID (C-104).
+    pub(crate) present_contexts: BTreeMap<u32, PresentContext>,
+    /// Queued Present operations ordered by due tick then request order.
+    pub(crate) present_work: Vec<PresentWork>,
+    /// Admitted pixmap allocations still read by queued work (C-108, C-25).
+    pub(crate) present_retained: BTreeMap<usize, RetainedSource>,
+    /// Instance creation time for the software presentation clock (C-107).
+    pub(crate) present_epoch: Instant,
+    pub(crate) present_next_order: u64,
 }
 
 impl Server {
@@ -296,6 +319,7 @@ impl Server {
         let width = config.root_width;
         let height = config.root_height;
         let root_window = Window {
+            identity: 1,
             parent: root,
             owner: None,
             x: 0,
@@ -337,6 +361,7 @@ impl Server {
             pictures: BTreeMap::new(),
             retired_pixmaps: BTreeMap::new(),
             next_retired_pixmap: 1,
+            next_window_identity: 2,
             clients: BTreeMap::new(),
             next_client_id: 0,
             host: HostState::new(config.limits, config.embedded),
@@ -344,6 +369,11 @@ impl Server {
             pixel_bytes_used: width as usize * height as usize * 4,
             regions: BTreeMap::new(),
             damage_monitors: BTreeMap::new(),
+            present_contexts: BTreeMap::new(),
+            present_work: Vec::new(),
+            present_retained: BTreeMap::new(),
+            present_epoch: Instant::now(),
+            present_next_order: 1,
         })
     }
 
@@ -409,6 +439,7 @@ impl Server {
                 grants: BTreeSet::new(),
                 xfixes_version: None,
                 damage_version: None,
+                present_version: None,
             },
         );
         Ok(id)
@@ -419,6 +450,7 @@ impl Server {
     pub fn run_until_idle(&mut self) -> usize {
         let mut total = 0;
         loop {
+            self.flush_due_present();
             let mut progress = 0;
             let ids: Vec<ClientId> = self.clients.keys().copied().collect();
             for id in &ids {
@@ -689,6 +721,7 @@ impl Server {
             4 => self.destroy_window(id, order, sequence, frame),
             8 => self.map_window(id, order, sequence, frame),
             10 => self.unmap_window(id, order, sequence, frame),
+            12 => self.configure_window(id, order, sequence, frame),
             14 => self.get_geometry(id, order, sequence, frame),
             26 => self.grab_pointer(id, order, sequence, frame),
             27 => self.ungrab_pointer(id, order, sequence, frame),
@@ -747,6 +780,12 @@ impl Server {
             ExtensionKind::Render => self.handle_render(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XFixes => self.handle_xfixes(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Damage => self.handle_damage(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::GenericEvent => {
+                self.handle_generic_event(id, order, sequence, opcode, minor, frame)
+            }
+            ExtensionKind::Present => {
+                self.handle_present(id, order, sequence, opcode, minor, frame)
+            }
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }
@@ -1016,6 +1055,7 @@ impl Server {
             selections.insert(id, mask);
         }
         let window = Window {
+            identity: self.next_window_identity,
             parent: request.parent,
             owner: Some(id),
             x: request.x,
@@ -1035,6 +1075,7 @@ impl Server {
             surface: None,
             shape: ShapeState::default(),
         };
+        self.next_window_identity += 1;
         if !input_only {
             self.pixel_bytes_used += pixel_bytes;
         }
@@ -1249,6 +1290,139 @@ impl Server {
         self.host_tree_changed();
     }
 
+    /// Core `ConfigureWindow` for position, interior size and border width.
+    /// Stacking operands are outside the supported subset and are rejected
+    /// before any state changes (C-5, C-12).
+    fn configure_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_configure_window_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 12, 0, error);
+                return;
+            }
+        };
+        let value_mask = u32::from(request.value_mask);
+        if value_mask & !CONFIG_WINDOW_MASK_DEFINED != 0
+            || value_mask & (CONFIG_WINDOW_SIBLING | CONFIG_WINDOW_STACK_MODE) != 0
+        {
+            self.send_error(id, ERROR_VALUE, sequence, value_mask, 12, 0);
+            return;
+        }
+        let values = &request.value_list;
+        if values.width == Some(0) || values.height == Some(0) {
+            self.send_error(id, ERROR_VALUE, sequence, 0, 12, 0);
+            return;
+        }
+        if request.window == self.root {
+            // The root screen geometry is fixed for the instance.
+            self.send_error(id, ERROR_MATCH, sequence, request.window, 12, 0);
+            return;
+        }
+        let Some(window) = self.windows.get(&request.window) else {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 12, 0);
+            return;
+        };
+        let old = (
+            window.x,
+            window.y,
+            window.width,
+            window.height,
+            window.border_width,
+        );
+        let mut new = old;
+        if let Some(x) = values.x {
+            new.0 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if let Some(y) = values.y {
+            new.1 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if let Some(width) = values.width {
+            new.2 = width.min(u16::MAX as u32) as u16;
+        }
+        if let Some(height) = values.height {
+            new.3 = height.min(u16::MAX as u32) as u16;
+        }
+        if let Some(border) = values.border_width {
+            new.4 = border.min(u16::MAX as u32) as u16;
+        }
+        if new == old {
+            return;
+        }
+        // Resizing reallocates the interior backing; the new pixels start
+        // zeroed and the old overlap is preserved (C-13, C-25).
+        let resized = (old.2, old.3) != (new.2, new.3);
+        let mut resized_pixels = None;
+        if resized {
+            let input_only = self
+                .windows
+                .get(&request.window)
+                .map(|window| window.input_only)
+                .unwrap_or(false);
+            if !input_only {
+                let old_bytes = old.2 as usize * old.3 as usize * 4;
+                let new_bytes = new.2 as usize * new.3 as usize * 4;
+                if new_bytes > old_bytes
+                    && new_bytes - old_bytes
+                        > self
+                            .host
+                            .limits
+                            .max_pixmap_bytes
+                            .saturating_sub(self.pixel_bytes_used)
+                {
+                    self.send_error(id, ERROR_ALLOC, sequence, 0, 12, 0);
+                    return;
+                }
+                let mut pixels = vec![0u32; new.2 as usize * new.3 as usize];
+                if let Some(window) = self.windows.get(&request.window) {
+                    let copy_width = old.2.min(new.2) as usize;
+                    let copy_height = old.3.min(new.3) as usize;
+                    for y in 0..copy_height {
+                        let source = y * old.2 as usize;
+                        let target = y * new.2 as usize;
+                        pixels[target..target + copy_width]
+                            .copy_from_slice(&window.pixels[source..source + copy_width]);
+                    }
+                }
+                self.pixel_bytes_used = self.pixel_bytes_used + new_bytes - old_bytes;
+                resized_pixels = Some(pixels);
+            }
+        }
+        if let Some(window) = self.windows.get_mut(&request.window) {
+            window.x = new.0;
+            window.y = new.1;
+            window.width = new.2;
+            window.height = new.3;
+            window.border_width = new.4;
+            if let Some(pixels) = resized_pixels {
+                window.pixels = pixels;
+            }
+        }
+        let position_or_size_changed = (old.0, old.1, old.2, old.3) != (new.0, new.1, new.2, new.3);
+        let mut targets = Vec::new();
+        let window_selections = self
+            .windows
+            .get(&request.window)
+            .map(|window| window.selections.clone())
+            .unwrap_or_default();
+        for (client, mask) in window_selections {
+            if mask & STRUCTURE_NOTIFY != 0 {
+                targets.push((client, request.window));
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        for (target, event_window) in targets {
+            self.send_event(target, Some((id, sequence)), |order, seq| {
+                configure_notify(order, seq, event_window, request.window, new)
+            });
+        }
+        if position_or_size_changed {
+            self.present_window_configured(request.window);
+        }
+        self.host_window_configured(request.window);
+        self.host_tree_changed();
+    }
+
     fn get_geometry(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_get_geometry_request(order, frame) {
             Ok(request) => request,
@@ -1360,10 +1534,17 @@ impl Server {
         }
         let pixel_bytes = requested_bytes as usize;
         let (pixels, bitmap) = if request.depth == 1 {
-            (Vec::new(), Some(Bitmap::new(request.width, request.height)))
+            (
+                Rc::new(RefCell::new(Vec::new())),
+                Some(Bitmap::new(request.width, request.height)),
+            )
         } else {
             (
-                vec![0; request.width as usize * request.height as usize],
+                Rc::new(RefCell::new(vec![
+                    0;
+                    request.width as usize
+                        * request.height as usize
+                ])),
                 None,
             )
         };
@@ -1401,7 +1582,15 @@ impl Server {
             return;
         }
         if let Some(pixmap) = self.pixmaps.remove(&request.pixmap) {
-            self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(pixmap.bytes);
+            // Queued Present work keeps reading the admitted allocation; its
+            // charge moves to the retained set until that work completes
+            // (C-108, C-25).
+            let key = Rc::as_ptr(&pixmap.pixels) as usize;
+            if let Some(entry) = self.present_retained.get_mut(&key) {
+                entry.freed = true;
+            } else {
+                self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(pixmap.bytes);
+            }
         } else {
             self.send_error(id, ERROR_PIXMAP, sequence, request.pixmap, 54, 0);
         }
@@ -1783,7 +1972,7 @@ impl Server {
         } else {
             match shape {
                 FillShape::Rectangles(rectangles) => fill_rectangles(
-                    &mut pixmap.pixels,
+                    &mut pixmap.pixels.borrow_mut(),
                     pixmap.width,
                     pixmap.height,
                     gc,
@@ -1791,7 +1980,7 @@ impl Server {
                     covered,
                 ),
                 FillShape::Arcs(arcs) => fill_arcs(
-                    &mut pixmap.pixels,
+                    &mut pixmap.pixels.borrow_mut(),
                     pixmap.width,
                     pixmap.height,
                     gc,
@@ -1970,7 +2159,7 @@ impl Server {
                 } else {
                     let pixmap = self.pixmaps.get(&request.drawable).expect("pixmap exists");
                     let index = y as usize * width as usize + x as usize;
-                    pixmap.pixels[index]
+                    pixmap.pixels.borrow()[index]
                 };
                 // The setup reply fixes the image byte order to LSBFirst, so
                 // pixel bytes never follow the connection order (C-4, C-13).
@@ -2137,6 +2326,7 @@ impl Server {
             || self.pictures.contains_key(&xid)
             || self.regions.contains_key(&xid)
             || self.damage_monitors.contains_key(&xid)
+            || self.present_contexts.contains_key(&xid)
     }
 
     /// A window is viewable when it and every ancestor through the root are
@@ -2308,6 +2498,7 @@ impl Server {
             parent.children.retain(|child| *child != window_id);
         }
         self.drop_damage_monitors(window_id);
+        self.present_window_destroyed(window_id);
         self.host_destroyed_window(window_id, window.surface, window.mapped, window.parent);
     }
 
@@ -2347,6 +2538,7 @@ impl Server {
         self.gcs.retain(|_, gc| gc.owner != id);
         self.regions.retain(|_, region| region.owner != id);
         self.drop_client_damage(id);
+        self.present_client_gone(id);
         self.clients.remove(&id);
         self.host_client_gone(id);
     }
@@ -2483,6 +2675,30 @@ fn unmap_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8
     bytes[2..4].copy_from_slice(&order.put_u16(sequence));
     bytes[4..8].copy_from_slice(&order.put_u32(event));
     bytes[8..12].copy_from_slice(&order.put_u32(window));
+    bytes
+}
+
+fn configure_notify(
+    order: ByteOrder,
+    sequence: u16,
+    event: u32,
+    window: u32,
+    geometry: (i16, i16, u16, u16, u16),
+) -> [u8; 32] {
+    let (x, y, width, height, border_width) = geometry;
+    let mut bytes = [0u8; 32];
+    bytes[0] = 22;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(event));
+    bytes[8..12].copy_from_slice(&order.put_u32(window));
+    // `above` is zero: stacking operands are outside the subset.
+    bytes[12..16].copy_from_slice(&order.put_u32(0));
+    bytes[16..18].copy_from_slice(&order.put_u16(x as u16));
+    bytes[18..20].copy_from_slice(&order.put_u16(y as u16));
+    bytes[20..22].copy_from_slice(&order.put_u16(width));
+    bytes[22..24].copy_from_slice(&order.put_u16(height));
+    bytes[24..26].copy_from_slice(&order.put_u16(border_width));
+    bytes[26] = 0;
     bytes
 }
 

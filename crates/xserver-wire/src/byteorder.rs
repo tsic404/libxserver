@@ -22,6 +22,13 @@ impl ByteOrder {
         }
     }
 
+    pub fn u64(self, bytes: [u8; 8]) -> u64 {
+        match self {
+            ByteOrder::Little => u64::from_le_bytes(bytes),
+            ByteOrder::Big => u64::from_be_bytes(bytes),
+        }
+    }
+
     pub fn put_u16(self, value: u16) -> [u8; 2] {
         match self {
             ByteOrder::Little => value.to_le_bytes(),
@@ -30,6 +37,13 @@ impl ByteOrder {
     }
 
     pub fn put_u32(self, value: u32) -> [u8; 4] {
+        match self {
+            ByteOrder::Little => value.to_le_bytes(),
+            ByteOrder::Big => value.to_be_bytes(),
+        }
+    }
+
+    pub fn put_u64(self, value: u64) -> [u8; 8] {
         match self {
             ByteOrder::Little => value.to_le_bytes(),
             ByteOrder::Big => value.to_be_bytes(),

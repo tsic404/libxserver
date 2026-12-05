@@ -23,6 +23,11 @@ coverage, depth-8/32 pixmaps, and RENDER writes in host frames. G8 adds the
 standard XFIXES 2.0 region subset with `SetGCClipRegion` and DAMAGE 1.1 on one
 paired profile: region geometry and GC clips restrict core fills, and
 committed writes produce owner-scoped `DamageNotify` reports at four levels.
+G10 adds the restricted Generic Event envelope and the Present 1.0 software
+copy subset on the paired profile: version negotiation, `SelectInput`,
+`PresentPixmap`, `NotifyMSC`, `QueryCapabilities`, the four Present events,
+software MSC/UST, and XFIXES/DAMAGE-linked pixel commits with no display
+feedback.
 
 ## Status
 
@@ -58,6 +63,13 @@ committed writes produce owner-scoped `DamageNotify` reports at four levels.
 - The `xfixes_damage` profile registers XFIXES and DAMAGE together: owned
   region values, pixman-domain geometry, snapshot GC clips, and DAMAGE
   monitors whose reports follow committed writes rather than host frames.
+- The `present` profile requires `xfixes_damage` and registers the Generic
+  Event Extension and Present 1.0 together: both version queries cap at 1.0,
+  the three live event selections drive `ConfigureNotify`, `CompleteNotify`
+  and `IdleNotify` at type 35, and `PresentPixmap` commits the admitted
+  pixmap through XFIXES regions and child/SHAPE clipping on the synthetic
+  60 Hz clock. Completions never wait for host frames or lease returns, and
+  other Generic Event users stay absent.
 - G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
@@ -100,8 +112,9 @@ never modified.
 
 The separate extension inputs are `extensions/libxserver-test.xml` and the
 vendored `vendor/xcb-proto-1.17.0/src/xc_misc.xml`, `shape.xml`, `render.xml`,
-`xfixes.xml`, and `damage.xml`; all use the same upstream schema, and selection entries are
-qualified by extension name.
+`xfixes.xml`, `damage.xml`, `ge.xml`, and `present.xml`; all use the same
+upstream schema, and selection entries are qualified by extension name when a
+request name appears in more than one input.
 `codegen/selection.txt` names the core and extension requests to emit plus the
 explicit multi-reply terminator policy.
 

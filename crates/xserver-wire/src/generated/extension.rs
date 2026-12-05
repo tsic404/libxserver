@@ -133,6 +133,30 @@ pub type REGION = u32;
 
 pub type DAMAGE = u32;
 
+pub type CRTC = u32;
+
+pub type EVENT = u32;
+
+pub type FENCE = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PresentNotify {
+    pub window: u32,
+    pub serial: u32,
+}
+
+pub fn decode_present_notify(c: &mut Cursor<'_>) -> WireResult<PresentNotify> {
+    let window = c.read_u32()?;
+    let serial = c.read_u32()?;
+    Ok(PresentNotify { window, serial })
+}
+
+pub fn encode_present_notify(w: &mut Writer, value: &PresentNotify) -> WireResult<()> {
+    w.write_u32(value.window)?;
+    w.write_u32(value.serial)?;
+    Ok(())
+}
+
 pub const CP_REPEAT: u32 = 1;
 pub const CP_ALPHA_MAP: u32 = 2;
 pub const CP_ALPHA_XORIGIN: u32 = 4;
@@ -147,6 +171,12 @@ pub const CP_POLY_MODE: u32 = 1024;
 pub const CP_DITHER: u32 = 2048;
 pub const CP_COMPONENT_ALPHA: u32 = 4096;
 pub const CP_MASK_DEFINED: u32 = 8191;
+pub const PRESENT_EVENT_MASK_NO_EVENT: u32 = 0;
+pub const PRESENT_EVENT_MASK_CONFIGURE_NOTIFY: u32 = 1;
+pub const PRESENT_EVENT_MASK_COMPLETE_NOTIFY: u32 = 2;
+pub const PRESENT_EVENT_MASK_IDLE_NOTIFY: u32 = 4;
+pub const PRESENT_EVENT_MASK_REDIRECT_NOTIFY: u32 = 8;
+pub const PRESENT_EVENT_MASK_MASK_DEFINED: u32 = 15;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AddRequest {
     pub drawable: u32,
@@ -198,43 +228,43 @@ pub fn decode_change_picture_request(order: ByteOrder, frame: &[u8]) -> WireResu
     if !c.remaining().is_multiple_of(4) {
         return Err(WireError::bad_length("switch slots", c.remaining() as u32));
     }
-    if value_mask & (1u32 << 0) != 0 {
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
         value_list.repeat = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 1) != 0 {
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
         value_list.alphamap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 2) != 0 {
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
         value_list.alphaxorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 3) != 0 {
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
         value_list.alphayorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 4) != 0 {
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
         value_list.clipxorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 5) != 0 {
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
         value_list.clipyorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 6) != 0 {
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
         value_list.clipmask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 7) != 0 {
+    if u32::from(value_mask) & (1u32 << 7) != 0 {
         value_list.graphicsexposure = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 8) != 0 {
+    if u32::from(value_mask) & (1u32 << 8) != 0 {
         value_list.subwindowmode = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 9) != 0 {
+    if u32::from(value_mask) & (1u32 << 9) != 0 {
         value_list.polyedge = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 10) != 0 {
+    if u32::from(value_mask) & (1u32 << 10) != 0 {
         value_list.polymode = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 11) != 0 {
+    if u32::from(value_mask) & (1u32 << 11) != 0 {
         value_list.dither = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 12) != 0 {
+    if u32::from(value_mask) & (1u32 << 12) != 0 {
         value_list.componentalpha = Some(c.read_u32()?);
     }
     c.expect_end()?;
@@ -383,43 +413,43 @@ pub fn decode_create_picture_request(order: ByteOrder, frame: &[u8]) -> WireResu
     if !c.remaining().is_multiple_of(4) {
         return Err(WireError::bad_length("switch slots", c.remaining() as u32));
     }
-    if value_mask & (1u32 << 0) != 0 {
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
         value_list.repeat = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 1) != 0 {
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
         value_list.alphamap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 2) != 0 {
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
         value_list.alphaxorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 3) != 0 {
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
         value_list.alphayorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 4) != 0 {
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
         value_list.clipxorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 5) != 0 {
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
         value_list.clipyorigin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 6) != 0 {
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
         value_list.clipmask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 7) != 0 {
+    if u32::from(value_mask) & (1u32 << 7) != 0 {
         value_list.graphicsexposure = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 8) != 0 {
+    if u32::from(value_mask) & (1u32 << 8) != 0 {
         value_list.subwindowmode = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 9) != 0 {
+    if u32::from(value_mask) & (1u32 << 9) != 0 {
         value_list.polyedge = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 10) != 0 {
+    if u32::from(value_mask) & (1u32 << 10) != 0 {
         value_list.polymode = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 11) != 0 {
+    if u32::from(value_mask) & (1u32 << 11) != 0 {
         value_list.dither = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 12) != 0 {
+    if u32::from(value_mask) & (1u32 << 12) != 0 {
         value_list.componentalpha = Some(c.read_u32()?);
     }
     c.expect_end()?;
@@ -674,6 +704,51 @@ pub fn decode_free_picture_request(order: ByteOrder, frame: &[u8]) -> WireResult
     Ok(FreePictureRequest { picture })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GenericEventQueryVersionRequest {
+    pub client_major_version: u16,
+    pub client_minor_version: u16,
+}
+
+pub fn decode_generic_event_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<GenericEventQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(2)?;
+    let client_major_version = c.read_u16()?;
+    let client_minor_version = c.read_u16()?;
+    c.expect_end()?;
+    Ok(GenericEventQueryVersionRequest { client_major_version, client_minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GenericEventQueryVersionReply {
+    pub major_version: u16,
+    pub minor_version: u16,
+}
+
+pub const GENERIC_EVENT_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_generic_event_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GenericEventQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GenericEventQueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u16()?;
+    let minor_version = c.read_u16()?;
+    c.skip(20)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GenericEventQueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_generic_event_query_version_reply(order: ByteOrder, sequence: u16, value: &GenericEventQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.major_version)?;
+    w.write_u16(value.minor_version)?;
+    w.pad(20)?;
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetRectanglesRequest {
@@ -937,6 +1012,30 @@ pub fn decode_mask_request(order: ByteOrder, frame: &[u8]) -> WireResult<MaskReq
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NotifyMSCRequest {
+    pub window: u32,
+    pub serial: u32,
+    pub target_msc: u64,
+    pub divisor: u64,
+    pub remainder: u64,
+}
+
+pub fn decode_notify_msc_request(order: ByteOrder, frame: &[u8]) -> WireResult<NotifyMSCRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(10)?;
+    let window = c.read_u32()?;
+    let serial = c.read_u32()?;
+    c.skip(4)?;
+    let target_msc = c.read_u64()?;
+    let divisor = c.read_u64()?;
+    let remainder = c.read_u64()?;
+    c.expect_end()?;
+    Ok(NotifyMSCRequest { window, serial, target_msc, divisor, remainder })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OffsetRequest {
     pub destination_kind: u8,
     pub destination_window: u32,
@@ -957,6 +1056,157 @@ pub fn decode_offset_request(order: ByteOrder, frame: &[u8]) -> WireResult<Offse
     Ok(OffsetRequest { destination_kind, destination_window, x_offset, y_offset })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PixmapRequest {
+    pub window: u32,
+    pub pixmap: u32,
+    pub serial: u32,
+    pub valid: u32,
+    pub update: u32,
+    pub x_off: i16,
+    pub y_off: i16,
+    pub target_crtc: u32,
+    pub wait_fence: u32,
+    pub idle_fence: u32,
+    pub options: u32,
+    pub target_msc: u64,
+    pub divisor: u64,
+    pub remainder: u64,
+    pub notifies: Vec<PresentNotify>,
+}
+
+pub fn decode_pixmap_request(order: ByteOrder, frame: &[u8]) -> WireResult<PixmapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(1, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let window = c.read_u32()?;
+    let pixmap = c.read_u32()?;
+    let serial = c.read_u32()?;
+    let valid = c.read_u32()?;
+    let update = c.read_u32()?;
+    let x_off = c.read_i16()?;
+    let y_off = c.read_i16()?;
+    let target_crtc = c.read_u32()?;
+    let wait_fence = c.read_u32()?;
+    let idle_fence = c.read_u32()?;
+    let options = c.read_u32()?;
+    c.skip(4)?;
+    let target_msc = c.read_u64()?;
+    let divisor = c.read_u64()?;
+    let remainder = c.read_u64()?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("notifies", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut notifies = Vec::with_capacity(count);
+    for _ in 0..count {
+        notifies.push(decode_present_notify(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(PixmapRequest { window, pixmap, serial, valid, update, x_off, y_off, target_crtc, wait_fence, idle_fence, options, target_msc, divisor, remainder, notifies })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PresentQueryVersionRequest {
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+pub fn decode_present_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<PresentQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(3)?;
+    let major_version = c.read_u32()?;
+    let minor_version = c.read_u32()?;
+    c.expect_end()?;
+    Ok(PresentQueryVersionRequest { major_version, minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PresentQueryVersionReply {
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+pub const PRESENT_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_present_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<PresentQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("PresentQueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u32()?;
+    let minor_version = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(PresentQueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_present_query_version_reply(order: ByteOrder, sequence: u16, value: &PresentQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.major_version)?;
+    w.write_u32(value.minor_version)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PresentSelectInputRequest {
+    pub eid: u32,
+    pub window: u32,
+    pub event_mask: u32,
+}
+
+pub fn decode_present_select_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<PresentSelectInputRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(3, true)?;
+    c.require_units(4)?;
+    let eid = c.read_u32()?;
+    let window = c.read_u32()?;
+    let event_mask = c.read_u32()?;
+    c.expect_end()?;
+    Ok(PresentSelectInputRequest { eid, window, event_mask })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryCapabilitiesRequest {
+    pub target: u32,
+}
+
+pub fn decode_query_capabilities_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryCapabilitiesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(2)?;
+    let target = c.read_u32()?;
+    c.expect_end()?;
+    Ok(QueryCapabilitiesRequest { target })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryCapabilitiesReply {
+    pub capabilities: u32,
+}
+
+pub const QUERY_CAPABILITIES_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_capabilities_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryCapabilitiesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("QueryCapabilitiesReply", header.extra_units)); }
+    let capabilities = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(QueryCapabilitiesReply { capabilities })
+}
+
+
+pub fn encode_query_capabilities_reply(order: ByteOrder, sequence: u16, value: &QueryCapabilitiesReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.capabilities)?;
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryExtentsRequest {
@@ -1162,12 +1412,12 @@ pub fn encode_shape_query_version_reply(order: ByteOrder, sequence: u16, value: 
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SelectInputRequest {
+pub struct ShapeSelectInputRequest {
     pub destination_window: u32,
     pub enable: u8,
 }
 
-pub fn decode_select_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<SelectInputRequest> {
+pub fn decode_shape_select_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<ShapeSelectInputRequest> {
     let mut c = Cursor::new(frame, order);
     let _header = c.request_header(6, true)?;
     c.require_units(3)?;
@@ -1175,7 +1425,7 @@ pub fn decode_select_input_request(order: ByteOrder, frame: &[u8]) -> WireResult
     let enable = c.read_u8()?;
     c.skip(3)?;
     c.expect_end()?;
-    Ok(SelectInputRequest { destination_window, enable })
+    Ok(ShapeSelectInputRequest { destination_window, enable })
 }
 
 
@@ -1340,43 +1590,43 @@ pub fn decode_union_region_request(order: ByteOrder, frame: &[u8]) -> WireResult
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct XfixesQueryVersionRequest {
+pub struct XFixesQueryVersionRequest {
     pub client_major_version: u32,
     pub client_minor_version: u32,
 }
 
-pub fn decode_xfixes_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<XfixesQueryVersionRequest> {
+pub fn decode_xfixes_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<XFixesQueryVersionRequest> {
     let mut c = Cursor::new(frame, order);
     let _header = c.request_header(0, true)?;
     c.require_units(3)?;
     let client_major_version = c.read_u32()?;
     let client_minor_version = c.read_u32()?;
     c.expect_end()?;
-    Ok(XfixesQueryVersionRequest { client_major_version, client_minor_version })
+    Ok(XFixesQueryVersionRequest { client_major_version, client_minor_version })
 }
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct XfixesQueryVersionReply {
+pub struct XFixesQueryVersionReply {
     pub major_version: u32,
     pub minor_version: u32,
 }
 
 pub const XFIXES_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
-pub fn decode_xfixes_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XfixesQueryVersionReply> {
+pub fn decode_xfixes_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XFixesQueryVersionReply> {
     let mut c = Cursor::new(frame, order);
     let header = c.reply_header()?;
-    if header.extra_units != 0 { return Err(WireError::bad_length("XfixesQueryVersionReply", header.extra_units)); }
+    if header.extra_units != 0 { return Err(WireError::bad_length("XFixesQueryVersionReply", header.extra_units)); }
     let major_version = c.read_u32()?;
     let minor_version = c.read_u32()?;
     c.skip(16)?;
     c.skip(c.remaining())?;
     c.expect_end()?;
-    Ok(XfixesQueryVersionReply { major_version, minor_version })
+    Ok(XFixesQueryVersionReply { major_version, minor_version })
 }
 
 
-pub fn encode_xfixes_query_version_reply(order: ByteOrder, sequence: u16, value: &XfixesQueryVersionReply) -> WireResult<Vec<u8>> {
+pub fn encode_xfixes_query_version_reply(order: ByteOrder, sequence: u16, value: &XFixesQueryVersionReply) -> WireResult<Vec<u8>> {
     let mut w = Writer::reply(order, 0, sequence, 32)?;
     w.write_u32(value.major_version)?;
     w.write_u32(value.minor_version)?;

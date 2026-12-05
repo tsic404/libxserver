@@ -217,6 +217,23 @@ impl Server {
         }
     }
 
+    /// A committed geometry change updates the owning surface (C-105, C-16).
+    pub(crate) fn host_window_configured(&mut self, xid: u32) {
+        if !self.host.embedded {
+            return;
+        }
+        let root_child = self
+            .windows
+            .get(&xid)
+            .map(|window| window.parent == self.root && !window.input_only)
+            .unwrap_or(false);
+        if root_child {
+            self.host_mapped_window(xid);
+        } else {
+            self.damage_ancestor_surface(xid);
+        }
+    }
+
     pub(crate) fn host_draw_window(&mut self, xid: u32, rects: &[crate::draw::Rect]) {
         if !self.host.embedded {
             return;
@@ -397,6 +414,8 @@ impl Server {
             }
             poll.drain();
         }
+        // Due Present work is runnable without any host frame input (C-107).
+        self.flush_due_present();
         let mut used = 0u32;
         while used < budget {
             if self.host.seat.cancel_pending {
@@ -427,6 +446,12 @@ impl Server {
             if let Some(poll) = self.poll.as_mut() {
                 let _ = poll.arm();
             }
+        }
+        // Future work arms the timer instead of the wake counter, so the
+        // descriptor becomes readable when the next tick is due (C-107).
+        let next = self.present_next_delay();
+        if let Some(poll) = self.poll.as_mut() {
+            let _ = poll.set_timer(next);
         }
         Status::Ok
     }
