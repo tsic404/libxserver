@@ -4,7 +4,7 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G8** plus the native `xeyes`
+This repository currently contains **G1 through G9** plus the native `xeyes`
 1.3.1 startup subset. G1 is the reproducible generator and its wire-byte
 proof. G2 adds a minimal X11 core session over
 local Unix streams: two client byte orders, one root, resources and window
@@ -68,6 +68,12 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetSelectionOwner` always reporting no owner, and the void
   `GrabServer`/`UngrabServer` pair; the unit cases live in
   `tests/g9_core_startup.rs`.
+- The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
+  `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
+  `CopyArea` with exposure and DAMAGE reporting, and client colormaps with
+  `CreateColormap`, `QueryColors`, `CWColormap` window binding and
+  `FreeColormap` retirement; the unit cases live in
+  `tests/g9_probe_core.rs`.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,

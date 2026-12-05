@@ -115,6 +115,11 @@ impl Atoms {
         self.by_id.contains_key(&atom)
     }
 
+    /// The exact name bytes of a defined atom, without a terminator (C-142).
+    pub(crate) fn name(&self, atom: u32) -> Option<&[u8]> {
+        self.by_id.get(&atom).map(Vec::as_slice)
+    }
+
     /// `InternAtom` lookup/creation. `Err(())` reports an exhausted atom table
     /// so the caller answers `BadAlloc` (C-47).
     pub(crate) fn intern(&mut self, name: &[u8], only_if_exists: bool) -> Result<u32, ()> {
