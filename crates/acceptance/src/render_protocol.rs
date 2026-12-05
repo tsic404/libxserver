@@ -247,11 +247,11 @@ pub fn setup_pixel_layout_is_shared() -> Result<(), String> {
             "{order:?} depth lists differ between profiles"
         );
         ensure!(
-            depths_plain == [24, 1],
+            depths_plain == [24, 1, 4, 8, 32],
             "{order:?} core-only depths are {depths_plain:?}"
         );
         ensure!(
-            depths_render == [24, 1, 8, 32],
+            depths_render == [24, 1, 4, 8, 32],
             "{order:?} RENDER depths are {depths_render:?}"
         );
         // Both profiles decode the same TrueColor depth-24 pixels.
@@ -451,8 +451,9 @@ pub fn picture_formats_match_the_contract() -> Result<(), String> {
     Ok(())
 }
 
-/// TC-104: depth-8/32 pixmaps exist only with RENDER, report geometry, and
-/// read back through A8/ARGB32 pictures (AC-62, C-61).
+/// TC-104: depth-8/32 pixmaps exist in every profile, report geometry and
+/// clear pixels, and with RENDER bind A8/ARGB32 pictures whose fills read back
+/// through masked and unmasked `ZPixmap` (AC-62, C-61).
 pub fn render_depths_create_and_read_back() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
@@ -470,7 +471,7 @@ pub fn render_depths_create_and_read_back() -> Result<(), String> {
         );
         let clear = image(&mut client, &mut server, pixmap8, 0, 0, 5, 3, u32::MAX);
         ensure!(
-            clear.depth == 8 && clear.data.iter().all(|byte| *byte == 0),
+            clear.depth == 8 && clear.visual == 0 && clear.data.iter().all(|byte| *byte == 0),
             "{order:?} depth-8 pixmap did not start clear"
         );
         pixmap_picture(
@@ -519,6 +520,13 @@ pub fn render_depths_create_and_read_back() -> Result<(), String> {
         );
 
         create_pixmap(&mut client, &mut server, 32, pixmap32, 5, 3);
+        let clear32 = image(&mut client, &mut server, pixmap32, 0, 0, 5, 3, u32::MAX);
+        ensure!(
+            clear32.depth == 32
+                && clear32.visual == 0
+                && clear32.data.iter().all(|byte| *byte == 0),
+            "{order:?} depth-32 pixmap did not start clear"
+        );
         pixmap_picture(
             &mut client,
             &mut server,
@@ -548,6 +556,26 @@ pub fn render_depths_create_and_read_back() -> Result<(), String> {
             "{order:?} ARGB32 Src fill wrote {pixel:#010x} ({:?})",
             render::argb(pixel)
         );
+        let written32 = image(&mut client, &mut server, pixmap32, 0, 0, 5, 3, u32::MAX);
+        for y in 0..3 {
+            for x in 0..5 {
+                ensure!(
+                    render::zpixmap_pixel(&written32, 5, x, y) == 0xDE12_569A,
+                    "{order:?} ARGB32 pixel ({x},{y}) is {:#010x}",
+                    render::zpixmap_pixel(&written32, 5, x, y)
+                );
+            }
+        }
+        let masked32 = image(&mut client, &mut server, pixmap32, 0, 0, 5, 3, 0x00FF_0000);
+        for y in 0..3 {
+            for x in 0..5 {
+                ensure!(
+                    render::zpixmap_pixel(&masked32, 5, x, y) == 0x0012_0000,
+                    "{order:?} masked ARGB32 pixel ({x},{y}) is {:#010x}",
+                    render::zpixmap_pixel(&masked32, 5, x, y)
+                );
+            }
+        }
         // A1 destinations address depth-1 bitmap storage.
         let bitmap = client.xid(5);
         let bitmap_picture = client.xid(6);
@@ -587,16 +615,20 @@ pub fn render_depths_create_and_read_back() -> Result<(), String> {
             "{order:?} A1 destination did not set only the filled bit"
         );
         let _ = error_base;
-        // Without RENDER the depths are not advertised or creatable.
+        // Without RENDER the depths still create and report geometry; only
+        // Picture binding needs the extension.
         let mut core = crate::session::default_server();
         let mut core_client = Client::connect(&mut core, order);
-        let request =
-            core_wire::create_pixmap(order, 8, core_client.xid(1), core_client.root, 2, 2);
-        let error = expect_error(&mut core_client, &mut core, &request);
+        let core_pixmap = core_client.xid(1);
+        core_client.send_and_pump(
+            &mut core,
+            &core_wire::create_pixmap(order, 8, core_pixmap, core_client.root, 2, 2),
+        );
+        let reply = core_client.roundtrip(&mut core, &core_wire::get_geometry(order, core_pixmap));
+        let geometry = core_wire::parse_geometry(order, &reply);
         ensure!(
-            error.code == ERROR_BAD_VALUE,
-            "{order:?} core-only depth-8 CreatePixmap error code {}",
-            error.code
+            geometry.depth == 8 && geometry.width == 2 && geometry.height == 2,
+            "{order:?} core-only depth-8 geometry is {geometry:?}"
         );
     }
     // Depth-8 pixels are stored as `u32`, so the budget charges four bytes

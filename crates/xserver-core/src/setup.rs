@@ -81,7 +81,6 @@ pub fn success(
     width: u16,
     height: u16,
     max_request_units: u16,
-    render: bool,
 ) -> Vec<u8> {
     const VENDOR: &[u8] = b"libxserver";
     let mut body = Vec::with_capacity(200);
@@ -106,8 +105,7 @@ pub fn success(
     push_u16(&mut body, VENDOR.len() as u16);
     push_u16(&mut body, max_request_units);
     body.push(1); // roots
-                  // RENDER 0.11 adds depth-8 and depth-32 pixmap formats (C-61).
-    body.push(if render { 4 } else { 2 }); // pixmap formats
+    body.push(5); // pixmap formats: depths 24, 1, 4, 8, 32 (C-61)
     body.push(0); // image byte order: LSBFirst
     body.push(0); // bitmap bit order: LSBFirst
     body.push(32); // bitmap scanline unit
@@ -119,13 +117,14 @@ pub fn success(
     while !body.len().is_multiple_of(4) {
         body.push(0);
     }
-    // One FORMAT: depth, bits per pixel, scanline pad, five pad bytes.
+    // One FORMAT per advertised depth: depth, bits per pixel, scanline pad,
+    // five pad bytes. Depth 24 keeps its format; depths 1, 4, 8 and 32 add
+    // one format each with 32-bit scanline padding (C-61).
     body.extend_from_slice(&[24, 32, 32, 0, 0, 0, 0, 0]);
     body.extend_from_slice(&[1, 1, 32, 0, 0, 0, 0, 0]);
-    if render {
-        body.extend_from_slice(&[8, 8, 32, 0, 0, 0, 0, 0]);
-        body.extend_from_slice(&[32, 32, 32, 0, 0, 0, 0, 0]);
-    }
+    body.extend_from_slice(&[4, 8, 32, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(&[8, 8, 32, 0, 0, 0, 0, 0]);
+    body.extend_from_slice(&[32, 32, 32, 0, 0, 0, 0, 0]);
     // SCREEN.
     push_u32(&mut body, ROOT_WINDOW);
     push_u32(&mut body, ROOT_COLORMAP);
@@ -142,8 +141,8 @@ pub fn success(
     body.push(0); // backing stores
     body.push(0); // save unders
     body.push(24); // root depth
-    body.push(if render { 4 } else { 2 }); // allowed depths
-                                           // DEPTH: depth, pad, visuals count, four pad bytes.
+    body.push(5); // allowed depths: 24 plus 1, 4, 8, 32 without visuals
+                  // DEPTH: depth, pad, visuals count, four pad bytes.
     body.push(24);
     body.push(0);
     push_u16(&mut body, 1);
@@ -157,11 +156,9 @@ pub fn success(
     push_u32(&mut body, 0x0000_FF00);
     push_u32(&mut body, 0x0000_00FF);
     body.extend_from_slice(&[0; 4]);
-    // DEPTH 1: no visuals, eight-byte record.
-    body.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
-    if render {
-        body.extend_from_slice(&[8, 0, 0, 0, 0, 0, 0, 0]);
-        body.extend_from_slice(&[32, 0, 0, 0, 0, 0, 0, 0]);
+    // DEPTH records without visuals for the off-screen pixmap depths.
+    for depth in [1u8, 4, 8, 32] {
+        body.extend_from_slice(&[depth, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     let units = (body.len() - 8) / 4;

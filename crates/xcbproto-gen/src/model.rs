@@ -97,7 +97,9 @@ pub struct BaseType {
 
 fn primitive(ty: &str) -> Option<BaseType> {
     let base = match ty {
-        "CARD8" | "BYTE" | "BOOL" | "char" => BaseType {
+        // `void` lists are opaque bytes; upstream uses them where the byte
+        // count is computed from other fields (for example `ChangeProperty`).
+        "CARD8" | "BYTE" | "BOOL" | "char" | "void" => BaseType {
             size: 1,
             signed: false,
             float: false,

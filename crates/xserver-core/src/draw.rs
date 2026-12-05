@@ -41,9 +41,19 @@ pub struct Arc {
 
 pub const PIXEL_MASK: u32 = 0x00FF_FFFF;
 
+/// Low `depth` bits of a pixel value; depth 32 keeps all 32 bits.
+pub fn depth_mask(depth: u8) -> u32 {
+    if depth >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << depth) - 1
+    }
+}
+
 /// Fill each rectangle in request order, drawing overlap once per covering
-/// rectangle. Coordinates are clipped to the drawable interior, and `covered`
-/// excludes pixels hidden by stacked child windows (C-13).
+/// rectangle. Coordinates are clipped to the drawable interior, `covered`
+/// excludes pixels hidden by stacked child windows, and `mask` keeps the
+/// drawable's depth bits (C-13, C-46).
 pub fn fill_rectangles<F>(
     pixels: &mut [u32],
     drawable_width: u16,
@@ -51,10 +61,12 @@ pub fn fill_rectangles<F>(
     gc: &Gc,
     rectangles: &[Rect],
     covered: F,
+    mask: u32,
 ) where
     F: Fn(i32, i32) -> bool,
 {
-    let source = gc.foreground & gc.plane_mask;
+    let plane = gc.plane_mask & mask;
+    let source = gc.foreground & plane;
     for rectangle in rectangles {
         let x0 = rectangle.x.max(0) as i32;
         let y0 = rectangle.y.max(0) as i32;
@@ -67,10 +79,9 @@ pub fn fill_rectangles<F>(
                     continue;
                 }
                 let index = row + x as usize;
-                let destination = pixels[index];
-                let result = gx(gc.function, source, destination);
-                pixels[index] =
-                    (result & gc.plane_mask) | (destination & !gc.plane_mask) & PIXEL_MASK;
+                let destination = pixels[index] & mask;
+                let result = gx(gc.function, source, destination) & mask;
+                pixels[index] = (result & plane) | (destination & !plane & mask);
             }
         }
     }
@@ -96,7 +107,7 @@ pub fn gx(function: u8, source: u32, destination: u32) -> u32 {
         14 => !(source & destination),
         _ => !0,
     };
-    value & PIXEL_MASK
+    value
 }
 
 /// Pixels covered by one `ArcPieSlice` arc (C-46).  Angles are in 1/64 degree
@@ -111,7 +122,9 @@ pub fn arc_pixels(arc: &Arc, drawable_width: u32, drawable_height: u32) -> Vec<(
     let radius_x = arc.width as f64 / 2.0;
     let radius_y = arc.height as f64 / 2.0;
     let start = arc.angle1 as f64 / 64.0;
-    let sweep = (arc.angle2 as f64 - arc.angle1 as f64) / 64.0;
+    // `angle2` is the signed extent from `angle1`, not an end angle, so a
+    // 360° extent fills the whole ellipse whatever its start.
+    let sweep = arc.angle2 as f64 / 64.0;
     let full = sweep.abs() >= 360.0;
     let x0 = (arc.x as i32).max(0);
     let y0 = (arc.y as i32).max(0);
@@ -156,16 +169,17 @@ pub fn fill_arcs<F>(
 ) where
     F: Fn(i32, i32) -> bool,
 {
-    let source = gc.foreground & gc.plane_mask;
+    let plane = gc.plane_mask & PIXEL_MASK;
+    let source = gc.foreground & plane;
     for arc in arcs {
         for (x, y) in arc_pixels(arc, drawable_width as u32, drawable_height as u32) {
             if covered(x, y) {
                 continue;
             }
             let index = y as usize * drawable_width as usize + x as usize;
-            let destination = pixels[index];
-            let result = gx(gc.function, source, destination);
-            pixels[index] = (result & gc.plane_mask) | (destination & !gc.plane_mask) & PIXEL_MASK;
+            let destination = pixels[index] & PIXEL_MASK;
+            let result = gx(gc.function, source, destination) & PIXEL_MASK;
+            pixels[index] = (result & plane) | (destination & !plane & PIXEL_MASK);
         }
     }
 }

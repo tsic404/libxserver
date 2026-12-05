@@ -538,7 +538,7 @@ impl Server {
                 if entry.freed {
                     // The pixmap's own charge ended at `FreePixmap`; the
                     // retained allocation stayed charged until now.
-                    self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(entry.bytes);
+                    self.retained_bytes_used = self.retained_bytes_used.saturating_sub(entry.bytes);
                 }
             }
         }
@@ -846,7 +846,7 @@ impl Server {
             if entry.refs == 0 {
                 remove = true;
                 if entry.freed {
-                    self.pixel_bytes_used = self.pixel_bytes_used.saturating_sub(entry.bytes);
+                    self.retained_bytes_used = self.retained_bytes_used.saturating_sub(entry.bytes);
                 }
             }
         }

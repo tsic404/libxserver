@@ -123,6 +123,10 @@ pub struct Client {
     pub max_request_units: u16,
     pub image_byte_order: u8,
     pub bitmap_bit_order: u8,
+    /// Screen's default colormap and the advertised black/white pixels (C-52).
+    pub default_colormap: u32,
+    pub white_pixel: u32,
+    pub black_pixel: u32,
     /// Bytes already read from the stream while checking for pending data.
     pending: Vec<u8>,
     /// Events read while waiting for a reply; delivered before new bytes.
@@ -166,6 +170,9 @@ impl Client {
             max_request_units: 0,
             image_byte_order: 0,
             bitmap_bit_order: 0,
+            default_colormap: 0,
+            white_pixel: 0,
+            black_pixel: 0,
             pending: Vec::new(),
             buffered_events: Vec::new(),
         };
@@ -202,6 +209,9 @@ impl Client {
         self.root = order.u32(&bytes[screens_start..screens_start + 4]);
         self.width = order.u16(&bytes[screens_start + 20..screens_start + 22]);
         self.height = order.u16(&bytes[screens_start + 22..screens_start + 24]);
+        self.default_colormap = order.u32(&bytes[screens_start + 4..screens_start + 8]);
+        self.white_pixel = order.u32(&bytes[screens_start + 8..screens_start + 12]);
+        self.black_pixel = order.u32(&bytes[screens_start + 12..screens_start + 16]);
         Ok(())
     }
 
