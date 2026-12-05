@@ -906,18 +906,34 @@ fn parse_nodes(element: &Element, file: &str, context: &str) -> GenResult<Vec<No
             }
             "switch" => {
                 let name = required_attr(child, "name", file)?.to_owned();
-                let reference = child.child("fieldref").ok_or_else(|| {
-                    GenError::new(file, child.line, "switch", "switch has no <fieldref>")
-                })?;
-                let ref_field = reference.text.trim().to_owned();
-                if ref_field.is_empty() {
-                    return Err(GenError::new(
-                        file,
-                        reference.line,
-                        "fieldref",
-                        "empty switch reference",
-                    ));
+                // Upstream expresses some selectors as bit operations and
+                // some bitcases as a run of fields, lists and pads.  The
+                // emitter has no wire shape for those, so keep the document
+                // loadable for its other requests while refusing to pretend
+                // a selectable request could be generated.
+                let simple_selector = child
+                    .child("fieldref")
+                    .map(|reference| !reference.text.trim().is_empty())
+                    .unwrap_or(false);
+                let bitcases = child.children_named("bitcase").collect::<Vec<_>>();
+                let single_field_cases = bitcases.iter().all(|bitcase| {
+                    bitcase
+                        .children
+                        .iter()
+                        .filter(|candidate| candidate.name == "field")
+                        .count()
+                        == 1
+                });
+                if !simple_selector || bitcases.is_empty() || !single_field_cases {
+                    nodes.push(Node::Unsupported {
+                        tag: "switch".to_owned(),
+                        name: Some(name),
+                        line: child.line,
+                    });
+                    continue;
                 }
+                let reference = child.child("fieldref").expect("checked selector");
+                let ref_field = reference.text.trim().to_owned();
                 let mut cases = Vec::new();
                 for bitcase in child.children_named("bitcase") {
                     let enumref = bitcase.child("enumref").ok_or_else(|| {
@@ -933,36 +949,17 @@ fn parse_nodes(element: &Element, file: &str, context: &str) -> GenResult<Vec<No
                             "empty enum item reference",
                         ));
                     }
-                    let fields: Vec<&Element> = bitcase
+                    let field = bitcase
                         .children
                         .iter()
-                        .filter(|candidate| candidate.name == "field")
-                        .collect();
-                    if fields.len() != 1 {
-                        return Err(GenError::new(
-                            file,
-                            bitcase.line,
-                            "bitcase",
-                            format!(
-                                "bitcase `{item_name}` must contain exactly one <field>, found {}",
-                                fields.len()
-                            ),
-                        ));
-                    }
+                        .find(|candidate| candidate.name == "field")
+                        .expect("checked single field");
                     cases.push(CaseDef {
                         enum_name,
                         item_name,
-                        field: field_from(fields[0], file)?,
+                        field: field_from(field, file)?,
                         line: bitcase.line,
                     });
-                }
-                if cases.is_empty() {
-                    return Err(GenError::new(
-                        file,
-                        child.line,
-                        "switch",
-                        "switch has no bitcases",
-                    ));
                 }
                 nodes.push(Node::Switch {
                     name,

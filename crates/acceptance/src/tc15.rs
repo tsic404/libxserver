@@ -102,12 +102,14 @@ pub fn run() -> Result<(), String> {
             error.code
         );
 
+        // `BitGravity` remains a creation-time operand; `BackgroundPixmap=None`
+        // is accepted by `ChangeWindowAttributes` for the G9 startup path.
         let unsupported = Raw::new()
             .u8(2)
             .u8(0)
             .u16(order, 4)
             .u32(order, root)
-            .u32(order, 1)
+            .u32(order, 0x10)
             .u32(order, 0)
             .done();
         let error = parse_error(order, &client.roundtrip(&mut server, &unsupported));

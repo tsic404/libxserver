@@ -7,6 +7,7 @@
 
 pub mod allocation_exhaustion;
 pub mod allocation_reuse;
+pub mod change_attributes;
 pub mod chost;
 pub mod core_only_profile;
 pub mod core_wire;
@@ -61,3 +62,5 @@ pub mod xfixes_damage_codec;
 pub mod xfixes_damage_uat;
 pub mod xfixes_damage_wire;
 pub mod xfixes_region;
+pub mod xkb_protocol;
+pub mod xkb_wire;
