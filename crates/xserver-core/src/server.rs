@@ -142,6 +142,8 @@ pub(crate) struct Client {
     pub(crate) damage_version: Option<(u16, u16)>,
     /// XKB negotiation, selections and per-client flags (C-87, C-98, C-97).
     pub(crate) xkb: crate::xkb::XkbClientState,
+    /// RANDR negotiation and notification selections (C-116, C-125).
+    pub(crate) randr: crate::randr::RandrClientState,
     /// Last `Present` version this connection negotiated (C-103).
     pub(crate) present_version: Option<(u32, u32)>,
 }
@@ -527,6 +529,7 @@ impl Server {
                 damage_version: None,
                 present_version: None,
                 xkb: crate::xkb::XkbClientState::default(),
+                randr: crate::randr::RandrClientState::default(),
             },
         );
         Ok(id)
@@ -894,6 +897,7 @@ impl Server {
             ExtensionKind::Present => {
                 self.handle_present(id, order, sequence, opcode, minor, frame)
             }
+            ExtensionKind::Randr => self.handle_randr(id, order, sequence, opcode, minor, frame),
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }
@@ -4063,6 +4067,9 @@ impl Server {
         let Some(window) = self.windows.remove(&window_id) else {
             return;
         };
+        for client in self.clients.values_mut() {
+            client.randr.selections.remove(&window_id);
+        }
         let window_bytes = if window.input_only {
             0
         } else {

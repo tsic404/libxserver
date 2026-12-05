@@ -40,6 +40,8 @@ extern "C" {
 #define XSV_EXTENSION_XFIXES_DAMAGE (1u << 3)
 /* XKEYBOARD 1.0 read subset, independent of the other bits (C-85). */
 #define XSV_EXTENSION_XKB (1u << 5)
+/* RANDR 1.6 static read subset, independent of the other bits (C-114). */
+#define XSV_EXTENSION_RANDR (1u << 6)
 
 typedef struct xsv_instance xsv_instance;
 

@@ -23,6 +23,7 @@ pub enum ExtensionKind {
     GenericEvent,
     Present,
     Xkb,
+    Randr,
 }
 
 impl ExtensionKind {
@@ -43,12 +44,17 @@ impl ExtensionKind {
             Self::Damage => minors.iter().all(|minor| *minor <= 4),
             Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
             Self::Present => minors.iter().all(|minor| *minor <= 4),
-            // The selection is all-or-nothing: a gap in the eleven admitted
-            // requests refuses the profile (C-85, C-86).
+            // The selection is all-or-nothing: a gap in the admitted requests
+            // refuses the profile (C-85, C-86, C-114, C-115).
             Self::Xkb => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21]
+            }
+            Self::Randr => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 42]
             }
         }
     }
@@ -184,6 +190,22 @@ pub fn xkb_extension() -> ExtensionDescriptor {
     descriptor.minor_version = 0;
     descriptor.event_range = 1;
     descriptor.error_range = 1;
+    descriptor
+}
+
+/// The RANDR 1.6 static read subset (C-115).  Ordinary event offsets 0-1 stay
+/// reserved for `ScreenChangeNotify` and `Notify`; only `BadOutput` and
+/// `BadCrtc` exist under the four reserved error offsets (C-116).
+pub fn randr_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "RANDR",
+        &[0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 42],
+        ExtensionKind::Randr,
+    );
+    descriptor.major_version = 1;
+    descriptor.minor_version = 6;
+    descriptor.event_range = 2;
+    descriptor.error_range = 4;
     descriptor
 }
 

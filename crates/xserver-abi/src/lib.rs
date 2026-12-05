@@ -641,9 +641,25 @@ mod tests {
     }
 
     #[test]
+    fn version_2_randr_selection__creates_instance_with_randr() {
+        let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        cfg.enabled_extensions = xserver_core::ENABLED_RANDR;
+        let instance = create(&cfg).expect("RANDR selection");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        let registry = unsafe { &(*instance).server.registry() };
+        let extensions = registry.extensions();
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0].descriptor.name, "RANDR");
+        assert_eq!(extensions[0].descriptor.major_version, 1);
+        assert_eq!(extensions[0].descriptor.minor_version, 6);
+        assert_eq!(extensions[0].descriptor.request_minors.len(), 17);
+        teardown(instance);
+    }
+
+    #[test]
     fn version_2_unknown_bits__return_invalid_without_instance() {
         let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
-        cfg.enabled_extensions = 0x40;
+        cfg.enabled_extensions = 1 << 31;
         assert!(matches!(
             create(&cfg),
             Err(code) if code == status(Status::Invalid)

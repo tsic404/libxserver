@@ -47,6 +47,7 @@ impl GenConfig {
                 root.join("vendor/xcb-proto-1.17.0/src/xkb.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/ge.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/present.xml"),
+                root.join("vendor/xcb-proto-1.17.0/src/randr.xml"),
             ],
             selection_file: root.join("codegen/selection.txt"),
             lock_file: root.join("lock/xcb-proto-1.17.0.sha256"),
