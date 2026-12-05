@@ -16,22 +16,26 @@ use xserver_wire::generated::core::{
     decode_change_gc_request, decode_change_property_request,
     decode_change_window_attributes_request, decode_clear_area_request,
     decode_configure_window_request, decode_create_gc_request, decode_create_pixmap_request,
-    decode_create_window_request, decode_destroy_window_request, decode_free_gc_request,
-    decode_free_pixmap_request, decode_get_geometry_request, decode_get_image_request,
-    decode_get_property_request, decode_intern_atom_request, decode_list_fonts_with_info_request,
-    decode_map_subwindows_request, decode_map_window_request, decode_poly_fill_arc_request,
-    decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_colors_request,
-    decode_query_extension_request, decode_unmap_window_request, encode_get_geometry_reply,
-    encode_get_image_reply, encode_get_property_reply, encode_intern_atom_reply,
+    decode_create_window_request, decode_delete_property_request, decode_destroy_window_request,
+    decode_free_gc_request, decode_free_pixmap_request, decode_get_geometry_request,
+    decode_get_image_request, decode_get_property_request, decode_get_selection_owner_request,
+    decode_get_window_attributes_request, decode_grab_server_request, decode_intern_atom_request,
+    decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
+    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request, decode_put_image_request,
+    decode_query_colors_request, decode_query_extension_request, decode_ungrab_server_request,
+    decode_unmap_window_request, encode_get_geometry_reply, encode_get_image_reply,
+    encode_get_property_reply, encode_get_selection_owner_reply,
+    encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_colors_reply, encode_query_extension_reply,
-    CreateGCRequest, GetGeometryReply, GetImageReply, GetPropertyReply, InternAtomReply,
-    ListFontsWithInfoReply, QueryColorsReply, QueryExtensionReply, CONFIG_WINDOW_MASK_DEFINED,
-    CONFIG_WINDOW_SIBLING, CONFIG_WINDOW_STACK_MODE, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY,
-    CW_BORDER_PIXEL, CW_COLORMAP, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT,
-    ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE,
-    ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE,
-    ERROR_WINDOW, EVENT_MASK_EXPOSURE, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FOREGROUND,
-    GC_FUNCTION, GC_MASK_DEFINED, GC_PLANE_MASK, RGB,
+    CreateGCRequest, GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
+    GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryColorsReply,
+    QueryExtensionReply, CONFIG_WINDOW_MASK_DEFINED, CONFIG_WINDOW_SIBLING,
+    CONFIG_WINDOW_STACK_MODE, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
+    CW_COLORMAP, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC, ERROR_ATOM,
+    ERROR_COLORMAP, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
+    ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+    EVENT_MASK_EXPOSURE, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FOREGROUND, GC_FUNCTION,
+    GC_MASK_DEFINED, GC_PLANE_MASK, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -131,6 +135,8 @@ pub(crate) struct Window {
     pub(crate) input_only: bool,
     pub(crate) mapped: bool,
     pub(crate) override_redirect: bool,
+    /// Creation-time `BitGravity`; C-53 windows omit it and report Forget.
+    pub(crate) bit_gravity: u8,
     pub(crate) background_pixel: u32,
     pub(crate) border_pixel: u32,
     /// `BackgroundPixmap=None`: clearing leaves pixels untouched (C-54).
@@ -366,6 +372,7 @@ impl Server {
             input_only: false,
             mapped: true,
             override_redirect: false,
+            bit_gravity: 0,
             background_pixel: 0,
             border_pixel: 0,
             selections: BTreeMap::new(),
@@ -761,10 +768,13 @@ impl Server {
             2 => self.change_window_attributes(id, order, sequence, frame),
             4 => self.destroy_window(id, order, sequence, frame),
             8 => self.map_window(id, order, sequence, frame),
+            3 => self.get_window_attributes(id, order, sequence, frame),
             9 => self.map_subwindows(id, order, sequence, frame),
             16 => self.intern_atom(id, order, sequence, frame),
             18 => self.change_property(id, order, sequence, frame),
+            19 => self.delete_property(id, order, sequence, frame),
             20 => self.get_property(id, order, sequence, frame),
+            23 => self.get_selection_owner(id, order, sequence, frame),
             10 => self.unmap_window(id, order, sequence, frame),
             12 => self.configure_window(id, order, sequence, frame),
             14 => self.get_geometry(id, order, sequence, frame),
@@ -772,6 +782,8 @@ impl Server {
             27 => self.ungrab_pointer(id, order, sequence, frame),
             31 => self.grab_keyboard(id, order, sequence, frame),
             32 => self.ungrab_keyboard(id, order, sequence, frame),
+            36 => self.grab_server(id, order, sequence, frame),
+            37 => self.ungrab_server(id, order, sequence, frame),
             38 => self.query_pointer(id, order, sequence, frame),
             42 => self.set_input_focus(id, order, sequence, frame),
             43 => self.get_input_focus(id, order, sequence, frame),
@@ -1158,7 +1170,7 @@ impl Server {
         let now = self.now;
         for target in targets {
             self.send_event(target, Some((id, sequence)), |order, seq| {
-                property_notify(order, seq, request.window, request.property, now)
+                property_notify(order, seq, request.window, request.property, now, 0)
             });
         }
     }
@@ -1531,6 +1543,7 @@ impl Server {
         let background = request.value_list.background_pixel.unwrap_or(0) & PIXEL_MASK;
         let border = request.value_list.border_pixel.unwrap_or(0) & PIXEL_MASK;
         let override_redirect = request.value_list.override_redirect.unwrap_or(0) != 0;
+        let bit_gravity = request.value_list.bit_gravity.unwrap_or(0) as u8;
         let pixel_bytes = request.width as usize * request.height as usize * 4;
         if !input_only && self.retained_bytes_used + pixel_bytes > self.host.limits.max_pixmap_bytes
         {
@@ -1559,6 +1572,7 @@ impl Server {
             input_only,
             mapped: false,
             override_redirect,
+            bit_gravity,
             background_pixel: background,
             border_pixel: border,
             background_none,
@@ -2052,6 +2066,147 @@ impl Server {
         match encode_get_geometry_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 14, 0, error),
+        }
+    }
+
+    /// `GetWindowAttributes` (C-138): committed class, visual, gravities,
+    /// colormap, backing defaults, map state and per-client event masks.
+    fn get_window_attributes(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_get_window_attributes_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 3, 0, error);
+                return;
+            }
+        };
+        let reply = {
+            let Some(window) = self.windows.get(&request.window) else {
+                self.send_error(id, ERROR_WINDOW, sequence, request.window, 3, 0);
+                return;
+            };
+            let map_state = if !window.mapped {
+                0
+            } else if self.window_viewable(request.window) {
+                2
+            } else {
+                1
+            };
+            let mut all_event_masks = 0;
+            for mask in window.selections.values() {
+                all_event_masks |= *mask;
+            }
+            GetWindowAttributesReply {
+                backing_store: 0,
+                visual: setup::ROOT_VISUAL,
+                class: if window.input_only { 2 } else { 1 },
+                bit_gravity: window.bit_gravity,
+                win_gravity: 1,
+                backing_planes: 0xFFFF_FFFF,
+                backing_pixel: 0,
+                save_under: 0,
+                map_is_installed: u8::from(!window.input_only),
+                map_state,
+                override_redirect: u8::from(window.override_redirect),
+                colormap: if window.input_only {
+                    0
+                } else {
+                    setup::ROOT_COLORMAP
+                },
+                all_event_masks,
+                your_event_mask: window.selections.get(&id).copied().unwrap_or(0),
+                do_not_propagate_mask: 0,
+            }
+        };
+        match encode_get_window_attributes_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 3, 0, error),
+        }
+    }
+
+    /// `DeleteProperty` (C-139): remove one committed property, keep its atom,
+    /// and notify only subscribers on an actual removal.
+    fn delete_property(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_delete_property_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 19, 0, error);
+                return;
+            }
+        };
+        if !self.windows.contains_key(&request.window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 19, 0);
+            return;
+        }
+        if !self.atoms.is_defined(request.property) {
+            self.send_error(id, ERROR_ATOM, sequence, request.property, 19, 0);
+            return;
+        }
+        let removed = self
+            .windows
+            .get_mut(&request.window)
+            .and_then(|window| window.properties.remove(&request.property));
+        let Some(property) = removed else {
+            return;
+        };
+        self.retained_bytes_used = self.retained_bytes_used.saturating_sub(property.data.len());
+        let targets: Vec<ClientId> = self
+            .windows
+            .get(&request.window)
+            .map(|window| {
+                window
+                    .selections
+                    .iter()
+                    .filter(|(_, mask)| (*mask & EVENT_MASK_PROPERTY_CHANGE) != 0)
+                    .map(|(client, _)| *client)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let now = self.now;
+        for target in targets {
+            self.send_event(target, Some((id, sequence)), |order, seq| {
+                property_notify(order, seq, request.window, request.property, now, 1)
+            });
+        }
+    }
+
+    /// `GetSelectionOwner` (C-140): a defined selection atom always has no
+    /// owner; the lookup creates no state.
+    fn get_selection_owner(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_get_selection_owner_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 23, 0, error);
+                return;
+            }
+        };
+        if !self.atoms.is_defined(request.selection) {
+            self.send_error(id, ERROR_ATOM, sequence, request.selection, 23, 0);
+            return;
+        }
+        let reply = GetSelectionOwnerReply { owner: 0 };
+        match encode_get_selection_owner_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 23, 0, error),
+        }
+    }
+
+    /// `GrabServer` consumes a sequence number and changes nothing (C-141).
+    fn grab_server(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if let Err(error) = decode_grab_server_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 36, 0, error);
+        }
+    }
+
+    /// `UngrabServer` consumes a sequence number and changes nothing (C-141).
+    fn ungrab_server(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if let Err(error) = decode_ungrab_server_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 37, 0, error);
         }
     }
 
@@ -3340,14 +3495,22 @@ fn expose(
     bytes
 }
 
-/// `PropertyNotify` (28) with `state = NewValue` (C-50).
-fn property_notify(order: ByteOrder, sequence: u16, window: u32, atom: u32, time: u32) -> [u8; 32] {
+/// `PropertyNotify` (28) with the passed state, `NewValue` or `Deleted`.
+fn property_notify(
+    order: ByteOrder,
+    sequence: u16,
+    window: u32,
+    atom: u32,
+    time: u32,
+    state: u8,
+) -> [u8; 32] {
     let mut bytes = [0u8; 32];
     bytes[0] = 28;
     bytes[2..4].copy_from_slice(&order.put_u16(sequence));
     bytes[4..8].copy_from_slice(&order.put_u32(window));
     bytes[8..12].copy_from_slice(&order.put_u32(atom));
     bytes[12..16].copy_from_slice(&order.put_u32(time));
+    bytes[16] = state;
     bytes
 }
 

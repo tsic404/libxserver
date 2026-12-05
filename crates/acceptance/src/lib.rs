@@ -16,6 +16,7 @@ pub mod echo32_dispatch;
 pub mod extension_discovery;
 pub mod extension_errors;
 pub mod extension_requirements;
+pub mod g9_startup;
 pub mod grant_exhaustion;
 pub mod grant_isolation;
 pub mod grant_reply_limits;
