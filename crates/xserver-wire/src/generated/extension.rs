@@ -133,6 +133,12 @@ pub type REGION = u32;
 
 pub type DAMAGE = u32;
 
+pub type DeviceSpec = u16;
+
+pub type IDSpec = u16;
+
+pub type LedClassSpec = u16;
+
 pub type CRTC = u32;
 
 pub type EVENT = u32;
@@ -171,6 +177,98 @@ pub const CP_POLY_MODE: u32 = 1024;
 pub const CP_DITHER: u32 = 2048;
 pub const CP_COMPONENT_ALPHA: u32 = 4096;
 pub const CP_MASK_DEFINED: u32 = 8191;
+pub const AXOPTION_SKPRESS_FB: u32 = 1;
+pub const AXOPTION_SKACCEPT_FB: u32 = 2;
+pub const AXOPTION_FEATURE_FB: u32 = 4;
+pub const AXOPTION_SLOW_WARN_FB: u32 = 8;
+pub const AXOPTION_INDICATOR_FB: u32 = 16;
+pub const AXOPTION_STICKY_KEYS_FB: u32 = 32;
+pub const AXOPTION_TWO_KEYS: u32 = 64;
+pub const AXOPTION_LATCH_TO_LOCK: u32 = 128;
+pub const AXOPTION_SKRELEASE_FB: u32 = 256;
+pub const AXOPTION_SKREJECT_FB: u32 = 512;
+pub const AXOPTION_BKREJECT_FB: u32 = 1024;
+pub const AXOPTION_DUMB_BELL: u32 = 2048;
+pub const AXOPTION_MASK_DEFINED: u32 = 4095;
+pub const BOOL_CTRL_REPEAT_KEYS: u32 = 1;
+pub const BOOL_CTRL_SLOW_KEYS: u32 = 2;
+pub const BOOL_CTRL_BOUNCE_KEYS: u32 = 4;
+pub const BOOL_CTRL_STICKY_KEYS: u32 = 8;
+pub const BOOL_CTRL_MOUSE_KEYS: u32 = 16;
+pub const BOOL_CTRL_MOUSE_KEYS_ACCEL: u32 = 32;
+pub const BOOL_CTRL_ACCESS_XKEYS: u32 = 64;
+pub const BOOL_CTRL_ACCESS_XTIMEOUT_MASK: u32 = 128;
+pub const BOOL_CTRL_ACCESS_XFEEDBACK_MASK: u32 = 256;
+pub const BOOL_CTRL_AUDIBLE_BELL_MASK: u32 = 512;
+pub const BOOL_CTRL_OVERLAY1_MASK: u32 = 1024;
+pub const BOOL_CTRL_OVERLAY2_MASK: u32 = 2048;
+pub const BOOL_CTRL_IGNORE_GROUP_LOCK_MASK: u32 = 4096;
+pub const BOOL_CTRL_MASK_DEFINED: u32 = 8191;
+pub const IMFLAG_NO_EXPLICIT: u32 = 128;
+pub const IMFLAG_NO_AUTOMATIC: u32 = 64;
+pub const IMFLAG_LEDDRIVES_KB: u32 = 32;
+pub const IMFLAG_MASK_DEFINED: u32 = 224;
+pub const IMGROUPS_WHICH_USE_COMPAT: u32 = 16;
+pub const IMGROUPS_WHICH_USE_EFFECTIVE: u32 = 8;
+pub const IMGROUPS_WHICH_USE_LOCKED: u32 = 4;
+pub const IMGROUPS_WHICH_USE_LATCHED: u32 = 2;
+pub const IMGROUPS_WHICH_USE_BASE: u32 = 1;
+pub const IMGROUPS_WHICH_MASK_DEFINED: u32 = 31;
+pub const IMMODS_WHICH_USE_COMPAT: u32 = 16;
+pub const IMMODS_WHICH_USE_EFFECTIVE: u32 = 8;
+pub const IMMODS_WHICH_USE_LOCKED: u32 = 4;
+pub const IMMODS_WHICH_USE_LATCHED: u32 = 2;
+pub const IMMODS_WHICH_USE_BASE: u32 = 1;
+pub const IMMODS_WHICH_MASK_DEFINED: u32 = 31;
+pub const KEY_BUT_MASK_SHIFT: u32 = 1;
+pub const KEY_BUT_MASK_LOCK: u32 = 2;
+pub const KEY_BUT_MASK_CONTROL: u32 = 4;
+pub const KEY_BUT_MASK_MOD1: u32 = 8;
+pub const KEY_BUT_MASK_MOD2: u32 = 16;
+pub const KEY_BUT_MASK_MOD3: u32 = 32;
+pub const KEY_BUT_MASK_MOD4: u32 = 64;
+pub const KEY_BUT_MASK_MOD5: u32 = 128;
+pub const KEY_BUT_MASK_BUTTON1: u32 = 256;
+pub const KEY_BUT_MASK_BUTTON2: u32 = 512;
+pub const KEY_BUT_MASK_BUTTON3: u32 = 1024;
+pub const KEY_BUT_MASK_BUTTON4: u32 = 2048;
+pub const KEY_BUT_MASK_BUTTON5: u32 = 4096;
+pub const KEY_BUT_MASK_MASK_DEFINED: u32 = 8191;
+pub const MOD_MASK_SHIFT: u32 = 1;
+pub const MOD_MASK_LOCK: u32 = 2;
+pub const MOD_MASK_CONTROL: u32 = 4;
+pub const MOD_MASK_1: u32 = 8;
+pub const MOD_MASK_2: u32 = 16;
+pub const MOD_MASK_3: u32 = 32;
+pub const MOD_MASK_4: u32 = 64;
+pub const MOD_MASK_5: u32 = 128;
+pub const MOD_MASK_ANY: u32 = 32768;
+pub const MOD_MASK_MASK_DEFINED: u32 = 33023;
+pub const PER_CLIENT_FLAG_DETECTABLE_AUTO_REPEAT: u32 = 1;
+pub const PER_CLIENT_FLAG_GRABS_USE_XKBSTATE: u32 = 2;
+pub const PER_CLIENT_FLAG_AUTO_RESET_CONTROLS: u32 = 4;
+pub const PER_CLIENT_FLAG_LOOKUP_STATE_WHEN_GRABBED: u32 = 8;
+pub const PER_CLIENT_FLAG_SEND_EVENT_USES_XKBSTATE: u32 = 16;
+pub const PER_CLIENT_FLAG_MASK_DEFINED: u32 = 31;
+pub const SET_OF_GROUPS_ANY: u32 = 128;
+pub const SET_OF_GROUPS_MASK_DEFINED: u32 = 128;
+pub const VMOD_15: u32 = 32768;
+pub const VMOD_14: u32 = 16384;
+pub const VMOD_13: u32 = 8192;
+pub const VMOD_12: u32 = 4096;
+pub const VMOD_11: u32 = 2048;
+pub const VMOD_10: u32 = 1024;
+pub const VMOD_9: u32 = 512;
+pub const VMOD_8: u32 = 256;
+pub const VMOD_7: u32 = 128;
+pub const VMOD_6: u32 = 64;
+pub const VMOD_5: u32 = 32;
+pub const VMOD_4: u32 = 16;
+pub const VMOD_3: u32 = 8;
+pub const VMOD_2: u32 = 4;
+pub const VMOD_1: u32 = 2;
+pub const VMOD_0: u32 = 1;
+pub const VMOD_MASK_DEFINED: u32 = 65535;
 pub const PRESENT_EVENT_MASK_NO_EVENT: u32 = 0;
 pub const PRESENT_EVENT_MASK_CONFIGURE_NOTIFY: u32 = 1;
 pub const PRESENT_EVENT_MASK_COMPLETE_NOTIFY: u32 = 2;
@@ -1631,6 +1729,449 @@ pub fn encode_xfixes_query_version_reply(order: ByteOrder, sequence: u16, value:
     w.write_u32(value.major_version)?;
     w.write_u32(value.minor_version)?;
     w.pad(16)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetControlsRequest {
+    pub deviceSpec: u16,
+}
+
+pub fn decode_get_controls_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetControlsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(6, true)?;
+    c.require_units(2)?;
+    let deviceSpec = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(GetControlsRequest { deviceSpec })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetControlsReply {
+    pub deviceID: u8,
+    pub mouseKeysDfltBtn: u8,
+    pub numGroups: u8,
+    pub groupsWrap: u8,
+    pub internalModsMask: u8,
+    pub ignoreLockModsMask: u8,
+    pub internalModsRealMods: u8,
+    pub ignoreLockModsRealMods: u8,
+    pub internalModsVmods: u16,
+    pub ignoreLockModsVmods: u16,
+    pub repeatDelay: u16,
+    pub repeatInterval: u16,
+    pub slowKeysDelay: u16,
+    pub debounceDelay: u16,
+    pub mouseKeysDelay: u16,
+    pub mouseKeysInterval: u16,
+    pub mouseKeysTimeToMax: u16,
+    pub mouseKeysMaxSpeed: u16,
+    pub mouseKeysCurve: i16,
+    pub accessXOption: u16,
+    pub accessXTimeout: u16,
+    pub accessXTimeoutOptionsMask: u16,
+    pub accessXTimeoutOptionsValues: u16,
+    pub accessXTimeoutMask: u32,
+    pub accessXTimeoutValues: u32,
+    pub enabledControls: u32,
+    pub perKeyRepeat: Vec<u8>,
+}
+
+pub const GET_CONTROLS_REPLY_MIN_BYTES: usize = 60;
+pub fn decode_get_controls_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetControlsReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let deviceID = header.data;
+    let mouseKeysDfltBtn = c.read_u8()?;
+    let numGroups = c.read_u8()?;
+    let groupsWrap = c.read_u8()?;
+    let internalModsMask = c.read_u8()?;
+    let ignoreLockModsMask = c.read_u8()?;
+    let internalModsRealMods = c.read_u8()?;
+    let ignoreLockModsRealMods = c.read_u8()?;
+    c.skip(1)?;
+    let internalModsVmods = c.read_u16()?;
+    let ignoreLockModsVmods = c.read_u16()?;
+    let repeatDelay = c.read_u16()?;
+    let repeatInterval = c.read_u16()?;
+    let slowKeysDelay = c.read_u16()?;
+    let debounceDelay = c.read_u16()?;
+    let mouseKeysDelay = c.read_u16()?;
+    let mouseKeysInterval = c.read_u16()?;
+    let mouseKeysTimeToMax = c.read_u16()?;
+    let mouseKeysMaxSpeed = c.read_u16()?;
+    let mouseKeysCurve = c.read_i16()?;
+    let accessXOption = c.read_u16()?;
+    let accessXTimeout = c.read_u16()?;
+    let accessXTimeoutOptionsMask = c.read_u16()?;
+    let accessXTimeoutOptionsValues = c.read_u16()?;
+    c.skip(2)?;
+    let accessXTimeoutMask = c.read_u32()?;
+    let accessXTimeoutValues = c.read_u32()?;
+    let enabledControls = c.read_u32()?;
+    let mut perKeyRepeat = vec![0u8; c.remaining()];
+    c.read_exact(&mut perKeyRepeat)?;
+    c.expect_end()?;
+    Ok(GetControlsReply { deviceID, mouseKeysDfltBtn, numGroups, groupsWrap, internalModsMask, ignoreLockModsMask, internalModsRealMods, ignoreLockModsRealMods, internalModsVmods, ignoreLockModsVmods, repeatDelay, repeatInterval, slowKeysDelay, debounceDelay, mouseKeysDelay, mouseKeysInterval, mouseKeysTimeToMax, mouseKeysMaxSpeed, mouseKeysCurve, accessXOption, accessXTimeout, accessXTimeoutOptionsMask, accessXTimeoutOptionsValues, accessXTimeoutMask, accessXTimeoutValues, enabledControls, perKeyRepeat })
+}
+
+
+pub fn encode_get_controls_reply(order: ByteOrder, sequence: u16, value: &GetControlsReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.deviceID, sequence, (60) + value.perKeyRepeat.len())?;
+    w.write_u8(value.mouseKeysDfltBtn)?;
+    w.write_u8(value.numGroups)?;
+    w.write_u8(value.groupsWrap)?;
+    w.write_u8(value.internalModsMask)?;
+    w.write_u8(value.ignoreLockModsMask)?;
+    w.write_u8(value.internalModsRealMods)?;
+    w.write_u8(value.ignoreLockModsRealMods)?;
+    w.pad(1)?;
+    w.write_u16(value.internalModsVmods)?;
+    w.write_u16(value.ignoreLockModsVmods)?;
+    w.write_u16(value.repeatDelay)?;
+    w.write_u16(value.repeatInterval)?;
+    w.write_u16(value.slowKeysDelay)?;
+    w.write_u16(value.debounceDelay)?;
+    w.write_u16(value.mouseKeysDelay)?;
+    w.write_u16(value.mouseKeysInterval)?;
+    w.write_u16(value.mouseKeysTimeToMax)?;
+    w.write_u16(value.mouseKeysMaxSpeed)?;
+    w.write_i16(value.mouseKeysCurve)?;
+    w.write_u16(value.accessXOption)?;
+    w.write_u16(value.accessXTimeout)?;
+    w.write_u16(value.accessXTimeoutOptionsMask)?;
+    w.write_u16(value.accessXTimeoutOptionsValues)?;
+    w.pad(2)?;
+    w.write_u32(value.accessXTimeoutMask)?;
+    w.write_u32(value.accessXTimeoutValues)?;
+    w.write_u32(value.enabledControls)?;
+    w.write_bytes(&value.perKeyRepeat)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetIndicatorStateRequest {
+    pub deviceSpec: u16,
+}
+
+pub fn decode_get_indicator_state_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetIndicatorStateRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(12, true)?;
+    c.require_units(2)?;
+    let deviceSpec = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(GetIndicatorStateRequest { deviceSpec })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetIndicatorStateReply {
+    pub deviceID: u8,
+    pub state: u32,
+}
+
+pub const GET_INDICATOR_STATE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_indicator_state_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetIndicatorStateReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetIndicatorStateReply", header.extra_units)); }
+    let deviceID = header.data;
+    let state = c.read_u32()?;
+    c.skip(20)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetIndicatorStateReply { deviceID, state })
+}
+
+
+pub fn encode_get_indicator_state_reply(order: ByteOrder, sequence: u16, value: &GetIndicatorStateReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.deviceID, sequence, 32)?;
+    w.write_u32(value.state)?;
+    w.pad(20)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetNamedIndicatorRequest {
+    pub deviceSpec: u16,
+    pub ledClass: u16,
+    pub ledID: u16,
+    pub indicator: u32,
+}
+
+pub fn decode_get_named_indicator_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetNamedIndicatorRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(15, true)?;
+    c.require_units(4)?;
+    let deviceSpec = c.read_u16()?;
+    let ledClass = c.read_u16()?;
+    let ledID = c.read_u16()?;
+    c.skip(2)?;
+    let indicator = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetNamedIndicatorRequest { deviceSpec, ledClass, ledID, indicator })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetNamedIndicatorReply {
+    pub deviceID: u8,
+    pub indicator: u32,
+    pub found: u8,
+    pub on: u8,
+    pub realIndicator: u8,
+    pub ndx: u8,
+    pub map_flags: u8,
+    pub map_whichGroups: u8,
+    pub map_groups: u8,
+    pub map_whichMods: u8,
+    pub map_mods: u8,
+    pub map_realMods: u8,
+    pub map_vmod: u16,
+    pub map_ctrls: u32,
+    pub supported: u8,
+}
+
+pub const GET_NAMED_INDICATOR_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_named_indicator_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetNamedIndicatorReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetNamedIndicatorReply", header.extra_units)); }
+    let deviceID = header.data;
+    let indicator = c.read_u32()?;
+    let found = c.read_u8()?;
+    let on = c.read_u8()?;
+    let realIndicator = c.read_u8()?;
+    let ndx = c.read_u8()?;
+    let map_flags = c.read_u8()?;
+    let map_whichGroups = c.read_u8()?;
+    let map_groups = c.read_u8()?;
+    let map_whichMods = c.read_u8()?;
+    let map_mods = c.read_u8()?;
+    let map_realMods = c.read_u8()?;
+    let map_vmod = c.read_u16()?;
+    let map_ctrls = c.read_u32()?;
+    let supported = c.read_u8()?;
+    c.skip(3)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetNamedIndicatorReply { deviceID, indicator, found, on, realIndicator, ndx, map_flags, map_whichGroups, map_groups, map_whichMods, map_mods, map_realMods, map_vmod, map_ctrls, supported })
+}
+
+
+pub fn encode_get_named_indicator_reply(order: ByteOrder, sequence: u16, value: &GetNamedIndicatorReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.deviceID, sequence, 32)?;
+    w.write_u32(value.indicator)?;
+    w.write_u8(value.found)?;
+    w.write_u8(value.on)?;
+    w.write_u8(value.realIndicator)?;
+    w.write_u8(value.ndx)?;
+    w.write_u8(value.map_flags)?;
+    w.write_u8(value.map_whichGroups)?;
+    w.write_u8(value.map_groups)?;
+    w.write_u8(value.map_whichMods)?;
+    w.write_u8(value.map_mods)?;
+    w.write_u8(value.map_realMods)?;
+    w.write_u16(value.map_vmod)?;
+    w.write_u32(value.map_ctrls)?;
+    w.write_u8(value.supported)?;
+    w.pad(3)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetStateRequest {
+    pub deviceSpec: u16,
+}
+
+pub fn decode_get_state_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetStateRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(2)?;
+    let deviceSpec = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(GetStateRequest { deviceSpec })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetStateReply {
+    pub deviceID: u8,
+    pub mods: u8,
+    pub baseMods: u8,
+    pub latchedMods: u8,
+    pub lockedMods: u8,
+    pub group: u8,
+    pub lockedGroup: u8,
+    pub baseGroup: i16,
+    pub latchedGroup: i16,
+    pub compatState: u8,
+    pub grabMods: u8,
+    pub compatGrabMods: u8,
+    pub lookupMods: u8,
+    pub compatLookupMods: u8,
+    pub ptrBtnState: u16,
+}
+
+pub const GET_STATE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_state_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetStateReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetStateReply", header.extra_units)); }
+    let deviceID = header.data;
+    let mods = c.read_u8()?;
+    let baseMods = c.read_u8()?;
+    let latchedMods = c.read_u8()?;
+    let lockedMods = c.read_u8()?;
+    let group = c.read_u8()?;
+    let lockedGroup = c.read_u8()?;
+    let baseGroup = c.read_i16()?;
+    let latchedGroup = c.read_i16()?;
+    let compatState = c.read_u8()?;
+    let grabMods = c.read_u8()?;
+    let compatGrabMods = c.read_u8()?;
+    let lookupMods = c.read_u8()?;
+    let compatLookupMods = c.read_u8()?;
+    c.skip(1)?;
+    let ptrBtnState = c.read_u16()?;
+    c.skip(6)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetStateReply { deviceID, mods, baseMods, latchedMods, lockedMods, group, lockedGroup, baseGroup, latchedGroup, compatState, grabMods, compatGrabMods, lookupMods, compatLookupMods, ptrBtnState })
+}
+
+
+pub fn encode_get_state_reply(order: ByteOrder, sequence: u16, value: &GetStateReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.deviceID, sequence, 32)?;
+    w.write_u8(value.mods)?;
+    w.write_u8(value.baseMods)?;
+    w.write_u8(value.latchedMods)?;
+    w.write_u8(value.lockedMods)?;
+    w.write_u8(value.group)?;
+    w.write_u8(value.lockedGroup)?;
+    w.write_i16(value.baseGroup)?;
+    w.write_i16(value.latchedGroup)?;
+    w.write_u8(value.compatState)?;
+    w.write_u8(value.grabMods)?;
+    w.write_u8(value.compatGrabMods)?;
+    w.write_u8(value.lookupMods)?;
+    w.write_u8(value.compatLookupMods)?;
+    w.pad(1)?;
+    w.write_u16(value.ptrBtnState)?;
+    w.pad(6)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PerClientFlagsRequest {
+    pub deviceSpec: u16,
+    pub change: u32,
+    pub value: u32,
+    pub ctrlsToChange: u32,
+    pub autoCtrls: u32,
+    pub autoCtrlsValues: u32,
+}
+
+pub fn decode_per_client_flags_request(order: ByteOrder, frame: &[u8]) -> WireResult<PerClientFlagsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(21, true)?;
+    c.require_units(7)?;
+    let deviceSpec = c.read_u16()?;
+    c.skip(2)?;
+    let change = c.read_u32()?;
+    let value = c.read_u32()?;
+    let ctrlsToChange = c.read_u32()?;
+    let autoCtrls = c.read_u32()?;
+    let autoCtrlsValues = c.read_u32()?;
+    c.expect_end()?;
+    Ok(PerClientFlagsRequest { deviceSpec, change, value, ctrlsToChange, autoCtrls, autoCtrlsValues })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PerClientFlagsReply {
+    pub deviceID: u8,
+    pub supported: u32,
+    pub value: u32,
+    pub autoCtrls: u32,
+    pub autoCtrlsValues: u32,
+}
+
+pub const PER_CLIENT_FLAGS_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_per_client_flags_reply(order: ByteOrder, frame: &[u8]) -> WireResult<PerClientFlagsReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("PerClientFlagsReply", header.extra_units)); }
+    let deviceID = header.data;
+    let supported = c.read_u32()?;
+    let value = c.read_u32()?;
+    let autoCtrls = c.read_u32()?;
+    let autoCtrlsValues = c.read_u32()?;
+    c.skip(8)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(PerClientFlagsReply { deviceID, supported, value, autoCtrls, autoCtrlsValues })
+}
+
+
+pub fn encode_per_client_flags_reply(order: ByteOrder, sequence: u16, value: &PerClientFlagsReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.deviceID, sequence, 32)?;
+    w.write_u32(value.supported)?;
+    w.write_u32(value.value)?;
+    w.write_u32(value.autoCtrls)?;
+    w.write_u32(value.autoCtrlsValues)?;
+    w.pad(8)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UseExtensionRequest {
+    pub wantedMajor: u16,
+    pub wantedMinor: u16,
+}
+
+pub fn decode_use_extension_request(order: ByteOrder, frame: &[u8]) -> WireResult<UseExtensionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(2)?;
+    let wantedMajor = c.read_u16()?;
+    let wantedMinor = c.read_u16()?;
+    c.expect_end()?;
+    Ok(UseExtensionRequest { wantedMajor, wantedMinor })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UseExtensionReply {
+    pub supported: u8,
+    pub serverMajor: u16,
+    pub serverMinor: u16,
+}
+
+pub const USE_EXTENSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_use_extension_reply(order: ByteOrder, frame: &[u8]) -> WireResult<UseExtensionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("UseExtensionReply", header.extra_units)); }
+    let supported = header.data;
+    let serverMajor = c.read_u16()?;
+    let serverMinor = c.read_u16()?;
+    c.skip(20)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(UseExtensionReply { supported, serverMajor, serverMinor })
+}
+
+
+pub fn encode_use_extension_reply(order: ByteOrder, sequence: u16, value: &UseExtensionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.supported, sequence, 32)?;
+    w.write_u16(value.serverMajor)?;
+    w.write_u16(value.serverMinor)?;
+    w.pad(20)?;
     Ok(w.finish())
 }
 

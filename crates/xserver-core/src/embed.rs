@@ -659,6 +659,7 @@ impl Server {
             return;
         }
         let state = self.host.seat.state_mask();
+        let previous = self.xkb_snapshot();
         let buttons: Vec<u8> = self.host.seat.buttons.iter().copied().collect();
         let keys: Vec<u8> = self.host.seat.keys.iter().copied().collect();
         for button in buttons {
@@ -687,12 +688,16 @@ impl Server {
         self.host.seat.active = false;
         self.host.seat.activate_pending = false;
         self.host.seat.queue.clear();
+        // A cancellation is a committed state change with no input cause
+        // (C-94, C-99).
+        self.xkb_notify_state(previous, 0, 0);
     }
 
     fn apply_input(&mut self, record: InputRecord) {
         if !self.host.seat.active {
             return;
         }
+        let previous = self.xkb_snapshot();
         match record {
             InputRecord::Motion { x, y } => {
                 self.host.seat.pointer_x = x;
@@ -729,6 +734,16 @@ impl Server {
                 }
             }
         }
+        // Key and button commits drive the XKB snapshot independently of
+        // which client, if any, received the core event (C-94, C-99).
+        let (event_type, detail) = match record {
+            InputRecord::Motion { .. } => (0, 0),
+            InputRecord::ButtonPress { button, .. } => (4, button),
+            InputRecord::ButtonRelease { button, .. } => (5, button),
+            InputRecord::KeyPress { keycode, .. } => (2, keycode),
+            InputRecord::KeyRelease { keycode, .. } => (3, keycode),
+        };
+        self.xkb_notify_state(previous, event_type, detail);
     }
 
     fn pointer_target(&self) -> u32 {

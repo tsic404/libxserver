@@ -16,6 +16,8 @@ pub const ENABLED_RENDER: u32 = 0x4;
 pub const ENABLED_XFIXES_DAMAGE: u32 = 0x8;
 /// `enabled_extensions` bit for Present with Generic Events (C-100).
 pub const ENABLED_PRESENT: u32 = 0x10;
+/// `enabled_extensions` bit selecting XKEYBOARD 1.0 (C-85).
+pub const ENABLED_XKB: u32 = 0x20;
 
 /// Linked-implementation bits.  The public mask selects extensions, while
 /// these name the implementations a build carries.  XFIXES and DAMAGE share
@@ -26,10 +28,16 @@ pub const LINKED_XFIXES: u32 = 0x100;
 pub const LINKED_DAMAGE: u32 = 0x200;
 pub const LINKED_GENERIC_EVENT: u32 = 0x400;
 pub const LINKED_PRESENT: u32 = 0x800;
+/// A build without the XKB handlers cannot serve the selection (C-85).
+pub const LINKED_XKB: u32 = 0x1000;
 
 /// Bits a host may select.  Anything else is an unknown selection (C-32).
-const SELECTABLE_BITS: u32 =
-    ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER | ENABLED_XFIXES_DAMAGE | ENABLED_PRESENT;
+const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
+    | ENABLED_SHAPE
+    | ENABLED_RENDER
+    | ENABLED_XFIXES_DAMAGE
+    | ENABLED_PRESENT
+    | ENABLED_XKB;
 
 /// Every implementation this artifact carries.
 const LINKED_BITS: u32 = ENABLED_XC_MISC
@@ -38,7 +46,8 @@ const LINKED_BITS: u32 = ENABLED_XC_MISC
     | LINKED_XFIXES
     | LINKED_DAMAGE
     | LINKED_GENERIC_EVENT
-    | LINKED_PRESENT;
+    | LINKED_PRESENT
+    | LINKED_XKB;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -120,6 +129,17 @@ pub fn select_with_linked(
         }
         selected.push(generic);
         selected.push(present);
+    }
+    if enabled & ENABLED_XKB != 0 {
+        // The selection needs every admitted request minor (C-85, C-86).
+        if linked & LINKED_XKB == 0 {
+            return Err(ProfileError::Unavailable("XKEYBOARD"));
+        }
+        let xkb = crate::registry::xkb_extension();
+        if !xkb.is_complete() {
+            return Err(ProfileError::Unavailable("XKEYBOARD"));
+        }
+        selected.push(xkb);
     }
     Ok(selected)
 }

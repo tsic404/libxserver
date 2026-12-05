@@ -22,6 +22,7 @@ pub enum ExtensionKind {
     Damage,
     GenericEvent,
     Present,
+    Xkb,
 }
 
 impl ExtensionKind {
@@ -42,6 +43,13 @@ impl ExtensionKind {
             Self::Damage => minors.iter().all(|minor| *minor <= 4),
             Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
             Self::Present => minors.iter().all(|minor| *minor <= 4),
+            // The selection is all-or-nothing: a gap in the eleven admitted
+            // requests refuses the profile (C-85, C-86).
+            Self::Xkb => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21]
+            }
         }
     }
 }
@@ -162,6 +170,21 @@ pub fn generic_event_extension() -> ExtensionDescriptor {
 /// minors 1-4 are the whole declared set; no ordinary events or errors exist.
 pub fn present_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("Present", &[0, 1, 2, 3, 4], ExtensionKind::Present)
+}
+
+/// The XKEYBOARD 1.0 read subset (C-86).  One ordinary event code carries the
+/// `StateNotify` subtype and one error code is `Keyboard`.
+pub fn xkb_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "XKEYBOARD",
+        &[0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21],
+        ExtensionKind::Xkb,
+    );
+    descriptor.major_version = 1;
+    descriptor.minor_version = 0;
+    descriptor.event_range = 1;
+    descriptor.error_range = 1;
+    descriptor
 }
 
 /// A descriptor with its allocated wire identity.

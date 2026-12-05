@@ -140,6 +140,8 @@ pub(crate) struct Client {
     pub(crate) xfixes_version: Option<(u16, u16)>,
     /// Last `DAMAGE` version this connection negotiated (C-77).
     pub(crate) damage_version: Option<(u16, u16)>,
+    /// XKB negotiation, selections and per-client flags (C-87, C-98, C-97).
+    pub(crate) xkb: crate::xkb::XkbClientState,
     /// Last `Present` version this connection negotiated (C-103).
     pub(crate) present_version: Option<(u32, u32)>,
 }
@@ -524,6 +526,7 @@ impl Server {
                 xfixes_version: None,
                 damage_version: None,
                 present_version: None,
+                xkb: crate::xkb::XkbClientState::default(),
             },
         );
         Ok(id)
@@ -887,6 +890,7 @@ impl Server {
             ExtensionKind::GenericEvent => {
                 self.handle_generic_event(id, order, sequence, opcode, minor, frame)
             }
+            ExtensionKind::Xkb => self.handle_xkb(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Present => {
                 self.handle_present(id, order, sequence, opcode, minor, frame)
             }
