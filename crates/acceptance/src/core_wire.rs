@@ -21,6 +21,7 @@ pub const ERROR_DRAWABLE: u8 = 9;
 pub const ERROR_COLORMAP: u8 = 12;
 pub const ERROR_GCONTEXT: u8 = 13;
 pub const ERROR_LENGTH: u8 = 16;
+pub const ERROR_IMPLEMENTATION: u8 = 17;
 pub const ERROR_VALUE: u8 = 2;
 pub const ERROR_WINDOW: u8 = 3;
 

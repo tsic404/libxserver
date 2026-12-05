@@ -67,8 +67,11 @@ pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_COLORMAP;
 /// `ChangeWindowAttributes` keeps the G2 attribute set; the startup extras
 /// are creation-time operands only (C-53).
+/// `ChangeWindowAttributes` accepts the G2 attribute set plus
+/// `BackgroundPixmap=None`, which standard startup clients repeat after
+/// creation.  Other startup operands stay creation-time only (C-53).
 pub(crate) const SUPPORTED_CW_CHANGE: u32 =
-    CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK;
+    CW_BACK_PIXMAP | CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK;
 pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND | GC_BACKGROUND;
 /// The startup upload shape frozen by C-51.
 const PUT_IMAGE_WIDTH: u16 = 48;
@@ -112,6 +115,8 @@ pub(crate) struct Client {
     pub(crate) xfixes_version: Option<(u16, u16)>,
     /// Last `DAMAGE` version this connection negotiated (C-77).
     pub(crate) damage_version: Option<(u16, u16)>,
+    /// XKB negotiation, selections and per-client flags (C-87, C-98, C-97).
+    pub(crate) xkb: crate::xkb::XkbClientState,
     /// Last `Present` version this connection negotiated (C-103).
     pub(crate) present_version: Option<(u32, u32)>,
 }
@@ -479,6 +484,7 @@ impl Server {
                 xfixes_version: None,
                 damage_version: None,
                 present_version: None,
+                xkb: crate::xkb::XkbClientState::default(),
             },
         );
         Ok(id)
@@ -831,6 +837,7 @@ impl Server {
             ExtensionKind::GenericEvent => {
                 self.handle_generic_event(id, order, sequence, opcode, minor, frame)
             }
+            ExtensionKind::Xkb => self.handle_xkb(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Present => {
                 self.handle_present(id, order, sequence, opcode, minor, frame)
             }
@@ -1642,12 +1649,25 @@ impl Server {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, unsupported, 2, 0);
             return;
         }
+        // `None` matches the creation-time background and leaves the window
+        // backgroundless; a nonzero pixmap is the same unsupported form as in
+        // `CreateWindow`.
+        if let Some(pixmap) = request.value_list.background_pixmap {
+            if pixmap != 0 {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, pixmap, 2, 0);
+                return;
+            }
+        }
         let window = self
             .windows
             .get_mut(&request.window)
             .expect("window exists");
+        if request.value_list.background_pixmap == Some(0) {
+            window.background_none = true;
+        }
         if let Some(value) = request.value_list.background_pixel {
             window.background_pixel = value & PIXEL_MASK;
+            window.background_none = false;
         }
         if let Some(value) = request.value_list.border_pixel {
             window.border_pixel = value & PIXEL_MASK;

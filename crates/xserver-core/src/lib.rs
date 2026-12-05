@@ -26,19 +26,21 @@ pub mod server;
 pub mod setup;
 pub mod shape;
 pub mod xfixes;
+pub mod xkb;
 pub use bitmap::Bitmap;
 pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
 pub use profile::{
     ProfileError, ENABLED_PRESENT, ENABLED_RENDER, ENABLED_SHAPE, ENABLED_XC_MISC,
-    ENABLED_XFIXES_DAMAGE,
+    ENABLED_XFIXES_DAMAGE, ENABLED_XKB,
 };
 pub use region::{Region, RegionRect};
 pub use registry::{
     damage_extension, generic_event_extension, present_extension, render_extension,
     shape_extension, test_extension, test_registry, xc_misc_extension, xfixes_extension,
-    ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegisteredExtension, RegistryError,
+    xkb_extension, ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegisteredExtension,
+    RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

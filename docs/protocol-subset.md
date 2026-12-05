@@ -13,7 +13,10 @@ addendum at
 `tsic/libxserver-design@536cd848ddf887a233808458c093331e43ed34f4`
 (C-47–C-57; AC-43, AC-50–AC-55; TC-70, TC-79–TC-86), and the ADR-003 landing at
 `tsic/libxserver-design@6aed8215a645762276f75bb0717f2c4740eca8eb`
-(C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144).
+(C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and
+the XKEYBOARD addendum at
+`tsic/libxserver-design@fa7cbf68de0995d587daefbabcc7a3a415b1762a`
+(C-85–C-99; AC-87–AC-98; TC-145–TC-161).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -40,7 +43,7 @@ design-contract change, not an implementation detail.
 | Request | Opcode | Supported behavior |
 |---|---|---|
 | `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None`, `Colormap` equal to the setup default map, `BitGravity=NorthWest`, borders and event masks (C-53) |
-| `ChangeWindowAttributes` | 2 | `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`; creation-only startup attributes are rejected here |
+| `ChangeWindowAttributes` | 2 | `BackPixmap=None` (the window stays backgroundless, matching the C-53 creation form), `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`; other startup attributes and nonzero background pixmaps remain `BadImplementation` |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
 | `MapWindow` | 8 | Idempotent map state and `MapNotify`; a window that becomes viewable, and its newly viewable children, receive `Expose` after the map notifications (C-56); `BadAlloc` when pixel storage or surface identities are exhausted |
 | `MapSubwindows` | 9 | Maps unmapped immediate children from the top of the stacking order without mapping the parent or already mapped children; children under an unmapped parent stay unviewable (C-55) |
@@ -190,8 +193,8 @@ state. Unmatched releases are ignored.
   `QueryExtension` reports `present = 0` with zero bases, and extension-range
   opcodes yield `BadRequest`.
 - `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
-  bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), and `0x8` (XFIXES plus
-  DAMAGE as a pair) are selectable; unknown bits or selections this artifact
+  bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), `0x8` (XFIXES plus
+  DAMAGE as a pair), and `0x20` (XKEYBOARD) are selectable; unknown bits or selections this artifact
   does not link return
   `XSV_INVALID` without creating an instance. Version 1 records keep their v0 behavior and
   ignore trailing bytes. The profile is fixed per instance.
@@ -386,3 +389,66 @@ The pair selection also registers `DAMAGE` (major 1, minor 1) with
 - Absent, foreign, or wrong-type monitor IDs yield `BadDamage`; missing or
   wrong-type drawables yield `BadDrawable`; `InputOnly` drawables yield
   `BadMatch`; undefined levels yield `BadValue`.
+
+## XKEYBOARD 1.0
+
+`xsv_config` version 2 with `XSV_EXTENSION_XKB` (`0x20`) registers the standard
+`XKEYBOARD` extension independently of every other bit. `ListExtensions`
+reports it after the other names in bytewise order. It reserves ordinary event
+offset 0 (`StateNotify`, subtype 2 in the event data byte) and error offset 0
+(`Keyboard`). A selection whose eleven handlers are not all present returns
+`XSV_INVALID` without creating an instance.
+
+- The admitted requests are `UseExtension` (0), `SelectEvents` (1), `GetState`
+  (4), `GetControls` (6), `GetMap` (8), `GetCompatMap` (10),
+  `GetIndicatorState` (12), `GetIndicatorMap` (13), `GetNamedIndicator` (15),
+  `GetNames` (17), and `PerClientFlags` (21). Every other well-framed minor,
+  including all write requests, yields `BadRequest` and leaves the session
+  usable.
+- `UseExtension` always reports server 1.0 and supports client major 1. Other
+  admitted requests require a prior successful exchange on the same
+  connection; without one they return `BadAccess`. A failed exchange does not
+  initialize a connection, and repeating an exchange does not reset one.
+- `UseCoreKbd` (`0x100`) and device `3` address the sole keyboard; replies and
+  events name device `3`. Other selectors yield `Keyboard` with `BadDevice`.
+  Invalid frame shapes yield `BadLength`; undefined mask bits and invalid
+  slices yield `BadValue`; overlapping or stray component fields yield
+  `BadMatch`.
+- The map is static: one group, X keycodes 8–255, the C-89 real modifier
+  table, `qwertyuiop`/`asdfghjkl`/`zxcvbnm` on 24–33, 38–46 and 52–58 as
+  `ALPHABETIC`, `1234567890` with `!@#$%^&*()` on 10–19 as `TWO_LEVEL`, and
+  the C-90/C-91 named keys as `ONE_LEVEL`. Types 0–3 are `ONE_LEVEL`,
+  `TWO_LEVEL`, `ALPHABETIC` and `KEYPAD`; other keycodes have no symbols.
+  `GetMap` returns the requested full or sliced components with matching
+  counts and zero payloads for actions, behaviors, explicit components and
+  virtual modifiers.
+- `GetNames` reports `KeyTypeNames`, `GroupNames` (Group 1 is
+  `English (US)`) and `KeyNames` (8–255; mapped keys use `K` plus three
+  decimal digits, unmapped keys four zero bytes) from the shared atom table.
+  Other defined bits are cleared in the reply, and undefined request bits
+  yield `BadValue`.
+- `GetControls` reports one group, wrap-into-range, no enabled controls or
+  repeating keys, and `mouseKeysDfltBtn=1`. `GetCompatMap` returns no
+  interpretations and one zero modifier record per selected group when
+  `getAllSI` is set; explicit ranges fail because no interpretation exists.
+- `GetIndicatorState` is zero; `GetIndicatorMap` echoes `which` with one zero
+  map per selected bit. `GetNamedIndicator` reports `supported=true`,
+  `found=false`, `ndx=0xff` for an interned name, `BadAtom` for `None` or an
+  unknown atom, `BadValue` for an unknown class, and `BadMatch` for the LED
+  feedback class or an unmatched ID.
+- `GetState` reports the union of C-89 modifier bits for committed down keys
+  in `mods`, `baseMods`, `compatState`, `grabMods`, `compatGrabMods`,
+  `lookupMods` and `compatLookupMods`, the committed core buttons in
+  `ptrBtnState`, and zero latch, lock and group fields. It reads seat commits,
+  not any client's event routing.
+- `SelectEvents` starts empty per connection and ends at disconnect. Detail
+  masks follow the eleven event types; `MapNotify` uses `affectMap`/`map`
+  without a trailing pair. `PerClientFlags` supports only
+  `DetectableAutoRepeat` (bit 0); other defined flags stay clear and automatic
+  control masks have no effect.
+- After a committed modifier or button change, every client whose `StateNotify`
+  details intersect the changed fields receives one 32-byte `StateNotify` with
+  the new snapshot, the changed mask, and the core cause (`KeyPress`/
+  `KeyRelease` with the keycode, `ButtonPress`/`ButtonRelease` with the button
+  number). A seat cancellation reports a zero cause. The fixed keyboard never
+  emits `NewKeyboardNotify` or `MapNotify`, and selection never replays state.

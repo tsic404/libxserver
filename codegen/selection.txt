@@ -101,6 +101,17 @@ extension Trapezoids
 extension FillRectangles
 extension CreateSolidFill
 
+# XKEYBOARD 1.0 read subset (vendor/xcb-proto-1.17.0/src/xkb.xml).  The flat
+# generator emits the requests whose body and reply are fixed records.  The
+# remaining admitted requests carry switch-driven detail lists or counted
+# struct lists, so `xserver-core` encodes those by hand from the same XML.
+extension XKEYBOARD:UseExtension
+extension XKEYBOARD:GetState
+extension XKEYBOARD:GetControls
+extension XKEYBOARD:GetIndicatorState
+extension XKEYBOARD:GetNamedIndicator
+extension XKEYBOARD:PerClientFlags
+
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).
 stream ListFontsWithInfo name_len

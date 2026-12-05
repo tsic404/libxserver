@@ -29,6 +29,9 @@ copy subset on the paired profile: version negotiation, `SelectInput`,
 `PresentPixmap`, `NotifyMSC`, `QueryCapabilities`, the four Present events,
 software MSC/UST, and XFIXES/DAMAGE-linked pixel commits with no display
 feedback.
+G9 adds the XKEYBOARD 1.0 read subset: one static single-group keyboard, map,
+name, control, compatibility and indicator reads, committed `GetState`
+snapshots, and `StateNotify` for clients that select it.
 
 The startup subset adds atom and property requests, the depth-1 `XYPixmap`
 upload, startup window attributes, `ClearArea`, `MapSubwindows`, default-map
@@ -82,6 +85,10 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   pixmap through XFIXES regions and child/SHAPE clipping on the synthetic
   60 Hz clock. Completions never wait for host frames or lease returns, and
   other Generic Event users stay absent.
+- The `xkb` profile registers the XKEYBOARD 1.0 read subset: eleven admitted
+  requests over one fixed device 3, a static group-1 map and modifier table,
+  names in the shared atom table, committed state reads, and selected
+  `StateNotify`; write requests and other excluded minors return `BadRequest`.
 - G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
@@ -129,7 +136,7 @@ never modified.
 
 The separate extension inputs are `extensions/libxserver-test.xml` and the
 vendored `vendor/xcb-proto-1.17.0/src/xc_misc.xml`, `shape.xml`, `render.xml`,
-`xfixes.xml`, `damage.xml`, `ge.xml`, and `present.xml`; all use the same
+`xfixes.xml`, `damage.xml`, `ge.xml`, `present.xml`, and `xkb.xml`; all use the same
 upstream schema, and selection entries are qualified by extension name when a
 request name appears in more than one input.
 `codegen/selection.txt` names the core and extension requests to emit plus the
