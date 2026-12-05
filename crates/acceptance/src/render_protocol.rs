@@ -347,8 +347,8 @@ pub fn unavailable_or_unknown_selection_is_rejected() -> Result<(), String> {
         "unlinked RENDER selection was accepted"
     );
     ensure!(
-        matches!(select(0x10), Err(ProfileError::UnknownBits(0x10))),
-        "unknown selection bit was accepted"
+        matches!(select(0x10), Err(ProfileError::Unavailable("Present"))),
+        "the Present bit without its XFIXES/DAMAGE dependency was accepted"
     );
     Ok(())
 }

@@ -114,6 +114,18 @@ impl<'a> Cursor<'a> {
         Ok(self.read_u32()? as i32)
     }
 
+    pub fn read_u64(&mut self) -> WireResult<u64> {
+        self.need(8, "truncated 64-bit field")?;
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&self.bytes[self.position..self.position + 8]);
+        self.position += 8;
+        Ok(self.order.u64(bytes))
+    }
+
+    pub fn read_i64(&mut self) -> WireResult<i64> {
+        Ok(self.read_u64()? as i64)
+    }
+
     /// Read the core/extension request header and position the cursor at the body.
     pub fn request_header(
         &mut self,

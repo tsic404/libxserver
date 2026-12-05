@@ -627,11 +627,37 @@ mod tests {
     #[test]
     fn version_2_unknown_bits__return_invalid_without_instance() {
         let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
-        cfg.enabled_extensions = 0x10;
+        cfg.enabled_extensions = 0x40;
         assert!(matches!(
             create(&cfg),
             Err(code) if code == status(Status::Invalid)
         ));
+    }
+
+    #[test]
+    fn present_selection__needs_the_xfixes_pair_and_registers_the_envelope() {
+        // The Present bit alone does not select its XFIXES dependency (C-100).
+        let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        cfg.enabled_extensions = xserver_core::ENABLED_PRESENT;
+        assert!(matches!(
+            create(&cfg),
+            Err(code) if code == status(Status::Invalid)
+        ));
+        cfg.enabled_extensions =
+            xserver_core::ENABLED_PRESENT | xserver_core::ENABLED_XFIXES_DAMAGE;
+        let instance = create(&cfg).expect("present selection");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        let registry = unsafe { &(*instance).server.registry() };
+        let names: Vec<&str> = registry
+            .extensions()
+            .iter()
+            .map(|extension| extension.descriptor.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["DAMAGE", "Generic Event Extension", "Present", "XFIXES"]
+        );
+        teardown(instance);
     }
 
     #[test]

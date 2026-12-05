@@ -37,6 +37,14 @@ pub const CW_DONT_PROPAGATE: u32 = 4096;
 pub const CW_COLORMAP: u32 = 8192;
 pub const CW_CURSOR: u32 = 16384;
 pub const CW_MASK_DEFINED: u32 = 32767;
+pub const CONFIG_WINDOW_X: u32 = 1;
+pub const CONFIG_WINDOW_Y: u32 = 2;
+pub const CONFIG_WINDOW_WIDTH: u32 = 4;
+pub const CONFIG_WINDOW_HEIGHT: u32 = 8;
+pub const CONFIG_WINDOW_BORDER_WIDTH: u32 = 16;
+pub const CONFIG_WINDOW_SIBLING: u32 = 32;
+pub const CONFIG_WINDOW_STACK_MODE: u32 = 64;
+pub const CONFIG_WINDOW_MASK_DEFINED: u32 = 127;
 pub const EVENT_MASK_NO_EVENT: u32 = 0;
 pub const EVENT_MASK_KEY_PRESS: u32 = 1;
 pub const EVENT_MASK_KEY_RELEASE: u32 = 2;
@@ -261,73 +269,73 @@ pub fn decode_change_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<Ch
     if !c.remaining().is_multiple_of(4) {
         return Err(WireError::bad_length("switch slots", c.remaining() as u32));
     }
-    if value_mask & (1u32 << 0) != 0 {
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
         value_list.function = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 1) != 0 {
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
         value_list.plane_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 2) != 0 {
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
         value_list.foreground = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 3) != 0 {
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
         value_list.background = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 4) != 0 {
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
         value_list.line_width = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 5) != 0 {
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
         value_list.line_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 6) != 0 {
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
         value_list.cap_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 7) != 0 {
+    if u32::from(value_mask) & (1u32 << 7) != 0 {
         value_list.join_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 8) != 0 {
+    if u32::from(value_mask) & (1u32 << 8) != 0 {
         value_list.fill_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 9) != 0 {
+    if u32::from(value_mask) & (1u32 << 9) != 0 {
         value_list.fill_rule = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 10) != 0 {
+    if u32::from(value_mask) & (1u32 << 10) != 0 {
         value_list.tile = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 11) != 0 {
+    if u32::from(value_mask) & (1u32 << 11) != 0 {
         value_list.stipple = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 12) != 0 {
+    if u32::from(value_mask) & (1u32 << 12) != 0 {
         value_list.tile_stipple_x_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 13) != 0 {
+    if u32::from(value_mask) & (1u32 << 13) != 0 {
         value_list.tile_stipple_y_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 14) != 0 {
+    if u32::from(value_mask) & (1u32 << 14) != 0 {
         value_list.font = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 15) != 0 {
+    if u32::from(value_mask) & (1u32 << 15) != 0 {
         value_list.subwindow_mode = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 16) != 0 {
+    if u32::from(value_mask) & (1u32 << 16) != 0 {
         value_list.graphics_exposures = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 17) != 0 {
+    if u32::from(value_mask) & (1u32 << 17) != 0 {
         value_list.clip_x_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 18) != 0 {
+    if u32::from(value_mask) & (1u32 << 18) != 0 {
         value_list.clip_y_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 19) != 0 {
+    if u32::from(value_mask) & (1u32 << 19) != 0 {
         value_list.clip_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 20) != 0 {
+    if u32::from(value_mask) & (1u32 << 20) != 0 {
         value_list.dash_offset = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 21) != 0 {
+    if u32::from(value_mask) & (1u32 << 21) != 0 {
         value_list.dashes = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 22) != 0 {
+    if u32::from(value_mask) & (1u32 << 22) != 0 {
         value_list.arc_mode = Some(c.read_u32()?);
     }
     c.expect_end()?;
@@ -371,53 +379,108 @@ pub fn decode_change_window_attributes_request(order: ByteOrder, frame: &[u8]) -
     if !c.remaining().is_multiple_of(4) {
         return Err(WireError::bad_length("switch slots", c.remaining() as u32));
     }
-    if value_mask & (1u32 << 0) != 0 {
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
         value_list.background_pixmap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 1) != 0 {
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
         value_list.background_pixel = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 2) != 0 {
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
         value_list.border_pixmap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 3) != 0 {
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
         value_list.border_pixel = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 4) != 0 {
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
         value_list.bit_gravity = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 5) != 0 {
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
         value_list.win_gravity = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 6) != 0 {
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
         value_list.backing_store = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 7) != 0 {
+    if u32::from(value_mask) & (1u32 << 7) != 0 {
         value_list.backing_planes = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 8) != 0 {
+    if u32::from(value_mask) & (1u32 << 8) != 0 {
         value_list.backing_pixel = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 9) != 0 {
+    if u32::from(value_mask) & (1u32 << 9) != 0 {
         value_list.override_redirect = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 10) != 0 {
+    if u32::from(value_mask) & (1u32 << 10) != 0 {
         value_list.save_under = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 11) != 0 {
+    if u32::from(value_mask) & (1u32 << 11) != 0 {
         value_list.event_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 12) != 0 {
+    if u32::from(value_mask) & (1u32 << 12) != 0 {
         value_list.do_not_propogate_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 13) != 0 {
+    if u32::from(value_mask) & (1u32 << 13) != 0 {
         value_list.colormap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 14) != 0 {
+    if u32::from(value_mask) & (1u32 << 14) != 0 {
         value_list.cursor = Some(c.read_u32()?);
     }
     c.expect_end()?;
     Ok(ChangeWindowAttributesRequest { window, value_mask, value_list })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigureWindowRequest {
+    pub window: u32,
+    pub value_mask: u16,
+    pub value_list: ConfigureWindowValueList,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigureWindowValueList {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub border_width: Option<u32>,
+    pub sibling: Option<u32>,
+    pub stack_mode: Option<u32>,
+}
+
+pub fn decode_configure_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<ConfigureWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(12, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let window = c.read_u32()?;
+    let value_mask = c.read_u16()?;
+    c.skip(2)?;
+    let mut value_list = ConfigureWindowValueList::default();
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("switch slots", c.remaining() as u32));
+    }
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
+        value_list.x = Some(c.read_i32()?);
+    }
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
+        value_list.y = Some(c.read_i32()?);
+    }
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
+        value_list.width = Some(c.read_u32()?);
+    }
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
+        value_list.height = Some(c.read_u32()?);
+    }
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
+        value_list.border_width = Some(c.read_u32()?);
+    }
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
+        value_list.sibling = Some(c.read_u32()?);
+    }
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
+        value_list.stack_mode = Some(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(ConfigureWindowRequest { window, value_mask, value_list })
 }
 
 
@@ -467,73 +530,73 @@ pub fn decode_create_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<Cr
     if !c.remaining().is_multiple_of(4) {
         return Err(WireError::bad_length("switch slots", c.remaining() as u32));
     }
-    if value_mask & (1u32 << 0) != 0 {
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
         value_list.function = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 1) != 0 {
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
         value_list.plane_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 2) != 0 {
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
         value_list.foreground = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 3) != 0 {
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
         value_list.background = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 4) != 0 {
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
         value_list.line_width = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 5) != 0 {
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
         value_list.line_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 6) != 0 {
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
         value_list.cap_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 7) != 0 {
+    if u32::from(value_mask) & (1u32 << 7) != 0 {
         value_list.join_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 8) != 0 {
+    if u32::from(value_mask) & (1u32 << 8) != 0 {
         value_list.fill_style = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 9) != 0 {
+    if u32::from(value_mask) & (1u32 << 9) != 0 {
         value_list.fill_rule = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 10) != 0 {
+    if u32::from(value_mask) & (1u32 << 10) != 0 {
         value_list.tile = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 11) != 0 {
+    if u32::from(value_mask) & (1u32 << 11) != 0 {
         value_list.stipple = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 12) != 0 {
+    if u32::from(value_mask) & (1u32 << 12) != 0 {
         value_list.tile_stipple_x_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 13) != 0 {
+    if u32::from(value_mask) & (1u32 << 13) != 0 {
         value_list.tile_stipple_y_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 14) != 0 {
+    if u32::from(value_mask) & (1u32 << 14) != 0 {
         value_list.font = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 15) != 0 {
+    if u32::from(value_mask) & (1u32 << 15) != 0 {
         value_list.subwindow_mode = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 16) != 0 {
+    if u32::from(value_mask) & (1u32 << 16) != 0 {
         value_list.graphics_exposures = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 17) != 0 {
+    if u32::from(value_mask) & (1u32 << 17) != 0 {
         value_list.clip_x_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 18) != 0 {
+    if u32::from(value_mask) & (1u32 << 18) != 0 {
         value_list.clip_y_origin = Some(c.read_i32()?);
     }
-    if value_mask & (1u32 << 19) != 0 {
+    if u32::from(value_mask) & (1u32 << 19) != 0 {
         value_list.clip_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 20) != 0 {
+    if u32::from(value_mask) & (1u32 << 20) != 0 {
         value_list.dash_offset = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 21) != 0 {
+    if u32::from(value_mask) & (1u32 << 21) != 0 {
         value_list.dashes = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 22) != 0 {
+    if u32::from(value_mask) & (1u32 << 22) != 0 {
         value_list.arc_mode = Some(c.read_u32()?);
     }
     c.expect_end()?;
@@ -618,49 +681,49 @@ pub fn decode_create_window_request(order: ByteOrder, frame: &[u8]) -> WireResul
     if !c.remaining().is_multiple_of(4) {
         return Err(WireError::bad_length("switch slots", c.remaining() as u32));
     }
-    if value_mask & (1u32 << 0) != 0 {
+    if u32::from(value_mask) & (1u32 << 0) != 0 {
         value_list.background_pixmap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 1) != 0 {
+    if u32::from(value_mask) & (1u32 << 1) != 0 {
         value_list.background_pixel = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 2) != 0 {
+    if u32::from(value_mask) & (1u32 << 2) != 0 {
         value_list.border_pixmap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 3) != 0 {
+    if u32::from(value_mask) & (1u32 << 3) != 0 {
         value_list.border_pixel = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 4) != 0 {
+    if u32::from(value_mask) & (1u32 << 4) != 0 {
         value_list.bit_gravity = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 5) != 0 {
+    if u32::from(value_mask) & (1u32 << 5) != 0 {
         value_list.win_gravity = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 6) != 0 {
+    if u32::from(value_mask) & (1u32 << 6) != 0 {
         value_list.backing_store = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 7) != 0 {
+    if u32::from(value_mask) & (1u32 << 7) != 0 {
         value_list.backing_planes = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 8) != 0 {
+    if u32::from(value_mask) & (1u32 << 8) != 0 {
         value_list.backing_pixel = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 9) != 0 {
+    if u32::from(value_mask) & (1u32 << 9) != 0 {
         value_list.override_redirect = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 10) != 0 {
+    if u32::from(value_mask) & (1u32 << 10) != 0 {
         value_list.save_under = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 11) != 0 {
+    if u32::from(value_mask) & (1u32 << 11) != 0 {
         value_list.event_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 12) != 0 {
+    if u32::from(value_mask) & (1u32 << 12) != 0 {
         value_list.do_not_propogate_mask = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 13) != 0 {
+    if u32::from(value_mask) & (1u32 << 13) != 0 {
         value_list.colormap = Some(c.read_u32()?);
     }
-    if value_mask & (1u32 << 14) != 0 {
+    if u32::from(value_mask) & (1u32 << 14) != 0 {
         value_list.cursor = Some(c.read_u32()?);
     }
     c.expect_end()?;

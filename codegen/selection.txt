@@ -2,6 +2,7 @@
 # grabs. ListExtensions has no request fields and its reply is written by the
 # extension registry (C-10).
 core CreateWindow
+core ConfigureWindow
 core ChangeWindowAttributes
 core DestroyWindow
 core MapWindow
@@ -44,7 +45,7 @@ extension Mask
 extension Combine
 extension Offset
 extension QueryExtents
-extension SelectInput
+extension SHAPE:SelectInput
 extension InputSelected
 extension GetRectangles
 
@@ -67,6 +68,16 @@ extension Create
 extension Destroy
 extension Subtract
 extension Add
+
+# Generic Event Extension 1.0 (vendor/xcb-proto-1.17.0/src/ge.xml).
+extension GenericEvent:QueryVersion
+
+# Present 1.0 software-copy subset (vendor/xcb-proto-1.17.0/src/present.xml).
+extension Present:QueryVersion
+extension Pixmap
+extension NotifyMSC
+extension Present:SelectInput
+extension QueryCapabilities
 
 # Standard RENDER 0.11 (vendor/xcb-proto-1.17.0/src/render.xml).  The
 # QueryPictFormats reply nests counted struct lists, so its reply is encoded by

@@ -14,10 +14,10 @@ use xserver_wire::generated::core::{
 use xserver_wire::generated::extension::{
     decode_combine_request, decode_get_rectangles_request, decode_input_selected_request,
     decode_mask_request, decode_offset_request, decode_query_extents_request,
-    decode_rectangles_request, decode_select_input_request, decode_shape_query_version_request,
-    encode_get_rectangles_reply, encode_input_selected_reply, encode_query_extents_reply,
-    encode_shape_query_version_reply, GetRectanglesReply, InputSelectedReply, QueryExtentsReply,
-    ShapeQueryVersionReply, RECTANGLE,
+    decode_rectangles_request, decode_shape_query_version_request,
+    decode_shape_select_input_request, encode_get_rectangles_reply, encode_input_selected_reply,
+    encode_query_extents_reply, encode_shape_query_version_reply, GetRectanglesReply,
+    InputSelectedReply, QueryExtentsReply, ShapeQueryVersionReply, RECTANGLE,
 };
 use xserver_wire::ByteOrder;
 
@@ -615,7 +615,7 @@ impl Server {
         opcode: u8,
         frame: &[u8],
     ) {
-        let request = match decode_select_input_request(order, frame) {
+        let request = match decode_shape_select_input_request(order, frame) {
             Ok(request) => request,
             Err(error) => {
                 self.send_wire_error(id, order, sequence, opcode, 6, error);

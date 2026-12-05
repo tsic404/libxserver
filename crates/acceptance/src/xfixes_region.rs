@@ -225,8 +225,8 @@ pub fn profiles_and_ranges_advertise_the_pair() -> Result<(), String> {
         &["DAMAGE", "RENDER", "SHAPE", "XC-MISC", "XFIXES"],
     )?;
     ensure!(
-        matches!(select(0x10), Err(ProfileError::UnknownBits(0x10))),
-        "an unknown extension bit was accepted"
+        matches!(select(0x10), Err(ProfileError::Unavailable("Present"))),
+        "the Present bit without its XFIXES/DAMAGE dependency was accepted"
     );
 
     for order in [Order::Le, Order::Be] {

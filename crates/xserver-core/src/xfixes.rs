@@ -12,7 +12,7 @@ use xserver_wire::generated::extension::{
     decode_set_gcclip_region_request, decode_subtract_region_request,
     decode_translate_region_request, decode_union_region_request,
     decode_xfixes_query_version_request, encode_fetch_region_reply,
-    encode_xfixes_query_version_reply, FetchRegionReply, XfixesQueryVersionReply, RECTANGLE,
+    encode_xfixes_query_version_reply, FetchRegionReply, XFixesQueryVersionReply, RECTANGLE,
 };
 use xserver_wire::ByteOrder;
 
@@ -166,7 +166,7 @@ impl Server {
         if let Some(client) = self.clients.get_mut(&id) {
             client.xfixes_version = Some((major as u16, version_minor as u16));
         }
-        let reply = XfixesQueryVersionReply {
+        let reply = XFixesQueryVersionReply {
             major_version: major,
             minor_version: version_minor,
         };

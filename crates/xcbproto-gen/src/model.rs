@@ -122,6 +122,16 @@ fn primitive(ty: &str) -> Option<BaseType> {
             signed: false,
             float: false,
         },
+        "CARD64" => BaseType {
+            size: 8,
+            signed: false,
+            float: false,
+        },
+        "INT64" => BaseType {
+            size: 8,
+            signed: true,
+            float: false,
+        },
         "INT32" => BaseType {
             size: 4,
             signed: true,
@@ -145,6 +155,12 @@ fn primitive(ty: &str) -> Option<BaseType> {
 #[derive(Debug, Default)]
 pub struct Schema {
     pub file: String,
+    /// Root-document key aliases when a local name had to be scoped around an
+    /// imported definition of the same name.
+    pub enum_aliases: BTreeMap<String, String>,
+    pub type_aliases: BTreeMap<String, String>,
+    /// Types this root document declared itself, as opposed to imports.
+    pub root_types: BTreeSet<String>,
     pub types: BTreeMap<String, TypeDef>,
     pub enums: BTreeMap<String, EnumDef>,
     pub errors: BTreeMap<String, ErrorDef>,
@@ -248,6 +264,7 @@ pub fn load(path: &Path, import_root: &Path) -> GenResult<Schema> {
     // XML may reuse a core request name in its own minor-opcode namespace
     // (RENDER renames CreateCursor), so imported requests are not merged.
     load_into(path, import_root, &mut schema, &mut visiting, true)?;
+    apply_enum_aliases(&mut schema);
     Ok(schema)
 }
 
@@ -302,6 +319,11 @@ fn load_into(
         }
     }
 
+    let root_scope = schema
+        .extension_name
+        .clone()
+        .or_else(|| schema.extension_xname.clone())
+        .map(|name| name.replace(' ', ""));
     for child in &root.children {
         let file = display(path);
         match child.name.as_str() {
@@ -341,11 +363,25 @@ fn load_into(
                         fields,
                         line: child.line,
                     },
+                    if is_root { root_scope.as_deref() } else { None },
                 )?;
+                if is_root {
+                    schema.root_types.insert(name.to_owned());
+                }
             }
             "xidtype" => {
                 let name = required_attr(child, "name", &file)?;
-                insert_type(schema, &file, child, name, TypeDef::Xid)?;
+                insert_type(
+                    schema,
+                    &file,
+                    child,
+                    name,
+                    TypeDef::Xid,
+                    if is_root { root_scope.as_deref() } else { None },
+                )?;
+                if is_root {
+                    schema.root_types.insert(name.to_owned());
+                }
             }
             "xidunion" => {
                 let name = required_attr(child, "name", &file)?;
@@ -356,12 +392,32 @@ fn load_into(
                 if members.is_empty() {
                     return Err(GenError::new(&file, child.line, "xidunion", "empty union"));
                 }
-                insert_type(schema, &file, child, name, TypeDef::XidUnion(members))?;
+                insert_type(
+                    schema,
+                    &file,
+                    child,
+                    name,
+                    TypeDef::XidUnion(members),
+                    if is_root { root_scope.as_deref() } else { None },
+                )?;
+                if is_root {
+                    schema.root_types.insert(name.to_owned());
+                }
             }
             "typedef" => {
                 let name = required_attr(child, "newname", &file)?;
                 let old = required_attr(child, "oldname", &file)?;
-                insert_type(schema, &file, child, name, TypeDef::Alias(old.to_owned()))?;
+                insert_type(
+                    schema,
+                    &file,
+                    child,
+                    name,
+                    TypeDef::Alias(old.to_owned()),
+                    if is_root { root_scope.as_deref() } else { None },
+                )?;
+                if is_root {
+                    schema.root_types.insert(name.to_owned());
+                }
             }
             "enum" => {
                 let name = required_attr(child, "name", &file)?;
@@ -413,7 +469,8 @@ fn load_into(
                         "enum has no items",
                     ));
                 }
-                insert_enum(schema, &file, child, name, items)?;
+                let scope = if is_root { root_scope.as_deref() } else { None };
+                insert_enum(schema, &file, child, name, items, scope)?;
             }
             "error" | "errorcopy" => {
                 let name = required_attr(child, "name", &file)?;
@@ -470,6 +527,7 @@ fn load_into(
                     child,
                     name,
                     TypeDef::Unsupported("union".to_owned()),
+                    if is_root { root_scope.as_deref() } else { None },
                 )?;
             }
             "doc" | "event" | "eventcopy" => {}
@@ -499,8 +557,40 @@ fn insert_type(
     element: &Element,
     name: &str,
     definition: TypeDef,
+    scope: Option<&str>,
 ) -> GenResult<()> {
+    let mut key = name.to_owned();
     if let Some(existing) = schema.types.get(name) {
+        if types_equivalent(existing, &definition) {
+            return Ok(());
+        }
+        let Some(scope) = scope else {
+            return Err(GenError::new(
+                file,
+                element.line,
+                &element.name,
+                format!("conflicting definition `{name}`"),
+            ));
+        };
+        key = format!("{scope}{name}");
+    }
+    if schema.enums.contains_key(name) || schema.errors.contains_key(name) {
+        let Some(scope) = scope else {
+            return Err(GenError::new(
+                file,
+                element.line,
+                &element.name,
+                format!("conflicting definition `{name}`"),
+            ));
+        };
+        // `Present.Notify` is a struct while `randr.Notify` is an enum; the
+        // extension's own definition is scoped and its references follow it.
+        key = format!("{scope}{name}");
+    }
+    if key != name {
+        schema.type_aliases.insert(name.to_owned(), key.clone());
+    }
+    if let Some(existing) = schema.types.get(&key) {
         if types_equivalent(existing, &definition) {
             return Ok(());
         }
@@ -508,18 +598,10 @@ fn insert_type(
             file,
             element.line,
             &element.name,
-            format!("conflicting definition `{name}`"),
+            format!("conflicting definition `{key}`"),
         ));
     }
-    if schema.enums.contains_key(name) || schema.errors.contains_key(name) {
-        return Err(GenError::new(
-            file,
-            element.line,
-            &element.name,
-            format!("conflicting definition `{name}`"),
-        ));
-    }
-    schema.types.insert(name.to_owned(), definition);
+    schema.types.insert(key, definition);
     Ok(())
 }
 
@@ -529,37 +611,56 @@ fn insert_enum(
     element: &Element,
     name: &str,
     items: Vec<EnumItem>,
+    scope: Option<&str>,
 ) -> GenResult<()> {
-    if let Some(existing) = schema.enums.get(name) {
-        let identical = existing.items.len() == items.len()
+    let identical = |existing: &EnumDef| {
+        existing.items.len() == items.len()
             && existing.items.iter().zip(&items).all(|(left, right)| {
                 left.name == right.name && left.value == right.value && left.bit == right.bit
-            });
-        if identical {
+            })
+    };
+    let mut key = name.to_owned();
+    if let Some(existing) = schema.enums.get(name) {
+        if identical(existing) {
             return Ok(());
         }
+        // Extension documents may reuse an imported enum name with a
+        // different meaning (`Present` vs core `EventMask`). Scope the
+        // extension's own definition and point its references at it.
+        let Some(scope) = scope else {
+            return Err(GenError::new(
+                file,
+                element.line,
+                "enum",
+                format!("conflicting definition `{name}`"),
+            ));
+        };
+        key = format!("{scope}_{name}");
+        if let Some(scoped) = schema.enums.get(&key) {
+            if identical(scoped) {
+                schema.enum_aliases.insert(name.to_owned(), key);
+                return Ok(());
+            }
+            return Err(GenError::new(
+                file,
+                element.line,
+                "enum",
+                format!("conflicting definition `{key}`"),
+            ));
+        }
+        schema.enum_aliases.insert(name.to_owned(), key.clone());
+    }
+    if schema.types.contains_key(&key) {
         return Err(GenError::new(
             file,
             element.line,
             "enum",
-            format!("conflicting definition `{name}`"),
+            format!("conflicting definition `{key}`"),
         ));
     }
-    if schema.types.contains_key(name) {
-        return Err(GenError::new(
-            file,
-            element.line,
-            "enum",
-            format!("conflicting definition `{name}`"),
-        ));
-    }
-    schema.enums.insert(
-        name.to_owned(),
-        EnumDef {
-            name: name.to_owned(),
-            items,
-        },
-    );
+    schema
+        .enums
+        .insert(key.clone(), EnumDef { name: key, items });
     Ok(())
 }
 
@@ -591,6 +692,68 @@ fn insert_error(
         },
     );
     Ok(())
+}
+
+/// Rewrite the root document's references to enums that were scoped around
+/// an imported name collision. Imported structs keep the imported meaning.
+fn apply_enum_aliases(schema: &mut Schema) {
+    if schema.enum_aliases.is_empty() && schema.type_aliases.is_empty() {
+        return;
+    }
+    for request in schema.requests.values_mut() {
+        rewrite_nodes(
+            &mut request.fields,
+            &schema.enum_aliases,
+            &schema.type_aliases,
+        );
+        if let Some(reply) = request.reply.as_mut() {
+            rewrite_nodes(reply, &schema.enum_aliases, &schema.type_aliases);
+        }
+    }
+    let root_types = schema.root_types.clone();
+    for name in root_types {
+        let key = schema.type_aliases.get(&name).cloned().unwrap_or(name);
+        if let Some(TypeDef::Struct { fields, .. }) = schema.types.get_mut(&key) {
+            rewrite_nodes(fields, &schema.enum_aliases, &schema.type_aliases);
+        }
+    }
+}
+
+fn rewrite_nodes(
+    nodes: &mut [Node],
+    enum_aliases: &BTreeMap<String, String>,
+    type_aliases: &BTreeMap<String, String>,
+) {
+    for node in nodes {
+        match node {
+            Node::Field(field) => {
+                if let Some(scoped) = type_aliases.get(&field.ty) {
+                    field.ty = scoped.clone();
+                }
+                if let Some(mask) = field.mask.as_mut() {
+                    if let Some(scoped) = enum_aliases.get(mask) {
+                        *mask = scoped.clone();
+                    }
+                }
+            }
+            Node::List { ty, .. } => {
+                if let Some(scoped) = type_aliases.get(ty) {
+                    *ty = scoped.clone();
+                }
+            }
+            Node::Switch { cases, .. } => {
+                for case in cases {
+                    if let Some(scoped) = type_aliases.get(&case.field.ty) {
+                        case.field.ty = scoped.clone();
+                    }
+                    if let Some(scoped) = enum_aliases.get(&case.enum_name) {
+                        case.enum_name = scoped.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Structural equivalence that ignores source line numbers.
@@ -688,6 +851,10 @@ fn parse_nodes(element: &Element, file: &str, context: &str) -> GenResult<Vec<No
     let mut nodes = Vec::new();
     for child in &element.children {
         match child.name.as_str() {
+            // `required_start_align` declares a constraint on the message
+            // start, not extra wire bytes: the selected requests place their
+            // 64-bit fields at naturally aligned offsets without a pad.
+            "required_start_align" => {}
             "field" => nodes.push(Node::Field(field_from(child, file)?)),
             "pad" => {
                 let Some(bytes) = parse_attr::<usize>(child, "bytes", file)? else {
@@ -1073,12 +1240,14 @@ impl Schema {
                     let base = self.base_type(reference_ty).ok_or_else(|| {
                         GenError::new(file, *line, "switch", "switch reference is not an integer")
                     })?;
-                    if base.size != 4 || base.signed {
+                    if !matches!(base.size, 2 | 4) || base.signed {
                         return Err(GenError::new(
                             file,
                             *line,
                             "switch",
-                            format!("switch `{name}` reference `{ref_field}` must be CARD32"),
+                            format!(
+                                "switch `{name}` reference `{ref_field}` must be a 16- or 32-bit mask"
+                            ),
                         ));
                     }
                     let mut bits = BTreeSet::new();

@@ -14,21 +14,31 @@ pub const ENABLED_SHAPE: u32 = 0x2;
 pub const ENABLED_RENDER: u32 = 0x4;
 /// `enabled_extensions` bit selecting XFIXES and DAMAGE together (C-84).
 pub const ENABLED_XFIXES_DAMAGE: u32 = 0x8;
+/// `enabled_extensions` bit for Present with Generic Events (C-100).
+pub const ENABLED_PRESENT: u32 = 0x10;
 
 /// Linked-implementation bits.  The public mask selects extensions, while
 /// these name the implementations a build carries.  XFIXES and DAMAGE share
 /// one public bit but are separate implementations, so a build missing either
-/// half must refuse the pair (C-84).
-pub const LINKED_XFIXES: u32 = 0x8;
-pub const LINKED_DAMAGE: u32 = 0x10;
+/// half must refuse the pair (C-84). Present likewise needs both the Generic
+/// Event envelope and its own request set (C-100).
+pub const LINKED_XFIXES: u32 = 0x100;
+pub const LINKED_DAMAGE: u32 = 0x200;
+pub const LINKED_GENERIC_EVENT: u32 = 0x400;
+pub const LINKED_PRESENT: u32 = 0x800;
 
 /// Bits a host may select.  Anything else is an unknown selection (C-32).
 const SELECTABLE_BITS: u32 =
-    ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER | ENABLED_XFIXES_DAMAGE;
+    ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER | ENABLED_XFIXES_DAMAGE | ENABLED_PRESENT;
 
 /// Every implementation this artifact carries.
-const LINKED_BITS: u32 =
-    ENABLED_XC_MISC | ENABLED_SHAPE | ENABLED_RENDER | LINKED_XFIXES | LINKED_DAMAGE;
+const LINKED_BITS: u32 = ENABLED_XC_MISC
+    | ENABLED_SHAPE
+    | ENABLED_RENDER
+    | LINKED_XFIXES
+    | LINKED_DAMAGE
+    | LINKED_GENERIC_EVENT
+    | LINKED_PRESENT;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -91,7 +101,47 @@ pub fn select_with_linked(
         selected.push(damage);
         selected.push(xfixes);
     }
+    if enabled & ENABLED_PRESENT != 0 {
+        // Present is defined in terms of Generic Events and uses XFIXES
+        // regions; its selection neither implies nor omits the pair (C-100).
+        if enabled & ENABLED_XFIXES_DAMAGE == 0 {
+            return Err(ProfileError::Unavailable("Present"));
+        }
+        if linked & LINKED_GENERIC_EVENT == 0 {
+            return Err(ProfileError::Unavailable("Generic Event Extension"));
+        }
+        if linked & LINKED_PRESENT == 0 {
+            return Err(ProfileError::Unavailable("Present"));
+        }
+        let generic = crate::registry::generic_event_extension();
+        let present = crate::registry::present_extension();
+        if !present_request_sets_complete(&generic, &present) {
+            return Err(ProfileError::Unavailable("Present"));
+        }
+        selected.push(generic);
+        selected.push(present);
+    }
     Ok(selected)
+}
+
+/// The Present pair declares exactly the GE version query and the five
+/// Present minors, with no ordinary events or errors (C-101, C-103).
+pub fn present_request_sets_complete(
+    generic: &ExtensionDescriptor,
+    present: &ExtensionDescriptor,
+) -> bool {
+    let mut generic_minors = generic.request_minors.clone();
+    generic_minors.sort_unstable();
+    let mut present_minors = present.request_minors.clone();
+    present_minors.sort_unstable();
+    generic.name == "Generic Event Extension"
+        && generic_minors == [0]
+        && generic.event_range == 0
+        && generic.error_range == 0
+        && present.name == "Present"
+        && present_minors == [0, 1, 2, 3, 4]
+        && present.event_range == 0
+        && present.error_range == 0
 }
 
 /// The pair's declared request sets, event ranges, and error ranges must be

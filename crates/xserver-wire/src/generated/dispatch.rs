@@ -15,6 +15,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "DestroyWindow", major_opcode: Some(4), minor_opcode: None, codec_only: true },
     RequestCodec { name: "MapWindow", major_opcode: Some(8), minor_opcode: None, codec_only: true },
     RequestCodec { name: "UnmapWindow", major_opcode: Some(10), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "ConfigureWindow", major_opcode: Some(12), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetGeometry", major_opcode: Some(14), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GrabPointer", major_opcode: Some(26), minor_opcode: None, codec_only: true },
     RequestCodec { name: "UngrabPointer", major_opcode: Some(27), minor_opcode: None, codec_only: true },
@@ -60,12 +61,34 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
         ],
     },
     ExtensionCodec {
+        xname: "Generic Event Extension",
+        name: "GenericEvent",
+        major_version: 1,
+        minor_version: 0,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
         xname: "LIBXSERVER-TEST",
         name: "LibXserverTest",
         major_version: 1,
         minor_version: 0,
         requests: &[
             RequestCodec { name: "Echo32", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
+        xname: "Present",
+        name: "Present",
+        major_version: 1,
+        minor_version: 4,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "Pixmap", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+            RequestCodec { name: "NotifyMSC", major_opcode: None, minor_opcode: Some(2), codec_only: true },
+            RequestCodec { name: "SelectInput", major_opcode: None, minor_opcode: Some(3), codec_only: true },
+            RequestCodec { name: "QueryCapabilities", major_opcode: None, minor_opcode: Some(4), codec_only: true },
         ],
     },
     ExtensionCodec {

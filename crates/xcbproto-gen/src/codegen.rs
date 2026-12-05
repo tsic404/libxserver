@@ -166,7 +166,12 @@ pub fn emit(
             .enumerate()
             .filter_map(|(index, schema)| {
                 if let Some(qualifier) = qualifier {
-                    if schema.extension_xname.as_deref() != Some(qualifier) {
+                    // The qualifier is the protocol extension name, which is
+                    // `extension-name` when the xname contains spaces
+                    // (`Generic Event Extension` / `GenericEvent`).
+                    if schema.extension_xname.as_deref() != Some(qualifier)
+                        && schema.extension_name.as_deref() != Some(qualifier)
+                    {
                         return None;
                     }
                 }
@@ -289,16 +294,23 @@ fn assign_unique_emit_bases(selected: &mut [Selected<'_>]) {
         if clashes {
             let xname = item
                 .schema
-                .extension_xname
+                .extension_name
                 .as_deref()
+                .or(item.schema.extension_xname.as_deref())
                 .unwrap_or("extension");
+            // Protocol names may contain spaces (`Generic Event Extension`);
+            // join the words into one CamelCase identifier prefix.
             let mut prefix = String::new();
-            for (index, character) in xname.chars().enumerate() {
-                if index == 0 {
-                    prefix.push(character.to_ascii_uppercase());
-                } else {
-                    prefix.push(character.to_ascii_lowercase());
-                }
+            for word in xname.split(|character: char| !character.is_ascii_alphanumeric()) {
+                let mut characters = word.chars();
+                let Some(first) = characters.next() else {
+                    continue;
+                };
+                prefix.push(first.to_ascii_uppercase());
+                prefix.extend(characters);
+            }
+            if prefix.is_empty() {
+                prefix.push_str("Extension");
             }
             item.emit_base = format!("{prefix}{}", item.definition.name);
         }
@@ -461,6 +473,8 @@ fn rust_primitive(base: BaseType) -> Result<String, String> {
         (2, true) => "i16".to_owned(),
         (4, false) => "u32".to_owned(),
         (4, true) => "i32".to_owned(),
+        (8, false) => "u64".to_owned(),
+        (8, true) => "i64".to_owned(),
         _ => return Err(format!("unsupported integer width {}", base.size)),
     })
 }
@@ -489,6 +503,8 @@ fn read_expr(schema: &Schema, ty: &str) -> Result<String, String> {
         (2, true) => "c.read_i16()?".to_owned(),
         (4, false) => "c.read_u32()?".to_owned(),
         (4, true) => "c.read_i32()?".to_owned(),
+        (8, false) => "c.read_u64()?".to_owned(),
+        (8, true) => "c.read_i64()?".to_owned(),
         _ => return Err("unsupported floating-point wire field".to_owned()),
     })
 }
@@ -507,6 +523,8 @@ fn write_stmt(schema: &Schema, ty: &str, value: &str) -> Result<String, String> 
         (2, true) => format!("w.write_i16({value})?;"),
         (4, false) => format!("w.write_u32({value})?;"),
         (4, true) => format!("w.write_i32({value})?;"),
+        (8, false) => format!("w.write_u64({value})?;"),
+        (8, true) => format!("w.write_i64({value})?;"),
         _ => return Err("unsupported floating-point wire field".to_owned()),
     })
 }
@@ -978,7 +996,7 @@ fn emit_decode_node(
                 let read = read_expr(schema, &case.field.ty).map_err(|message| {
                     GenError::new(&schema.file, case.line, "bitcase", message)
                 })?;
-                let _ = writeln!(out, "    if {mask} & (1u32 << {bit}) != 0 {{");
+                let _ = writeln!(out, "    if u32::from({mask}) & (1u32 << {bit}) != 0 {{");
                 let _ = writeln!(
                     out,
                     "        {}.{} = Some({read});",

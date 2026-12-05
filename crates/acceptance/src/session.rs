@@ -223,6 +223,19 @@ impl Client {
         self.packet()
     }
 
+    /// Send a request and return its reply or error, keeping any event that
+    /// arrives first for the caller.
+    pub fn roundtrip_reply(&mut self, server: &mut Server, bytes: &[u8]) -> Vec<u8> {
+        self.send_and_pump(server, bytes);
+        loop {
+            let packet = self.packet();
+            if packet[0] == 1 || packet[0] == 0 {
+                return packet;
+            }
+            self.buffer_event(packet);
+        }
+    }
+
     pub fn packet(&mut self) -> Vec<u8> {
         let mut head = [0u8; 8];
         self.read_exact_bytes(&mut head)
@@ -230,6 +243,8 @@ impl Client {
         let kind = head[0];
         let mut packet = head.to_vec();
         let rest = if kind == 1 {
+            24 + self.order.u32(&head[4..8]) as usize * 4
+        } else if kind == 35 {
             24 + self.order.u32(&head[4..8]) as usize * 4
         } else {
             24
@@ -246,6 +261,31 @@ impl Client {
         }
         let mut bytes = vec![0u8; 32];
         self.read_exact_bytes(&mut bytes).expect("read event");
+        bytes
+    }
+
+    /// Read one Generic Event: 32 bytes plus the declared trailing units.
+    pub fn generic_event(&mut self) -> Vec<u8> {
+        if !self.buffered_events.is_empty() {
+            let mut bytes = self.buffered_events.remove(0);
+            let units = self.order.u32(&bytes[4..8]) as usize;
+            let total = 32 + units * 4;
+            if bytes.len() < total {
+                let mut rest = vec![0u8; total - bytes.len()];
+                self.read_exact_bytes(&mut rest).expect("read event body");
+                bytes.extend_from_slice(&rest);
+            }
+            return bytes;
+        }
+        let mut bytes = vec![0u8; 32];
+        self.read_exact_bytes(&mut bytes).expect("read event");
+        let units = self.order.u32(&bytes[4..8]) as usize;
+        let total = 32 + units * 4;
+        if total > 32 {
+            let mut rest = vec![0u8; total - 32];
+            self.read_exact_bytes(&mut rest).expect("read event body");
+            bytes.extend_from_slice(&rest);
+        }
         bytes
     }
 

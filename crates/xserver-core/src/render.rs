@@ -458,7 +458,7 @@ impl Server {
                     );
                 }
                 let index = sample_y as usize * pixmap.width as usize + sample_x as usize;
-                let pixel = pixmap.pixels.get(index).copied().unwrap_or(0);
+                let pixel = pixmap.pixels.borrow().get(index).copied().unwrap_or(0);
                 Sample::decode(picture.format, pixel)
             }
         }
@@ -595,7 +595,7 @@ impl Server {
                             if let Some(bitmap) = pixmap.bitmap.as_ref() {
                                 Some(u32::from(bitmap.get(px, py)))
                             } else {
-                                pixmap.pixels.get(index).copied()
+                                pixmap.pixels.borrow().get(index).copied()
                             }
                         });
                         let Some(current) = current else {
@@ -623,8 +623,9 @@ impl Server {
                             }
                         }
                     } else {
+                        let mut pixels = pixmap.pixels.borrow_mut();
                         for (index, _, _, value) in updates {
-                            pixmap.pixels[index] = value;
+                            pixels[index] = value;
                         }
                     }
                 }

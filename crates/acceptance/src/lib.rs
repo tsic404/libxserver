@@ -23,6 +23,7 @@ pub mod granted_ids;
 pub mod harness;
 pub mod output_admission;
 pub mod pixel_budget;
+pub mod present;
 pub mod profile_selection;
 pub mod region_oracle;
 pub mod render_protocol;
