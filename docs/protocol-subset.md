@@ -1,4 +1,4 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup, native xeyes startup)
+# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup and probe closure, native xeyes startup)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
@@ -16,7 +16,9 @@ addendum at
 (C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and
 the G9 core startup addendum at
 `tsic/libxserver-design@806d9e61c70badf542ec70393ab7722d22823776`
-(C-138–C-141; AC-138–AC-142).
+(C-138–C-141; AC-138–AC-142), and the G9 GTK3 probe core closure addendum at
+`tsic/libxserver-design@9180b0d3d1cb800dd37004ef54394b36321ee271`
+(C-142–C-153; AC-143–AC-154; TC-237–TC-255).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -42,19 +44,22 @@ design-contract change, not an implementation detail.
 
 | Request | Opcode | Supported behavior |
 |---|---|---|
-| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None`, `Colormap` equal to the setup default map, `BitGravity=NorthWest`, borders and event masks (C-53) |
-| `ChangeWindowAttributes` | 2 | `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`; creation-only startup attributes are rejected here |
-| `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, default colormap and installed status, backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138) |
+| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default or a live matching client map, `BitGravity=NorthWest`, borders and event masks (C-53, C-151) |
+| `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` (the subset owns no cursor resources, so a nonzero ID is `BadCursor`); a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation` without changing any attribute (C-151, C-148) |
+| `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, the bound colormap and installed status (a client map is bound but never installed), backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138, C-151) |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
 | `MapWindow` | 8 | Idempotent map state and `MapNotify`; a window that becomes viewable, and its newly viewable children, receive `Expose` after the map notifications (C-56); `BadAlloc` when pixel storage or surface identities are exhausted |
 | `MapSubwindows` | 9 | Maps unmapped immediate children from the top of the stacking order without mapping the parent or already mapped children; children under an unmapped parent stay unviewable (C-55) |
 | `UnmapWindow` | 10 | Idempotent unmap with `UnmapNotify`; an active grab on the window ends |
+| `ConfigureWindow` | 12 | Interior position, nonzero size and border width; sibling/stack-mode restacking (`Above`, `Below`; `TopIf`, `BottomIf`, `Opposite` by any or the given sibling's occlusion, computed from the final geometry) with the resulting `above` in `ConfigureNotify`; undefined mask bits, zero size or stack-mode above 4 are `BadValue`, while root, a foreign or self sibling, or a sibling without a stack-mode are `BadMatch` (C-12, C-13) |
 | `GetGeometry` | 14 | Windows and pixmaps; `InputOnly` reports depth 0 and border 0 |
 | `InternAtom` | 16 | Exact-name lookup; `only-if-exists` returns `None` without creating; predefined names keep their X11 IDs and interned names keep one ID per instance (C-47) |
+| `GetAtomName` | 17 | Exact name bytes for any predefined or interned atom, without a terminator, padded to four bytes; `None` or an undefined ID is `BadAtom` (C-142) |
 | `ChangeProperty` | 18 | `Replace` only: stores the type, format 8/16/32 and payload, preserving `STRING` bytes and decoding format 32 in client order; each commit sends one `PropertyNotify` to `PropertyChange` subscribers (C-49, C-50) |
 | `DeleteProperty` | 19 | Removes one committed property without a reply and keeps the atom defined; each `PropertyChange` subscriber gets one `PropertyNotify` with `state = Deleted` only for an actual removal, while an absent property is a successful no-op; a non-window XID is `BadWindow`, `None` or an undefined atom is `BadAtom` (C-139) |
 | `GetProperty` | 20 | `delete=False`; `long-offset`/`long-length` window, empty reply with type `None` and format 0 for an absent property, and no allocation from the read limit (C-48) |
 | `GetSelectionOwner` | 23 | Every defined selection atom reports owner `None` in a 32-byte reply without creating atom or ownership state; `None` or an undefined atom is `BadAtom` (C-140) |
+| `SendEvent` | 25 | One 32-byte event delivered once to each connection whose selection intersects the mask, or to the destination window's creator when the mask is zero; `propagate=True` ascends to the first matching ancestor; `ClientMessage` formats 8/16/32 are re-encoded in the recipient order with the synthetic bit and recipient sequence; other core layouts, `PointerWindow`/`InputFocus`, unknown codes and illegal masks are rejected before delivery (C-143, C-144) |
 | `GrabPointer` | 26 | Active pointer grab while the seat is active; `confine_to` and `cursor` must be zero |
 | `UngrabPointer` | 27 | Ends the pointer grab |
 | `GrabKeyboard` | 31 | Active keyboard grab while the seat is active; `Access` if a grab is already active |
@@ -62,21 +67,25 @@ design-contract change, not an implementation detail.
 | `GrabServer` | 36 | Void no-op that consumes a sequence number without a reply, event or exclusivity (C-141) |
 | `UngrabServer` | 37 | Void no-op that consumes a sequence number without a reply or event (C-141) |
 | `QueryPointer` | 38 | Root and window coordinates; button/modifier mask is zero while the seat is inactive |
+| `TranslateCoordinates` | 40 | 32-byte reply with `same_screen=True`, destination-local coordinates from committed interior origins without clamping, and the topmost mapped immediate child containing the point including its border and input shape (C-145) |
 | `SetInputFocus` | 42 | `None`, `PointerRoot`, or a viewable window with revert `None`/`PointerRoot`/`Parent`; `BadImplementation` while the seat is inactive |
 | `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
 | `QueryKeymap` | 44 | 32 bytes of pressed keycodes; all zero while the seat is inactive |
 | `ListFontsWithInfo` | 50 | No fonts: exactly one 60-byte terminator with `name_len = 0` |
 | `CreatePixmap` | 53 | Depths 1, 4, 8, 24 and 32, storage initialized to zero, `BadAlloc` over the configured budget; another depth with valid operands is `BadValue` (C-36, C-61) |
 | `FreePixmap` | 54 | Release the resource; a second free of a retired XID is `BadPixmap` |
-| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`; the GC binds the drawable's depth and may outlive that drawable |
-| `ChangeGC` | 56 | Same four values |
+| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`, `GraphicsExposures`, `FillStyle=Solid`/`Tiled`, and `SubwindowMode=ClipByChildren`; explicit tiles, other fill styles and `IncludeInferiors` are `BadImplementation`; the GC binds the drawable's depth and may outlive that drawable (C-147) |
+| `ChangeGC` | 56 | Same values with the same validation |
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
+| `CopyArea` | 62 | Depth-24 pixmap source to a same-depth pixmap or `InputOutput` window; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
 | `PutImage` | 72 | Depth-1 `XYPixmap` at 48×32, destination (0, 0), `left-pad=0` into a depth-1 pixmap with a depth-1 GC; bits use the setup bitmap order and row padding is ignored (C-51) |
 | `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` at depth 24 and at depths 4, 8 and 32 (one byte per pixel for 4/8, four for 32, zero-padded 32-bit rows, visual `None`, high bits zero), and `BadImplementation` at depth 1; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at every depth; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
-| `QueryColors` | 91 | The setup default map's TrueColor black and white pixels return one 8-byte RGB record each; unknown maps are `BadColor` and out-of-range pixels `BadValue` (C-52) |
+| `CreateColormap` | 78 | `AllocNone` on the advertised TrueColor visual for a live window; the map is never installed and emits no event; illegal allocation or an unadvertised visual is `BadValue`/`BadMatch`, an invalid or used ID is `BadIDChoice` (C-149) |
+| `FreeColormap` | 79 | Frees a live client map, clearing every surviving window with one `ColormapNotify` per `ColormapChange` subscriber; the setup default free is a no-op; missing or wrong-type maps are `BadColor` (C-152, C-153) |
+| `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts its advertised pixels, a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
 
@@ -188,10 +197,11 @@ state. Unmatched releases are ignored.
   `GetImage`, `XYPixmap`, and `ZPixmap` at depth 1 -> `BadMatch` or
   `BadImplementation` as applicable; `XYBitmap` on depths other than 1 and a
   `CreatePixmap` depth outside 1/4/8/24/32 -> `BadValue`.
-- Configure/reparent/other visuals, colormap operations beyond the default-map
-  reads, `DeleteProperty`, `Prepend`/`Append` property modes, font loading,
-  keyboard mapping requests, pointer warping, passive grabs, and cursor
-  objects are outside the subset.
+- Reparent/other visuals, colormap installation and color
+  allocation (`InstallColormap`, `AllocColor`, `AllocColorCells`), `CopyArea`
+  with a window source, bitmap backgrounds, `Prepend`/`Append` property
+  modes, font loading, keyboard mapping requests, pointer warping, passive
+  grabs, and cursor objects are outside the subset.
 - No host callbacks, re-entry, threads, GPU sharing, or stable release ABI.
 
 ## Extensions
@@ -310,6 +320,41 @@ extension or a host dependency (C-47–C-57).
 - `ClearArea` with no background leaves pixels unchanged; `MapSubwindows` and
   first visibility follow C-55 and C-56, and a depth-24 `PolyFillArc` draws
   full ellipses inside the parent's effective shape.
+
+## G9 GTK3 probe core closure
+
+These core requests are served in every profile and need no extension
+negotiation (C-142–C-153).
+
+- `GetAtomName` returns the shared name bytes without a terminator and with
+  zero padding; `None` and undefined IDs are `BadAtom`.
+- `SendEvent` targets every connection whose selection intersects the request
+  mask, or only the destination's creator when the mask is zero, and ignores
+  active grabs. With no match and `propagate=True` it ascends to the first
+  matching ancestor and stops at the root or an empty mask. `ClientMessage`
+  formats 8/16/32 keep their payload while numeric fields are re-encoded in
+  the recipient order; the synthetic bit and recipient sequence are set on
+  delivery. Other core layouts, `PointerWindow`/`InputFocus`, undefined masks,
+  formats and event codes are rejected without delivery.
+- `TranslateCoordinates` reports `same_screen=True`, signed destination-local
+  coordinates from committed interior origins without clamping, and the
+  topmost mapped immediate child containing the point including its border
+  and input shape.
+- `CopyArea` copies depth-24 pixmap pixels into a same-depth pixmap or
+  `InputOutput` window. It applies the GC function and plane mask, clips to
+  both draws, child stacking, shape and the translated GC region clip, and
+  reads pre-copy pixels for overlap. Destination pixels with no source take a
+  solid window background or stay unchanged with `BackgroundPixmap=None`.
+  With `GraphicsExposures` on it sends one `GraphicsExposure` per hole ending
+  at `count=0`, or one `NoExposure`; DAMAGE covers only written pixels.
+- `CreateColormap` claims an ID for a read-only TrueColor map and never
+  installs it. `QueryColors` decodes client maps with the C-60 masks and
+  rejects any pixel with a set high byte. `CreateWindow` may bind a live map
+  on a depth-24 `InputOutput` window; `GetWindowAttributes` reports it with
+  `map_is_installed=False`. `FreeColormap` retires the ID, clears every
+  surviving binding to `None`, and sends one `ColormapNotify` with
+  `new=True`, `state=Uninstalled` per `ColormapChange` subscriber. The setup
+  default is never retired by a free.
 
 ## XC-MISC 1.1
 

@@ -102,12 +102,14 @@ pub fn run() -> Result<(), String> {
             error.code
         );
 
+        // BackingStore is defined but outside the subset; BackgroundPixmap
+        // None is now accepted for real core clients.
         let unsupported = Raw::new()
             .u8(2)
             .u8(0)
             .u16(order, 4)
             .u32(order, root)
-            .u32(order, 1)
+            .u32(order, 64)
             .u32(order, 0)
             .done();
         let error = parse_error(order, &client.roundtrip(&mut server, &unsupported));

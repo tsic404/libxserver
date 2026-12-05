@@ -15,27 +15,31 @@ use std::time::Instant;
 use xserver_wire::generated::core::{
     decode_change_gc_request, decode_change_property_request,
     decode_change_window_attributes_request, decode_clear_area_request,
-    decode_configure_window_request, decode_create_gc_request, decode_create_pixmap_request,
-    decode_create_window_request, decode_delete_property_request, decode_destroy_window_request,
-    decode_free_gc_request, decode_free_pixmap_request, decode_get_geometry_request,
-    decode_get_image_request, decode_get_property_request, decode_get_selection_owner_request,
-    decode_get_window_attributes_request, decode_grab_server_request, decode_intern_atom_request,
-    decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
-    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request, decode_put_image_request,
-    decode_query_colors_request, decode_query_extension_request, decode_ungrab_server_request,
-    decode_unmap_window_request, encode_get_geometry_reply, encode_get_image_reply,
-    encode_get_property_reply, encode_get_selection_owner_reply,
+    decode_configure_window_request, decode_copy_area_request, decode_create_colormap_request,
+    decode_create_gc_request, decode_create_pixmap_request, decode_create_window_request,
+    decode_delete_property_request, decode_destroy_window_request, decode_free_colormap_request,
+    decode_free_gc_request, decode_free_pixmap_request, decode_get_atom_name_request,
+    decode_get_geometry_request, decode_get_image_request, decode_get_property_request,
+    decode_get_selection_owner_request, decode_get_window_attributes_request,
+    decode_grab_server_request, decode_intern_atom_request, decode_list_fonts_with_info_request,
+    decode_map_subwindows_request, decode_map_window_request, decode_poly_fill_arc_request,
+    decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_colors_request,
+    decode_query_extension_request, decode_send_event_request,
+    decode_translate_coordinates_request, decode_ungrab_server_request,
+    decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
+    encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
     encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_colors_reply, encode_query_extension_reply,
-    CreateGCRequest, GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
-    GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryColorsReply,
-    QueryExtensionReply, CONFIG_WINDOW_MASK_DEFINED, CONFIG_WINDOW_SIBLING,
-    CONFIG_WINDOW_STACK_MODE, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
-    CW_COLORMAP, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC, ERROR_ATOM,
-    ERROR_COLORMAP, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
-    ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
-    EVENT_MASK_EXPOSURE, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FOREGROUND, GC_FUNCTION,
-    GC_MASK_DEFINED, GC_PLANE_MASK, RGB,
+    encode_translate_coordinates_reply, GetAtomNameReply, GetGeometryReply, GetImageReply,
+    GetPropertyReply, GetSelectionOwnerReply, GetWindowAttributesReply, InternAtomReply,
+    ListFontsWithInfoReply, QueryColorsReply, QueryExtensionReply, TranslateCoordinatesReply,
+    CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
+    CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
+    ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE,
+    ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE,
+    ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
+    EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FILL_STYLE, GC_FOREGROUND, GC_FUNCTION,
+    GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -49,7 +53,7 @@ use xserver_wire::{
 };
 
 use crate::bitmap::Bitmap;
-use crate::draw::{depth_mask, fill_arcs, fill_rectangles, Arc, Gc, Rect, PIXEL_MASK};
+use crate::draw::{depth_mask, fill_arcs, fill_rectangles, gx, Arc, Gc, Rect, PIXEL_MASK};
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
 use crate::present::{PresentContext, PresentWork, RetainedSource};
@@ -62,6 +66,9 @@ pub type ClientId = u64;
 
 pub(crate) const STRUCTURE_NOTIFY: u32 = 1 << 17;
 pub(crate) const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
+
+/// Retained bytes charged for one client-created colormap (C-149, C-25).
+const COLORMAP_BYTES: usize = 16;
 pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_BACK_PIXEL
     | CW_BORDER_PIXEL
@@ -69,11 +76,28 @@ pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_OVERRIDE_REDIRECT
     | CW_EVENT_MASK
     | CW_COLORMAP;
-/// `ChangeWindowAttributes` keeps the G2 attribute set; the startup extras
-/// are creation-time operands only (C-53).
-pub(crate) const SUPPORTED_CW_CHANGE: u32 =
-    CW_BACK_PIXEL | CW_BORDER_PIXEL | CW_OVERRIDE_REDIRECT | CW_EVENT_MASK;
-pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND | GC_BACKGROUND;
+/// `ChangeWindowAttributes` keeps the G2 attribute set, the core
+/// `BackgroundPixmap=None` form GTK3 sends before mapping and the
+/// `Cursor=None` reset GTK3 sends when the pointer enters its window;
+/// bitmap backgrounds and cursor resources stay outside the subset
+/// (C-53, C-148).
+pub(crate) const SUPPORTED_CW_CHANGE: u32 = CW_BACK_PIXMAP
+    | CW_BACK_PIXEL
+    | CW_BORDER_PIXEL
+    | CW_OVERRIDE_REDIRECT
+    | CW_EVENT_MASK
+    | CW_CURSOR;
+/// GC values core drawing reads; C-147 admits the copy-related extras on
+/// depth-24 GCs while rejecting explicit tiles and `IncludeInferiors`.
+pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION
+    | GC_PLANE_MASK
+    | GC_FOREGROUND
+    | GC_BACKGROUND
+    | GC_FILL_STYLE
+    | GC_TILE
+    | GC_SUBWINDOW_MODE
+    | GC_GRAPHICS_EXPOSURES;
+
 /// The startup upload shape frozen by C-51.
 const PUT_IMAGE_WIDTH: u16 = 48;
 const PUT_IMAGE_HEIGHT: u16 = 32;
@@ -152,6 +176,8 @@ pub(crate) struct Window {
     pub(crate) surface: Option<crate::host::SurfaceId>,
     /// Client shape regions and per-connection notification selections (C-39).
     pub(crate) shape: ShapeState,
+    /// Colormap bound to this window; `None` after retirement (C-151, C-153).
+    pub(crate) colormap: u32,
 }
 
 pub(crate) struct Pixmap {
@@ -177,6 +203,13 @@ pub(crate) struct GcResource {
     pub(crate) depth: u8,
     /// Snapshot installed by `SetGCClipRegion` with its signed origin (C-76).
     pub(crate) region_clip: Option<GcRegionClip>,
+}
+
+/// One client-created TrueColor map (C-149, C-150).
+pub(crate) struct ColormapResource {
+    pub(crate) owner: ClientId,
+    /// Advertised C-60 visual that `CreateWindow` must match (C-151).
+    pub(crate) visual: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -302,6 +335,9 @@ pub struct Server {
     pub(crate) windows: BTreeMap<u32, Window>,
     pub(crate) pixmaps: BTreeMap<u32, Pixmap>,
     pub(crate) gcs: BTreeMap<u32, GcResource>,
+    /// Client-created TrueColor maps (C-149); the setup default stays in
+    /// `setup`.
+    pub(crate) colormaps: BTreeMap<u32, ColormapResource>,
     /// RENDER pictures by owner XID (C-64).
     pub(crate) pictures: BTreeMap<u32, Picture>,
     /// Pixmaps freed while a picture still names their pixels (C-64).
@@ -375,6 +411,7 @@ impl Server {
             bit_gravity: 0,
             background_pixel: 0,
             border_pixel: 0,
+            colormap: setup::ROOT_COLORMAP,
             selections: BTreeMap::new(),
             children: Vec::new(),
             pixels: vec![0; width as usize * height as usize],
@@ -402,6 +439,7 @@ impl Server {
             windows,
             pixmaps: BTreeMap::new(),
             gcs: BTreeMap::new(),
+            colormaps: BTreeMap::new(),
             pictures: BTreeMap::new(),
             retired_pixmaps: BTreeMap::new(),
             next_retired_pixmap: 1,
@@ -773,11 +811,14 @@ impl Server {
             16 => self.intern_atom(id, order, sequence, frame),
             18 => self.change_property(id, order, sequence, frame),
             19 => self.delete_property(id, order, sequence, frame),
+            17 => self.get_atom_name(id, order, sequence, frame),
             20 => self.get_property(id, order, sequence, frame),
             23 => self.get_selection_owner(id, order, sequence, frame),
+            25 => self.send_event_request(id, order, sequence, frame),
             10 => self.unmap_window(id, order, sequence, frame),
             12 => self.configure_window(id, order, sequence, frame),
             14 => self.get_geometry(id, order, sequence, frame),
+            40 => self.translate_coordinates(id, order, sequence, frame),
             26 => self.grab_pointer(id, order, sequence, frame),
             27 => self.ungrab_pointer(id, order, sequence, frame),
             31 => self.grab_keyboard(id, order, sequence, frame),
@@ -799,8 +840,11 @@ impl Server {
             73 => self.get_image(id, order, sequence, frame),
             61 => self.clear_area(id, order, sequence, frame),
             72 => self.put_image(id, order, sequence, frame),
+            62 => self.copy_area(id, order, sequence, frame),
             91 => self.query_colors(id, order, sequence, frame),
             98 => self.query_extension(id, order, sequence, frame),
+            78 => self.create_colormap(id, order, sequence, frame),
+            79 => self.free_colormap(id, order, sequence, frame),
             99 => self.list_extensions(id, order, sequence, frame),
             other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
         }
@@ -1398,7 +1442,8 @@ impl Server {
         }
     }
 
-    /// `QueryColors` for the setup default map's TrueColor visual (C-52).
+    /// `QueryColors` for the setup default map (C-52) and live client maps
+    /// (C-150).
     fn query_colors(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_query_colors_request(order, frame) {
             Ok(request) => request,
@@ -1407,7 +1452,7 @@ impl Server {
                 return;
             }
         };
-        if request.cmap != setup::ROOT_COLORMAP {
+        if request.cmap != setup::ROOT_COLORMAP && !self.colormaps.contains_key(&request.cmap) {
             self.send_error(id, ERROR_COLORMAP, sequence, request.cmap, 91, 0);
             return;
         }
@@ -1423,6 +1468,561 @@ impl Server {
         match encode_query_colors_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 91, 0, error),
+        }
+    }
+
+    /// `GetAtomName` (C-142): exact shared name bytes without a terminator.
+    fn get_atom_name(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_get_atom_name_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 17, 0, error);
+                return;
+            }
+        };
+        let Some(name) = self.atoms.name(request.atom) else {
+            self.send_error(id, ERROR_ATOM, sequence, request.atom, 17, 0);
+            return;
+        };
+        let reply = GetAtomNameReply {
+            name: name.to_vec(),
+        };
+        match encode_get_atom_name_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 17, 0, error),
+        }
+    }
+
+    /// The connections one `SendEvent` reaches, or none (C-143).
+    fn send_event_targets(
+        &self,
+        destination: u32,
+        event_mask: u32,
+        propagate: bool,
+    ) -> Vec<ClientId> {
+        let mut targets = Vec::new();
+        if event_mask == 0 {
+            if let Some(owner) = self
+                .windows
+                .get(&destination)
+                .and_then(|window| window.owner)
+            {
+                targets.push(owner);
+            }
+            return targets;
+        }
+        let mut window_id = destination;
+        let remaining = event_mask;
+        loop {
+            let Some(window) = self.windows.get(&window_id) else {
+                break;
+            };
+            for (client, mask) in &window.selections {
+                if mask & remaining != 0 {
+                    targets.push(*client);
+                }
+            }
+            if !targets.is_empty() {
+                return targets;
+            }
+            if window_id == self.root || !propagate || remaining == 0 {
+                break;
+            }
+            window_id = window.parent;
+        }
+        targets
+    }
+
+    /// Whether `code` falls inside a registered extension's event range.
+    fn extension_event_code(&self, code: u8) -> bool {
+        self.registry.extensions().iter().any(|extension| {
+            extension
+                .event_base
+                .map(|base| {
+                    u16::from(code) >= u16::from(base)
+                        && u16::from(code)
+                            < u16::from(base) + u16::from(extension.descriptor.event_range)
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// `SendEvent` (C-143, C-144): validate one event and deliver it with the
+    /// synthetic bit set to each eligible connection.
+    fn send_event_request(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_send_event_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 25, 0, error);
+                return;
+            }
+        };
+        if request.event.len() != 32 {
+            self.send_error(
+                id,
+                ERROR_LENGTH,
+                sequence,
+                request.event.len() as u32,
+                25,
+                0,
+            );
+            return;
+        }
+        if request.propagate > 1 {
+            self.send_error(id, ERROR_VALUE, sequence, request.propagate as u32, 25, 0);
+            return;
+        }
+        if request.destination <= 1 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.destination,
+                25,
+                0,
+            );
+            return;
+        }
+        if !self.windows.contains_key(&request.destination) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.destination, 25, 0);
+            return;
+        }
+        if request.event_mask & !EVENT_MASK_MASK_DEFINED != 0 {
+            self.send_error(id, ERROR_VALUE, sequence, request.event_mask, 25, 0);
+            return;
+        }
+        let code = request.event[0] & 0x7F;
+        if code != 33 {
+            let error = if (2..=34).contains(&code) || self.extension_event_code(code) {
+                ERROR_IMPLEMENTATION
+            } else {
+                ERROR_VALUE
+            };
+            self.send_error(id, error, sequence, u32::from(code), 25, 0);
+            return;
+        }
+        let format = request.event[1];
+        if !matches!(format, 8 | 16 | 32) {
+            self.send_error(id, ERROR_VALUE, sequence, u32::from(format), 25, 0);
+            return;
+        }
+        let payload = request.event;
+        let targets = self.send_event_targets(
+            request.destination,
+            request.event_mask,
+            request.propagate == 1,
+        );
+        for target in targets {
+            self.send_event(target, Some((id, sequence)), |recipient, seq| {
+                client_message_event(recipient, order, seq, &payload)
+            });
+        }
+    }
+
+    /// `TranslateCoordinates` (C-145): committed interior origins and the
+    /// topmost mapped child containing the point.
+    fn translate_coordinates(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_translate_coordinates_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 40, 0, error);
+                return;
+            }
+        };
+        if !self.windows.contains_key(&request.src_window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.src_window, 40, 0);
+            return;
+        }
+        if !self.windows.contains_key(&request.dst_window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.dst_window, 40, 0);
+            return;
+        }
+        let (Some(src_origin), Some(dst_origin)) = (
+            self.window_root_origin(request.src_window),
+            self.window_root_origin(request.dst_window),
+        ) else {
+            self.send_error(id, ERROR_WINDOW, sequence, request.dst_window, 40, 0);
+            return;
+        };
+        let dst_x = src_origin.0 + request.src_x as i32 - dst_origin.0;
+        let dst_y = src_origin.1 + request.src_y as i32 - dst_origin.1;
+        let child = self.translate_child(request.dst_window, dst_x, dst_y);
+        let reply = TranslateCoordinatesReply {
+            same_screen: 1,
+            child,
+            dst_x: dst_x as i16,
+            dst_y: dst_y as i16,
+        };
+        match encode_translate_coordinates_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 40, 0, error),
+        }
+    }
+
+    /// Topmost mapped immediate child containing the destination point,
+    /// including its border and subject to bounding and input shapes (C-145).
+    fn translate_child(&self, destination: u32, x: i32, y: i32) -> u32 {
+        let Some(window) = self.windows.get(&destination) else {
+            return 0;
+        };
+        for child_id in window.children.iter().rev() {
+            let Some(child) = self.windows.get(child_id) else {
+                continue;
+            };
+            if !child.mapped {
+                continue;
+            }
+            let border = i32::from(child.border_width);
+            let local_x = x - (i32::from(child.x) + border);
+            let local_y = y - (i32::from(child.y) + border);
+            if crate::shape::window_input_contains(child, local_x, local_y) {
+                return *child_id;
+            }
+        }
+        0
+    }
+
+    /// `CreateColormap` (C-149): a read-only TrueColor map that is never
+    /// installed.
+    fn create_colormap(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_create_colormap_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 78, 0, error);
+                return;
+            }
+        };
+        if request.alloc > 1 {
+            self.send_error(id, ERROR_VALUE, sequence, u32::from(request.alloc), 78, 0);
+            return;
+        }
+        if !self.windows.contains_key(&request.window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 78, 0);
+            return;
+        }
+        if request.visual != setup::ROOT_VISUAL || request.alloc == 1 {
+            self.send_error(id, ERROR_MATCH, sequence, request.visual, 78, 0);
+            return;
+        }
+        let owned = self
+            .clients
+            .get(&id)
+            .map(|client| owns_xid(client, request.mid))
+            .unwrap_or(false);
+        if !owned || self.resource_used(request.mid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.mid, 78, 0);
+            return;
+        }
+        if self.retained_bytes_used + COLORMAP_BYTES > self.host.limits.max_pixmap_bytes {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 78, 0);
+            return;
+        }
+        self.retained_bytes_used += COLORMAP_BYTES;
+        self.colormaps.insert(
+            request.mid,
+            ColormapResource {
+                owner: id,
+                visual: request.visual,
+            },
+        );
+        self.consume_grant(id, request.mid);
+    }
+
+    /// `FreeColormap` (C-152): the setup default is a no-op and a retired map
+    /// clears every surviving reference (C-153).
+    fn free_colormap(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_free_colormap_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 79, 0, error);
+                return;
+            }
+        };
+        if request.cmap == setup::ROOT_COLORMAP {
+            return;
+        }
+        if !self.colormaps.contains_key(&request.cmap) {
+            self.send_error(id, ERROR_COLORMAP, sequence, request.cmap, 79, 0);
+            return;
+        }
+        self.retire_colormap(request.cmap, Some((id, sequence)));
+    }
+
+    /// Retire one client map and detach it from every window that still names
+    /// it, notifying each `ColormapChange` subscriber (C-152, C-153).
+    fn retire_colormap(&mut self, colormap: u32, current: Option<(ClientId, u16)>) {
+        if self.colormaps.remove(&colormap).is_none() {
+            return;
+        }
+        self.retained_bytes_used = self.retained_bytes_used.saturating_sub(COLORMAP_BYTES);
+        let affected: Vec<u32> = self
+            .windows
+            .iter()
+            .filter(|(_, window)| window.colormap == colormap)
+            .map(|(window, _)| *window)
+            .collect();
+        for window_id in affected {
+            let targets: Vec<ClientId> = {
+                let Some(window) = self.windows.get_mut(&window_id) else {
+                    continue;
+                };
+                window.colormap = 0;
+                window
+                    .selections
+                    .iter()
+                    .filter(|(_, mask)| (*mask & EVENT_MASK_COLOR_MAP_CHANGE) != 0)
+                    .map(|(client, _)| *client)
+                    .collect()
+            };
+            for target in targets {
+                self.send_event(target, current, |order, seq| {
+                    colormap_notify(order, seq, window_id, 0)
+                });
+            }
+        }
+    }
+
+    /// `CopyArea` (C-146-C-148): snapshot-consistent copy under the GC
+    /// function, plane mask and every destination clip.
+    fn copy_area(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_copy_area_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 62, 0, error);
+                return;
+            }
+        };
+        let src_window = self.windows.get(&request.src_drawable);
+        let src_pixmap = self.pixmaps.get(&request.src_drawable);
+        if src_window.is_none() && src_pixmap.is_none() {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.src_drawable, 62, 0);
+            return;
+        }
+        let dst_window = self.windows.get(&request.dst_drawable);
+        let dst_pixmap = self.pixmaps.get(&request.dst_drawable);
+        if dst_window.is_none() && dst_pixmap.is_none() {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.dst_drawable, 62, 0);
+            return;
+        }
+        let Some(resource) = self.gcs.get(&request.gc) else {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 62, 0);
+            return;
+        };
+        let gc = resource.gc;
+        let gc_depth = resource.depth;
+        let gc_clip = resource.region_clip.clone();
+        if src_window.map(|window| window.input_only).unwrap_or(false) {
+            self.send_error(id, ERROR_MATCH, sequence, request.src_drawable, 62, 0);
+            return;
+        }
+        if dst_window.map(|window| window.input_only).unwrap_or(false) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst_drawable, 62, 0);
+            return;
+        }
+        let src_depth = src_window
+            .map(|window| window.depth)
+            .or_else(|| src_pixmap.map(|pixmap| pixmap.depth))
+            .unwrap_or(0);
+        let dst_depth = dst_window
+            .map(|window| window.depth)
+            .or_else(|| dst_pixmap.map(|pixmap| pixmap.depth))
+            .unwrap_or(0);
+        if src_depth != dst_depth {
+            self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
+            return;
+        }
+        if src_window.is_some() || src_depth != 24 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.src_drawable,
+                62,
+                0,
+            );
+            return;
+        }
+        if gc_depth != 24 {
+            self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
+            return;
+        }
+        let (src_width, src_height, src_pixels) = {
+            let pixmap = src_pixmap.expect("depth-24 pixmap source");
+            (pixmap.width, pixmap.height, Rc::clone(&pixmap.pixels))
+        };
+        let dst_is_window = dst_window.is_some();
+        let dst_width = dst_window
+            .map(|window| window.width)
+            .or_else(|| dst_pixmap.map(|pixmap| pixmap.width))
+            .unwrap_or(0);
+        let background = dst_window
+            .map(|window| (window.background_pixel, window.background_none))
+            .unwrap_or((0, true));
+
+        let mut destination_clip = self
+            .damage_bounds(request.dst_drawable)
+            .unwrap_or_else(crate::region::Region::empty);
+        if dst_is_window {
+            destination_clip =
+                destination_clip.intersect(&self.effective_clip_region(request.dst_drawable));
+            let children = self.child_clip_rects(request.dst_drawable);
+            if !children.is_empty() {
+                let cover = crate::region::Region::from_rects(children.iter().map(|clip| {
+                    crate::region::RegionRect::new(
+                        clip.x0,
+                        clip.y0,
+                        (clip.x1 - clip.x0) as u32,
+                        (clip.y1 - clip.y0) as u32,
+                    )
+                }));
+                destination_clip = destination_clip.subtract(&cover);
+            }
+        }
+        if let Some(clip) = &gc_clip {
+            destination_clip =
+                destination_clip.intersect(&clip.region.clone().translate(clip.x, clip.y));
+        }
+        let requested = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            i32::from(request.dst_x),
+            i32::from(request.dst_y),
+            u32::from(request.width),
+            u32::from(request.height),
+        ));
+        let destination = requested.intersect(&destination_clip);
+        let available = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            i32::from(request.dst_x) - i32::from(request.src_x),
+            i32::from(request.dst_y) - i32::from(request.src_y),
+            u32::from(src_width),
+            u32::from(src_height),
+        ));
+        let holes = destination.subtract(&available);
+        let repaint_holes = dst_is_window && !background.1;
+        let written = if repaint_holes {
+            destination.clone()
+        } else {
+            destination.subtract(&holes)
+        };
+        let plane = gc.plane_mask & PIXEL_MASK;
+        let source_x = i32::from(request.src_x);
+        let source_y = i32::from(request.src_y);
+        let dest_x = i32::from(request.dst_x);
+        let dest_y = i32::from(request.dst_y);
+
+        if dst_is_window {
+            let mut updates: Vec<(usize, u32)> = Vec::new();
+            {
+                let window = self.windows.get(&request.dst_drawable).expect("window");
+                let source_view = src_pixels.borrow();
+                for rect in written.rects() {
+                    for y in rect.y..rect.bottom() as i32 {
+                        for x in rect.x..rect.right() as i32 {
+                            let index = y as usize * usize::from(dst_width) + x as usize;
+                            let value = if available.contains(x, y) {
+                                let sx = source_x + (x - dest_x);
+                                let sy = source_y + (y - dest_y);
+                                let source = source_view
+                                    [sy as usize * usize::from(src_width) + sx as usize]
+                                    & PIXEL_MASK;
+                                let current = window.pixels[index] & PIXEL_MASK;
+                                let result = gx(gc.function, source, current) & PIXEL_MASK;
+                                (result & plane) | (current & !plane & PIXEL_MASK)
+                            } else {
+                                background.0 & PIXEL_MASK
+                            };
+                            updates.push((index, value));
+                        }
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                let window = self.windows.get_mut(&request.dst_drawable).expect("window");
+                for (index, value) in updates {
+                    window.pixels[index] = value;
+                }
+            }
+        } else {
+            let dest_pixels = Rc::clone(
+                &self
+                    .pixmaps
+                    .get(&request.dst_drawable)
+                    .expect("pixmap")
+                    .pixels,
+            );
+            let mut updates: Vec<(usize, u32)> = Vec::new();
+            {
+                let source_view = src_pixels.borrow();
+                let destination_view = dest_pixels.borrow();
+                for rect in written.rects() {
+                    for y in rect.y..rect.bottom() as i32 {
+                        for x in rect.x..rect.right() as i32 {
+                            let index = y as usize * usize::from(dst_width) + x as usize;
+                            let sx = source_x + (x - dest_x);
+                            let sy = source_y + (y - dest_y);
+                            let source = source_view
+                                [sy as usize * usize::from(src_width) + sx as usize]
+                                & PIXEL_MASK;
+                            let current = destination_view[index] & PIXEL_MASK;
+                            let result = gx(gc.function, source, current) & PIXEL_MASK;
+                            updates
+                                .push((index, (result & plane) | (current & !plane & PIXEL_MASK)));
+                        }
+                    }
+                }
+            }
+            let mut destination_view = dest_pixels.borrow_mut();
+            for (index, value) in updates {
+                destination_view[index] = value;
+            }
+        }
+
+        self.damage_drawable(request.dst_drawable, &written, Some((id, sequence)));
+        if dst_is_window && !written.is_empty() {
+            let rects: Vec<Rect> = written
+                .rects()
+                .iter()
+                .map(|rect| Rect {
+                    x: rect.x as i16,
+                    y: rect.y as i16,
+                    width: rect.width as u16,
+                    height: rect.height as u16,
+                })
+                .collect();
+            self.host_draw_window(request.dst_drawable, &rects);
+        }
+        if gc.graphics_exposures {
+            if holes.is_empty() {
+                self.send_event(id, Some((id, sequence)), |order, seq| {
+                    no_exposure_event(order, seq, request.dst_drawable)
+                });
+            } else {
+                let rects = holes.rects();
+                let total = rects.len();
+                for (index, rect) in rects.iter().enumerate() {
+                    let count = (total - 1 - index) as u16;
+                    let x = rect.x;
+                    let y = rect.y;
+                    let width = rect.width as u16;
+                    let height = rect.height as u16;
+                    self.send_event(id, Some((id, sequence)), |order, seq| {
+                        graphics_exposure_event(
+                            order,
+                            seq,
+                            request.dst_drawable,
+                            x,
+                            y,
+                            width,
+                            height,
+                            count,
+                        )
+                    });
+                }
+            }
         }
     }
 
@@ -1510,17 +2110,40 @@ impl Server {
             self.send_error(id, code, sequence, bad, 1, 0);
             return;
         }
-        // Startup windows name the setup default map and no background
-        // pixmap (C-53).  Other values are valid core forms outside this
-        // subset and report `BadImplementation`.
-        if let Some(colormap) = request.value_list.colormap {
-            if colormap != setup::ROOT_COLORMAP {
-                self.send_error(id, ERROR_COLORMAP, sequence, colormap, 1, 0);
-                return;
+        // `CWColormap` names the setup default or a live client map with the
+        // matching C-60 visual; `InputOnly` windows report no map (C-53,
+        // C-151).
+        let colormap = match request.value_list.colormap {
+            None => {
+                if input_only {
+                    0
+                } else {
+                    setup::ROOT_COLORMAP
+                }
             }
-        }
+            Some(value) if value == setup::ROOT_COLORMAP => {
+                if input_only {
+                    0
+                } else {
+                    value
+                }
+            }
+            Some(value) => {
+                let Some(map) = self.colormaps.get(&value) else {
+                    self.send_error(id, ERROR_COLORMAP, sequence, value, 1, 0);
+                    return;
+                };
+                if input_only || map.visual != setup::ROOT_VISUAL {
+                    self.send_error(id, ERROR_MATCH, sequence, value, 1, 0);
+                    return;
+                }
+                value
+            }
+        };
+        // A solid `BackgroundPixel` is the window background; a bitmap
+        // background stays outside the subset (C-53, C-148).
         let background_none = match request.value_list.background_pixmap {
-            None | Some(0) => true,
+            None | Some(0) => request.value_list.background_pixel.is_none(),
             Some(pixmap) => {
                 self.send_error(id, ERROR_IMPLEMENTATION, sequence, pixmap, 1, 0);
                 return;
@@ -1576,6 +2199,7 @@ impl Server {
             background_pixel: background,
             border_pixel: border,
             background_none,
+            colormap,
             properties: BTreeMap::new(),
             selections,
             children: Vec::new(),
@@ -1656,12 +2280,28 @@ impl Server {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, unsupported, 2, 0);
             return;
         }
+        if let Some(value) = request.value_list.background_pixmap {
+            if value != 0 {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, value, 2, 0);
+                return;
+            }
+        }
+        if let Some(cursor) = request.value_list.cursor {
+            if cursor != 0 {
+                self.send_error(id, ERROR_CURSOR, sequence, cursor, 2, 0);
+                return;
+            }
+        }
         let window = self
             .windows
             .get_mut(&request.window)
             .expect("window exists");
+        if request.value_list.background_pixmap.is_some() {
+            window.background_none = true;
+        }
         if let Some(value) = request.value_list.background_pixel {
             window.background_pixel = value & PIXEL_MASK;
+            window.background_none = false;
         }
         if let Some(value) = request.value_list.border_pixel {
             window.border_pixel = value & PIXEL_MASK;
@@ -1894,9 +2534,8 @@ impl Server {
         self.host_tree_changed();
     }
 
-    /// Core `ConfigureWindow` for position, interior size and border width.
-    /// Stacking operands are outside the supported subset and are rejected
-    /// before any state changes (C-5, C-12).
+    /// Core `ConfigureWindow` for interior geometry and sibling/stack-mode
+    /// restacking. Stacking is a real core operation GTK3 uses before draw.
     fn configure_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_configure_window_request(order, frame) {
             Ok(request) => request,
@@ -1906,9 +2545,7 @@ impl Server {
             }
         };
         let value_mask = u32::from(request.value_mask);
-        if value_mask & !CONFIG_WINDOW_MASK_DEFINED != 0
-            || value_mask & (CONFIG_WINDOW_SIBLING | CONFIG_WINDOW_STACK_MODE) != 0
-        {
+        if value_mask & !CONFIG_WINDOW_MASK_DEFINED != 0 {
             self.send_error(id, ERROR_VALUE, sequence, value_mask, 12, 0);
             return;
         }
@@ -1916,6 +2553,12 @@ impl Server {
         if values.width == Some(0) || values.height == Some(0) {
             self.send_error(id, ERROR_VALUE, sequence, 0, 12, 0);
             return;
+        }
+        if let Some(mode) = values.stack_mode {
+            if mode > 4 {
+                self.send_error(id, ERROR_VALUE, sequence, mode, 12, 0);
+                return;
+            }
         }
         if request.window == self.root {
             // The root screen geometry is fixed for the instance.
@@ -1926,6 +2569,25 @@ impl Server {
             self.send_error(id, ERROR_WINDOW, sequence, request.window, 12, 0);
             return;
         };
+        let parent = window.parent;
+        let sibling = values.sibling.unwrap_or(0);
+        if sibling != 0 {
+            let valid = sibling != request.window
+                && self
+                    .windows
+                    .get(&sibling)
+                    .map(|sibling| sibling.parent == parent)
+                    .unwrap_or(false);
+            if !valid {
+                self.send_error(id, ERROR_MATCH, sequence, sibling, 12, 0);
+                return;
+            }
+            if values.stack_mode.is_none() {
+                // A sibling is meaningful only with a stack-mode.
+                self.send_error(id, ERROR_MATCH, sequence, sibling, 12, 0);
+                return;
+            }
+        }
         let old = (
             window.x,
             window.y,
@@ -1949,58 +2611,66 @@ impl Server {
         if let Some(border) = values.border_width {
             new.4 = border.min(u16::MAX as u32) as u16;
         }
-        if new == old {
+        let geometry_changed = new != old;
+        let mut resized_pixels = None;
+        if geometry_changed {
+            // Resizing reallocates the interior backing; the new pixels start
+            // zeroed and the old overlap is preserved (C-13, C-25).
+            let resized = (old.2, old.3) != (new.2, new.3);
+            if resized {
+                let input_only = self
+                    .windows
+                    .get(&request.window)
+                    .map(|window| window.input_only)
+                    .unwrap_or(false);
+                if !input_only {
+                    let old_bytes = old.2 as usize * old.3 as usize * 4;
+                    let new_bytes = new.2 as usize * new.3 as usize * 4;
+                    if new_bytes > old_bytes
+                        && new_bytes - old_bytes
+                            > self
+                                .host
+                                .limits
+                                .max_pixmap_bytes
+                                .saturating_sub(self.retained_bytes_used)
+                    {
+                        self.send_error(id, ERROR_ALLOC, sequence, 0, 12, 0);
+                        return;
+                    }
+                    let mut pixels = vec![0u32; new.2 as usize * new.3 as usize];
+                    if let Some(window) = self.windows.get(&request.window) {
+                        let copy_width = old.2.min(new.2) as usize;
+                        let copy_height = old.3.min(new.3) as usize;
+                        for y in 0..copy_height {
+                            let source = y * old.2 as usize;
+                            let target = y * new.2 as usize;
+                            pixels[target..target + copy_width]
+                                .copy_from_slice(&window.pixels[source..source + copy_width]);
+                        }
+                    }
+                    self.retained_bytes_used = self.retained_bytes_used + new_bytes - old_bytes;
+                    resized_pixels = Some(pixels);
+                }
+            }
+            if let Some(window) = self.windows.get_mut(&request.window) {
+                window.x = new.0;
+                window.y = new.1;
+                window.width = new.2;
+                window.height = new.3;
+                window.border_width = new.4;
+                if let Some(pixels) = resized_pixels {
+                    window.pixels = pixels;
+                }
+            }
+        }
+        let stacking_changed = values
+            .stack_mode
+            .map(|mode| self.restack_window(request.window, sibling, mode))
+            .unwrap_or(false);
+        if !geometry_changed && !stacking_changed {
             return;
         }
-        // Resizing reallocates the interior backing; the new pixels start
-        // zeroed and the old overlap is preserved (C-13, C-25).
-        let resized = (old.2, old.3) != (new.2, new.3);
-        let mut resized_pixels = None;
-        if resized {
-            let input_only = self
-                .windows
-                .get(&request.window)
-                .map(|window| window.input_only)
-                .unwrap_or(false);
-            if !input_only {
-                let old_bytes = old.2 as usize * old.3 as usize * 4;
-                let new_bytes = new.2 as usize * new.3 as usize * 4;
-                if new_bytes > old_bytes
-                    && new_bytes - old_bytes
-                        > self
-                            .host
-                            .limits
-                            .max_pixmap_bytes
-                            .saturating_sub(self.retained_bytes_used)
-                {
-                    self.send_error(id, ERROR_ALLOC, sequence, 0, 12, 0);
-                    return;
-                }
-                let mut pixels = vec![0u32; new.2 as usize * new.3 as usize];
-                if let Some(window) = self.windows.get(&request.window) {
-                    let copy_width = old.2.min(new.2) as usize;
-                    let copy_height = old.3.min(new.3) as usize;
-                    for y in 0..copy_height {
-                        let source = y * old.2 as usize;
-                        let target = y * new.2 as usize;
-                        pixels[target..target + copy_width]
-                            .copy_from_slice(&window.pixels[source..source + copy_width]);
-                    }
-                }
-                self.retained_bytes_used = self.retained_bytes_used + new_bytes - old_bytes;
-                resized_pixels = Some(pixels);
-            }
-        }
-        if let Some(window) = self.windows.get_mut(&request.window) {
-            window.x = new.0;
-            window.y = new.1;
-            window.width = new.2;
-            window.height = new.3;
-            window.border_width = new.4;
-            if let Some(pixels) = resized_pixels {
-                window.pixels = pixels;
-            }
-        }
+        let above = self.above_sibling(request.window);
         let position_or_size_changed = (old.0, old.1, old.2, old.3) != (new.0, new.1, new.2, new.3);
         let mut targets = Vec::new();
         let window_selections = self
@@ -2017,7 +2687,7 @@ impl Server {
         targets.dedup();
         for (target, event_window) in targets {
             self.send_event(target, Some((id, sequence)), |order, seq| {
-                configure_notify(order, seq, event_window, request.window, new)
+                configure_notify(order, seq, event_window, request.window, new, above)
             });
         }
         if position_or_size_changed {
@@ -2025,6 +2695,168 @@ impl Server {
         }
         self.host_window_configured(request.window);
         self.host_tree_changed();
+    }
+
+    /// Move one window within its parent's bottom-to-top child order.
+    fn restack_window(&mut self, window_id: u32, sibling: u32, mode: u32) -> bool {
+        let Some(window) = self.windows.get(&window_id) else {
+            return false;
+        };
+        let parent_id = window.parent;
+        let Some(parent) = self.windows.get(&parent_id) else {
+            return false;
+        };
+        let Some(index) = parent.children.iter().position(|child| *child == window_id) else {
+            return false;
+        };
+        let sibling_index = if sibling == 0 {
+            None
+        } else {
+            parent.children.iter().position(|child| *child == sibling)
+        };
+        let mut order = parent.children.clone();
+        order.remove(index);
+        let target = match mode {
+            0 => order
+                .iter()
+                .position(|child| *child == sibling)
+                .map(|position| position + 1)
+                .unwrap_or(order.len()),
+            1 => order
+                .iter()
+                .position(|child| *child == sibling)
+                .unwrap_or(0),
+            2 => {
+                if sibling == 0 {
+                    if !self.any_sibling_occludes(window_id, true) {
+                        return false;
+                    }
+                    order.len()
+                } else if sibling_index
+                    .map(|sibling_index| sibling_index > index)
+                    .unwrap_or(false)
+                    && self.window_occluded_by(window_id, sibling)
+                {
+                    order.len()
+                } else {
+                    return false;
+                }
+            }
+            3 => {
+                if sibling == 0 {
+                    if !self.any_sibling_occludes(window_id, false) {
+                        return false;
+                    }
+                    0
+                } else if sibling_index
+                    .map(|sibling_index| sibling_index < index)
+                    .unwrap_or(false)
+                    && self.window_occluded_by(sibling, window_id)
+                {
+                    0
+                } else {
+                    return false;
+                }
+            }
+            4 => {
+                if sibling == 0 {
+                    if self.any_sibling_occludes(window_id, true) {
+                        order.len()
+                    } else if self.any_sibling_occludes(window_id, false) {
+                        0
+                    } else {
+                        return false;
+                    }
+                } else {
+                    match sibling_index {
+                        Some(sibling_index)
+                            if sibling_index > index
+                                && self.window_occluded_by(window_id, sibling) =>
+                        {
+                            order.len()
+                        }
+                        Some(sibling_index)
+                            if sibling_index < index
+                                && self.window_occluded_by(sibling, window_id) =>
+                        {
+                            0
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            _ => return false,
+        };
+        if target == index {
+            return false;
+        }
+        order.insert(target, window_id);
+        if let Some(parent) = self.windows.get_mut(&parent_id) {
+            parent.children = order;
+        }
+        true
+    }
+
+    /// Whether any sibling above or below `window_id` occludes it, used by
+    /// the sibling-less TopIf, BottomIf and Opposite stack modes.
+    fn any_sibling_occludes(&self, window_id: u32, above: bool) -> bool {
+        let Some(window) = self.windows.get(&window_id) else {
+            return false;
+        };
+        let Some(parent) = self.windows.get(&window.parent) else {
+            return false;
+        };
+        let Some(index) = parent.children.iter().position(|child| *child == window_id) else {
+            return false;
+        };
+        parent
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| *position != index && (*position > index) == above)
+            .any(|(_, sibling)| {
+                if above {
+                    self.window_occluded_by(window_id, *sibling)
+                } else {
+                    self.window_occluded_by(*sibling, window_id)
+                }
+            })
+    }
+
+    /// Whether `occluder` is stacked above and viewably covers part of
+    /// `window`'s interior, the condition TopIf, BottomIf and Opposite test.
+    fn window_occluded_by(&self, window: u32, occluder: u32) -> bool {
+        if !self.window_viewable(window) || !self.window_viewable(occluder) {
+            return false;
+        }
+        let (Some((wx, wy)), Some((ox, oy))) = (
+            self.window_root_origin(window),
+            self.window_root_origin(occluder),
+        ) else {
+            return false;
+        };
+        let (Some(window), Some(occluder)) =
+            (self.windows.get(&window), self.windows.get(&occluder))
+        else {
+            return false;
+        };
+        let (ww, wh) = (window.width as i32, window.height as i32);
+        let (ow, oh) = (occluder.width as i32, occluder.height as i32);
+        wx < ox + ow && ox < wx + ww && wy < oy + oh && oy < wy + wh
+    }
+
+    /// The sibling immediately above `window_id`, or `None` (C-138 `above`).
+    fn above_sibling(&self, window_id: u32) -> u32 {
+        let Some(window) = self.windows.get(&window_id) else {
+            return 0;
+        };
+        let Some(parent) = self.windows.get(&window.parent) else {
+            return 0;
+        };
+        let Some(index) = parent.children.iter().position(|child| *child == window_id) else {
+            return 0;
+        };
+        parent.children.get(index + 1).copied().unwrap_or(0)
     }
 
     fn get_geometry(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -2110,14 +2942,14 @@ impl Server {
                 backing_planes: 0xFFFF_FFFF,
                 backing_pixel: 0,
                 save_under: 0,
-                map_is_installed: u8::from(!window.input_only),
+                // A client map is bound but never installed; the setup
+                // default keeps its installed true (C-151).
+                map_is_installed: u8::from(
+                    !window.input_only && window.colormap == setup::ROOT_COLORMAP,
+                ),
                 map_state,
                 override_redirect: u8::from(window.override_redirect),
-                colormap: if window.input_only {
-                    0
-                } else {
-                    setup::ROOT_COLORMAP
-                },
+                colormap: window.colormap,
                 all_event_masks,
                 your_event_mask: window.selections.get(&id).copied().unwrap_or(0),
                 do_not_propagate_mask: 0,
@@ -2394,13 +3226,21 @@ impl Server {
             self.send_error(id, code, sequence, bad, 55, 0);
             return;
         }
-        let gc = match gc_from_values(&request) {
-            Ok(gc) => gc,
-            Err(bad) => {
-                self.send_error(id, ERROR_VALUE, sequence, bad, 55, 0);
-                return;
-            }
+        let values = GcValues {
+            function: request.value_list.function,
+            plane_mask: request.value_list.plane_mask,
+            foreground: request.value_list.foreground,
+            background: request.value_list.background,
+            fill_style: request.value_list.fill_style,
+            tile: request.value_list.tile,
+            subwindow_mode: request.value_list.subwindow_mode,
+            graphics_exposures: request.value_list.graphics_exposures,
         };
+        let mut gc = Gc::default();
+        if let Err((code, bad)) = apply_gc_values(&mut gc, &values) {
+            self.send_error(id, code, sequence, bad, 55, 0);
+            return;
+        }
         self.gcs.insert(
             request.cid,
             GcResource {
@@ -2441,24 +3281,21 @@ impl Server {
             self.send_error(id, code, sequence, bad, 56, 0);
             return;
         }
+        let values = GcValues {
+            function: request.value_list.function,
+            plane_mask: request.value_list.plane_mask,
+            foreground: request.value_list.foreground,
+            background: request.value_list.background,
+            fill_style: request.value_list.fill_style,
+            tile: request.value_list.tile,
+            subwindow_mode: request.value_list.subwindow_mode,
+            graphics_exposures: request.value_list.graphics_exposures,
+        };
         let Some(resource) = self.gcs.get_mut(&request.gc) else {
             return;
         };
-        if let Some(value) = request.value_list.function {
-            if value > 15 {
-                self.send_error(id, ERROR_VALUE, sequence, value, 56, 0);
-                return;
-            }
-            resource.gc.function = value as u8;
-        }
-        if let Some(value) = request.value_list.plane_mask {
-            resource.gc.plane_mask = value;
-        }
-        if let Some(value) = request.value_list.foreground {
-            resource.gc.foreground = value;
-        }
-        if let Some(value) = request.value_list.background {
-            resource.gc.background = value & PIXEL_MASK;
+        if let Err((code, bad)) = apply_gc_values(&mut resource.gc, &values) {
+            self.send_error(id, code, sequence, bad, 56, 0);
         }
     }
 
@@ -3075,6 +3912,7 @@ impl Server {
         self.windows.contains_key(&xid)
             || self.pixmaps.contains_key(&xid)
             || self.gcs.contains_key(&xid)
+            || self.colormaps.contains_key(&xid)
             || self.pictures.contains_key(&xid)
             || self.regions.contains_key(&xid)
             || self.damage_monitors.contains_key(&xid)
@@ -3278,6 +4116,17 @@ impl Server {
             window.selections.remove(&id);
             window.shape.selected.remove(&id);
         }
+        // Close-down retires this connection's maps after its own selections
+        // are gone, so surviving windows clear without notifying it (C-152).
+        let owned_colormaps: Vec<u32> = self
+            .colormaps
+            .iter()
+            .filter(|(_, map)| map.owner == id)
+            .map(|(map, _)| *map)
+            .collect();
+        for colormap in owned_colormaps {
+            self.retire_colormap(colormap, None);
+        }
         self.release_client_pictures(id);
         let owned_pixmaps: Vec<u32> = self
             .pixmaps
@@ -3357,24 +4206,69 @@ fn validate_value_mask(
     Ok(())
 }
 
-fn gc_from_values(request: &CreateGCRequest) -> Result<Gc, u32> {
-    let mut gc = Gc::default();
-    if let Some(value) = request.value_list.function {
+/// The GC values this subset reads; each field is present only when the
+/// request mask named it.
+#[derive(Default)]
+struct GcValues {
+    function: Option<u32>,
+    plane_mask: Option<u32>,
+    foreground: Option<u32>,
+    background: Option<u32>,
+    fill_style: Option<u32>,
+    tile: Option<u32>,
+    subwindow_mode: Option<u32>,
+    graphics_exposures: Option<u32>,
+}
+
+/// Validate and apply one GC value list atomically (C-147): invalid booleans
+/// and enums are `BadValue`, defined-but-unsupported values are
+/// `BadImplementation`.
+fn apply_gc_values(gc: &mut Gc, values: &GcValues) -> Result<(), (u8, u32)> {
+    let mut next = *gc;
+    if let Some(value) = values.function {
         if value > 15 {
-            return Err(value);
+            return Err((ERROR_VALUE, value));
         }
-        gc.function = value as u8;
+        next.function = value as u8;
     }
-    if let Some(value) = request.value_list.plane_mask {
-        gc.plane_mask = value;
+    if let Some(value) = values.plane_mask {
+        next.plane_mask = value;
     }
-    if let Some(value) = request.value_list.foreground {
-        gc.foreground = value;
+    if let Some(value) = values.foreground {
+        next.foreground = value;
     }
-    if let Some(value) = request.value_list.background {
-        gc.background = value & PIXEL_MASK;
+    if let Some(value) = values.background {
+        next.background = value & PIXEL_MASK;
     }
-    Ok(gc)
+    if let Some(value) = values.fill_style {
+        // 0=Solid and 1=Tiled are the admitted styles; the other defined
+        // styles need stipple or tile resources (C-147).
+        if value > 3 {
+            return Err((ERROR_VALUE, value));
+        }
+        if value > 1 {
+            return Err((ERROR_IMPLEMENTATION, value));
+        }
+    }
+    if let Some(value) = values.tile {
+        return Err((ERROR_IMPLEMENTATION, value));
+    }
+    if let Some(value) = values.subwindow_mode {
+        if value > 1 {
+            return Err((ERROR_VALUE, value));
+        }
+        if value == 1 {
+            return Err((ERROR_IMPLEMENTATION, value));
+        }
+    }
+    if let Some(value) = values.graphics_exposures {
+        if value > 1 {
+            return Err((ERROR_VALUE, value));
+        }
+        next.graphics_exposures = value == 1;
+    }
+    *gc = next;
+    Ok(())
 }
 
 fn list_extensions_reply(order: ByteOrder, sequence: u16, names: &[&[u8]]) -> Vec<u8> {
@@ -3444,6 +4338,7 @@ fn configure_notify(
     event: u32,
     window: u32,
     geometry: (i16, i16, u16, u16, u16),
+    above: u32,
 ) -> [u8; 32] {
     let (x, y, width, height, border_width) = geometry;
     let mut bytes = [0u8; 32];
@@ -3451,8 +4346,7 @@ fn configure_notify(
     bytes[2..4].copy_from_slice(&order.put_u16(sequence));
     bytes[4..8].copy_from_slice(&order.put_u32(event));
     bytes[8..12].copy_from_slice(&order.put_u32(window));
-    // `above` is zero: stacking operands are outside the subset.
-    bytes[12..16].copy_from_slice(&order.put_u32(0));
+    bytes[12..16].copy_from_slice(&order.put_u32(above));
     bytes[16..18].copy_from_slice(&order.put_u16(x as u16));
     bytes[18..20].copy_from_slice(&order.put_u16(y as u16));
     bytes[20..22].copy_from_slice(&order.put_u16(width));
@@ -3511,6 +4405,97 @@ fn property_notify(
     bytes[8..12].copy_from_slice(&order.put_u32(atom));
     bytes[12..16].copy_from_slice(&order.put_u32(time));
     bytes[16] = state;
+    bytes
+}
+
+/// `ClientMessage` (33) re-encoded for the recipient with the synthetic bit
+/// and recipient sequence; format-8 payloads stay byte-identical (C-144).
+fn client_message_event(
+    recipient: ByteOrder,
+    sender: ByteOrder,
+    sequence: u16,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 33 | 0x80;
+    bytes[1] = payload[1];
+    bytes[2..4].copy_from_slice(&recipient.put_u16(sequence));
+    let window = sender.u32([payload[4], payload[5], payload[6], payload[7]]);
+    let message_type = sender.u32([payload[8], payload[9], payload[10], payload[11]]);
+    bytes[4..8].copy_from_slice(&recipient.put_u32(window));
+    bytes[8..12].copy_from_slice(&recipient.put_u32(message_type));
+    match payload[1] {
+        16 => {
+            for index in 0..10 {
+                let offset = 12 + index * 2;
+                let value = sender.u16([payload[offset], payload[offset + 1]]);
+                bytes[offset..offset + 2].copy_from_slice(&recipient.put_u16(value));
+            }
+        }
+        32 => {
+            for index in 0..5 {
+                let offset = 12 + index * 4;
+                let value = sender.u32([
+                    payload[offset],
+                    payload[offset + 1],
+                    payload[offset + 2],
+                    payload[offset + 3],
+                ]);
+                bytes[offset..offset + 4].copy_from_slice(&recipient.put_u32(value));
+            }
+        }
+        _ => bytes[12..32].copy_from_slice(&payload[12..32]),
+    }
+    bytes
+}
+
+/// `ColormapNotify` (32) with `NewValue` and the uninstalled state (C-153).
+fn colormap_notify(order: ByteOrder, sequence: u16, window: u32, colormap: u32) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 32;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(window));
+    bytes[8..12].copy_from_slice(&order.put_u32(colormap));
+    bytes[12] = 1;
+    bytes[13] = 0;
+    bytes
+}
+
+/// `GraphicsExposure` (13): one destination-local hole rectangle with the
+/// number of events that follow it (C-148).
+#[allow(clippy::too_many_arguments)]
+fn graphics_exposure_event(
+    order: ByteOrder,
+    sequence: u16,
+    drawable: u32,
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    count: u16,
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 13;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(drawable));
+    bytes[8..10].copy_from_slice(&order.put_u16(x as u16));
+    bytes[10..12].copy_from_slice(&order.put_u16(y as u16));
+    bytes[12..14].copy_from_slice(&order.put_u16(width));
+    bytes[14..16].copy_from_slice(&order.put_u16(height));
+    bytes[16..18].copy_from_slice(&order.put_u16(0));
+    bytes[18..20].copy_from_slice(&order.put_u16(count));
+    bytes[20] = 62;
+    bytes
+}
+
+/// `NoExposure` (14) for a copy with no holes (C-148).
+fn no_exposure_event(order: ByteOrder, sequence: u16, drawable: u32) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 14;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(drawable));
+    bytes[8..10].copy_from_slice(&order.put_u16(0));
+    bytes[10] = 62;
     bytes
 }
 

@@ -7,6 +7,8 @@ pub struct Gc {
     pub plane_mask: u32,
     pub foreground: u32,
     pub background: u32,
+    /// Whether `CopyArea` emits `GraphicsExposure`/`NoExposure` (C-147).
+    pub graphics_exposures: bool,
 }
 
 impl Default for Gc {
@@ -16,6 +18,7 @@ impl Default for Gc {
             plane_mask: 0xFFFF_FFFF,
             foreground: 0,
             background: 0,
+            graphics_exposures: true,
         }
     }
 }

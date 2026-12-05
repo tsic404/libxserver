@@ -13,6 +13,7 @@ pub const CW_BIT_GRAVITY: u32 = 1 << 4;
 pub const CW_OVERRIDE_REDIRECT: u32 = 1 << 9;
 pub const CW_EVENT_MASK: u32 = 1 << 11;
 pub const CW_COLORMAP: u32 = 1 << 13;
+pub const CW_CURSOR: u32 = 1 << 14;
 
 pub const ERROR_ATOM: u8 = 5;
 pub const ERROR_ALLOC: u8 = 11;
@@ -37,6 +38,10 @@ pub const GC_FUNCTION: u32 = 1 << 0;
 pub const GC_PLANE_MASK: u32 = 1 << 1;
 pub const GC_FOREGROUND: u32 = 1 << 2;
 pub const GC_BACKGROUND: u32 = 1 << 3;
+pub const GC_FILL_STYLE: u32 = 1 << 8;
+pub const GC_TILE: u32 = 1 << 10;
+pub const GC_SUBWINDOW_MODE: u32 = 1 << 15;
+pub const GC_GRAPHICS_EXPOSURES: u32 = 1 << 16;
 
 pub const INPUT_OUTPUT: u16 = 1;
 pub const INPUT_ONLY: u16 = 2;
@@ -49,6 +54,7 @@ pub struct WindowAttributes {
     pub override_redirect: Option<bool>,
     pub event_mask: Option<u32>,
     pub colormap: Option<u32>,
+    pub cursor: Option<u32>,
 }
 
 impl Default for WindowAttributes {
@@ -61,6 +67,7 @@ impl Default for WindowAttributes {
             override_redirect: None,
             event_mask: None,
             colormap: None,
+            cursor: None,
         }
     }
 }
@@ -94,6 +101,10 @@ fn attribute_mask_and_values(order: Order, attributes: &WindowAttributes) -> (u3
     }
     if let Some(value) = attributes.colormap {
         mask |= CW_COLORMAP;
+        values.push(value);
+    }
+    if let Some(value) = attributes.cursor {
+        mask |= CW_CURSOR;
         values.push(value);
     }
     let _ = order;
@@ -788,4 +799,310 @@ pub fn parse_expose(order: Order, event: &[u8]) -> Expose {
         height: order.u16(&event[14..16]),
         count: order.u16(&event[16..18]),
     }
+}
+
+pub fn unmap_window(order: Order, window: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(10)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, window)
+        .done()
+}
+
+// --------------------------------------------- GTK3 probe core closure
+
+pub fn get_atom_name(order: Order, atom: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(17)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, atom)
+        .done()
+}
+
+pub fn parse_atom_name(order: Order, reply: &[u8]) -> Vec<u8> {
+    assert_eq!(reply[0], 1, "GetAtomName reply type");
+    let length = order.u16(&reply[8..10]) as usize;
+    assert_eq!(
+        order.u32(&reply[4..8]) as usize,
+        length.div_ceil(4),
+        "GetAtomName reply length field"
+    );
+    assert_eq!(
+        reply.len(),
+        32 + length.div_ceil(4) * 4,
+        "GetAtomName reply byte length"
+    );
+    let name = reply[32..32 + length].to_vec();
+    for pad in &reply[32 + length..] {
+        assert_eq!(*pad, 0, "GetAtomName padding is not zero");
+    }
+    name
+}
+
+pub fn send_event(
+    order: Order,
+    propagate: u8,
+    destination: u32,
+    event_mask: u32,
+    event: &[u8; 32],
+) -> Vec<u8> {
+    Raw::new()
+        .u8(25)
+        .u8(propagate)
+        .u16(order, 11)
+        .u32(order, destination)
+        .u32(order, event_mask)
+        .raw(event)
+        .done()
+}
+
+pub fn client_message_8(order: Order, window: u32, message_type: u32, data: &[u8; 20]) -> [u8; 32] {
+    let mut event = [0u8; 32];
+    event[0] = 33;
+    event[1] = 8;
+    event[4..8].copy_from_slice(&order.put_u32(window));
+    event[8..12].copy_from_slice(&order.put_u32(message_type));
+    event[12..32].copy_from_slice(data);
+    event
+}
+
+pub fn client_message_16(
+    order: Order,
+    window: u32,
+    message_type: u32,
+    data: &[u16; 10],
+) -> [u8; 32] {
+    let mut event = [0u8; 32];
+    event[0] = 33;
+    event[1] = 16;
+    event[4..8].copy_from_slice(&order.put_u32(window));
+    event[8..12].copy_from_slice(&order.put_u32(message_type));
+    for (index, value) in data.iter().enumerate() {
+        let offset = 12 + index * 2;
+        event[offset..offset + 2].copy_from_slice(&order.put_u16(*value));
+    }
+    event
+}
+
+pub fn client_message_32(
+    order: Order,
+    window: u32,
+    message_type: u32,
+    data: &[u32; 5],
+) -> [u8; 32] {
+    let mut event = [0u8; 32];
+    event[0] = 33;
+    event[1] = 32;
+    event[4..8].copy_from_slice(&order.put_u32(window));
+    event[8..12].copy_from_slice(&order.put_u32(message_type));
+    for (index, value) in data.iter().enumerate() {
+        let offset = 12 + index * 4;
+        event[offset..offset + 4].copy_from_slice(&order.put_u32(*value));
+    }
+    event
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientMessage {
+    pub synthetic: bool,
+    pub format: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub message_type: u32,
+    pub data8: [u8; 20],
+    pub data16: [u16; 10],
+    pub data32: [u32; 5],
+}
+
+pub fn parse_client_message(order: Order, event: &[u8]) -> ClientMessage {
+    assert_eq!(event[0] & 0x7F, 33, "expected ClientMessage");
+    let mut message = ClientMessage {
+        synthetic: event[0] & 0x80 != 0,
+        format: event[1],
+        sequence: order.u16(&event[2..4]),
+        window: order.u32(&event[4..8]),
+        message_type: order.u32(&event[8..12]),
+        data8: [0; 20],
+        data16: [0; 10],
+        data32: [0; 5],
+    };
+    message.data8.copy_from_slice(&event[12..32]);
+    for index in 0..10 {
+        message.data16[index] = order.u16(&event[12 + index * 2..14 + index * 2]);
+    }
+    for index in 0..5 {
+        message.data32[index] = order.u32(&event[12 + index * 4..16 + index * 4]);
+    }
+    message
+}
+
+pub fn translate_coordinates(order: Order, src: u32, dst: u32, x: i16, y: i16) -> Vec<u8> {
+    Raw::new()
+        .u8(40)
+        .u8(0)
+        .u16(order, 4)
+        .u32(order, src)
+        .u32(order, dst)
+        .i16(order, x)
+        .i16(order, y)
+        .done()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Translated {
+    pub same_screen: bool,
+    pub child: u32,
+    pub dst_x: i16,
+    pub dst_y: i16,
+}
+
+pub fn parse_translate_coordinates(order: Order, reply: &[u8]) -> Translated {
+    assert_eq!(reply[0], 1, "TranslateCoordinates reply type");
+    assert_eq!(reply.len(), 32, "TranslateCoordinates reply length");
+    assert_eq!(
+        order.u32(&reply[4..8]),
+        0,
+        "TranslateCoordinates extra units"
+    );
+    Translated {
+        same_screen: reply[1] != 0,
+        child: order.u32(&reply[8..12]),
+        dst_x: order.u16(&reply[12..14]) as i16,
+        dst_y: order.u16(&reply[14..16]) as i16,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn copy_area(
+    order: Order,
+    src: u32,
+    dst: u32,
+    gc: u32,
+    src_x: i16,
+    src_y: i16,
+    dst_x: i16,
+    dst_y: i16,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    Raw::new()
+        .u8(62)
+        .u8(0)
+        .u16(order, 7)
+        .u32(order, src)
+        .u32(order, dst)
+        .u32(order, gc)
+        .i16(order, src_x)
+        .i16(order, src_y)
+        .i16(order, dst_x)
+        .i16(order, dst_y)
+        .u16(order, width)
+        .u16(order, height)
+        .done()
+}
+
+pub fn create_colormap(order: Order, alloc: u8, mid: u32, window: u32, visual: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(78)
+        .u8(alloc)
+        .u16(order, 4)
+        .u32(order, mid)
+        .u32(order, window)
+        .u32(order, visual)
+        .done()
+}
+
+pub fn free_colormap(order: Order, cmap: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(79)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, cmap)
+        .done()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColormapNotice {
+    pub sequence: u16,
+    pub window: u32,
+    pub colormap: u32,
+    pub new_value: bool,
+    pub state: u8,
+}
+
+pub fn parse_colormap_notify(order: Order, event: &[u8]) -> ColormapNotice {
+    assert_eq!(event[0], 32, "expected ColormapNotify");
+    ColormapNotice {
+        sequence: order.u16(&event[2..4]),
+        window: order.u32(&event[4..8]),
+        colormap: order.u32(&event[8..12]),
+        new_value: event[12] != 0,
+        state: event[13],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsExposure {
+    pub sequence: u16,
+    pub drawable: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub minor: u16,
+    pub major: u8,
+    pub count: u16,
+}
+
+pub fn parse_graphics_exposure(order: Order, event: &[u8]) -> GraphicsExposure {
+    assert_eq!(event[0], 13, "expected GraphicsExposure");
+    GraphicsExposure {
+        sequence: order.u16(&event[2..4]),
+        drawable: order.u32(&event[4..8]),
+        x: order.u16(&event[8..10]) as i16,
+        y: order.u16(&event[10..12]) as i16,
+        width: order.u16(&event[12..14]),
+        height: order.u16(&event[14..16]),
+        minor: order.u16(&event[16..18]),
+        count: order.u16(&event[18..20]),
+        major: event[20],
+    }
+}
+
+pub fn parse_no_exposure(order: Order, event: &[u8]) -> (u16, u32, u8) {
+    assert_eq!(event[0], 14, "expected NoExposure");
+    (order.u16(&event[2..4]), order.u32(&event[4..8]), event[10])
+}
+
+/// `ConfigureWindow` with optional Sibling/StackMode only.
+pub fn configure_window_stack(
+    order: Order,
+    window: u32,
+    sibling: Option<u32>,
+    stack_mode: Option<u32>,
+) -> Vec<u8> {
+    let mut mask = 0u32;
+    let mut values = Vec::new();
+    if let Some(value) = sibling {
+        mask |= 1 << 5;
+        values.push(value);
+    }
+    if let Some(value) = stack_mode {
+        mask |= 1 << 6;
+        values.push(value);
+    }
+    let units = 3 + values.len() as u16;
+    let mut raw = Raw::new()
+        .u8(12)
+        .u8(0)
+        .u16(order, units)
+        .u32(order, window)
+        .u16(order, mask as u16)
+        .pad(2);
+    for value in values {
+        raw = raw.u32(order, value);
+    }
+    raw.done()
 }

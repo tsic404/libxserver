@@ -568,6 +568,58 @@ pub fn decode_configure_window_request(order: ByteOrder, frame: &[u8]) -> WireRe
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CopyAreaRequest {
+    pub src_drawable: u32,
+    pub dst_drawable: u32,
+    pub gc: u32,
+    pub src_x: i16,
+    pub src_y: i16,
+    pub dst_x: i16,
+    pub dst_y: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn decode_copy_area_request(order: ByteOrder, frame: &[u8]) -> WireResult<CopyAreaRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(62, false)?;
+    c.require_units(7)?;
+    let src_drawable = c.read_u32()?;
+    let dst_drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    let src_x = c.read_i16()?;
+    let src_y = c.read_i16()?;
+    let dst_x = c.read_i16()?;
+    let dst_y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    c.expect_end()?;
+    Ok(CopyAreaRequest { src_drawable, dst_drawable, gc, src_x, src_y, dst_x, dst_y, width, height })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateColormapRequest {
+    pub alloc: u8,
+    pub mid: u32,
+    pub window: u32,
+    pub visual: u32,
+}
+
+pub fn decode_create_colormap_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateColormapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(78, false)?;
+    c.require_units(4)?;
+    let alloc = header.data;
+    let mid = c.read_u32()?;
+    let window = c.read_u32()?;
+    let visual = c.read_u32()?;
+    c.expect_end()?;
+    Ok(CreateColormapRequest { alloc, mid, window, visual })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateGCRequest {
     pub cid: u32,
     pub drawable: u32,
@@ -847,6 +899,21 @@ pub fn decode_destroy_window_request(order: ByteOrder, frame: &[u8]) -> WireResu
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FreeColormapRequest {
+    pub cmap: u32,
+}
+
+pub fn decode_free_colormap_request(order: ByteOrder, frame: &[u8]) -> WireResult<FreeColormapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(79, false)?;
+    c.require_units(2)?;
+    let cmap = c.read_u32()?;
+    c.expect_end()?;
+    Ok(FreeColormapRequest { cmap })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FreeGCRequest {
     pub gc: u32,
 }
@@ -875,6 +942,51 @@ pub fn decode_free_pixmap_request(order: ByteOrder, frame: &[u8]) -> WireResult<
     Ok(FreePixmapRequest { pixmap })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetAtomNameRequest {
+    pub atom: u32,
+}
+
+pub fn decode_get_atom_name_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetAtomNameRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(17, false)?;
+    c.require_units(2)?;
+    let atom = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetAtomNameRequest { atom })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetAtomNameReply {
+    pub name: Vec<u8>,
+}
+
+pub const GET_ATOM_NAME_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_atom_name_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetAtomNameReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let name_len = c.read_u16()? as usize;
+    c.skip(22)?;
+    let mut name = vec![0u8; name_len];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(GetAtomNameReply { name })
+}
+
+
+pub fn encode_get_atom_name_reply(order: ByteOrder, sequence: u16, value: &GetAtomNameReply) -> WireResult<Vec<u8>> {
+    let name_len = value.name.len();
+    if name_len > u16::MAX as usize { return Err(WireError::value_too_large("name_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + name_len.div_ceil(4) * 4)?;
+    w.write_u16(name_len as u16)?;
+    w.pad(22)?;
+    w.write_bytes(&value.name)?;
+    w.pad((4 - (value.name.len() % 4)) % 4)?;
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetGeometryRequest {
@@ -1785,6 +1897,34 @@ pub fn encode_query_pointer_reply(order: ByteOrder, sequence: u16, value: &Query
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SendEventRequest {
+    pub propagate: u8,
+    pub destination: u32,
+    pub event_mask: u32,
+    pub event: Vec<u8>,
+}
+
+pub fn decode_send_event_request(order: ByteOrder, frame: &[u8]) -> WireResult<SendEventRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(25, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let propagate = header.data;
+    let destination = c.read_u32()?;
+    let event_mask = c.read_u32()?;
+    if !c.remaining().is_multiple_of(1) {
+        return Err(WireError::bad_length("event", c.remaining() as u32));
+    }
+    let count = c.remaining() / 1;
+    let mut event = Vec::with_capacity(count);
+    for _ in 0..count {
+        event.push(c.read_u8()?);
+    }
+    c.expect_end()?;
+    Ok(SendEventRequest { propagate, destination, event_mask, event })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SetInputFocusRequest {
     pub revert_to: u8,
     pub focus: u32,
@@ -1802,6 +1942,58 @@ pub fn decode_set_input_focus_request(order: ByteOrder, frame: &[u8]) -> WireRes
     Ok(SetInputFocusRequest { revert_to, focus, time })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranslateCoordinatesRequest {
+    pub src_window: u32,
+    pub dst_window: u32,
+    pub src_x: i16,
+    pub src_y: i16,
+}
+
+pub fn decode_translate_coordinates_request(order: ByteOrder, frame: &[u8]) -> WireResult<TranslateCoordinatesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(40, false)?;
+    c.require_units(4)?;
+    let src_window = c.read_u32()?;
+    let dst_window = c.read_u32()?;
+    let src_x = c.read_i16()?;
+    let src_y = c.read_i16()?;
+    c.expect_end()?;
+    Ok(TranslateCoordinatesRequest { src_window, dst_window, src_x, src_y })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranslateCoordinatesReply {
+    pub same_screen: u8,
+    pub child: u32,
+    pub dst_x: i16,
+    pub dst_y: i16,
+}
+
+pub const TRANSLATE_COORDINATES_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_translate_coordinates_reply(order: ByteOrder, frame: &[u8]) -> WireResult<TranslateCoordinatesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("TranslateCoordinatesReply", header.extra_units)); }
+    let same_screen = header.data;
+    let child = c.read_u32()?;
+    let dst_x = c.read_i16()?;
+    let dst_y = c.read_i16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(TranslateCoordinatesReply { same_screen, child, dst_x, dst_y })
+}
+
+
+pub fn encode_translate_coordinates_reply(order: ByteOrder, sequence: u16, value: &TranslateCoordinatesReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.same_screen, sequence, 32)?;
+    w.write_u32(value.child)?;
+    w.write_i16(value.dst_x)?;
+    w.write_i16(value.dst_y)?;
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UngrabKeyboardRequest {

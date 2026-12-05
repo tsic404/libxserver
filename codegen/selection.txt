@@ -31,6 +31,12 @@ core GetImage
 core ClearArea
 core PutImage
 core QueryColors
+core GetAtomName
+core SendEvent
+core TranslateCoordinates
+core CopyArea
+core CreateColormap
+core FreeColormap
 core UnmapWindow
 core GrabPointer
 core UngrabPointer
