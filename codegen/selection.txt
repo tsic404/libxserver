@@ -6,6 +6,12 @@
 core CreateWindow
 core ConfigureWindow
 core ChangeWindowAttributes
+# G9 core startup subset, available in every profile (C-138-C-141).
+core GetWindowAttributes
+core DeleteProperty
+core GetSelectionOwner
+core GrabServer
+core UngrabServer
 core DestroyWindow
 core MapWindow
 core MapSubwindows

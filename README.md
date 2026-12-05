@@ -63,6 +63,11 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetProperty`, the depth-1 `XYPixmap` upload, the `ClearArea` /
   `MapSubwindows` / `Expose` visibility sequence, and default-map color
   queries; the unit cases live in `tests/native_startup.rs`.
+- The G9 core startup requests are served in every profile:
+  `GetWindowAttributes`, `DeleteProperty` with `Deleted` notifications,
+  `GetSelectionOwner` always reporting no owner, and the void
+  `GrabServer`/`UngrabServer` pair; the unit cases live in
+  `tests/g9_core_startup.rs`.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
@@ -105,9 +110,11 @@ ADR-002). G6 is pinned at `186f107c2042c2cd523e1f7795ddcef7c1d6a021`
 `d7db6e81491f9d8d5061ca698218f126d934ce02` (C-72–C-84; AC-73–AC-84;
 TC-121–TC-142). The native `xeyes` startup addendum is pinned at
 `536cd848ddf887a233808458c093331e43ed34f4` (C-47–C-57; AC-43,
-AC-50–AC-55; TC-70, TC-79–TC-86), and ADR-003 landed at
+AC-50–AC-55; TC-70, TC-79–TC-86), ADR-003 landed at
 `6aed8215a645762276f75bb0717f2c4740eca8eb` (C-13, C-36–C-37, C-60–C-61;
-AC-62, AC-85–AC-86; TC-104, TC-143–TC-144). The declared and locked wire
+AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and the G9 core startup addendum
+is pinned at `806d9e61c70badf542ec70393ab7722d22823776` (C-138–C-141;
+AC-138–AC-142). The declared and locked wire
 subset
 is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
