@@ -20,6 +20,7 @@ pub const ERROR_MATCH: u8 = 8;
 pub const ERROR_DRAWABLE: u8 = 9;
 pub const ERROR_COLORMAP: u8 = 12;
 pub const ERROR_GCONTEXT: u8 = 13;
+pub const ERROR_REQUEST: u8 = 1;
 pub const ERROR_LENGTH: u8 = 16;
 pub const ERROR_VALUE: u8 = 2;
 pub const ERROR_WINDOW: u8 = 3;
@@ -333,6 +334,126 @@ pub fn parse_geometry(order: Order, reply: &[u8]) -> Geometry {
         height: order.u16(&reply[18..20]),
         border_width: order.u16(&reply[20..22]),
     }
+}
+
+pub fn get_window_attributes(order: Order, window: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(3)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, window)
+        .done()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowAttributeReply {
+    pub backing_store: u8,
+    pub visual: u32,
+    pub class: u16,
+    pub bit_gravity: u8,
+    pub win_gravity: u8,
+    pub backing_planes: u32,
+    pub backing_pixel: u32,
+    pub save_under: u8,
+    pub map_is_installed: u8,
+    pub map_state: u8,
+    pub override_redirect: u8,
+    pub colormap: u32,
+    pub all_event_masks: u32,
+    pub your_event_mask: u32,
+    pub do_not_propagate_mask: u16,
+}
+
+pub fn parse_window_attributes(order: Order, reply: &[u8]) -> WindowAttributeReply {
+    assert_eq!(reply.len(), 44, "GetWindowAttributes reply size");
+    assert_eq!(reply[0], 1, "GetWindowAttributes reply type");
+    assert_eq!(order.u32(&reply[4..8]), 3, "GetWindowAttributes length");
+    WindowAttributeReply {
+        backing_store: reply[1],
+        visual: order.u32(&reply[8..12]),
+        class: order.u16(&reply[12..14]),
+        bit_gravity: reply[14],
+        win_gravity: reply[15],
+        backing_planes: order.u32(&reply[16..20]),
+        backing_pixel: order.u32(&reply[20..24]),
+        save_under: reply[24],
+        map_is_installed: reply[25],
+        map_state: reply[26],
+        override_redirect: reply[27],
+        colormap: order.u32(&reply[28..32]),
+        all_event_masks: order.u32(&reply[32..36]),
+        your_event_mask: order.u32(&reply[36..40]),
+        do_not_propagate_mask: order.u16(&reply[40..42]),
+    }
+}
+
+pub fn delete_property(order: Order, window: u32, property: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(19)
+        .u8(0)
+        .u16(order, 3)
+        .u32(order, window)
+        .u32(order, property)
+        .done()
+}
+
+pub fn get_selection_owner(order: Order, selection: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(23)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, selection)
+        .done()
+}
+
+pub fn parse_selection_owner(order: Order, reply: &[u8]) -> u32 {
+    assert_eq!(reply.len(), 32, "GetSelectionOwner reply size");
+    assert_eq!(reply[0], 1, "GetSelectionOwner reply type");
+    assert_eq!(order.u32(&reply[4..8]), 0, "GetSelectionOwner length");
+    order.u32(&reply[8..12])
+}
+
+pub fn grab_server(order: Order) -> Vec<u8> {
+    Raw::new().u8(36).u8(0).u16(order, 1).done()
+}
+
+pub fn ungrab_server(order: Order) -> Vec<u8> {
+    Raw::new().u8(37).u8(0).u16(order, 1).done()
+}
+
+/// `SetSelectionOwner`, deliberately outside the served subset: valid operands
+/// must still answer `BadRequest` (C-140).
+pub fn set_selection_owner(order: Order, owner: u32, selection: u32, time: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(22)
+        .u8(0)
+        .u16(order, 4)
+        .u32(order, owner)
+        .u32(order, selection)
+        .u32(order, time)
+        .done()
+}
+
+/// `ConvertSelection`, deliberately outside the served subset (C-140).
+#[allow(clippy::too_many_arguments)]
+pub fn convert_selection(
+    order: Order,
+    requestor: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+    time: u32,
+) -> Vec<u8> {
+    Raw::new()
+        .u8(24)
+        .u8(0)
+        .u16(order, 6)
+        .u32(order, requestor)
+        .u32(order, selection)
+        .u32(order, target)
+        .u32(order, property)
+        .u32(order, time)
+        .done()
 }
 
 pub struct Image {

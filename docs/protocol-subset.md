@@ -1,4 +1,4 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, native xeyes startup)
+# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup, native xeyes startup)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
@@ -11,9 +11,12 @@ against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
 (C-72–C-84; AC-73–AC-84; TC-121–TC-142), the native xeyes 1.3.1 startup
 addendum at
 `tsic/libxserver-design@536cd848ddf887a233808458c093331e43ed34f4`
-(C-47–C-57; AC-43, AC-50–AC-55; TC-70, TC-79–TC-86), and the ADR-003 landing at
+(C-47–C-57; AC-43, AC-50–AC-55; TC-70, TC-79–TC-86), the ADR-003 landing at
 `tsic/libxserver-design@6aed8215a645762276f75bb0717f2c4740eca8eb`
-(C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144).
+(C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and
+the G9 core startup addendum at
+`tsic/libxserver-design@806d9e61c70badf542ec70393ab7722d22823776`
+(C-138–C-141; AC-138–AC-142).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -41,6 +44,7 @@ design-contract change, not an implementation detail.
 |---|---|---|
 | `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None`, `Colormap` equal to the setup default map, `BitGravity=NorthWest`, borders and event masks (C-53) |
 | `ChangeWindowAttributes` | 2 | `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`; creation-only startup attributes are rejected here |
+| `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, default colormap and installed status, backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138) |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
 | `MapWindow` | 8 | Idempotent map state and `MapNotify`; a window that becomes viewable, and its newly viewable children, receive `Expose` after the map notifications (C-56); `BadAlloc` when pixel storage or surface identities are exhausted |
 | `MapSubwindows` | 9 | Maps unmapped immediate children from the top of the stacking order without mapping the parent or already mapped children; children under an unmapped parent stay unviewable (C-55) |
@@ -48,11 +52,15 @@ design-contract change, not an implementation detail.
 | `GetGeometry` | 14 | Windows and pixmaps; `InputOnly` reports depth 0 and border 0 |
 | `InternAtom` | 16 | Exact-name lookup; `only-if-exists` returns `None` without creating; predefined names keep their X11 IDs and interned names keep one ID per instance (C-47) |
 | `ChangeProperty` | 18 | `Replace` only: stores the type, format 8/16/32 and payload, preserving `STRING` bytes and decoding format 32 in client order; each commit sends one `PropertyNotify` to `PropertyChange` subscribers (C-49, C-50) |
+| `DeleteProperty` | 19 | Removes one committed property without a reply and keeps the atom defined; each `PropertyChange` subscriber gets one `PropertyNotify` with `state = Deleted` only for an actual removal, while an absent property is a successful no-op; a non-window XID is `BadWindow`, `None` or an undefined atom is `BadAtom` (C-139) |
 | `GetProperty` | 20 | `delete=False`; `long-offset`/`long-length` window, empty reply with type `None` and format 0 for an absent property, and no allocation from the read limit (C-48) |
+| `GetSelectionOwner` | 23 | Every defined selection atom reports owner `None` in a 32-byte reply without creating atom or ownership state; `None` or an undefined atom is `BadAtom` (C-140) |
 | `GrabPointer` | 26 | Active pointer grab while the seat is active; `confine_to` and `cursor` must be zero |
 | `UngrabPointer` | 27 | Ends the pointer grab |
 | `GrabKeyboard` | 31 | Active keyboard grab while the seat is active; `Access` if a grab is already active |
 | `UngrabKeyboard` | 32 | Ends the keyboard grab |
+| `GrabServer` | 36 | Void no-op that consumes a sequence number without a reply, event or exclusivity (C-141) |
+| `UngrabServer` | 37 | Void no-op that consumes a sequence number without a reply or event (C-141) |
 | `QueryPointer` | 38 | Root and window coordinates; button/modifier mask is zero while the seat is inactive |
 | `SetInputFocus` | 42 | `None`, `PointerRoot`, or a viewable window with revert `None`/`PointerRoot`/`Parent`; `BadImplementation` while the seat is inactive |
 | `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
@@ -85,8 +93,10 @@ and `MapNotify` (19) are emitted to `StructureNotify` (1<<17) and
 `Expose` (12) is delivered to `Exposure` (1<<15) selections of newly viewable
 windows after their map notifications, with window-local rectangles whose
 contiguous batch ends at `count = 0` (C-56). `PropertyNotify` (28) is delivered
-to `PropertyChange` (1<<22) selections on each committed property replacement,
-before mapping included, with `state = NewValue` and the server time (C-50).
+to `PropertyChange` (1<<22) selections on each committed property replacement
+with `state = NewValue` and on an actual property removal with
+`state = Deleted`, before mapping included, carrying the server time
+(C-50, C-139).
 Both use the recipient connection's byte order and last processed sequence.
 
 The input subset emits `KeyPress` (2), `KeyRelease` (3), `ButtonPress` (4),

@@ -815,6 +815,23 @@ pub fn decode_create_window_request(order: ByteOrder, frame: &[u8]) -> WireResul
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeletePropertyRequest {
+    pub window: u32,
+    pub property: u32,
+}
+
+pub fn decode_delete_property_request(order: ByteOrder, frame: &[u8]) -> WireResult<DeletePropertyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(19, false)?;
+    c.require_units(3)?;
+    let window = c.read_u32()?;
+    let property = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DeletePropertyRequest { window, property })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DestroyWindowRequest {
     pub window: u32,
 }
@@ -1071,6 +1088,125 @@ pub fn encode_get_property_reply(order: ByteOrder, sequence: u16, value: &GetPro
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetSelectionOwnerRequest {
+    pub selection: u32,
+}
+
+pub fn decode_get_selection_owner_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetSelectionOwnerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(23, false)?;
+    c.require_units(2)?;
+    let selection = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetSelectionOwnerRequest { selection })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetSelectionOwnerReply {
+    pub owner: u32,
+}
+
+pub const GET_SELECTION_OWNER_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_selection_owner_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetSelectionOwnerReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetSelectionOwnerReply", header.extra_units)); }
+    let owner = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetSelectionOwnerReply { owner })
+}
+
+
+pub fn encode_get_selection_owner_reply(order: ByteOrder, sequence: u16, value: &GetSelectionOwnerReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.owner)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetWindowAttributesRequest {
+    pub window: u32,
+}
+
+pub fn decode_get_window_attributes_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetWindowAttributesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(3, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetWindowAttributesRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetWindowAttributesReply {
+    pub backing_store: u8,
+    pub visual: u32,
+    pub class: u16,
+    pub bit_gravity: u8,
+    pub win_gravity: u8,
+    pub backing_planes: u32,
+    pub backing_pixel: u32,
+    pub save_under: u8,
+    pub map_is_installed: u8,
+    pub map_state: u8,
+    pub override_redirect: u8,
+    pub colormap: u32,
+    pub all_event_masks: u32,
+    pub your_event_mask: u32,
+    pub do_not_propagate_mask: u16,
+}
+
+pub const GET_WINDOW_ATTRIBUTES_REPLY_MIN_BYTES: usize = 44;
+pub fn decode_get_window_attributes_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetWindowAttributesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.total != 44 { return Err(WireError::bad_length("GetWindowAttributesReply", header.extra_units)); }
+    let backing_store = header.data;
+    let visual = c.read_u32()?;
+    let class = c.read_u16()?;
+    let bit_gravity = c.read_u8()?;
+    let win_gravity = c.read_u8()?;
+    let backing_planes = c.read_u32()?;
+    let backing_pixel = c.read_u32()?;
+    let save_under = c.read_u8()?;
+    let map_is_installed = c.read_u8()?;
+    let map_state = c.read_u8()?;
+    let override_redirect = c.read_u8()?;
+    let colormap = c.read_u32()?;
+    let all_event_masks = c.read_u32()?;
+    let your_event_mask = c.read_u32()?;
+    let do_not_propagate_mask = c.read_u16()?;
+    c.skip(2)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetWindowAttributesReply { backing_store, visual, class, bit_gravity, win_gravity, backing_planes, backing_pixel, save_under, map_is_installed, map_state, override_redirect, colormap, all_event_masks, your_event_mask, do_not_propagate_mask })
+}
+
+
+pub fn encode_get_window_attributes_reply(order: ByteOrder, sequence: u16, value: &GetWindowAttributesReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.backing_store, sequence, 44)?;
+    w.write_u32(value.visual)?;
+    w.write_u16(value.class)?;
+    w.write_u8(value.bit_gravity)?;
+    w.write_u8(value.win_gravity)?;
+    w.write_u32(value.backing_planes)?;
+    w.write_u32(value.backing_pixel)?;
+    w.write_u8(value.save_under)?;
+    w.write_u8(value.map_is_installed)?;
+    w.write_u8(value.map_state)?;
+    w.write_u8(value.override_redirect)?;
+    w.write_u32(value.colormap)?;
+    w.write_u32(value.all_event_masks)?;
+    w.write_u32(value.your_event_mask)?;
+    w.write_u16(value.do_not_propagate_mask)?;
+    w.pad(2)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrabKeyboardRequest {
     pub owner_events: u8,
     pub grab_window: u32,
@@ -1166,6 +1302,19 @@ pub fn encode_grab_pointer_reply(order: ByteOrder, sequence: u16, value: &GrabPo
     let mut w = Writer::reply(order, value.status, sequence, 32)?;
     Ok(w.finish())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabServerRequest {
+}
+
+pub fn decode_grab_server_request(order: ByteOrder, frame: &[u8]) -> WireResult<GrabServerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(36, false)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(GrabServerRequest {  })
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InternAtomRequest {
@@ -1681,6 +1830,19 @@ pub fn decode_ungrab_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResu
     let time = c.read_u32()?;
     c.expect_end()?;
     Ok(UngrabPointerRequest { time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UngrabServerRequest {
+}
+
+pub fn decode_ungrab_server_request(order: ByteOrder, frame: &[u8]) -> WireResult<UngrabServerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(37, false)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(UngrabServerRequest {  })
 }
 
 
