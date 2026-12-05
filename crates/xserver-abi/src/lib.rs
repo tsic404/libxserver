@@ -544,7 +544,7 @@ pub extern "C" fn xsv_destroy(instance: *mut XsvInstance) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xserver_core::profile::ENABLED_XC_MISC;
+    use xserver_core::profile::{ENABLED_XC_MISC, ENABLED_XKB};
 
     const COOKIE: &[u8] = b"abi-cookie";
 
@@ -621,6 +621,22 @@ mod tests {
         assert_eq!(extensions[0].descriptor.name, "XC-MISC");
         assert_eq!(extensions[0].descriptor.major_version, 1);
         assert_eq!(extensions[0].descriptor.minor_version, 1);
+        teardown(instance);
+    }
+
+    #[test]
+    fn version_2_xkb_selection__creates_instance_with_xkeyboard() {
+        let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        cfg.enabled_extensions = ENABLED_XKB;
+        let instance = create(&cfg).expect("XKEYBOARD selection");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        let registry = unsafe { &(*instance).server.registry() };
+        let extensions = registry.extensions();
+        assert_eq!(extensions.len(), 1);
+        assert_eq!(extensions[0].descriptor.name, "XKEYBOARD");
+        assert_eq!(extensions[0].descriptor.major_version, 1);
+        assert_eq!(extensions[0].descriptor.minor_version, 0);
+        assert_eq!(extensions[0].descriptor.request_minors.len(), 11);
         teardown(instance);
     }
 

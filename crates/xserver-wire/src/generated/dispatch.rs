@@ -173,4 +173,18 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
             RequestCodec { name: "SetGCClipRegion", major_opcode: None, minor_opcode: Some(20), codec_only: true },
         ],
     },
+    ExtensionCodec {
+        xname: "XKEYBOARD",
+        name: "xkb",
+        major_version: 1,
+        minor_version: 0,
+        requests: &[
+            RequestCodec { name: "UseExtension", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "GetState", major_opcode: None, minor_opcode: Some(4), codec_only: true },
+            RequestCodec { name: "GetControls", major_opcode: None, minor_opcode: Some(6), codec_only: true },
+            RequestCodec { name: "GetIndicatorState", major_opcode: None, minor_opcode: Some(12), codec_only: true },
+            RequestCodec { name: "GetNamedIndicator", major_opcode: None, minor_opcode: Some(15), codec_only: true },
+            RequestCodec { name: "PerClientFlags", major_opcode: None, minor_opcode: Some(21), codec_only: true },
+        ],
+    },
 ];

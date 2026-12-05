@@ -38,6 +38,8 @@ extern "C" {
 #define XSV_EXTENSION_RENDER (1u << 2)
 /* XFIXES and DAMAGE are selected as a pair (C-84). */
 #define XSV_EXTENSION_XFIXES_DAMAGE (1u << 3)
+/* XKEYBOARD 1.0 read subset, independent of the other bits (C-85). */
+#define XSV_EXTENSION_XKB (1u << 5)
 
 typedef struct xsv_instance xsv_instance;
 

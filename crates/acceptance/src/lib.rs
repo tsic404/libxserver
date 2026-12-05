@@ -63,3 +63,5 @@ pub mod xfixes_damage_codec;
 pub mod xfixes_damage_uat;
 pub mod xfixes_damage_wire;
 pub mod xfixes_region;
+pub mod xkb_protocol;
+pub mod xkb_wire;
