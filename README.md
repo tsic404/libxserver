@@ -71,6 +71,10 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetSelectionOwner` always reporting no owner, and the void
   `GrabServer`/`UngrabServer` pair; the unit cases live in
   `tests/g9_core_startup.rs`.
+- `QueryBestSize` (97) is served in every profile: `LargestCursor` caps
+  each axis at the setup screen size, while `FastestTile` and
+  `FastestStipple` echo the requested dimensions; the unit cases live in
+  `tests/query_best_size.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
   `CopyArea` with exposure and DAMAGE reporting, and client colormaps with

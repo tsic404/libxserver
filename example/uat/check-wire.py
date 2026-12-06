@@ -366,13 +366,7 @@ def request_bytes(request):
 
 
 def unexpected_errors(wire):
-    # `xdpyinfo` probes QueryBestSize, which the frozen design does not cover
-    # (TSI-4966).  It is a diagnostic client, not part of the journey.
-    return [
-        error
-        for error in wire.all_errors
-        if not (error["major"] == 97 and error["code"] == 1)
-    ]
+    return list(wire.all_errors)
 
 
 def check_xeyes(wire):

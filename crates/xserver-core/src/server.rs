@@ -23,21 +23,22 @@ use xserver_wire::generated::core::{
     decode_get_selection_owner_request, decode_get_window_attributes_request,
     decode_grab_server_request, decode_intern_atom_request, decode_list_fonts_with_info_request,
     decode_map_subwindows_request, decode_map_window_request, decode_poly_fill_arc_request,
-    decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_colors_request,
-    decode_query_extension_request, decode_send_event_request,
+    decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_best_size_request,
+    decode_query_colors_request, decode_query_extension_request, decode_send_event_request,
     decode_translate_coordinates_request, decode_ungrab_server_request,
     decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
     encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
     encode_get_window_attributes_reply, encode_intern_atom_reply,
-    encode_list_fonts_with_info_reply, encode_query_colors_reply, encode_query_extension_reply,
-    encode_translate_coordinates_reply, GetAtomNameReply, GetGeometryReply, GetImageReply,
-    GetPropertyReply, GetSelectionOwnerReply, GetWindowAttributesReply, InternAtomReply,
-    ListFontsWithInfoReply, QueryColorsReply, QueryExtensionReply, TranslateCoordinatesReply,
-    CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
-    CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
-    ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE,
-    ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE,
-    ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
+    encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
+    encode_query_extension_reply, encode_translate_coordinates_reply, GetAtomNameReply,
+    GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
+    GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryBestSizeReply,
+    QueryColorsReply, QueryExtensionReply, TranslateCoordinatesReply, CONFIG_WINDOW_MASK_DEFINED,
+    CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL, CW_COLORMAP, CW_CURSOR,
+    CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP,
+    ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
+    ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+    EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
     EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FILL_STYLE, GC_FOREGROUND, GC_FUNCTION,
     GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
@@ -883,6 +884,7 @@ impl Server {
             72 => self.put_image(id, order, sequence, frame),
             62 => self.copy_area(id, order, sequence, frame),
             91 => self.query_colors(id, order, sequence, frame),
+            97 => self.query_best_size(id, order, sequence, frame),
             98 => self.query_extension(id, order, sequence, frame),
             78 => self.create_colormap(id, order, sequence, frame),
             79 => self.free_colormap(id, order, sequence, frame),
@@ -3184,6 +3186,50 @@ impl Server {
         match encode_get_geometry_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 14, 0, error),
+        }
+    }
+
+    /// `QueryBestSize` (C-155, C-156): report the software screen's best
+    /// cursor size, or echo the requested tile and stipple sizes unchanged.
+    fn query_best_size(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_query_best_size_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 97, 0, error);
+                return;
+            }
+        };
+        // C-156 orders the class check before any drawable lookup.
+        if request.class > 2 {
+            self.send_error(id, ERROR_VALUE, sequence, request.class as u32, 97, 0);
+            return;
+        }
+        let input_only = if let Some(window) = self.windows.get(&request.drawable) {
+            window.input_only
+        } else if self.pixmaps.contains_key(&request.drawable) {
+            false
+        } else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 97, 0);
+            return;
+        };
+        let (width, height) = if request.class == 0 {
+            // LargestCursor accepts every live drawable and caps each axis at
+            // the setup screen, not at the drawable extent (C-155).
+            (
+                request.width.min(self.root_width),
+                request.height.min(self.root_height),
+            )
+        } else {
+            if input_only {
+                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 97, 0);
+                return;
+            }
+            (request.width, request.height)
+        };
+        let reply = QueryBestSizeReply { width, height };
+        match encode_query_best_size_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 97, 0, error),
         }
     }
 

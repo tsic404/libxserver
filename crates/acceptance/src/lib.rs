@@ -29,6 +29,7 @@ pub mod pixel_budget;
 pub mod present;
 pub mod probe_depths;
 pub mod profile_selection;
+pub mod query_best_size;
 pub mod randr_protocol;
 pub mod randr_wire;
 pub mod region_oracle;

@@ -1695,6 +1695,53 @@ pub fn decode_put_image_request(order: ByteOrder, frame: &[u8]) -> WireResult<Pu
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryBestSizeRequest {
+    pub class: u8,
+    pub drawable: u32,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn decode_query_best_size_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryBestSizeRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(97, false)?;
+    c.require_units(3)?;
+    let class = header.data;
+    let drawable = c.read_u32()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    c.expect_end()?;
+    Ok(QueryBestSizeRequest { class, drawable, width, height })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryBestSizeReply {
+    pub width: u16,
+    pub height: u16,
+}
+
+pub const QUERY_BEST_SIZE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_best_size_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryBestSizeReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("QueryBestSizeReply", header.extra_units)); }
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(QueryBestSizeReply { width, height })
+}
+
+
+pub fn encode_query_best_size_reply(order: ByteOrder, sequence: u16, value: &QueryBestSizeReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryColorsRequest {
     pub cmap: u32,
     pub pixels: Vec<u32>,
