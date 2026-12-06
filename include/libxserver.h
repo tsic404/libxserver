@@ -38,6 +38,12 @@ extern "C" {
 #define XSV_EXTENSION_RENDER (1u << 2)
 /* XFIXES and DAMAGE are selected as a pair (C-84). */
 #define XSV_EXTENSION_XFIXES_DAMAGE (1u << 3)
+/*
+ * Present 1.0 software copies plus Generic Event Extension (C-100).  It
+ * requires XSV_EXTENSION_XFIXES_DAMAGE to be selected too; this bit does not
+ * select the dependency implicitly.
+ */
+#define XSV_EXTENSION_PRESENT (1u << 4)
 /* XKEYBOARD 1.0 read subset, independent of the other bits (C-85). */
 #define XSV_EXTENSION_XKB (1u << 5)
 /* RANDR 1.6 static read subset, independent of the other bits (C-114). */

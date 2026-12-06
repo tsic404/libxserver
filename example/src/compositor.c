@@ -1458,7 +1458,60 @@ static int open_x_socket(const char *path) {
     return fd;
 }
 
-static bool create_xsv(struct server *server, const char *cookie_hex) {
+static bool extension_bit(const char *name, uint32_t *bit) {
+    static const struct {
+        const char *name;
+        uint32_t bit;
+    } names[] = {
+        {"xc-misc", XSV_EXTENSION_XC_MISC},
+        {"shape", XSV_EXTENSION_SHAPE},
+        {"render", XSV_EXTENSION_RENDER},
+        {"xfixes-damage", XSV_EXTENSION_XFIXES_DAMAGE},
+        {"present", XSV_EXTENSION_PRESENT},
+        {"xkb", XSV_EXTENSION_XKB},
+        {"randr", XSV_EXTENSION_RANDR},
+        {"shm", XSV_EXTENSION_SHM},
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i].name) == 0) {
+            *bit = names[i].bit;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Comma-separated extension selection; `core` selects none.  An unknown name
+ * is fatal so a misspelt UAT profile cannot silently fall back to core-only. */
+static bool parse_extensions(const char *list, uint32_t *mask) {
+    *mask = 0;
+    if (list == NULL || list[0] == '\0' || strcmp(list, "core") == 0) {
+        return true;
+    }
+    char buffer[256];
+    if (strlen(list) >= sizeof(buffer)) {
+        fprintf(stderr, "extension list is too long\n");
+        return false;
+    }
+    snprintf(buffer, sizeof(buffer), "%s", list);
+    char *cursor = buffer;
+    while (cursor != NULL) {
+        char *comma = strchr(cursor, ',');
+        if (comma != NULL) {
+            *comma = '\0';
+        }
+        uint32_t bit = 0;
+        if (!extension_bit(cursor, &bit)) {
+            fprintf(stderr, "unknown extension '%s'\n", cursor);
+            return false;
+        }
+        *mask |= bit;
+        cursor = comma != NULL ? comma + 1 : NULL;
+    }
+    return true;
+}
+
+static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t extensions) {
     uint8_t cookie[64];
     size_t cookie_len = 0;
     if (cookie_hex != NULL) {
@@ -1478,8 +1531,11 @@ static bool create_xsv(struct server *server, const char *cookie_hex) {
     }
     xsv_config config;
     memset(&config, 0, sizeof(config));
-    config.size = sizeof(config);
-    config.abi_version = xsv_abi_version();
+    /* Version 2 carries enabled_extensions; selecting any profile uses it so
+     * the host, the library and the trace all name the same configuration. */
+    config.size = extensions != 0 ? XSV_CONFIG_V2_BYTES : XSV_CONFIG_V1_BYTES;
+    config.abi_version =
+        extensions != 0 ? XSV_CONFIG_VERSION_EXTENSIONS : xsv_abi_version();
     config.root_width = (uint32_t)server->output_width;
     config.root_height = (uint32_t)server->output_height;
     config.max_clients = 8;
@@ -1492,6 +1548,7 @@ static bool create_xsv(struct server *server, const char *cookie_hex) {
     config.max_output_bytes = 1u * 1024u * 1024u;
     config.cookie = cookie_len > 0 ? cookie : NULL;
     config.cookie_len = (uint32_t)cookie_len;
+    config.enabled_extensions = extensions;
     xsv_status status = xsv_create(&config, &server->xsv);
     if (status != XSV_OK) {
         fprintf(stderr, "xsv_create failed: %s\n", status_name(status));
@@ -1507,8 +1564,11 @@ static void usage(const char *program) {
             "usage: %s --x11-socket PATH --cookie HEX [options]\n"
             "  --socket NAME            Wayland socket name (default xsv-example)\n"
             "  --width N --height N     output size (default %d x %d)\n"
-            "  --trace PATH             write JSON-lines transitions\n"
+            "  --extensions LIST        comma-separated extension profile\n"
+            "                           (core, xc-misc, shape, render,\n"
+            "                            xfixes-damage, present, xkb, randr, shm)\n"
             "  --capture-dir PATH       SIGUSR1 writes frame-N.ppm here\n"
+            "  --trace PATH             write JSON-lines transitions\n"
             "  --present-delay-ms N     hold presented X frames for N ms\n"
             "  --native-x N --native-y N  native toplevel placement\n",
             program, DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -1525,6 +1585,7 @@ int main(int argc, char *argv[]) {
     const char *trace_path = NULL;
     const char *capture_dir = NULL;
     const char *cookie_hex = NULL;
+    uint32_t extensions = 0;
     server.x_socket[0] = '\0';
 
     static const struct option options[] = {
@@ -1535,6 +1596,7 @@ int main(int argc, char *argv[]) {
         {"cookie", required_argument, NULL, 'c'},
         {"trace", required_argument, NULL, 't'},
         {"capture-dir", required_argument, NULL, 'C'},
+        {"extensions", required_argument, NULL, 'e'},
         {"present-delay-ms", required_argument, NULL, 'd'},
         {"native-x", required_argument, NULL, 'X'},
         {"native-y", required_argument, NULL, 'Y'},
@@ -1550,6 +1612,11 @@ int main(int argc, char *argv[]) {
         case 'x': snprintf(server.x_socket, sizeof(server.x_socket), "%s", optarg); break;
         case 'c': cookie_hex = optarg; break;
         case 't': trace_path = optarg; break;
+        case 'e':
+            if (!parse_extensions(optarg, &extensions)) {
+                return 2;
+            }
+            break;
         case 'C': capture_dir = optarg; break;
         case 'd': server.presentation_delay_ms = atoi(optarg); break;
         case 'X': server.native_x = atoi(optarg); break;
@@ -1652,7 +1719,7 @@ int main(int argc, char *argv[]) {
     wl_signal_add(&virtual_pointers->events.new_virtual_pointer,
                   &server.new_virtual_pointer);
 
-    if (!create_xsv(&server, cookie_hex)) {
+    if (!create_xsv(&server, cookie_hex, extensions)) {
         return 1;
     }
     server.x_listen_fd = open_x_socket(server.x_socket);
@@ -1686,8 +1753,9 @@ int main(int argc, char *argv[]) {
                poll_fd, server.x_listen_fd, wl_event_loop_get_fd(loop));
     trace_json(&server,
                "\"event\":\"ready\",\"wayland_socket\":\"%s\",\"x11_socket\":\"%s\","
-               "\"width\":%d,\"height\":%d",
-               socket, server.x_socket, server.output_width, server.output_height);
+               "\"width\":%d,\"height\":%d,\"extensions\":%u",
+               socket, server.x_socket, server.output_width, server.output_height,
+               extensions);
     printf("READY %s %s\n", socket, server.x_socket);
     fflush(stdout);
 

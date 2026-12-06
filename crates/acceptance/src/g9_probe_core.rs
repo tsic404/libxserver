@@ -2960,3 +2960,126 @@ pub fn map_retirement_clears_bindings() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// TC-242 / AC-145: a `SendEvent` carrying the ordinary MIT-SHM Completion
+/// code reaches the window creator in the creator's byte order with the
+/// synthetic bit and every payload field intact, and no upload is signalled.
+/// Core-only treats the same code as an unregistered extension code: BadValue
+/// with no delivery.
+pub fn send_event_delivers_a_synthetic_shm_completion() -> Result<(), String> {
+    // The Completion event code the shm profile actually allocates; the
+    // core-only half sends this same code, not an arbitrary unregistered one.
+    let mut shm_event_base = 0u8;
+    for sender_order in [Order::Le, Order::Be] {
+        let creator_order = opposite(sender_order);
+        let mut server = crate::shm_wire::server();
+        let mut sender = Client::connect(&mut server, sender_order);
+        let mut creator = Client::connect(&mut server, creator_order);
+        let (major, first_event, _) =
+            extension_identity(&mut sender, &mut server, sender_order, b"MIT-SHM")
+                .expect("MIT-SHM was not advertised");
+        shm_event_base = first_event;
+        let window = creator.xid(0x0100);
+        let creator_root = creator.root;
+        create_window(
+            &mut creator,
+            &mut server,
+            window,
+            creator_root,
+            5,
+            5,
+            40,
+            30,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        let creator_sequence = sync_sequence(&mut creator, &mut server)?;
+
+        let mut payload = [0u8; 32];
+        payload[0] = first_event;
+        payload[4..8].copy_from_slice(&sender_order.put_u32(window));
+        payload[8..10].copy_from_slice(&sender_order.put_u16(3));
+        payload[10] = major;
+        payload[11] = 0;
+        payload[12..16].copy_from_slice(&sender_order.put_u32(0xDEAD_BEEF));
+        payload[16..20].copy_from_slice(&sender_order.put_u32(64));
+        let request = core_wire::send_event(sender_order, 0, window, 0, &payload);
+        sender.send_and_pump(&mut server, &request);
+
+        ensure!(
+            !sender.has_pending(),
+            "{sender_order:?}->{creator_order:?} the sender received its own event"
+        );
+        let event = creator.event();
+        ensure!(
+            event[0] == first_event | 0x80,
+            "{sender_order:?}->{creator_order:?} synthetic type {:#x}",
+            event[0]
+        );
+        ensure!(
+            creator_order.u16(&event[2..4]) == creator_sequence,
+            "{sender_order:?}->{creator_order:?} recipient sequence {} is not {creator_sequence}",
+            creator_order.u16(&event[2..4])
+        );
+        ensure!(
+            creator_order.u32(&event[4..8]) == window,
+            "{sender_order:?}->{creator_order:?} drawable {} is not {window:#x}",
+            creator_order.u32(&event[4..8])
+        );
+        ensure!(
+            creator_order.u16(&event[8..10]) == 3 && event[10] == major && event[11] == 0,
+            "{sender_order:?}->{creator_order:?} Completion minor/major/pad {}/{}/{}",
+            creator_order.u16(&event[8..10]),
+            event[10],
+            event[11]
+        );
+        ensure!(
+            creator_order.u32(&event[12..16]) == 0xDEAD_BEEF
+                && creator_order.u32(&event[16..20]) == 64,
+            "{sender_order:?}->{creator_order:?} Completion payload changed: {event:02x?}"
+        );
+        ensure!(
+            !creator.has_pending(),
+            "{sender_order:?}->{creator_order:?} a second event signalled an upload"
+        );
+    }
+
+    for order in [Order::Le, Order::Be] {
+        let mut server = session::default_server();
+        let mut sender = Client::connect(&mut server, order);
+        let window = sender.xid(0x0100);
+        let sender_root = sender.root;
+        create_window(
+            &mut sender,
+            &mut server,
+            window,
+            sender_root,
+            5,
+            5,
+            40,
+            30,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        let mut payload = [0u8; 32];
+        payload[0] = shm_event_base;
+        let error = exchange_error(
+            &mut sender,
+            &mut server,
+            &core_wire::send_event(order, 0, window, 0, &payload),
+        );
+        ensure!(
+            error.code == core_wire::ERROR_VALUE && error.bad_value == u32::from(shm_event_base),
+            "{order:?} core-only MIT-SHM code gave error {} bad {}",
+            error.code,
+            error.bad_value
+        );
+        ensure!(
+            !sender.has_pending(),
+            "{order:?} core-only MIT-SHM code was delivered"
+        );
+    }
+    Ok(())
+}
