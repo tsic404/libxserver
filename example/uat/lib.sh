@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Shared environment for the real-compositor UAT (TC-34, TC-35).
+# Shared environment for the real-compositor UAT (G4, G9, G11, G12).
 #
 # The example compositor runs nested inside a real weston headless session:
 # weston owns the outer display and Wayland socket, the example is a genuine
@@ -37,6 +37,16 @@ wait_for_line() {
     fail "timed out waiting for '$pattern' in $file"
 }
 
+free_display() {
+    for candidate in $(seq 70 99); do
+        if [ ! -e "/tmp/.X11-unix/X$candidate" ]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 setup_work() {
     WORK="$EXDIR/build/$1"
     rm -rf "$WORK"
@@ -45,7 +55,10 @@ setup_work() {
     # in a short /tmp directory while the evidence stays under example/build.
     RUNTIME=$(mktemp -d "${TMPDIR:-/tmp}/xsv-uat-XXXXXX")
     chmod 700 "$RUNTIME"
-    X_SOCKET="$RUNTIME/X11"
+    # The compositor listens on a display-named socket; unmodified Xlib
+    # clients reach it through the wire recorder (start_wire).
+    DISPLAY_NUM=$(free_display) || fail "no free /tmp/.X11-unix display"
+    X_SOCKET="/tmp/.X11-unix/X$DISPLAY_NUM"
     : >"$WORK/trace.jsonl"
     pids=""
     trap cleanup EXIT INT TERM
@@ -57,6 +70,40 @@ cleanup() {
     done
     wait 2>/dev/null || true
     [ -n "${RUNTIME:-}" ] && rm -rf "$RUNTIME"
+    rm -f "${X_SOCKET:-}" "${PROXY_SOCKET:-}"
+}
+
+# End one compositor profile before starting another in the same script.
+end_session() {
+    for pid in $pids; do
+        kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    rm -rf "${RUNTIME:-}"
+    rm -f "${X_SOCKET:-}" "${PROXY_SOCKET:-}"
+    pids=""
+    RUNTIME=""
+    PROXY_SOCKET=""
+}
+
+# Expose the compositor's X11 socket through the wire recorder and point the
+# unmodified clients at it.  Evidence: $WORK/wire.log.
+start_wire() {
+    PROXY_DISPLAY=$(free_display) || fail "no free display for the wire recorder"
+    PROXY_SOCKET="/tmp/.X11-unix/X$PROXY_DISPLAY"
+    python3 "$EXDIR/uat/xwire.py" --listen "$PROXY_SOCKET" \
+        --connect "$X_SOCKET" --log "$WORK/wire.log" \
+        >"$WORK/xwire.out" 2>&1 &
+    pids="$pids $!"
+    wait_for_line "$WORK/wire.log" '^ready'
+    XAUTHORITY="$WORK/xauthority"
+    DISPLAY=":$PROXY_DISPLAY"
+    export DISPLAY XAUTHORITY
+    xauth -f "$XAUTHORITY" add ":$PROXY_DISPLAY" MIT-MAGIC-COOKIE-1 "$COOKIE" 2>/dev/null
+}
+
+has_extension() {
+    DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" xdpyinfo | grep -q "  $1\$"
 }
 
 start_parent() {
@@ -146,4 +193,56 @@ stop_compositor() {
         count=$((count + 1))
     done
     wait "$compositor_pid" 2>/dev/null || true
+}
+
+# Build the real Xlib probes on demand; they are UAT-only binaries and never
+# part of `make all`, so hosts without GTK3 still build the compositor.
+build_probes() {
+    PROBE_BIN="$EXDIR/build/probes"
+    mkdir -p "$PROBE_BIN"
+    pkg-config --exists gtk+-3.0 || fail "GTK3 development files are required for the G9 probes"
+    pkg-config --exists cairo-xlib || fail "cairo-xlib development files are required for the G12 probes"
+    cc -Wall -Wextra -Wno-unused-parameter $(pkg-config --cflags gtk+-3.0) \
+        -o "$PROBE_BIN/gtk-probe" "$EXDIR/uat/clients/gtk-probe.c" \
+        $(pkg-config --libs gtk+-3.0) || fail "cannot build gtk-probe"
+    cc -Wall -Wextra -o "$PROBE_BIN/cairo-probe" "$EXDIR/uat/clients/cairo-probe.c" \
+        $(pkg-config --cflags --libs cairo-xlib) || fail "cannot build cairo-probe"
+    pkg-config --exists xext || fail "libXext development files are required for the SHAPE probe"
+    cc -Wall -Wextra -o "$PROBE_BIN/shape-inspect" "$EXDIR/uat/clients/shape-inspect.c" \
+        $(pkg-config --cflags --libs xext x11) || fail "cannot build shape-inspect"
+    for module in xfixes xdamage xpresent; do
+        pkg-config --exists "$module" ||
+            fail "lib$module development files are required for the Present probe"
+    done
+    cc -Wall -Wextra -o "$PROBE_BIN/present-probe" "$EXDIR/uat/clients/present-probe.c" \
+        $(pkg-config --cflags --libs x11 xext xfixes xdamage xpresent) ||
+        fail "cannot build present-probe"
+}
+
+start_gtk_probe() {
+    GDK_BACKEND=x11 DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+        "$PROBE_BIN/gtk-probe" --log "$WORK/gtk.jsonl" \
+        --exit-after-ms "${1:-20000}" >"$WORK/gtk.out" 2>&1 &
+    probe_pid=$!
+    pids="$pids $probe_pid"
+    wait_for_line "$WORK/gtk.jsonl" '"event":"mapped"'
+}
+
+start_cairo_probe() {
+    DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" "$PROBE_BIN/cairo-probe" \
+        --log "$WORK/cairo.jsonl" "$@" >"$WORK/cairo.out" 2>&1 &
+    probe_pid=$!
+    pids="$pids $probe_pid"
+    wait_for_line "$WORK/cairo.jsonl" '"event":"drew"'
+}
+
+stop_probe() {
+    kill -TERM "$probe_pid" 2>/dev/null || true
+    wait "$probe_pid" 2>/dev/null || true
+    wait_for_line "$WORK/trace.jsonl" '"event":"destroy"'
+}
+
+wire_check() {
+    python3 "$EXDIR/uat/check-wire.py" "$@" --wire "$WORK/wire.log" ||
+        fail "wire check '$1' failed"
 }

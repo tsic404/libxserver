@@ -1852,7 +1852,11 @@ impl Server {
             return;
         }
         let code = request.event[0] & 0x7F;
-        if code != 33 {
+        let shm_completion = self
+            .registry
+            .find_name(b"MIT-SHM")
+            .and_then(|entry| entry.event_base);
+        if code != 33 && Some(code) != shm_completion {
             let error = if (2..=34).contains(&code) || self.extension_event_code(code) {
                 ERROR_IMPLEMENTATION
             } else {
@@ -1861,12 +1865,28 @@ impl Server {
             self.send_error(id, error, sequence, u32::from(code), 25, 0);
             return;
         }
-        let format = request.event[1];
+        let payload = request.event;
+        if Some(code) == shm_completion && code != 33 {
+            // Ordinary Completion at the registered MIT-SHM event code: keep
+            // the layout, set the synthetic bit and never touch SHM state
+            // (C-144).
+            let targets = self.send_event_targets(
+                request.destination,
+                request.event_mask,
+                request.propagate == 1,
+            );
+            for target in targets {
+                self.send_event(target, Some((id, sequence)), |recipient, seq| {
+                    synthetic_completion_event(recipient, order, seq, &payload)
+                });
+            }
+            return;
+        }
+        let format = payload[1];
         if !matches!(format, 8 | 16 | 32) {
             self.send_error(id, ERROR_VALUE, sequence, u32::from(format), 25, 0);
             return;
         }
-        let payload = request.event;
         let targets = self.send_event_targets(
             request.destination,
             request.event_mask,
@@ -4775,6 +4795,36 @@ fn client_message_event(
             }
         }
         _ => bytes[12..32].copy_from_slice(&payload[12..32]),
+    }
+    bytes
+}
+
+/// Ordinary MIT-SHM `Completion` re-encoded for the recipient with the
+/// synthetic bit and recipient sequence.  Every field keeps its value; the
+/// event is not executed and no SHM state is read (C-144).
+fn synthetic_completion_event(
+    recipient: ByteOrder,
+    sender: ByteOrder,
+    sequence: u16,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = payload[0] | 0x80;
+    bytes[1] = payload[1];
+    bytes[2..4].copy_from_slice(&recipient.put_u16(sequence));
+    let minor = sender.u16([payload[8], payload[9]]);
+    bytes[8..10].copy_from_slice(&recipient.put_u16(minor));
+    // `majorEvent` is a single byte followed by one pad byte; neither is a
+    // CARD16 and both stay byte-identical across byte orders.
+    bytes[10..12].copy_from_slice(&payload[10..12]);
+    for offset in [4_usize, 12, 16, 20, 24, 28] {
+        let value = sender.u32([
+            payload[offset],
+            payload[offset + 1],
+            payload[offset + 2],
+            payload[offset + 3],
+        ]);
+        bytes[offset..offset + 4].copy_from_slice(&recipient.put_u32(value));
     }
     bytes
 }

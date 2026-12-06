@@ -86,3 +86,9 @@ fn change_window_attributes__accepts_cursor_none() -> Result<(), String> {
     // AC-154 / TC-255 pointer-enter cursor reset.
     acceptance::g9_probe_core::change_window_attributes_accepts_cursor_none()
 }
+
+#[test]
+fn send_event__delivers_a_synthetic_shm_completion_to_the_creator() -> Result<(), String> {
+    // TC-242 / AC-145.
+    acceptance::g9_probe_core::send_event_delivers_a_synthetic_shm_completion()
+}
