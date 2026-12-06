@@ -2460,7 +2460,6 @@ pub fn invalid_attributes_and_traps_preserve_state() -> Result<(), String> {
             (render::CP_ALPHA_MAP, picture),
             (render::CP_CLIP_MASK, pixmap),
             (render::CP_SUBWINDOW_MODE, 1),
-            (render::CP_POLY_MODE, 1),
             (render::CP_DITHER, 1),
             (render::CP_COMPONENT_ALPHA, 1),
             (render::CP_ALPHA_XORIGIN, 1),
@@ -2520,45 +2519,6 @@ pub fn invalid_attributes_and_traps_preserve_state() -> Result<(), String> {
             }
             previous = Some(error.sequence);
         }
-        // Repeat=Normal is only legal for pixmap pictures.
-        let window = client.xid(30);
-        client.send_and_pump(
-            &mut server,
-            &core_wire::create_window(
-                order,
-                window,
-                client.root,
-                -1,
-                -1,
-                2,
-                2,
-                0,
-                core_wire::INPUT_OUTPUT,
-                &core_wire::WindowAttributes::default(),
-            ),
-        );
-        let error = expect_error(
-            &mut client,
-            &mut server,
-            &render::create_picture(
-                order,
-                major,
-                fresh,
-                window,
-                render::FORMAT_XRGB24,
-                render::CP_REPEAT,
-                &[render::Attribute {
-                    bit: render::CP_REPEAT,
-                    value: render::REPEAT_NORMAL,
-                }],
-            ),
-        );
-        ensure!(
-            error.code == ERROR_BAD_IMPLEMENTATION,
-            "{order:?} window Repeat=Normal error {}",
-            error.code
-        );
-        previous = Some(error.sequence);
         // Unknown bits and invalid enums are BadValue.
         let error = expect_error(
             &mut client,
@@ -2904,7 +2864,7 @@ pub fn operand_failures_are_classified() -> Result<(), String> {
                 render::composite(
                     order,
                     major,
-                    render::OP_CLEAR,
+                    render::OP_ADD,
                     0,
                     0,
                     picture,

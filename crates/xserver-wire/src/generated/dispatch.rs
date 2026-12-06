@@ -97,6 +97,20 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
         ],
     },
     ExtensionCodec {
+        xname: "MIT-SHM",
+        name: "Shm",
+        major_version: 1,
+        minor_version: 2,
+        requests: &[
+            RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "Attach", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+            RequestCodec { name: "Detach", major_opcode: None, minor_opcode: Some(2), codec_only: true },
+            RequestCodec { name: "PutImage", major_opcode: None, minor_opcode: Some(3), codec_only: true },
+            RequestCodec { name: "GetImage", major_opcode: None, minor_opcode: Some(4), codec_only: true },
+            RequestCodec { name: "CreatePixmap", major_opcode: None, minor_opcode: Some(5), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
         xname: "Present",
         name: "Present",
         major_version: 1,

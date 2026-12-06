@@ -24,6 +24,7 @@ pub enum ExtensionKind {
     Present,
     Xkb,
     Randr,
+    Shm,
 }
 
 impl ExtensionKind {
@@ -55,6 +56,12 @@ impl ExtensionKind {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 42]
+            }
+            // The SysV request set is all-or-nothing (C-128, C-129).
+            Self::Shm => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 1, 2, 3, 4, 5]
             }
         }
     }
@@ -206,6 +213,19 @@ pub fn randr_extension() -> ExtensionDescriptor {
     descriptor.minor_version = 6;
     descriptor.event_range = 2;
     descriptor.error_range = 4;
+    descriptor
+}
+
+/// The standard MIT-SHM 1.2 SysV subset (C-128, C-129).  `Completion` is
+/// relative event 0 and `BadSeg` relative error 0; `AttachFd` and
+/// `CreateSegment` stay outside the admitted set.
+pub fn shm_extension() -> ExtensionDescriptor {
+    let mut descriptor =
+        ExtensionDescriptor::new("MIT-SHM", &[0, 1, 2, 3, 4, 5], ExtensionKind::Shm);
+    descriptor.major_version = 1;
+    descriptor.minor_version = 2;
+    descriptor.event_range = 1;
+    descriptor.error_range = 1;
     descriptor
 }
 

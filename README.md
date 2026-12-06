@@ -105,6 +105,11 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   the configured root, `X11-1` in the shared atom table, negotiated framing up
   to 1.6, and no display control or events; the other 28 minors return
   `BadRequest`.
+- The `shm` profile registers MIT-SHM 1.2 over SysV segments shared with the
+  server UID: `QueryVersion`, `Attach`, `Detach`, `PutImage`, `GetImage` and
+  `CreatePixmap`, one `Completion` event, owned segment lifetime across detach
+  and disconnect, and packed core `PutImage` at depths 4, 8, 24 and 32;
+  `AttachFd`, `CreateSegment` and unknown minors return `BadRequest`.
 - G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
@@ -155,8 +160,8 @@ never modified.
 
 The separate extension inputs are `extensions/libxserver-test.xml` and the
 vendored `vendor/xcb-proto-1.17.0/src/xc_misc.xml`, `shape.xml`, `render.xml`,
-`xfixes.xml`, `damage.xml`, `ge.xml`, `present.xml`, `xkb.xml`, and
-`randr.xml`; all use the same
+`xfixes.xml`, `damage.xml`, `ge.xml`, `present.xml`, `xkb.xml`, `randr.xml`,
+and `shm.xml`; all use the same
 upstream schema, and selection entries are qualified by extension name when a
 request name appears in more than one input.
 `codegen/selection.txt` names the core and extension requests to emit plus the

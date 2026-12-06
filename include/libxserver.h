@@ -42,6 +42,8 @@ extern "C" {
 #define XSV_EXTENSION_XKB (1u << 5)
 /* RANDR 1.6 static read subset, independent of the other bits (C-114). */
 #define XSV_EXTENSION_RANDR (1u << 6)
+/* MIT-SHM 1.2 SysV subset, independent of the other bits (C-128). */
+#define XSV_EXTENSION_SHM (1u << 7)
 
 typedef struct xsv_instance xsv_instance;
 

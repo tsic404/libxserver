@@ -20,7 +20,20 @@ the G9 core startup addendum at
 `tsic/libxserver-design@9180b0d3d1cb800dd37004ef54394b36321ee271`
 (C-142–C-153; AC-143–AC-154; TC-237–TC-255), and the XKEYBOARD addendum at
 `tsic/libxserver-design@fa7cbf68de0995d587daefbabcc7a3a415b1762a`
-(C-85–C-99; AC-87–AC-98; TC-145–TC-161).
+(C-85–C-99; AC-87–AC-98; TC-145–TC-161), and the MIT-SHM 1.2 addendum at
+`tsic/libxserver-design@fcdefb981d9c1171a0f2eb378088fac847e59069`
+(C-126–C-137; AC-125–AC-137; TC-206–TC-229), and the `CreateWindow` class
+resolution addendum at
+`tsic/libxserver-design@528616aed8f07a7e6c92fdbf1419c825d183333c`
+(C-154; AC-155–AC-156; TC-256–TC-257), and the window picture `Repeat`
+addendum at
+`tsic/libxserver-design@307adf7a8e5cf2ce6512cfd653a514ef91c9b4c6`
+(C-65; AC-135–AC-136; TC-116, TC-258), and the picture polygon-mode addendum
+at
+`tsic/libxserver-design@84797a00eb963d7c1c89cc414750258520231cff`
+(C-65; AC-135–AC-136; TC-116, TC-259), and the RENDER `Clear` addendum at
+`tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
+(C-67/C-70; AC-135; TC-120, TC-260).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -46,7 +59,7 @@ design-contract change, not an implementation detail.
 
 | Request | Opcode | Supported behavior |
 |---|---|---|
-| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default or a live matching client map, `BitGravity=NorthWest`, borders and event masks (C-53, C-151) |
+| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`, with `CopyFromParent` class inheriting the parent's class and an undefined class a `BadValue` with the supplied value and no window; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default or a live matching client map, `BitGravity=NorthWest`, borders and event masks (C-53, C-151, C-154) |
 | `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` (the subset owns no cursor resources, so a nonzero ID is `BadCursor`); a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation` without changing any attribute (C-151, C-148) |
 | `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, the bound colormap and installed status (a client map is bound but never installed), backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138, C-151) |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
@@ -83,7 +96,7 @@ design-contract change, not an implementation detail.
 | `CopyArea` | 62 | Depth-24 pixmap source to a same-depth pixmap or `InputOutput` window; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
-| `PutImage` | 72 | Depth-1 `XYPixmap` at 48×32, destination (0, 0), `left-pad=0` into a depth-1 pixmap with a depth-1 GC; bits use the setup bitmap order and row padding is ignored (C-51) |
+| `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127); the depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51), and other planar or depth-1 packed uploads are `BadImplementation` |
 | `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` at depth 24 and at depths 4, 8 and 32 (one byte per pixel for 4/8, four for 32, zero-padded 32-bit rows, visual `None`, high bits zero), and `BadImplementation` at depth 1; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at every depth; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
 | `CreateColormap` | 78 | `AllocNone` on the advertised TrueColor visual for a live window; the map is never installed and emits no event; illegal allocation or an unadvertised visual is `BadValue`/`BadMatch`, an invalid or used ID is `BadIDChoice` (C-149) |
 | `FreeColormap` | 79 | Frees a live client map, clearing every surviving window with one `ColormapNotify` per `ColormapChange` subscriber; the setup default free is a no-op; missing or wrong-type maps are `BadColor` (C-152, C-153) |
@@ -214,11 +227,12 @@ state. Unmatched releases are ignored.
 - `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
   bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), `0x8` (XFIXES plus
   DAMAGE as a pair), `0x10` (Present with Generic Events), `0x20`
-  (XKEYBOARD) and `0x40` (RANDR) are selectable; unknown bits or selections
-  this artifact does not link return `XSV_INVALID` without creating an
-  instance. Version 1 records keep their v0 behavior and ignore trailing
-  bytes. The profile is fixed per instance.
-- The support matrix describes every other profile bit with `randr` clear.
+  (XKEYBOARD), `0x40` (RANDR) and `0x80` (MIT-SHM) are selectable; unknown
+  bits or selections this artifact does not link return `XSV_INVALID` without
+  creating an instance. Version 1 records keep their v0 behavior and ignore
+  trailing bytes. The profile is fixed per instance.
+- The support matrix describes every other profile bit with the listed
+  extension clear.
 - Registration is complete before the first client; a descriptor without a
   handler for every declared request prevents service. Major opcodes use
   128–255; ordinary-event ranges use 64–127; error ranges use 128–255. Bytewise
@@ -250,14 +264,18 @@ ordinary events. The subset covers
 - Pictures are owner-scoped XIDs over a live drawable or a solid color and
   share drawable pixels while keeping separate attributes. `FreePixmap` keeps
   the pixels charged until the last picture of that pixmap is gone; destroying
-  a window retires all its pictures. Exactly `Src` and `Over` are supported,
-  with premultiplied 16-bit channels masked by the mask picture's alpha and
-  one rounding to the destination code. Source and mask reads snapshot before
-  the destination changes.
+  a window retires all its pictures. `Clear`, `Src` and `Over` are supported;
+  `Clear` zeroes every stored channel including alpha and ignores source and
+  fill colors, while `Src`/`Over` use premultiplied 16-bit channels masked by
+  the mask picture's alpha with one rounding to the destination code. Source
+  and mask reads snapshot before the destination changes.
 - Picture clips are the rectangle union at their origin; `ChangePicture` can
-  move the origin or remove the clip with `ClipMask=None`. `Repeat=Normal`
-  tiles pixmaps; unsupported protocol-legal attributes are
-  `BadImplementation`, unknown bits or invalid enums are `BadValue`.
+  move the origin or remove the clip with `ClipMask=None`. `Repeat=None` and
+  `Normal` are accepted on drawable pictures: window pictures sample `Normal`
+  as `None`, and only pixmap sources tile. `PolyMode=Precise` and `Imprecise`
+  are both accepted and use the same polygon coverage. `Pad`/`Reflect` and
+  unsupported protocol-legal attributes are `BadImplementation`, unknown bits
+  or invalid enums are `BadValue`.
 - `Trapezoids` samples A1 at the pixel center and A8 on a centered 17×15 grid.
   A1/A8 coverage saturates across the list before one composite; with mask
   format `None` each trap composites once in order using `PolyEdge`.
@@ -567,3 +585,49 @@ present returns `XSV_INVALID` without creating an instance.
   replaces or clears that connection's mask; undefined bits yield `BadValue`.
   Selections end with the window or the connection, and no RANDR event is ever
   delivered on the static screen.
+
+## MIT-SHM 1.2 SysV subset
+
+`xsv_config` version 2 with `XSV_EXTENSION_SHM` (`0x80`) registers the standard
+`MIT-SHM` extension at major 1, minor 2, independently of every other bit. The
+selection is refused with `XSV_INVALID` when the build does not carry the whole
+request set and SysV backing. `ListExtensions` reports it in bytewise name
+order; it reserves ordinary event offset 0 (`Completion`) and error offset 0
+(`BadSeg`) and adds no C ABI field.
+
+- `QueryVersion` (0) returns 1.2, `shared_pixmaps = true`,
+  `pixmap_format = ZPixmap`, and the low 16 bits of the server's effective UID
+  and GID. No request requires prior negotiation.
+- `Attach` (1) claims the SEG XID under the client allocation. The `shmid` must
+  name an existing SysV segment in the server's IPC namespace whose owner and
+  creator are the server's effective UID, with no group or other access bits,
+  owner read and (unless `read_only`) owner write permission. The peer must be
+  an authenticated direct Unix socket with the same effective UID. Failures are
+  `BadAccess`; invalid booleans are `BadValue`; admission shortage is
+  `BadAlloc`.
+- `Detach` (2) retires the ID without removing the SysV segment. Missing,
+  retired, foreign or wrong-type IDs answer `BadSeg` with that XID. Disconnect
+  retires the connection's attachments; the server unmaps a segment only once
+  no attachment ID and no shared pixmap reference remain.
+- `PutImage` (3) copies the `src_x`/`src_y`/`src_width`/`src_height` rectangle
+  of a `ZPixmap` image whose pitch is `total_width` and whose footprint is
+  `total_height` rows. The full image range must fit the segment, and the
+  rectangle must stay inside it (`BadValue`). Offsets are 32-bit aligned
+  (`BadValue`); a footprint past the mapping is `BadAccess`. Depths 4, 8, 24
+  and 32 use the C-126 packed layout. Writes follow C-127 clipping and GC
+  rules. `send_event = true` queues one `Completion` naming the request's
+  drawable, SEG, offset, the MIT-SHM major opcode and minor 3.
+- `GetImage` (4) writes a `ZPixmap` rectangle from the same drawables and
+  rectangles as core `GetImage` into a writable attachment, with zero row
+  padding and unused bits cleared. It returns depth, the window visual or
+  `None`, and the padded byte count, with no payload and no `Completion`.
+  `XYBitmap` is `BadValue`; read-only attachments are `BadAccess`.
+- `CreatePixmap` (5) claims a core pixmap ID at depth 4, 8, 24 or 32 over a
+  writable attachment, using the bytes already at `offset` in C-126 layout
+  without clearing them. Zero dimensions or an unadvertised depth are
+  `BadValue`; a span past the mapping is `BadAccess`. Client and X writes are
+  ordered through the same bytes; direct client writes alone cause no DAMAGE.
+  `Detach` leaves the pixmap usable, and pictures or Present work keep its
+  bytes until released.
+- `AttachFd` (6), `CreateSegment` (7) and unknown minors answer `BadRequest`
+  without adopting a descriptor.

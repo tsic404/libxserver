@@ -146,6 +146,8 @@ pub(crate) struct Client {
     pub(crate) randr: crate::randr::RandrClientState,
     /// Last `Present` version this connection negotiated (C-103).
     pub(crate) present_version: Option<(u32, u32)>,
+    /// MIT-SHM attachments; only this connection may name them (C-131).
+    pub(crate) shm: crate::shm::ShmClientState,
 }
 
 pub(crate) struct Window {
@@ -185,18 +187,46 @@ pub(crate) struct Window {
 }
 
 pub(crate) struct Pixmap {
+    /// Instance-unique allocation identity; queued work keeps addressing the
+    /// pixels it admitted even after XID reuse (C-108).
+    pub(crate) identity: u64,
     pub(crate) owner: ClientId,
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) depth: u8,
-    /// Depth-24 storage; empty for a depth-1 bitmap.  Shared so a queued
-    /// Present operation keeps reading the admitted pixels after the XID is
-    /// freed or reused (C-108).
+    /// Depth-24 storage; empty for a depth-1 bitmap and for shared storage.
+    /// Shared so a queued Present operation keeps reading the admitted
+    /// pixels after the XID is freed or reused (C-108).
     pub(crate) pixels: Rc<RefCell<Vec<u32>>>,
     /// Depth-1 storage; `None` for a depth-24 pixmap.
     pub(crate) bitmap: Option<Bitmap>,
     /// Bytes charged against the pixel budget.
     pub(crate) bytes: usize,
+    /// SysV-backed pixels instead of `pixels` (C-135).
+    pub(crate) shared: Option<crate::shm::SharedPixels>,
+}
+
+impl Pixmap {
+    /// Current pixel value at a row-major index; shared storage is read from
+    /// the mapped segment (C-137).
+    pub(crate) fn read_pixel(&self, index: usize) -> u32 {
+        if let Some(shared) = &self.shared {
+            return shared.pixel(index);
+        }
+        self.pixels.borrow().get(index).copied().unwrap_or(0)
+    }
+
+    /// Commit one X write into shared storage so the client observes the
+    /// same bytes (C-135, C-137).
+    pub(crate) fn write_pixel(&self, index: usize, value: u32) {
+        if let Some(shared) = &self.shared {
+            shared.set_pixel(index, value);
+            return;
+        }
+        if let Some(slot) = self.pixels.borrow_mut().get_mut(index) {
+            *slot = value;
+        }
+    }
 }
 
 pub(crate) struct GcResource {
@@ -348,6 +378,9 @@ pub struct Server {
     pub(crate) retired_pixmaps: BTreeMap<u64, RetiredPixmap>,
     pub(crate) next_retired_pixmap: u64,
     pub(crate) next_window_identity: u64,
+    /// Allocation identities for pixmaps; XID reuse never rebinds one
+    /// (C-108, C-131).
+    pub(crate) next_pixmap_identity: u64,
     pub(crate) clients: BTreeMap<ClientId, Client>,
     pub(crate) next_client_id: ClientId,
     /// Host-facing surfaces, events, leases, and seat state.
@@ -366,7 +399,7 @@ pub struct Server {
     /// Queued Present operations ordered by due tick then request order.
     pub(crate) present_work: Vec<PresentWork>,
     /// Admitted pixmap allocations still read by queued work (C-108, C-25).
-    pub(crate) present_retained: BTreeMap<usize, RetainedSource>,
+    pub(crate) present_retained: BTreeMap<u64, RetainedSource>,
     /// Instance creation time for the software presentation clock (C-107).
     pub(crate) present_epoch: Instant,
     pub(crate) present_next_order: u64,
@@ -458,6 +491,7 @@ impl Server {
             present_contexts: BTreeMap::new(),
             present_work: Vec::new(),
             present_retained: BTreeMap::new(),
+            next_pixmap_identity: 1,
             present_epoch: Instant::now(),
             present_next_order: 1,
             atoms: crate::atoms::Atoms::new(),
@@ -530,6 +564,7 @@ impl Server {
                 present_version: None,
                 xkb: crate::xkb::XkbClientState::default(),
                 randr: crate::randr::RandrClientState::default(),
+                shm: crate::shm::ShmClientState::default(),
             },
         );
         Ok(id)
@@ -898,6 +933,7 @@ impl Server {
                 self.handle_present(id, order, sequence, opcode, minor, frame)
             }
             ExtensionKind::Randr => self.handle_randr(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::Shm => self.handle_shm(id, order, sequence, opcode, minor, frame),
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }
@@ -1381,8 +1417,12 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.format as u32, 72, 0);
             return;
         }
-        // `XYPixmap` is the supported upload format; `XYBitmap` and `ZPixmap`
-        // are valid core forms outside this subset.
+        // `ZPixmap` is the packed upload in every profile (C-126); the
+        // depth-1 `XYPixmap` case keeps C-51 unchanged.
+        if request.format == 2 {
+            self.put_image_zpixmap(id, sequence, &request);
+            return;
+        }
         if request.format != 1 {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 72, 0);
             return;
@@ -1448,6 +1488,218 @@ impl Server {
                 bitmap.set(x, y as i32, bit);
             }
         }
+    }
+
+    /// Core packed `PutImage` at depths 4, 8, 24 and 32 (C-126, C-127).
+    fn put_image_zpixmap(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        request: &xserver_wire::generated::core::PutImageRequest,
+    ) {
+        let drawable_depth = if let Some(window) = self.windows.get(&request.drawable) {
+            if window.input_only {
+                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+                return;
+            }
+            window.depth
+        } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
+            pixmap.depth
+        } else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
+            return;
+        };
+        let Some(resource) = self.gcs.get(&request.gc) else {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 72, 0);
+            return;
+        };
+        let gc = resource.gc;
+        let gc_clip = resource.region_clip.clone();
+        if request.depth != drawable_depth || resource.depth != drawable_depth {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+            return;
+        }
+        if !matches!(drawable_depth, 4 | 8 | 24 | 32) {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 72, 0);
+            return;
+        }
+        if request.left_pad != 0 {
+            self.send_error(id, ERROR_MATCH, sequence, request.left_pad as u32, 72, 0);
+            return;
+        }
+        let (stride, bytes_per_pixel) = crate::shm::packed_layout(request.width, drawable_depth);
+        let Some(expected) = stride.checked_mul(request.height as usize) else {
+            self.send_error(id, ERROR_LENGTH, sequence, 0, 72, 0);
+            return;
+        };
+        if request.data.len() != expected {
+            self.send_error(id, ERROR_LENGTH, sequence, request.data.len() as u32, 72, 0);
+            return;
+        }
+        let data = &request.data;
+        let source = |x: usize, y: usize| -> u32 {
+            let offset = y * stride + x * bytes_per_pixel;
+            if bytes_per_pixel == 1 {
+                u32::from(data[offset])
+            } else {
+                u32::from_le_bytes([
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
+                ])
+            }
+        };
+        self.draw_image_rect(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            i32::from(request.dst_x),
+            i32::from(request.dst_y),
+            request.width,
+            request.height,
+            drawable_depth,
+            0,
+            0,
+            &source,
+        );
+    }
+
+    /// Apply one packed image rectangle under the GC function, plane mask and
+    /// every destination clip; shared `PutImage` and core `PutImage` both use
+    /// this path (C-127, C-132).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_image_rect(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        dst_x: i32,
+        dst_y: i32,
+        width: u16,
+        height: u16,
+        depth: u8,
+        source_x: usize,
+        source_y: usize,
+        source: &dyn Fn(usize, usize) -> u32,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let mut clip = self
+            .damage_bounds(drawable)
+            .unwrap_or_else(crate::region::Region::empty);
+        let is_window = self.windows.contains_key(&drawable);
+        if is_window {
+            clip = clip.intersect(&self.effective_clip_region(drawable));
+            let children = self.child_clip_rects(drawable);
+            if !children.is_empty() {
+                let cover = crate::region::Region::from_rects(children.iter().map(|child| {
+                    crate::region::RegionRect::new(
+                        child.x0,
+                        child.y0,
+                        (child.x1 - child.x0) as u32,
+                        (child.y1 - child.y0) as u32,
+                    )
+                }));
+                clip = clip.subtract(&cover);
+            }
+        }
+        if let Some(clip_rects) = gc_clip {
+            clip = clip.intersect(
+                &clip_rects
+                    .region
+                    .clone()
+                    .translate(clip_rects.x, clip_rects.y),
+            );
+        }
+        let requested = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            dst_x,
+            dst_y,
+            u32::from(width),
+            u32::from(height),
+        ));
+        let written = requested.intersect(&clip);
+        if written.is_empty() {
+            return;
+        }
+        let mask = depth_mask(depth);
+        let plane = gc.plane_mask & mask;
+        let drawable_width = if is_window {
+            self.windows
+                .get(&drawable)
+                .map(|window| window.width as usize)
+        } else {
+            self.pixmaps
+                .get(&drawable)
+                .map(|pixmap| pixmap.width as usize)
+        }
+        .unwrap_or(0);
+        if drawable_width == 0 {
+            return;
+        }
+        let mut updates: Vec<(usize, u32)> = Vec::new();
+        for rect in written.rects() {
+            for y in rect.y..rect.bottom() as i32 {
+                for x in rect.x..rect.right() as i32 {
+                    let sx = source_x as i32 + (x - dst_x);
+                    let sy = source_y as i32 + (y - dst_y);
+                    let value = source(sx as usize, sy as usize) & mask;
+                    let index = y as usize * drawable_width + x as usize;
+                    let current = if is_window {
+                        self.window_pixel(drawable, x, y).unwrap_or(0)
+                    } else {
+                        self.pixmaps
+                            .get(&drawable)
+                            .map(|pixmap| pixmap.read_pixel(index))
+                            .unwrap_or(0)
+                    } & mask;
+                    let result = gx(gc.function, value, current) & mask;
+                    updates.push((index, (result & plane) | (current & !plane & mask)));
+                }
+            }
+        }
+        if is_window {
+            if let Some(window) = self.windows.get_mut(&drawable) {
+                for (index, value) in updates {
+                    if let Some(slot) = window.pixels.get_mut(index) {
+                        *slot = value;
+                    }
+                }
+            }
+            let rects: Vec<Rect> = written
+                .rects()
+                .iter()
+                .map(|rect| Rect {
+                    x: rect.x as i16,
+                    y: rect.y as i16,
+                    width: rect.width as u16,
+                    height: rect.height as u16,
+                })
+                .collect();
+            self.host_draw_window(drawable, &rects);
+        } else if let Some(pixmap) = self.pixmaps.get(&drawable) {
+            match &pixmap.shared {
+                Some(shared) => {
+                    for (index, value) in updates {
+                        shared.set_pixel(index, value);
+                    }
+                }
+                None => {
+                    let mut pixels = pixmap.pixels.borrow_mut();
+                    for (index, value) in updates {
+                        if let Some(slot) = pixels.get_mut(index) {
+                            *slot = value;
+                        }
+                    }
+                }
+            }
+        }
+        self.damage_drawable(drawable, &written, Some((id, sequence)));
     }
 
     /// `QueryColors` for the setup default map (C-52) and live client maps
@@ -1860,9 +2112,9 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
             return;
         }
-        let (src_width, src_height, src_pixels) = {
+        let (src_width, src_height) = {
             let pixmap = src_pixmap.expect("depth-24 pixmap source");
-            (pixmap.width, pixmap.height, Rc::clone(&pixmap.pixels))
+            (pixmap.width, pixmap.height)
         };
         let dst_is_window = dst_window.is_some();
         let dst_width = dst_window
@@ -1926,7 +2178,6 @@ impl Server {
             let mut updates: Vec<(usize, u32)> = Vec::new();
             {
                 let window = self.windows.get(&request.dst_drawable).expect("window");
-                let source_view = src_pixels.borrow();
                 for rect in written.rects() {
                     for y in rect.y..rect.bottom() as i32 {
                         for x in rect.x..rect.right() as i32 {
@@ -1934,8 +2185,8 @@ impl Server {
                             let value = if available.contains(x, y) {
                                 let sx = source_x + (x - dest_x);
                                 let sy = source_y + (y - dest_y);
-                                let source = source_view
-                                    [sy as usize * usize::from(src_width) + sx as usize]
+                                let source = self.pixmaps[&request.src_drawable]
+                                    .read_pixel(sy as usize * usize::from(src_width) + sx as usize)
                                     & PIXEL_MASK;
                                 let current = window.pixels[index] & PIXEL_MASK;
                                 let result = gx(gc.function, source, current) & PIXEL_MASK;
@@ -1955,27 +2206,19 @@ impl Server {
                 }
             }
         } else {
-            let dest_pixels = Rc::clone(
-                &self
-                    .pixmaps
-                    .get(&request.dst_drawable)
-                    .expect("pixmap")
-                    .pixels,
-            );
             let mut updates: Vec<(usize, u32)> = Vec::new();
             {
-                let source_view = src_pixels.borrow();
-                let destination_view = dest_pixels.borrow();
                 for rect in written.rects() {
                     for y in rect.y..rect.bottom() as i32 {
                         for x in rect.x..rect.right() as i32 {
                             let index = y as usize * usize::from(dst_width) + x as usize;
                             let sx = source_x + (x - dest_x);
                             let sy = source_y + (y - dest_y);
-                            let source = source_view
-                                [sy as usize * usize::from(src_width) + sx as usize]
+                            let source = self.pixmaps[&request.src_drawable]
+                                .read_pixel(sy as usize * usize::from(src_width) + sx as usize)
                                 & PIXEL_MASK;
-                            let current = destination_view[index] & PIXEL_MASK;
+                            let current =
+                                self.pixmaps[&request.dst_drawable].read_pixel(index) & PIXEL_MASK;
                             let result = gx(gc.function, source, current) & PIXEL_MASK;
                             updates
                                 .push((index, (result & plane) | (current & !plane & PIXEL_MASK)));
@@ -1983,9 +2226,9 @@ impl Server {
                     }
                 }
             }
-            let mut destination_view = dest_pixels.borrow_mut();
+            let pixmap = &self.pixmaps[&request.dst_drawable];
             for (index, value) in updates {
-                destination_view[index] = value;
+                pixmap.write_pixel(index, value);
             }
         }
 
@@ -2081,22 +2324,37 @@ impl Server {
             self.send_error(id, ERROR_WINDOW, sequence, request.parent, 1, 0);
             return;
         }
-        if request.class != 1 && request.class != 2 {
+        let parent = self.windows.get(&request.parent).expect("parent exists");
+        let parent_input_only = parent.input_only;
+        let parent_depth = parent.depth;
+        // `class=CopyFromParent` inherits the live parent's class and then
+        // follows the same validation as that explicit class (C-154).
+        let class = if request.class == 0 {
+            if parent_input_only {
+                2
+            } else {
+                1
+            }
+        } else {
+            request.class
+        };
+        if class != 1 && class != 2 {
+            // The error carries the supplied value, not the resolved class
+            // (C-154, C-6).
             self.send_error(id, ERROR_VALUE, sequence, request.class as u32, 1, 0);
             return;
         }
-        let input_only = request.class == 2;
+        let input_only = class == 2;
         if input_only && (request.depth != 0 || request.border_width != 0) {
             self.send_error(id, ERROR_MATCH, sequence, request.wid, 1, 0);
             return;
         }
-        let parent = self.windows.get(&request.parent).expect("parent exists");
-        if !input_only && parent.input_only {
+        if !input_only && parent_input_only {
             self.send_error(id, ERROR_MATCH, sequence, request.parent, 1, 0);
             return;
         }
         let depth = if request.depth == 0 {
-            parent.depth
+            parent_depth
         } else {
             request.depth
         };
@@ -3133,9 +3391,12 @@ impl Server {
             )
         };
         self.retained_bytes_used += pixel_bytes;
+        let identity = self.next_pixmap_identity;
+        self.next_pixmap_identity += 1;
         self.pixmaps.insert(
             request.pid,
             Pixmap {
+                identity,
                 owner: id,
                 width: request.width,
                 height: request.height,
@@ -3143,6 +3404,7 @@ impl Server {
                 pixels,
                 bitmap,
                 bytes: pixel_bytes,
+                shared: None,
             },
         );
         self.consume_grant(id, request.pid);
@@ -3169,7 +3431,7 @@ impl Server {
             // Queued Present work keeps reading the admitted allocation; its
             // charge moves to the retained set until that work completes
             // (C-108, C-25).
-            let key = Rc::as_ptr(&pixmap.pixels) as usize;
+            let key = pixmap.identity;
             if let Some(entry) = self.present_retained.get_mut(&key) {
                 entry.freed = true;
             } else {
@@ -3564,11 +3826,20 @@ impl Server {
                 }
                 FillShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, covered),
             }
+        } else if let Some(shared) = pixmap.shared.as_mut() {
+            let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
+            let mask = depth_mask(depth);
+            match shape {
+                FillShape::Rectangles(rectangles) => {
+                    fill_rectangles(shared, width, height, gc, rectangles, covered, mask)
+                }
+                FillShape::Arcs(arcs) => fill_arcs(shared, width, height, gc, arcs, covered),
+            }
         } else {
             let mask = depth_mask(pixmap.depth);
             match shape {
                 FillShape::Rectangles(rectangles) => fill_rectangles(
-                    &mut pixmap.pixels.borrow_mut(),
+                    &mut *pixmap.pixels.borrow_mut(),
                     pixmap.width,
                     pixmap.height,
                     gc,
@@ -3577,7 +3848,7 @@ impl Server {
                     mask,
                 ),
                 FillShape::Arcs(arcs) => fill_arcs(
-                    &mut pixmap.pixels.borrow_mut(),
+                    &mut *pixmap.pixels.borrow_mut(),
                     pixmap.width,
                     pixmap.height,
                     gc,
@@ -3643,7 +3914,14 @@ impl Server {
             .get(&request.drawable)
             .map(|pixmap| (pixmap.width, pixmap.height))
             .unwrap_or((0, 0));
-        let Some((x0, y0, x1, y1)) = self.image_span(request, width, height) else {
+        let Some((x0, y0, x1, y1)) = self.image_span(
+            request.x,
+            request.y,
+            request.width,
+            request.height,
+            width,
+            height,
+        ) else {
             self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
             return;
         };
@@ -3686,86 +3964,29 @@ impl Server {
         sequence: u16,
         request: &xserver_wire::generated::core::GetImageRequest,
     ) {
-        let (width, height, depth, visual, is_window) =
-            if let Some(window) = self.windows.get(&request.drawable) {
-                if window.input_only {
-                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
-                    return;
-                }
-                if !self.window_viewable(request.drawable) {
-                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
-                    return;
-                }
-                (
-                    window.width,
-                    window.height,
-                    window.depth,
-                    setup::ROOT_VISUAL,
-                    true,
-                )
-            } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
-                (pixmap.width, pixmap.height, pixmap.depth, 0, false)
-            } else {
-                self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 73, 0);
-                return;
-            };
-        if depth == 1 {
-            self.send_error(
-                id,
-                ERROR_IMPLEMENTATION,
-                sequence,
-                request.format as u32,
-                73,
-                0,
-            );
-            return;
-        }
-        let Some((x0, y0, x1, y1)) = self.image_span(request, width, height) else {
-            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
-            return;
-        };
-        if is_window {
-            let Some((origin_x, origin_y)) = self.window_root_origin(request.drawable) else {
-                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
-                return;
-            };
-            if origin_x + x0 < 0
-                || origin_y + y0 < 0
-                || origin_x + x1 > self.root_width as i32
-                || origin_y + y1 > self.root_height as i32
-            {
-                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 73, 0);
-                return;
-            }
-        }
-        // Depth 4 and 8 rows carry one byte per pixel; depth 24 and 32 rows
-        // carry four. Rows are zero-padded to the 32-bit scanline pad (C-61).
-        let bytes_per_pixel = if matches!(depth, 4 | 8) { 1 } else { 4 };
-        let pixel_mask = depth_mask(depth);
-        let row_bytes = request.width as usize * bytes_per_pixel;
-        let row_stride = row_bytes.div_ceil(4) * 4;
-        let mut data = Vec::with_capacity(row_stride * request.height as usize);
-        for y in y0..y1 {
-            let row_start = data.len();
-            for x in x0..x1 {
-                let pixel = if is_window {
-                    self.window_pixel(request.drawable, x, y).unwrap_or(0)
-                } else {
-                    let pixmap = self.pixmaps.get(&request.drawable).expect("pixmap exists");
-                    let index = y as usize * width as usize + x as usize;
-                    pixmap.pixels.borrow()[index]
+        let (depth, visual, data) = match self.read_packed_image(
+            request.drawable,
+            request.x,
+            request.y,
+            request.width,
+            request.height,
+            request.plane_mask,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let code = match error {
+                    ImageReadError::Drawable => ERROR_DRAWABLE,
+                    ImageReadError::Match => ERROR_MATCH,
+                    ImageReadError::Implementation => ERROR_IMPLEMENTATION,
                 };
-                // The setup reply fixes the image byte order to LSBFirst, so
-                // pixel bytes never follow the connection order (C-4, C-13).
-                let value = pixel & request.plane_mask & pixel_mask;
-                if bytes_per_pixel == 1 {
-                    data.push(value as u8);
-                } else {
-                    data.extend_from_slice(&value.to_le_bytes());
-                }
+                let bad = match error {
+                    ImageReadError::Drawable | ImageReadError::Match => request.drawable,
+                    ImageReadError::Implementation => request.format as u32,
+                };
+                self.send_error(id, code, sequence, bad, 73, 0);
+                return;
             }
-            data.resize(row_start + row_stride, 0);
-        }
+        };
         let reply = GetImageReply {
             depth,
             visual,
@@ -3777,22 +3998,105 @@ impl Server {
         }
     }
 
+    /// Packed `ZPixmap` bytes for one drawable rectangle (C-37, C-61, C-134).
+    /// Core `GetImage` and the shared read-back share this path so both see
+    /// the same composition and row padding.
+    pub(crate) fn read_packed_image(
+        &mut self,
+        drawable: u32,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        plane_mask: u32,
+    ) -> Result<(u8, u32, Vec<u8>), ImageReadError> {
+        let (drawable_width, drawable_height, depth, visual, is_window) =
+            if let Some(window) = self.windows.get(&drawable) {
+                if window.input_only || !self.window_viewable(drawable) {
+                    return Err(ImageReadError::Match);
+                }
+                (
+                    window.width,
+                    window.height,
+                    window.depth,
+                    setup::ROOT_VISUAL,
+                    true,
+                )
+            } else if let Some(pixmap) = self.pixmaps.get(&drawable) {
+                (pixmap.width, pixmap.height, pixmap.depth, 0, false)
+            } else {
+                return Err(ImageReadError::Drawable);
+            };
+        if depth == 1 {
+            return Err(ImageReadError::Implementation);
+        }
+        let Some((x0, y0, x1, y1)) =
+            self.image_span(x, y, width, height, drawable_width, drawable_height)
+        else {
+            return Err(ImageReadError::Match);
+        };
+        if is_window {
+            let Some((origin_x, origin_y)) = self.window_root_origin(drawable) else {
+                return Err(ImageReadError::Match);
+            };
+            if origin_x + x0 < 0
+                || origin_y + y0 < 0
+                || origin_x + x1 > self.root_width as i32
+                || origin_y + y1 > self.root_height as i32
+            {
+                return Err(ImageReadError::Match);
+            }
+        }
+        // Depth 4 and 8 rows carry one byte per pixel; depth 24 and 32 rows
+        // carry four. Rows are zero-padded to the 32-bit scanline pad (C-61).
+        let (_, bytes_per_pixel) = crate::shm::packed_layout(width, depth);
+        let pixel_mask = depth_mask(depth);
+        let row_bytes = width as usize * bytes_per_pixel;
+        let row_stride = row_bytes.div_ceil(4) * 4;
+        let mut data = Vec::with_capacity(row_stride * height as usize);
+        for row in y0..y1 {
+            let row_start = data.len();
+            for column in x0..x1 {
+                let pixel = if is_window {
+                    self.window_pixel(drawable, column, row).unwrap_or(0)
+                } else {
+                    let pixmap = self.pixmaps.get(&drawable).expect("pixmap exists");
+                    let index = row as usize * drawable_width as usize + column as usize;
+                    pixmap.read_pixel(index)
+                };
+                // The setup reply fixes the image byte order to LSBFirst, so
+                // pixel bytes never follow the connection order (C-4, C-13).
+                let value = pixel & plane_mask & pixel_mask;
+                if bytes_per_pixel == 1 {
+                    data.push(value as u8);
+                } else {
+                    data.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            data.resize(row_start + row_stride, 0);
+        }
+        Ok((depth, visual, data))
+    }
+
     /// Clamp-free span check shared by both `GetImage` formats; an out-of-range
     /// request is rejected rather than clipped (C-37).
     fn image_span(
         &self,
-        request: &xserver_wire::generated::core::GetImageRequest,
+        x: i16,
+        y: i16,
         width: u16,
         height: u16,
+        drawable_width: u16,
+        drawable_height: u16,
     ) -> Option<(i32, i32, i32, i32)> {
-        let x0 = request.x.max(0) as i32;
-        let y0 = request.y.max(0) as i32;
-        let x1 = request.x as i32 + request.width as i32;
-        let y1 = request.y as i32 + request.height as i32;
-        if x0 != request.x as i32
-            || y0 != request.y as i32
-            || x1 > width as i32
-            || y1 > height as i32
+        let x0 = x.max(0) as i32;
+        let y0 = y.max(0) as i32;
+        let x1 = x as i32 + width as i32;
+        let y1 = y as i32 + height as i32;
+        if x0 != x as i32
+            || y0 != y as i32
+            || x1 > drawable_width as i32
+            || y1 > drawable_height as i32
         {
             return None;
         }
@@ -3925,6 +4229,10 @@ impl Server {
             || self.regions.contains_key(&xid)
             || self.damage_monitors.contains_key(&xid)
             || self.present_contexts.contains_key(&xid)
+            || self
+                .clients
+                .values()
+                .any(|client| client.shm.attachments.contains_key(&xid))
     }
 
     /// A window is viewable when it and every ancestor through the root are
@@ -4112,6 +4420,9 @@ impl Server {
     }
 
     pub(crate) fn drop_client(&mut self, id: ClientId) {
+        // Attachment IDs retire with the connection; shared pixmap pixels
+        // keep their mapping until the last reference goes (C-131).
+        self.release_shm_attachments(id);
         let owned_windows: Vec<u32> = self
             .windows
             .iter()
@@ -4165,6 +4476,14 @@ impl Server {
 }
 
 /// The solid fill a request carries; both forms share clipping and depth rules.
+/// Why one packed read-back could not run; each maps to its X error (C-134).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImageReadError {
+    Drawable,
+    Match,
+    Implementation,
+}
+
 enum FillShape<'a> {
     Rectangles(&'a [Rect]),
     Arcs(&'a [Arc]),

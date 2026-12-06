@@ -33,6 +33,7 @@ const PICT_FORMAT_OFFSET: u8 = 0;
 const PICTURE_OFFSET: u8 = 1;
 const PICT_OP_OFFSET: u8 = 2;
 
+const OP_CLEAR: u8 = 0;
 const OP_SRC: u8 = 1;
 const OP_OVER: u8 = 3;
 
@@ -40,6 +41,7 @@ const REPEAT_NONE: u32 = 0;
 const REPEAT_NORMAL: u32 = 1;
 const SUBWINDOW_CLIP_BY_CHILDREN: u32 = 0;
 const POLY_MODE_PRECISE: u32 = 0;
+const POLY_MODE_IMPRECISE: u32 = 1;
 
 /// Attribute slots shared by `CreatePicture` and `ChangePicture`; the two
 /// generated switch structs carry the same fields.
@@ -218,7 +220,7 @@ impl Wide {
     }
 }
 
-/// Apply `Src` or `Over` to a masked source sample (C-67).
+/// Apply `Clear`, `Src` or `Over` to a masked source sample (C-67).
 fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
     let mask = u64::from(mask);
     let wide = |channel: u16| u64::from(channel) * mask * 65535;
@@ -228,6 +230,12 @@ fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
     let inverse = squared - source_alpha;
     let over = |channel: u16, destination: u16| wide(channel) + u64::from(destination) * inverse;
     match op {
+        OP_CLEAR => Wide {
+            red: 0,
+            green: 0,
+            blue: 0,
+            alpha: 0,
+        },
         OP_SRC => Wide {
             red: wide(source.red),
             green: wide(source.green),
@@ -460,7 +468,7 @@ impl Server {
                     );
                 }
                 let index = sample_y as usize * pixmap.width as usize + sample_x as usize;
-                let pixel = pixmap.pixels.borrow().get(index).copied().unwrap_or(0);
+                let pixel = pixmap.read_pixel(index);
                 Sample::decode(picture.format, pixel)
             }
         }
@@ -597,7 +605,7 @@ impl Server {
                             if let Some(bitmap) = pixmap.bitmap.as_ref() {
                                 Some(u32::from(bitmap.get(px, py)))
                             } else {
-                                pixmap.pixels.borrow().get(index).copied()
+                                Some(pixmap.read_pixel(index))
                             }
                         });
                         let Some(current) = current else {
@@ -625,9 +633,8 @@ impl Server {
                             }
                         }
                     } else {
-                        let mut pixels = pixmap.pixels.borrow_mut();
                         for (index, _, _, value) in updates {
-                            pixels[index] = value;
+                            pixmap.write_pixel(index, value);
                         }
                     }
                 }
@@ -813,10 +820,9 @@ impl Server {
             match values.repeat {
                 Some(REPEAT_NONE) | None => attributes.repeat_normal = false,
                 Some(REPEAT_NORMAL) if drawable_is_pixmap => attributes.repeat_normal = true,
-                Some(REPEAT_NORMAL) => {
-                    bad(self, ERROR_IMPLEMENTATION, REPEAT_NORMAL);
-                    return None;
-                }
+                // Window pictures accept `Normal` but sample it as `None`;
+                // only pixmap sources tile (C-65, C-67).
+                Some(REPEAT_NORMAL) => attributes.repeat_normal = false,
                 Some(value) if value <= 3 => {
                     bad(self, ERROR_IMPLEMENTATION, value);
                     return None;
@@ -910,11 +916,9 @@ impl Server {
         }
         if mask & CP_POLY_MODE != 0 {
             match values.polymode {
-                Some(POLY_MODE_PRECISE) | None => {}
-                Some(1) => {
-                    bad(self, ERROR_IMPLEMENTATION, 1);
-                    return None;
-                }
+                // `Imprecise` is accepted and uses the same C-69 coverage as
+                // `Precise` (C-65).
+                Some(POLY_MODE_PRECISE) | Some(POLY_MODE_IMPRECISE) | None => {}
                 Some(value) => {
                     bad(self, ERROR_VALUE, value);
                     return None;
@@ -1578,7 +1582,7 @@ impl Server {
             return None;
         }
         match op {
-            OP_SRC | OP_OVER => Some(op),
+            OP_CLEAR | OP_SRC | OP_OVER => Some(op),
             _ => {
                 self.send_error(
                     id,
