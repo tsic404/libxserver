@@ -38,6 +38,7 @@ pub mod session;
 pub mod shape_protocol;
 pub mod shape_rendering;
 pub mod shape_wire;
+pub mod shm_wire;
 pub mod tc01;
 pub mod tc02;
 pub mod tc03;

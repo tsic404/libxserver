@@ -12,6 +12,7 @@ pub const OP_CLEAR: u8 = 0;
 pub const OP_SRC: u8 = 1;
 pub const OP_DST: u8 = 2;
 pub const OP_OVER: u8 = 3;
+pub const OP_ADD: u8 = 12;
 
 pub const CP_REPEAT: u32 = 1 << 0;
 pub const CP_ALPHA_MAP: u32 = 1 << 1;

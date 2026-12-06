@@ -146,3 +146,12 @@ extension GetOutputPrimary
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).
 stream ListFontsWithInfo name_len
+
+# MIT-SHM 1.2 SysV subset (vendor/xcb-proto-1.17.0/src/shm.xml).  AttachFd and
+# CreateSegment are excluded by C-129 and answer BadRequest.
+extension MIT-SHM:QueryVersion
+extension Attach
+extension Detach
+extension MIT-SHM:PutImage
+extension MIT-SHM:GetImage
+extension CreatePixmap

@@ -42,7 +42,24 @@ pub struct Arc {
     pub angle2: i16,
 }
 
+/// The 24-bit depth-24 pixel mask.
 pub const PIXEL_MASK: u32 = 0x00FF_FFFF;
+
+/// Per-pixel access shared by owned and SysV-backed pixmap storage.
+pub trait PixelStore {
+    fn pixel(&self, index: usize) -> u32;
+    fn set_pixel(&mut self, index: usize, value: u32);
+}
+
+impl PixelStore for Vec<u32> {
+    fn pixel(&self, index: usize) -> u32 {
+        self[index]
+    }
+
+    fn set_pixel(&mut self, index: usize, value: u32) {
+        self[index] = value;
+    }
+}
 
 /// Low `depth` bits of a pixel value; depth 32 keeps all 32 bits.
 pub fn depth_mask(depth: u8) -> u32 {
@@ -57,8 +74,8 @@ pub fn depth_mask(depth: u8) -> u32 {
 /// rectangle. Coordinates are clipped to the drawable interior, `covered`
 /// excludes pixels hidden by stacked child windows, and `mask` keeps the
 /// drawable's depth bits (C-13, C-46).
-pub fn fill_rectangles<F>(
-    pixels: &mut [u32],
+pub fn fill_rectangles<P, F>(
+    pixels: &mut P,
     drawable_width: u16,
     drawable_height: u16,
     gc: &Gc,
@@ -66,6 +83,7 @@ pub fn fill_rectangles<F>(
     covered: F,
     mask: u32,
 ) where
+    P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
 {
     let plane = gc.plane_mask & mask;
@@ -82,9 +100,9 @@ pub fn fill_rectangles<F>(
                     continue;
                 }
                 let index = row + x as usize;
-                let destination = pixels[index] & mask;
+                let destination = pixels.pixel(index) & mask;
                 let result = gx(gc.function, source, destination) & mask;
-                pixels[index] = (result & plane) | (destination & !plane & mask);
+                pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
             }
         }
     }
@@ -162,14 +180,15 @@ pub fn arc_pixels(arc: &Arc, drawable_width: u32, drawable_height: u32) -> Vec<(
 
 /// Depth-24 solid arc fill under the GC function, plane mask, and foreground
 /// (C-13, C-46).
-pub fn fill_arcs<F>(
-    pixels: &mut [u32],
+pub fn fill_arcs<P, F>(
+    pixels: &mut P,
     drawable_width: u16,
     drawable_height: u16,
     gc: &Gc,
     arcs: &[Arc],
     covered: F,
 ) where
+    P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
 {
     let plane = gc.plane_mask & PIXEL_MASK;
@@ -180,9 +199,12 @@ pub fn fill_arcs<F>(
                 continue;
             }
             let index = y as usize * drawable_width as usize + x as usize;
-            let destination = pixels[index] & PIXEL_MASK;
+            let destination = pixels.pixel(index) & PIXEL_MASK;
             let result = gx(gc.function, source, destination) & PIXEL_MASK;
-            pixels[index] = (result & plane) | (destination & !plane & PIXEL_MASK);
+            pixels.set_pixel(
+                index,
+                (result & plane) | (destination & !plane & PIXEL_MASK),
+            );
         }
     }
 }

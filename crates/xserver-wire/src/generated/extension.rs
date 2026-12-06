@@ -220,6 +220,10 @@ pub type OUTPUT = u32;
 
 pub type TIMESTAMP = u32;
 
+pub type SEG = u32;
+
+pub type VISUALID = u32;
+
 pub const CP_REPEAT: u32 = 1;
 pub const CP_ALPHA_MAP: u32 = 2;
 pub const CP_ALPHA_XORIGIN: u32 = 4;
@@ -377,6 +381,26 @@ pub fn decode_add_request(order: ByteOrder, frame: &[u8]) -> WireResult<AddReque
     let region = c.read_u32()?;
     c.expect_end()?;
     Ok(AddRequest { drawable, region })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AttachRequest {
+    pub shmseg: u32,
+    pub shmid: u32,
+    pub read_only: u8,
+}
+
+pub fn decode_attach_request(order: ByteOrder, frame: &[u8]) -> WireResult<AttachRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(1, true)?;
+    c.require_units(4)?;
+    let shmseg = c.read_u32()?;
+    let shmid = c.read_u32()?;
+    let read_only = c.read_u8()?;
+    c.skip(3)?;
+    c.expect_end()?;
+    Ok(AttachRequest { shmseg, shmid, read_only })
 }
 
 
@@ -644,6 +668,34 @@ pub fn decode_create_picture_request(order: ByteOrder, frame: &[u8]) -> WireResu
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreatePixmapRequest {
+    pub pid: u32,
+    pub drawable: u32,
+    pub width: u16,
+    pub height: u16,
+    pub depth: u8,
+    pub shmseg: u32,
+    pub offset: u32,
+}
+
+pub fn decode_create_pixmap_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreatePixmapRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(5, true)?;
+    c.require_units(7)?;
+    let pid = c.read_u32()?;
+    let drawable = c.read_u32()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let depth = c.read_u8()?;
+    c.skip(3)?;
+    let shmseg = c.read_u32()?;
+    let offset = c.read_u32()?;
+    c.expect_end()?;
+    Ok(CreatePixmapRequest { pid, drawable, width, height, depth, shmseg, offset })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateRegionRequest {
     pub region: u32,
     pub rectangles: Vec<RECTANGLE>,
@@ -756,6 +808,21 @@ pub fn decode_destroy_region_request(order: ByteOrder, frame: &[u8]) -> WireResu
     let region = c.read_u32()?;
     c.expect_end()?;
     Ok(DestroyRegionRequest { region })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DetachRequest {
+    pub shmseg: u32,
+}
+
+pub fn decode_detach_request(order: ByteOrder, frame: &[u8]) -> WireResult<DetachRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(2)?;
+    let shmseg = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DetachRequest { shmseg })
 }
 
 
@@ -1907,6 +1974,162 @@ pub fn encode_list_output_properties_reply(order: ByteOrder, sequence: u16, valu
     for item in &value.atoms {
         w.write_u32(*item)?;
     }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetImageRequest {
+    pub drawable: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub plane_mask: u32,
+    pub format: u8,
+    pub shmseg: u32,
+    pub offset: u32,
+}
+
+pub fn decode_get_image_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetImageRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(8)?;
+    let drawable = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let plane_mask = c.read_u32()?;
+    let format = c.read_u8()?;
+    c.skip(3)?;
+    let shmseg = c.read_u32()?;
+    let offset = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetImageRequest { drawable, x, y, width, height, plane_mask, format, shmseg, offset })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetImageReply {
+    pub depth: u8,
+    pub visual: u32,
+    pub size: u32,
+}
+
+pub const GET_IMAGE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_image_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetImageReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetImageReply", header.extra_units)); }
+    let depth = header.data;
+    let visual = c.read_u32()?;
+    let size = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetImageReply { depth, visual, size })
+}
+
+
+pub fn encode_get_image_reply(order: ByteOrder, sequence: u16, value: &GetImageReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.depth, sequence, 32)?;
+    w.write_u32(value.visual)?;
+    w.write_u32(value.size)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PutImageRequest {
+    pub drawable: u32,
+    pub gc: u32,
+    pub total_width: u16,
+    pub total_height: u16,
+    pub src_x: u16,
+    pub src_y: u16,
+    pub src_width: u16,
+    pub src_height: u16,
+    pub dst_x: i16,
+    pub dst_y: i16,
+    pub depth: u8,
+    pub format: u8,
+    pub send_event: u8,
+    pub shmseg: u32,
+    pub offset: u32,
+}
+
+pub fn decode_put_image_request(order: ByteOrder, frame: &[u8]) -> WireResult<PutImageRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(3, true)?;
+    c.require_units(10)?;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    let total_width = c.read_u16()?;
+    let total_height = c.read_u16()?;
+    let src_x = c.read_u16()?;
+    let src_y = c.read_u16()?;
+    let src_width = c.read_u16()?;
+    let src_height = c.read_u16()?;
+    let dst_x = c.read_i16()?;
+    let dst_y = c.read_i16()?;
+    let depth = c.read_u8()?;
+    let format = c.read_u8()?;
+    let send_event = c.read_u8()?;
+    c.skip(1)?;
+    let shmseg = c.read_u32()?;
+    let offset = c.read_u32()?;
+    c.expect_end()?;
+    Ok(PutImageRequest { drawable, gc, total_width, total_height, src_x, src_y, src_width, src_height, dst_x, dst_y, depth, format, send_event, shmseg, offset })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShmQueryVersionRequest {
+}
+
+pub fn decode_shm_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<ShmQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(ShmQueryVersionRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShmQueryVersionReply {
+    pub shared_pixmaps: u8,
+    pub major_version: u16,
+    pub minor_version: u16,
+    pub uid: u16,
+    pub gid: u16,
+    pub pixmap_format: u8,
+}
+
+pub const SHM_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_shm_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<ShmQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("ShmQueryVersionReply", header.extra_units)); }
+    let shared_pixmaps = header.data;
+    let major_version = c.read_u16()?;
+    let minor_version = c.read_u16()?;
+    let uid = c.read_u16()?;
+    let gid = c.read_u16()?;
+    let pixmap_format = c.read_u8()?;
+    c.skip(15)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(ShmQueryVersionReply { shared_pixmaps, major_version, minor_version, uid, gid, pixmap_format })
+}
+
+
+pub fn encode_shm_query_version_reply(order: ByteOrder, sequence: u16, value: &ShmQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.shared_pixmaps, sequence, 32)?;
+    w.write_u16(value.major_version)?;
+    w.write_u16(value.minor_version)?;
+    w.write_u16(value.uid)?;
+    w.write_u16(value.gid)?;
+    w.write_u8(value.pixmap_format)?;
+    w.pad(15)?;
     Ok(w.finish())
 }
 

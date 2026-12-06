@@ -56,11 +56,28 @@ pub(crate) struct PresentContext {
     pub(crate) mask: u32,
 }
 
+/// The admitted pixmap's pixel storage: owned memory or a SysV mapping
+/// (C-135, C-137).
+#[derive(Clone)]
+pub(crate) enum PresentPixels {
+    Owned(Rc<RefCell<Vec<u32>>>),
+    Shared(crate::shm::SharedPixels),
+}
+
+impl PresentPixels {
+    fn get(&self, index: usize) -> Option<u32> {
+        match self {
+            Self::Owned(pixels) => pixels.borrow().get(index).copied(),
+            Self::Shared(shared) => Some(shared.pixel(index)),
+        }
+    }
+}
+
 /// The admitted pixmap's pixel storage and the instance it belongs to.
 pub(crate) struct PresentSource {
-    pub(crate) pixels: Rc<RefCell<Vec<u32>>>,
+    pub(crate) pixels: PresentPixels,
     /// Allocation identity; a replacement using the same XID has another.
-    pub(crate) key: usize,
+    pub(crate) key: u64,
     pub(crate) bytes: usize,
     pub(crate) width: u16,
     pub(crate) height: u16,
@@ -97,7 +114,7 @@ pub(crate) struct RetainedSource {
     /// Keeps the admitted allocation alive while queued work reads it; the
     /// handle itself is not sampled through this entry.
     #[allow(dead_code)]
-    pub(crate) pixels: Rc<RefCell<Vec<u32>>>,
+    pub(crate) pixels: PresentPixels,
     pub(crate) bytes: usize,
     pub(crate) refs: usize,
     /// The XID was freed while work still reads this allocation (C-108).
@@ -501,9 +518,13 @@ impl Server {
 
     fn present_source(&self, pixmap_id: u32) -> Option<PresentSource> {
         let pixmap = self.pixmaps.get(&pixmap_id)?;
+        let pixels = match &pixmap.shared {
+            Some(shared) => PresentPixels::Shared(shared.clone()),
+            None => PresentPixels::Owned(Rc::clone(&pixmap.pixels)),
+        };
         Some(PresentSource {
-            pixels: Rc::clone(&pixmap.pixels),
-            key: Rc::as_ptr(&pixmap.pixels) as usize,
+            pixels,
+            key: pixmap.identity,
             bytes: pixmap.bytes,
             width: pixmap.width,
             height: pixmap.height,
@@ -519,7 +540,7 @@ impl Server {
                 self.present_retained.insert(
                     source.key,
                     RetainedSource {
-                        pixels: Rc::clone(&source.pixels),
+                        pixels: source.pixels.clone(),
                         bytes: source.bytes,
                         refs: 1,
                         freed: false,
@@ -714,7 +735,7 @@ impl Server {
         let Some(window) = self.windows.get_mut(&work.window) else {
             return Region::empty();
         };
-        let pixels = source.pixels.borrow();
+        let pixels = &source.pixels;
         for rect in destination.rects() {
             for y in rect.y..rect.y + rect.height as i32 {
                 for x in rect.x..rect.x + rect.width as i32 {
@@ -729,7 +750,7 @@ impl Server {
                     }
                     let source_index =
                         source_y as usize * source.width as usize + source_x as usize;
-                    let Some(value) = pixels.get(source_index).copied() else {
+                    let Some(value) = pixels.get(source_index) else {
                         continue;
                     };
                     let index = y as usize * window_width as usize + x as usize;
@@ -839,7 +860,7 @@ impl Server {
         }
     }
 
-    fn present_release_key(&mut self, key: usize) {
+    fn present_release_key(&mut self, key: u64) {
         let mut remove = false;
         if let Some(entry) = self.present_retained.get_mut(&key) {
             entry.refs = entry.refs.saturating_sub(1);

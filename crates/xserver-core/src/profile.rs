@@ -20,6 +20,8 @@ pub const ENABLED_PRESENT: u32 = 0x10;
 pub const ENABLED_XKB: u32 = 0x20;
 /// `enabled_extensions` bit selecting RANDR 1.6 (C-114).
 pub const ENABLED_RANDR: u32 = 0x40;
+/// `enabled_extensions` bit adding the MIT-SHM 1.2 SysV subset (C-128).
+pub const ENABLED_SHM: u32 = 0x80;
 
 /// Linked-implementation bits.  The public mask selects extensions, while
 /// these name the implementations a build carries.  XFIXES and DAMAGE share
@@ -34,6 +36,8 @@ pub const LINKED_PRESENT: u32 = 0x800;
 pub const LINKED_XKB: u32 = 0x1000;
 /// A build without the RANDR read subset cannot serve the selection (C-114).
 pub const LINKED_RANDR: u32 = 0x2000;
+/// A build without the SysV backing cannot serve the SHM selection (C-128).
+pub const LINKED_SHM: u32 = 0x4000;
 
 /// Bits a host may select.  Anything else is an unknown selection (C-32).
 const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
@@ -42,7 +46,8 @@ const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
     | ENABLED_XFIXES_DAMAGE
     | ENABLED_PRESENT
     | ENABLED_XKB
-    | ENABLED_RANDR;
+    | ENABLED_RANDR
+    | ENABLED_SHM;
 
 /// Every implementation this artifact carries.
 const LINKED_BITS: u32 = ENABLED_XC_MISC
@@ -53,7 +58,8 @@ const LINKED_BITS: u32 = ENABLED_XC_MISC
     | LINKED_GENERIC_EVENT
     | LINKED_PRESENT
     | LINKED_XKB
-    | LINKED_RANDR;
+    | LINKED_RANDR
+    | LINKED_SHM;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -157,6 +163,17 @@ pub fn select_with_linked(
             return Err(ProfileError::Unavailable("RANDR"));
         }
         selected.push(randr);
+    }
+    if enabled & ENABLED_SHM != 0 {
+        // The SysV request set and backing are all-or-nothing (C-128).
+        if linked & LINKED_SHM == 0 {
+            return Err(ProfileError::Unavailable("MIT-SHM"));
+        }
+        let shm = crate::registry::shm_extension();
+        if !shm.is_complete() {
+            return Err(ProfileError::Unavailable("MIT-SHM"));
+        }
+        selected.push(shm);
     }
     Ok(selected)
 }
