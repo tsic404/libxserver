@@ -31,9 +31,11 @@ addendum at
 (C-65; AC-135–AC-136; TC-116, TC-258), and the picture polygon-mode addendum
 at
 `tsic/libxserver-design@84797a00eb963d7c1c89cc414750258520231cff`
-(C-65; AC-135–AC-136; TC-116, TC-259), and the RENDER `Clear` addendum at
+(C-65; AC-135–AC-136; TC-116, TC-259), the RENDER `Clear` addendum at
 `tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
-(C-67/C-70; AC-135; TC-120, TC-260).
+(C-67/C-70; AC-135; TC-120, TC-260), and the core size query addendum at
+`tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
+(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -101,6 +103,7 @@ design-contract change, not an implementation detail.
 | `CreateColormap` | 78 | `AllocNone` on the advertised TrueColor visual for a live window; the map is never installed and emits no event; illegal allocation or an unadvertised visual is `BadValue`/`BadMatch`, an invalid or used ID is `BadIDChoice` (C-149) |
 | `FreeColormap` | 79 | Frees a live client map, clearing every surviving window with one `ColormapNotify` per `ColormapChange` subscriber; the setup default free is a no-op; missing or wrong-type maps are `BadColor` (C-152, C-153) |
 | `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts its advertised pixels, a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
+| `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
 
