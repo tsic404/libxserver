@@ -163,6 +163,63 @@ pub fn encode_present_notify(w: &mut Writer, value: &PresentNotify) -> WireResul
     Ok(())
 }
 
+pub type MODE = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModeInfo {
+    pub id: u32,
+    pub width: u16,
+    pub height: u16,
+    pub dot_clock: u32,
+    pub hsync_start: u16,
+    pub hsync_end: u16,
+    pub htotal: u16,
+    pub hskew: u16,
+    pub vsync_start: u16,
+    pub vsync_end: u16,
+    pub vtotal: u16,
+    pub name_len: u16,
+    pub mode_flags: u32,
+}
+
+pub fn decode_mode_info(c: &mut Cursor<'_>) -> WireResult<ModeInfo> {
+    let id = c.read_u32()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let dot_clock = c.read_u32()?;
+    let hsync_start = c.read_u16()?;
+    let hsync_end = c.read_u16()?;
+    let htotal = c.read_u16()?;
+    let hskew = c.read_u16()?;
+    let vsync_start = c.read_u16()?;
+    let vsync_end = c.read_u16()?;
+    let vtotal = c.read_u16()?;
+    let name_len = c.read_u16()?;
+    let mode_flags = c.read_u32()?;
+    Ok(ModeInfo { id, width, height, dot_clock, hsync_start, hsync_end, htotal, hskew, vsync_start, vsync_end, vtotal, name_len, mode_flags })
+}
+
+pub fn encode_mode_info(w: &mut Writer, value: &ModeInfo) -> WireResult<()> {
+    w.write_u32(value.id)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    w.write_u32(value.dot_clock)?;
+    w.write_u16(value.hsync_start)?;
+    w.write_u16(value.hsync_end)?;
+    w.write_u16(value.htotal)?;
+    w.write_u16(value.hskew)?;
+    w.write_u16(value.vsync_start)?;
+    w.write_u16(value.vsync_end)?;
+    w.write_u16(value.vtotal)?;
+    w.write_u16(value.name_len)?;
+    w.write_u32(value.mode_flags)?;
+    Ok(())
+}
+
+pub type OUTPUT = u32;
+
+pub type TIMESTAMP = u32;
+
 pub const CP_REPEAT: u32 = 1;
 pub const CP_ALPHA_MAP: u32 = 2;
 pub const CP_ALPHA_XORIGIN: u32 = 4;
@@ -275,6 +332,37 @@ pub const PRESENT_EVENT_MASK_COMPLETE_NOTIFY: u32 = 2;
 pub const PRESENT_EVENT_MASK_IDLE_NOTIFY: u32 = 4;
 pub const PRESENT_EVENT_MASK_REDIRECT_NOTIFY: u32 = 8;
 pub const PRESENT_EVENT_MASK_MASK_DEFINED: u32 = 15;
+pub const MODE_FLAG_HSYNC_POSITIVE: u32 = 1;
+pub const MODE_FLAG_HSYNC_NEGATIVE: u32 = 2;
+pub const MODE_FLAG_VSYNC_POSITIVE: u32 = 4;
+pub const MODE_FLAG_VSYNC_NEGATIVE: u32 = 8;
+pub const MODE_FLAG_INTERLACE: u32 = 16;
+pub const MODE_FLAG_DOUBLE_SCAN: u32 = 32;
+pub const MODE_FLAG_CSYNC: u32 = 64;
+pub const MODE_FLAG_CSYNC_POSITIVE: u32 = 128;
+pub const MODE_FLAG_CSYNC_NEGATIVE: u32 = 256;
+pub const MODE_FLAG_HSKEW_PRESENT: u32 = 512;
+pub const MODE_FLAG_BCAST: u32 = 1024;
+pub const MODE_FLAG_PIXEL_MULTIPLEX: u32 = 2048;
+pub const MODE_FLAG_DOUBLE_CLOCK: u32 = 4096;
+pub const MODE_FLAG_HALVE_CLOCK: u32 = 8192;
+pub const MODE_FLAG_MASK_DEFINED: u32 = 16383;
+pub const NOTIFY_MASK_SCREEN_CHANGE: u32 = 1;
+pub const NOTIFY_MASK_CRTC_CHANGE: u32 = 2;
+pub const NOTIFY_MASK_OUTPUT_CHANGE: u32 = 4;
+pub const NOTIFY_MASK_OUTPUT_PROPERTY: u32 = 8;
+pub const NOTIFY_MASK_PROVIDER_CHANGE: u32 = 16;
+pub const NOTIFY_MASK_PROVIDER_PROPERTY: u32 = 32;
+pub const NOTIFY_MASK_RESOURCE_CHANGE: u32 = 64;
+pub const NOTIFY_MASK_LEASE: u32 = 128;
+pub const NOTIFY_MASK_MASK_DEFINED: u32 = 255;
+pub const ROTATION_ROTATE_0: u32 = 1;
+pub const ROTATION_ROTATE_90: u32 = 2;
+pub const ROTATION_ROTATE_180: u32 = 4;
+pub const ROTATION_ROTATE_270: u32 = 8;
+pub const ROTATION_REFLECT_X: u32 = 16;
+pub const ROTATION_REFLECT_Y: u32 = 32;
+pub const ROTATION_MASK_DEFINED: u32 = 63;
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AddRequest {
     pub drawable: u32,
@@ -849,6 +937,475 @@ pub fn encode_generic_event_query_version_reply(order: ByteOrder, sequence: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetCrtcGammaRequest {
+    pub crtc: u32,
+}
+
+pub fn decode_get_crtc_gamma_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetCrtcGammaRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(23, true)?;
+    c.require_units(2)?;
+    let crtc = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetCrtcGammaRequest { crtc })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetCrtcGammaReply {
+    pub red: Vec<u16>,
+    pub green: Vec<u16>,
+    pub blue: Vec<u16>,
+}
+
+pub const GET_CRTC_GAMMA_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_crtc_gamma_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetCrtcGammaReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let size = c.read_u16()? as usize;
+    c.skip(22)?;
+    let mut red = Vec::with_capacity(size);
+    for _ in 0..size {
+        red.push(c.read_u16()?);
+    }
+    let mut green = Vec::with_capacity(size);
+    for _ in 0..size {
+        green.push(c.read_u16()?);
+    }
+    let mut blue = Vec::with_capacity(size);
+    for _ in 0..size {
+        blue.push(c.read_u16()?);
+    }
+    c.expect_end()?;
+    Ok(GetCrtcGammaReply { red, green, blue })
+}
+
+
+pub fn encode_get_crtc_gamma_reply(order: ByteOrder, sequence: u16, value: &GetCrtcGammaReply) -> WireResult<Vec<u8>> {
+    let size = value.red.len();
+    if size > u16::MAX as usize { return Err(WireError::value_too_large("size")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + size * 2 + size * 2 + size * 2)?;
+    w.write_u16(size as u16)?;
+    w.pad(22)?;
+    for item in &value.red {
+        w.write_u16(*item)?;
+    }
+    for item in &value.green {
+        w.write_u16(*item)?;
+    }
+    for item in &value.blue {
+        w.write_u16(*item)?;
+    }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetCrtcGammaSizeRequest {
+    pub crtc: u32,
+}
+
+pub fn decode_get_crtc_gamma_size_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetCrtcGammaSizeRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(22, true)?;
+    c.require_units(2)?;
+    let crtc = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetCrtcGammaSizeRequest { crtc })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetCrtcGammaSizeReply {
+    pub size: u16,
+}
+
+pub const GET_CRTC_GAMMA_SIZE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_crtc_gamma_size_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetCrtcGammaSizeReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetCrtcGammaSizeReply", header.extra_units)); }
+    let size = c.read_u16()?;
+    c.skip(22)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetCrtcGammaSizeReply { size })
+}
+
+
+pub fn encode_get_crtc_gamma_size_reply(order: ByteOrder, sequence: u16, value: &GetCrtcGammaSizeReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.size)?;
+    w.pad(22)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetCrtcInfoRequest {
+    pub crtc: u32,
+    pub config_timestamp: u32,
+}
+
+pub fn decode_get_crtc_info_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetCrtcInfoRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(20, true)?;
+    c.require_units(3)?;
+    let crtc = c.read_u32()?;
+    let config_timestamp = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetCrtcInfoRequest { crtc, config_timestamp })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetCrtcInfoReply {
+    pub status: u8,
+    pub timestamp: u32,
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub mode: u32,
+    pub rotation: u16,
+    pub rotations: u16,
+    pub outputs: Vec<u32>,
+    pub possible: Vec<u32>,
+}
+
+pub const GET_CRTC_INFO_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_crtc_info_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetCrtcInfoReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let status = header.data;
+    let timestamp = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let mode = c.read_u32()?;
+    let rotation = c.read_u16()?;
+    let rotations = c.read_u16()?;
+    let num_outputs = c.read_u16()? as usize;
+    let num_possible_outputs = c.read_u16()? as usize;
+    let mut outputs = Vec::with_capacity(num_outputs);
+    for _ in 0..num_outputs {
+        outputs.push(c.read_u32()?);
+    }
+    let mut possible = Vec::with_capacity(num_possible_outputs);
+    for _ in 0..num_possible_outputs {
+        possible.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(GetCrtcInfoReply { status, timestamp, x, y, width, height, mode, rotation, rotations, outputs, possible })
+}
+
+
+pub fn encode_get_crtc_info_reply(order: ByteOrder, sequence: u16, value: &GetCrtcInfoReply) -> WireResult<Vec<u8>> {
+    let num_outputs = value.outputs.len();
+    if num_outputs > u16::MAX as usize { return Err(WireError::value_too_large("num_outputs")); }
+    let num_possible_outputs = value.possible.len();
+    if num_possible_outputs > u16::MAX as usize { return Err(WireError::value_too_large("num_possible_outputs")); }
+    let mut w = Writer::reply(order, value.status, sequence, (32) + num_outputs * 4 + num_possible_outputs * 4)?;
+    w.write_u32(value.timestamp)?;
+    w.write_i16(value.x)?;
+    w.write_i16(value.y)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    w.write_u32(value.mode)?;
+    w.write_u16(value.rotation)?;
+    w.write_u16(value.rotations)?;
+    w.write_u16(num_outputs as u16)?;
+    w.write_u16(num_possible_outputs as u16)?;
+    for item in &value.outputs {
+        w.write_u32(*item)?;
+    }
+    for item in &value.possible {
+        w.write_u32(*item)?;
+    }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetOutputInfoRequest {
+    pub output: u32,
+    pub config_timestamp: u32,
+}
+
+pub fn decode_get_output_info_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetOutputInfoRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(9, true)?;
+    c.require_units(3)?;
+    let output = c.read_u32()?;
+    let config_timestamp = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetOutputInfoRequest { output, config_timestamp })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetOutputInfoReply {
+    pub status: u8,
+    pub timestamp: u32,
+    pub crtc: u32,
+    pub mm_width: u32,
+    pub mm_height: u32,
+    pub connection: u8,
+    pub subpixel_order: u8,
+    pub num_preferred: u16,
+    pub crtcs: Vec<u32>,
+    pub modes: Vec<u32>,
+    pub clones: Vec<u32>,
+    pub name: Vec<u8>,
+}
+
+pub const GET_OUTPUT_INFO_REPLY_MIN_BYTES: usize = 36;
+pub fn decode_get_output_info_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetOutputInfoReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let status = header.data;
+    let timestamp = c.read_u32()?;
+    let crtc = c.read_u32()?;
+    let mm_width = c.read_u32()?;
+    let mm_height = c.read_u32()?;
+    let connection = c.read_u8()?;
+    let subpixel_order = c.read_u8()?;
+    let num_crtcs = c.read_u16()? as usize;
+    let num_modes = c.read_u16()? as usize;
+    let num_preferred = c.read_u16()?;
+    let num_clones = c.read_u16()? as usize;
+    let name_len = c.read_u16()? as usize;
+    let mut crtcs = Vec::with_capacity(num_crtcs);
+    for _ in 0..num_crtcs {
+        crtcs.push(c.read_u32()?);
+    }
+    let mut modes = Vec::with_capacity(num_modes);
+    for _ in 0..num_modes {
+        modes.push(c.read_u32()?);
+    }
+    let mut clones = Vec::with_capacity(num_clones);
+    for _ in 0..num_clones {
+        clones.push(c.read_u32()?);
+    }
+    let mut name = vec![0u8; name_len];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(GetOutputInfoReply { status, timestamp, crtc, mm_width, mm_height, connection, subpixel_order, num_preferred, crtcs, modes, clones, name })
+}
+
+
+pub fn encode_get_output_info_reply(order: ByteOrder, sequence: u16, value: &GetOutputInfoReply) -> WireResult<Vec<u8>> {
+    let num_crtcs = value.crtcs.len();
+    if num_crtcs > u16::MAX as usize { return Err(WireError::value_too_large("num_crtcs")); }
+    let num_modes = value.modes.len();
+    if num_modes > u16::MAX as usize { return Err(WireError::value_too_large("num_modes")); }
+    let num_clones = value.clones.len();
+    if num_clones > u16::MAX as usize { return Err(WireError::value_too_large("num_clones")); }
+    let name_len = value.name.len();
+    if name_len > u16::MAX as usize { return Err(WireError::value_too_large("name_len")); }
+    let mut w = Writer::reply(order, value.status, sequence, (36) + num_crtcs * 4 + num_modes * 4 + num_clones * 4 + name_len.div_ceil(4) * 4)?;
+    w.write_u32(value.timestamp)?;
+    w.write_u32(value.crtc)?;
+    w.write_u32(value.mm_width)?;
+    w.write_u32(value.mm_height)?;
+    w.write_u8(value.connection)?;
+    w.write_u8(value.subpixel_order)?;
+    w.write_u16(num_crtcs as u16)?;
+    w.write_u16(num_modes as u16)?;
+    w.write_u16(value.num_preferred)?;
+    w.write_u16(num_clones as u16)?;
+    w.write_u16(name_len as u16)?;
+    for item in &value.crtcs {
+        w.write_u32(*item)?;
+    }
+    for item in &value.modes {
+        w.write_u32(*item)?;
+    }
+    for item in &value.clones {
+        w.write_u32(*item)?;
+    }
+    w.write_bytes(&value.name)?;
+    w.pad((4 - (value.name.len() % 4)) % 4)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetOutputPrimaryRequest {
+    pub window: u32,
+}
+
+pub fn decode_get_output_primary_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetOutputPrimaryRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(31, true)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetOutputPrimaryRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetOutputPrimaryReply {
+    pub output: u32,
+}
+
+pub const GET_OUTPUT_PRIMARY_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_output_primary_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetOutputPrimaryReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetOutputPrimaryReply", header.extra_units)); }
+    let output = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetOutputPrimaryReply { output })
+}
+
+
+pub fn encode_get_output_primary_reply(order: ByteOrder, sequence: u16, value: &GetOutputPrimaryReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.output)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetOutputPropertyRequest {
+    pub output: u32,
+    pub property: u32,
+    pub type_: u32,
+    pub long_offset: u32,
+    pub long_length: u32,
+    pub delete: u8,
+    pub pending: u8,
+}
+
+pub fn decode_get_output_property_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetOutputPropertyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(15, true)?;
+    c.require_units(7)?;
+    let output = c.read_u32()?;
+    let property = c.read_u32()?;
+    let type_ = c.read_u32()?;
+    let long_offset = c.read_u32()?;
+    let long_length = c.read_u32()?;
+    let delete = c.read_u8()?;
+    let pending = c.read_u8()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(GetOutputPropertyRequest { output, property, type_, long_offset, long_length, delete, pending })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetOutputPropertyReply {
+    pub format: u8,
+    pub type_: u32,
+    pub bytes_after: u32,
+    pub num_items: u32,
+    pub data: Vec<u8>,
+}
+
+pub const GET_OUTPUT_PROPERTY_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_output_property_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetOutputPropertyReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let format = header.data;
+    let type_ = c.read_u32()?;
+    let bytes_after = c.read_u32()?;
+    let num_items = c.read_u32()?;
+    c.skip(12)?;
+    let mut data = vec![0u8; c.remaining()];
+    c.read_exact(&mut data)?;
+    c.expect_end()?;
+    Ok(GetOutputPropertyReply { format, type_, bytes_after, num_items, data })
+}
+
+
+pub fn encode_get_output_property_reply(order: ByteOrder, sequence: u16, value: &GetOutputPropertyReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.format, sequence, (32) + value.data.len())?;
+    w.write_u32(value.type_)?;
+    w.write_u32(value.bytes_after)?;
+    w.write_u32(value.num_items)?;
+    w.pad(12)?;
+    w.write_bytes(&value.data)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetPanningRequest {
+    pub crtc: u32,
+}
+
+pub fn decode_get_panning_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetPanningRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(28, true)?;
+    c.require_units(2)?;
+    let crtc = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetPanningRequest { crtc })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetPanningReply {
+    pub status: u8,
+    pub timestamp: u32,
+    pub left: u16,
+    pub top: u16,
+    pub width: u16,
+    pub height: u16,
+    pub track_left: u16,
+    pub track_top: u16,
+    pub track_width: u16,
+    pub track_height: u16,
+    pub border_left: i16,
+    pub border_top: i16,
+    pub border_right: i16,
+    pub border_bottom: i16,
+}
+
+pub const GET_PANNING_REPLY_MIN_BYTES: usize = 36;
+pub fn decode_get_panning_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetPanningReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.total != 36 { return Err(WireError::bad_length("GetPanningReply", header.extra_units)); }
+    let status = header.data;
+    let timestamp = c.read_u32()?;
+    let left = c.read_u16()?;
+    let top = c.read_u16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let track_left = c.read_u16()?;
+    let track_top = c.read_u16()?;
+    let track_width = c.read_u16()?;
+    let track_height = c.read_u16()?;
+    let border_left = c.read_i16()?;
+    let border_top = c.read_i16()?;
+    let border_right = c.read_i16()?;
+    let border_bottom = c.read_i16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetPanningReply { status, timestamp, left, top, width, height, track_left, track_top, track_width, track_height, border_left, border_top, border_right, border_bottom })
+}
+
+
+pub fn encode_get_panning_reply(order: ByteOrder, sequence: u16, value: &GetPanningReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.status, sequence, 36)?;
+    w.write_u32(value.timestamp)?;
+    w.write_u16(value.left)?;
+    w.write_u16(value.top)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    w.write_u16(value.track_left)?;
+    w.write_u16(value.track_top)?;
+    w.write_u16(value.track_width)?;
+    w.write_u16(value.track_height)?;
+    w.write_i16(value.border_left)?;
+    w.write_i16(value.border_top)?;
+    w.write_i16(value.border_right)?;
+    w.write_i16(value.border_bottom)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetRectanglesRequest {
     pub window: u32,
     pub source_kind: u8,
@@ -896,6 +1453,229 @@ pub fn encode_get_rectangles_reply(order: ByteOrder, sequence: u16, value: &GetR
     for item in &value.rectangles {
         encode_rectangle(&mut w, item)?;
     }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenResourcesRequest {
+    pub window: u32,
+}
+
+pub fn decode_get_screen_resources_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenResourcesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(8, true)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetScreenResourcesRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenResourcesReply {
+    pub timestamp: u32,
+    pub config_timestamp: u32,
+    pub crtcs: Vec<u32>,
+    pub outputs: Vec<u32>,
+    pub modes: Vec<ModeInfo>,
+    pub names: Vec<u8>,
+}
+
+pub const GET_SCREEN_RESOURCES_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_screen_resources_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenResourcesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let timestamp = c.read_u32()?;
+    let config_timestamp = c.read_u32()?;
+    let num_crtcs = c.read_u16()? as usize;
+    let num_outputs = c.read_u16()? as usize;
+    let num_modes = c.read_u16()? as usize;
+    let names_len = c.read_u16()? as usize;
+    c.skip(8)?;
+    let mut crtcs = Vec::with_capacity(num_crtcs);
+    for _ in 0..num_crtcs {
+        crtcs.push(c.read_u32()?);
+    }
+    let mut outputs = Vec::with_capacity(num_outputs);
+    for _ in 0..num_outputs {
+        outputs.push(c.read_u32()?);
+    }
+    let mut modes = Vec::with_capacity(num_modes);
+    for _ in 0..num_modes {
+        modes.push(decode_mode_info(&mut c)?);
+    }
+    let mut names = vec![0u8; names_len];
+    c.read_exact(&mut names)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(GetScreenResourcesReply { timestamp, config_timestamp, crtcs, outputs, modes, names })
+}
+
+
+pub fn encode_get_screen_resources_reply(order: ByteOrder, sequence: u16, value: &GetScreenResourcesReply) -> WireResult<Vec<u8>> {
+    let num_crtcs = value.crtcs.len();
+    if num_crtcs > u16::MAX as usize { return Err(WireError::value_too_large("num_crtcs")); }
+    let num_outputs = value.outputs.len();
+    if num_outputs > u16::MAX as usize { return Err(WireError::value_too_large("num_outputs")); }
+    let num_modes = value.modes.len();
+    if num_modes > u16::MAX as usize { return Err(WireError::value_too_large("num_modes")); }
+    let names_len = value.names.len();
+    if names_len > u16::MAX as usize { return Err(WireError::value_too_large("names_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + num_crtcs * 4 + num_outputs * 4 + num_modes * 32 + names_len.div_ceil(4) * 4)?;
+    w.write_u32(value.timestamp)?;
+    w.write_u32(value.config_timestamp)?;
+    w.write_u16(num_crtcs as u16)?;
+    w.write_u16(num_outputs as u16)?;
+    w.write_u16(num_modes as u16)?;
+    w.write_u16(names_len as u16)?;
+    w.pad(8)?;
+    for item in &value.crtcs {
+        w.write_u32(*item)?;
+    }
+    for item in &value.outputs {
+        w.write_u32(*item)?;
+    }
+    for item in &value.modes {
+        encode_mode_info(&mut w, item)?;
+    }
+    w.write_bytes(&value.names)?;
+    w.pad((4 - (value.names.len() % 4)) % 4)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenResourcesCurrentRequest {
+    pub window: u32,
+}
+
+pub fn decode_get_screen_resources_current_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenResourcesCurrentRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(25, true)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetScreenResourcesCurrentRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenResourcesCurrentReply {
+    pub timestamp: u32,
+    pub config_timestamp: u32,
+    pub crtcs: Vec<u32>,
+    pub outputs: Vec<u32>,
+    pub modes: Vec<ModeInfo>,
+    pub names: Vec<u8>,
+}
+
+pub const GET_SCREEN_RESOURCES_CURRENT_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_screen_resources_current_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenResourcesCurrentReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let timestamp = c.read_u32()?;
+    let config_timestamp = c.read_u32()?;
+    let num_crtcs = c.read_u16()? as usize;
+    let num_outputs = c.read_u16()? as usize;
+    let num_modes = c.read_u16()? as usize;
+    let names_len = c.read_u16()? as usize;
+    c.skip(8)?;
+    let mut crtcs = Vec::with_capacity(num_crtcs);
+    for _ in 0..num_crtcs {
+        crtcs.push(c.read_u32()?);
+    }
+    let mut outputs = Vec::with_capacity(num_outputs);
+    for _ in 0..num_outputs {
+        outputs.push(c.read_u32()?);
+    }
+    let mut modes = Vec::with_capacity(num_modes);
+    for _ in 0..num_modes {
+        modes.push(decode_mode_info(&mut c)?);
+    }
+    let mut names = vec![0u8; names_len];
+    c.read_exact(&mut names)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(GetScreenResourcesCurrentReply { timestamp, config_timestamp, crtcs, outputs, modes, names })
+}
+
+
+pub fn encode_get_screen_resources_current_reply(order: ByteOrder, sequence: u16, value: &GetScreenResourcesCurrentReply) -> WireResult<Vec<u8>> {
+    let num_crtcs = value.crtcs.len();
+    if num_crtcs > u16::MAX as usize { return Err(WireError::value_too_large("num_crtcs")); }
+    let num_outputs = value.outputs.len();
+    if num_outputs > u16::MAX as usize { return Err(WireError::value_too_large("num_outputs")); }
+    let num_modes = value.modes.len();
+    if num_modes > u16::MAX as usize { return Err(WireError::value_too_large("num_modes")); }
+    let names_len = value.names.len();
+    if names_len > u16::MAX as usize { return Err(WireError::value_too_large("names_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + num_crtcs * 4 + num_outputs * 4 + num_modes * 32 + names_len.div_ceil(4) * 4)?;
+    w.write_u32(value.timestamp)?;
+    w.write_u32(value.config_timestamp)?;
+    w.write_u16(num_crtcs as u16)?;
+    w.write_u16(num_outputs as u16)?;
+    w.write_u16(num_modes as u16)?;
+    w.write_u16(names_len as u16)?;
+    w.pad(8)?;
+    for item in &value.crtcs {
+        w.write_u32(*item)?;
+    }
+    for item in &value.outputs {
+        w.write_u32(*item)?;
+    }
+    for item in &value.modes {
+        encode_mode_info(&mut w, item)?;
+    }
+    w.write_bytes(&value.names)?;
+    w.pad((4 - (value.names.len() % 4)) % 4)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenSizeRangeRequest {
+    pub window: u32,
+}
+
+pub fn decode_get_screen_size_range_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenSizeRangeRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(6, true)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetScreenSizeRangeRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenSizeRangeReply {
+    pub min_width: u16,
+    pub min_height: u16,
+    pub max_width: u16,
+    pub max_height: u16,
+}
+
+pub const GET_SCREEN_SIZE_RANGE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_screen_size_range_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenSizeRangeReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetScreenSizeRangeReply", header.extra_units)); }
+    let min_width = c.read_u16()?;
+    let min_height = c.read_u16()?;
+    let max_width = c.read_u16()?;
+    let max_height = c.read_u16()?;
+    c.skip(16)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetScreenSizeRangeReply { min_width, min_height, max_width, max_height })
+}
+
+
+pub fn encode_get_screen_size_range_reply(order: ByteOrder, sequence: u16, value: &GetScreenSizeRangeReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.min_width)?;
+    w.write_u16(value.min_height)?;
+    w.write_u16(value.max_width)?;
+    w.write_u16(value.max_height)?;
+    w.pad(16)?;
     Ok(w.finish())
 }
 
@@ -1082,6 +1862,53 @@ pub fn decode_intersect_region_request(order: ByteOrder, frame: &[u8]) -> WireRe
     Ok(IntersectRegionRequest { source1, source2, destination })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListOutputPropertiesRequest {
+    pub output: u32,
+}
+
+pub fn decode_list_output_properties_request(order: ByteOrder, frame: &[u8]) -> WireResult<ListOutputPropertiesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(10, true)?;
+    c.require_units(2)?;
+    let output = c.read_u32()?;
+    c.expect_end()?;
+    Ok(ListOutputPropertiesRequest { output })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListOutputPropertiesReply {
+    pub atoms: Vec<u32>,
+}
+
+pub const LIST_OUTPUT_PROPERTIES_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_list_output_properties_reply(order: ByteOrder, frame: &[u8]) -> WireResult<ListOutputPropertiesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let num_atoms = c.read_u16()? as usize;
+    c.skip(22)?;
+    let mut atoms = Vec::with_capacity(num_atoms);
+    for _ in 0..num_atoms {
+        atoms.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(ListOutputPropertiesReply { atoms })
+}
+
+
+pub fn encode_list_output_properties_reply(order: ByteOrder, sequence: u16, value: &ListOutputPropertiesReply) -> WireResult<Vec<u8>> {
+    let num_atoms = value.atoms.len();
+    if num_atoms > u16::MAX as usize { return Err(WireError::value_too_large("num_atoms")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + num_atoms * 4)?;
+    w.write_u16(num_atoms as u16)?;
+    w.pad(22)?;
+    for item in &value.atoms {
+        w.write_u32(*item)?;
+    }
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MaskRequest {
@@ -1372,6 +2199,69 @@ pub fn encode_query_extents_reply(order: ByteOrder, sequence: u16, value: &Query
     w.write_u16(value.clip_shape_extents_height)?;
     Ok(w.finish())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RandRQueryVersionRequest {
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+pub fn decode_rand_rquery_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<RandRQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(3)?;
+    let major_version = c.read_u32()?;
+    let minor_version = c.read_u32()?;
+    c.expect_end()?;
+    Ok(RandRQueryVersionRequest { major_version, minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RandRQueryVersionReply {
+    pub major_version: u32,
+    pub minor_version: u32,
+}
+
+pub const RAND_RQUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_rand_rquery_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<RandRQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("RandRQueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u32()?;
+    let minor_version = c.read_u32()?;
+    c.skip(16)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(RandRQueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_rand_rquery_version_reply(order: ByteOrder, sequence: u16, value: &RandRQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.major_version)?;
+    w.write_u32(value.minor_version)?;
+    w.pad(16)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RandRSelectInputRequest {
+    pub window: u32,
+    pub enable: u16,
+}
+
+pub fn decode_rand_rselect_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<RandRSelectInputRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(3)?;
+    let window = c.read_u32()?;
+    let enable = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(RandRSelectInputRequest { window, enable })
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderQueryVersionRequest {

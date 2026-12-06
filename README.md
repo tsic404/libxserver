@@ -100,6 +100,11 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   requests over one fixed device 3, a static group-1 map and modifier table,
   names in the shared atom table, committed state reads, and selected
   `StateNotify`; write requests and other excluded minors return `BadRequest`.
+- The `randr` profile registers the RANDR 1.6 static read subset: seventeen
+  admitted requests over one fixed output, CRTC, mode and monitor derived from
+  the configured root, `X11-1` in the shared atom table, negotiated framing up
+  to 1.6, and no display control or events; the other 28 minors return
+  `BadRequest`.
 - G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
@@ -127,9 +132,10 @@ AC-50–AC-55; TC-70, TC-79–TC-86), ADR-003 landed at
 `6aed8215a645762276f75bb0717f2c4740eca8eb` (C-13, C-36–C-37, C-60–C-61;
 AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and the G9 core startup addendum
 is pinned at `806d9e61c70badf542ec70393ab7722d22823776` (C-138–C-141;
-AC-138–AC-142). The declared and locked wire
-subset
-is [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
+AC-138–AC-142). G11 is pinned at
+`9180b0d3d1cb800dd37004ef54394b36321ee271` (C-114–C-125; AC-113–AC-124). The
+declared and locked wire subset is
+[`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
 
 ## Locked protocol input
@@ -149,7 +155,8 @@ never modified.
 
 The separate extension inputs are `extensions/libxserver-test.xml` and the
 vendored `vendor/xcb-proto-1.17.0/src/xc_misc.xml`, `shape.xml`, `render.xml`,
-`xfixes.xml`, `damage.xml`, `ge.xml`, `present.xml`, and `xkb.xml`; all use the same
+`xfixes.xml`, `damage.xml`, `ge.xml`, `present.xml`, `xkb.xml`, and
+`randr.xml`; all use the same
 upstream schema, and selection entries are qualified by extension name when a
 request name appears in more than one input.
 `codegen/selection.txt` names the core and extension requests to emit plus the

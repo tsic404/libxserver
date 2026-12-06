@@ -213,10 +213,12 @@ state. Unmatched releases are ignored.
   opcodes yield `BadRequest`.
 - `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
   bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), `0x8` (XFIXES plus
-  DAMAGE as a pair), and `0x20` (XKEYBOARD) are selectable; unknown bits or selections this artifact
-  does not link return
-  `XSV_INVALID` without creating an instance. Version 1 records keep their v0 behavior and
-  ignore trailing bytes. The profile is fixed per instance.
+  DAMAGE as a pair), `0x10` (Present with Generic Events), `0x20`
+  (XKEYBOARD) and `0x40` (RANDR) are selectable; unknown bits or selections
+  this artifact does not link return `XSV_INVALID` without creating an
+  instance. Version 1 records keep their v0 behavior and ignore trailing
+  bytes. The profile is fixed per instance.
+- The support matrix describes every other profile bit with `randr` clear.
 - Registration is complete before the first client; a descriptor without a
   handler for every declared request prevents service. Major opcodes use
   128–255; ordinary-event ranges use 64–127; error ranges use 128–255. Bytewise
@@ -506,3 +508,62 @@ offset 0 (`StateNotify`, subtype 2 in the event data byte) and error offset 0
   `KeyRelease` with the keycode, `ButtonPress`/`ButtonRelease` with the button
   number). A seat cancellation reports a zero cause. The fixed keyboard never
   emits `NewKeyboardNotify` or `MapNotify`, and selection never replays state.
+
+## RANDR 1.6
+
+`xsv_config` version 2 with `XSV_EXTENSION_RANDR` (`0x40`) registers the
+standard `RANDR` extension independently of every other bit; it needs neither
+XKB nor RENDER. `ListExtensions` reports it in bytewise name order. It
+reserves ordinary event offsets 0-1 (`ScreenChangeNotify`, `Notify`) and error
+offsets 0-3, but the static screen emits no event and only `BadOutput` (0) and
+`BadCrtc` (1) can be returned. A selection whose seventeen handlers are not all
+present returns `XSV_INVALID` without creating an instance.
+
+- The admitted requests are `QueryVersion` (0), `SelectInput` (4),
+  `GetScreenInfo` (5), `GetScreenSizeRange` (6), `GetScreenResources` (8),
+  `GetOutputInfo` (9), `ListOutputProperties` (10), `QueryOutputProperty` (11),
+  `GetOutputProperty` (15), `GetCrtcInfo` (20), `GetCrtcGammaSize` (22),
+  `GetCrtcGamma` (23), `GetScreenResourcesCurrent` (25), `GetCrtcTransform`
+  (27), `GetPanning` (28), `GetOutputPrimary` (31) and `GetMonitors` (42).
+  The other 28 XML minors, unknown minors and every configuration write yield
+  `BadRequest` and leave the session usable.
+- `QueryVersion` returns the lower of the offered version and 1.6 in
+  major/minor order; the last reply on a connection selects the
+  `GetScreenInfo` framing. Before negotiation or at 1.0, `GetScreenInfo`
+  reports `nInfo = 1` and omits the refresh list; from 1.1 it appends one
+  zero-count refresh record.
+- One output, CRTC and mode have distinct nonzero server XIDs that are stable
+  across connections and outside every client allocation. Setup pixels and
+  `width/4` millimetres describe the root; every valid window selects the same
+  screen. A stable nonzero timestamp stamps every topology reply.
+- `GetScreenResources` and `GetScreenResourcesCurrent` return the same
+  snapshot: one CRTC, one output and one mode with zero timing and flags. The
+  mode name is the decimal `width`, `x`, and decimal `height` with no
+  terminator. `GetScreenSizeRange` reports the setup size as both bounds.
+- The sole output is connected as `X11-1` at the setup millimetres with the
+  sole CRTC as its current and only possible CRTC and its one preferred mode;
+  it has no clones. `GetCrtcInfo` places the active mode at `(0, 0)` with
+  `Rotate_0` as the only supported and current rotation and names the sole
+  output in both the attached and possible lists. For either request a valid
+  ID with a different configuration stamp reports `InvalidConfigTime` and no
+  list or name data.
+- `GetOutputPrimary` names the sole output, and `GetMonitors` returns one
+  primary automatic monitor of the setup size for either `get_active` value.
+  Its name is the `X11-1` atom in the shared core atom namespace, resolvable
+  through `GetAtomName` on any connection. An invalid boolean yields
+  `BadValue`.
+- The output has no properties. `ListOutputProperties` is empty,
+  `QueryOutputProperty` on any atom reports `BadName`, and
+  `GetOutputProperty` on any valid property atom returns type `None`, format
+  0, `bytes_after = 0`, `num_items = 0` and no payload without reading or
+  notifying window properties. Undefined atoms yield `BadAtom`; invalid
+  booleans yield `BadValue`.
+- `GetCrtcGammaSize` reports 256, and `GetCrtcGamma` returns three identical
+  synthetic 0-65535 ramps in steps of 257. `GetCrtcTransform` reports identity
+  matrices, `has_transforms = false` and empty filters and parameters.
+  `GetPanning` returns `Success` with the shared timestamp and zero panning,
+  tracking and border fields.
+- `SelectInput` accepts the defined mask bits 0-7 on any existing window and
+  replaces or clears that connection's mask; undefined bits yield `BadValue`.
+  Selections end with the window or the connection, and no RANDR event is ever
+  delivered on the static screen.

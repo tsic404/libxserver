@@ -124,6 +124,25 @@ extension XKEYBOARD:GetIndicatorState
 extension XKEYBOARD:GetNamedIndicator
 extension XKEYBOARD:PerClientFlags
 
+# RANDR 1.6 read subset (vendor/xcb-proto-1.17.0/src/randr.xml).  The flat
+# generator emits the requests whose body and reply are fixed records or
+# primitive lists.  `GetScreenInfo`, `QueryOutputProperty`, `GetCrtcTransform`
+# and `GetMonitors` carry variably sized or nested records, so `xserver-core`
+# encodes those replies by hand from the same XML.
+extension RANDR:QueryVersion
+extension RANDR:SelectInput
+extension GetScreenSizeRange
+extension GetScreenResources
+extension GetOutputInfo
+extension ListOutputProperties
+extension GetOutputProperty
+extension GetCrtcInfo
+extension GetCrtcGammaSize
+extension GetCrtcGamma
+extension GetScreenResourcesCurrent
+extension GetPanning
+extension GetOutputPrimary
+
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).
 stream ListFontsWithInfo name_len
