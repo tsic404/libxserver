@@ -1,4 +1,4 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup and probe closure, native xeyes startup)
+# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup, probe closure and native xeyes startup, G13 selection)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
@@ -33,15 +33,14 @@ at
 `tsic/libxserver-design@84797a00eb963d7c1c89cc414750258520231cff`
 (C-65; AC-135–AC-136; TC-116, TC-259), the RENDER `Clear` addendum at
 `tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
-(C-67/C-70; AC-135; TC-120, TC-260), and the core size query addendum at
+(C-67/C-70; AC-135; TC-120, TC-260), the core size query addendum at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
 (C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), the G13 addendum at
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
-(C-72, C-84, C-140, C-163, C-165, C-171; AC-140, AC-167, AC-169, AC-171;
-TC-234, TC-272, TC-274, TC-277), and the ADR-007 same-depth `CopyArea` landing
+(C-72, C-84, C-140, C-163–C-165, C-171; AC-140, AC-167–AC-169, AC-171;
+TC-234, TC-272–TC-274, TC-277), and the ADR-007 same-depth `CopyArea` landing
 at `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
-(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293). `ConvertSelection` and
-the conversion path (C-164) remain outside this subset.
+(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -82,9 +81,10 @@ design-contract change, not an implementation detail.
 | `ChangeProperty` | 18 | `Replace` only: stores the type, format 8/16/32 and payload, preserving `STRING` bytes and decoding format 32 in client order; each commit sends one `PropertyNotify` to `PropertyChange` subscribers (C-49, C-50) |
 | `DeleteProperty` | 19 | Removes one committed property without a reply and keeps the atom defined; each `PropertyChange` subscriber gets one `PropertyNotify` with `state = Deleted` only for an actual removal, while an absent property is a successful no-op; a non-window XID is `BadWindow`, `None` or an undefined atom is `BadAtom` (C-139) |
 | `GetProperty` | 20 | `delete=False`; `long-offset`/`long-length` window, empty reply with type `None` and format 0 for an absent property, and no allocation from the read limit (C-48) |
-| `SetSelectionOwner` | 22 | Records the owner window for a defined selection atom, or clears it for `None`; `CurrentTime` uses server time, and a stamp before the recorded last change or after server time is ignored. A replacement sends `SelectionClear` to the previous owner connection; an unknown atom or missing window is `BadAtom` or `BadWindow` without change (C-140, C-163) |
+| `SetSelectionOwner` | 22 | Records the owner window for a defined selection atom, or clears it for `None`; `CurrentTime` uses server time, and a stamp before the recorded last change or after server time is ignored. A replacement or clear sends `SelectionClear` to the previous owner connection, and each committed change notifies matching XFIXES selection-input subscribers; an unknown atom or missing window is `BadAtom` or `BadWindow` without change; destroying the owner window or closing its connection retires ownership (C-140, C-163, C-165) |
 | `GetSelectionOwner` | 23 | Reports the recorded owner window, or `None` when unowned, in a 32-byte reply without creating atom or ownership state; `None` or an undefined atom is `BadAtom` (C-140, C-163) |
-| `SendEvent` | 25 | One 32-byte event delivered once to each connection whose selection intersects the mask, or to the destination window's creator when the mask is zero; `propagate=True` ascends to the first matching ancestor; `ClientMessage` formats 8/16/32 are re-encoded in the recipient order with the synthetic bit and recipient sequence; other core layouts, `PointerWindow`/`InputFocus`, unknown codes and illegal masks are rejected before delivery (C-143, C-144) |
+| `ConvertSelection` | 24 | Routes one standard `SelectionRequest` to the live owner with the requestor, selection, target and property; without an owner the requestor receives `SelectionNotify` with property `None` instead of an X error; an undefined selection or target atom is `BadAtom`, a non-window requestor is `BadWindow`; the server never reads or rewrites the payload (C-164) |
+| `SendEvent` | 25 | One 32-byte event delivered once to each connection whose selection intersects the mask, or to the destination window's creator when the mask is zero; `propagate=True` ascends to the first matching ancestor; `ClientMessage` formats 8/16/32 and the `SelectionNotify` that completes a conversion are re-encoded in the recipient order with the synthetic bit and recipient sequence; other core layouts, `PointerWindow`/`InputFocus`, unknown codes and illegal masks are rejected before delivery (C-143, C-144, C-164) |
 | `GrabPointer` | 26 | Active pointer grab while the seat is active; `confine_to` and `cursor` must be zero |
 | `UngrabPointer` | 27 | Ends the pointer grab |
 | `GrabKeyboard` | 31 | Active keyboard grab while the seat is active; `Access` if a grab is already active |
@@ -133,6 +133,15 @@ with `state = NewValue` and on an actual property removal with
 `state = Deleted`, before mapping included, carrying the server time
 (C-50, C-139).
 Both use the recipient connection's byte order and last processed sequence.
+
+Selection events use the same recipient order and sequence rules (C-163,
+C-164). A replaced or cleared owner receives one `SelectionClear` (29) naming
+the owner window, selection and accepted change time. `ConvertSelection`
+sends one `SelectionRequest` (30) to the live owner. An unowned selection
+sends the requestor a `SelectionNotify` (31) with property `None`; the owner
+completes an owned conversion by writing the requestor's property and sending
+`SelectionNotify` through `SendEvent`, which delivers it with the synthetic
+bit set (C-143).
 
 The input subset emits `KeyPress` (2), `KeyRelease` (3), `ButtonPress` (4),
 `ButtonRelease` (5), `MotionNotify` (6), `EnterNotify` (7), `LeaveNotify` (8),

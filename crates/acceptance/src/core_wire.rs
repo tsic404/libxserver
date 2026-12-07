@@ -432,8 +432,7 @@ pub fn ungrab_server(order: Order) -> Vec<u8> {
     Raw::new().u8(37).u8(0).u16(order, 1).done()
 }
 
-/// `SetSelectionOwner`, deliberately outside the served subset: valid operands
-/// must still answer `BadRequest` (C-140).
+/// `SetSelectionOwner` (22): record, replace or clear one selection owner.
 pub fn set_selection_owner(order: Order, owner: u32, selection: u32, time: u32) -> Vec<u8> {
     Raw::new()
         .u8(22)
@@ -445,7 +444,7 @@ pub fn set_selection_owner(order: Order, owner: u32, selection: u32, time: u32) 
         .done()
 }
 
-/// `ConvertSelection`, deliberately outside the served subset (C-140).
+/// `ConvertSelection` (24): ask the owner for one typed payload.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_selection(
     order: Order,
@@ -465,6 +464,91 @@ pub fn convert_selection(
         .u32(order, property)
         .u32(order, time)
         .done()
+}
+
+pub const SELECTION_CLEAR_EVENT: u8 = 29;
+pub const SELECTION_REQUEST_EVENT: u8 = 30;
+pub const SELECTION_NOTIFY_EVENT: u8 = 31;
+
+/// `SelectionClear` (29) is decoded from the frozen X11 layout further below
+/// (`time`@4, `owner`@8, `selection`@12), shared with the XFIXES cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionRequest {
+    pub synthetic: bool,
+    pub sequence: u16,
+    pub time: u32,
+    pub owner: u32,
+    pub requestor: u32,
+    pub selection: u32,
+    pub target: u32,
+    pub property: u32,
+}
+
+pub fn parse_selection_request(order: Order, event: &[u8]) -> SelectionRequest {
+    assert_eq!(event.len(), 32, "SelectionRequest size");
+    assert_eq!(
+        event[0] & 0x7F,
+        SELECTION_REQUEST_EVENT,
+        "SelectionRequest type"
+    );
+    SelectionRequest {
+        synthetic: event[0] & 0x80 != 0,
+        sequence: order.u16(&event[2..4]),
+        time: order.u32(&event[4..8]),
+        owner: order.u32(&event[8..12]),
+        requestor: order.u32(&event[12..16]),
+        selection: order.u32(&event[16..20]),
+        target: order.u32(&event[20..24]),
+        property: order.u32(&event[24..28]),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionNotify {
+    pub synthetic: bool,
+    pub sequence: u16,
+    pub time: u32,
+    pub requestor: u32,
+    pub selection: u32,
+    pub target: u32,
+    pub property: u32,
+}
+
+pub fn parse_selection_notify(order: Order, event: &[u8]) -> SelectionNotify {
+    assert_eq!(event.len(), 32, "SelectionNotify size");
+    assert_eq!(
+        event[0] & 0x7F,
+        SELECTION_NOTIFY_EVENT,
+        "SelectionNotify type"
+    );
+    SelectionNotify {
+        synthetic: event[0] & 0x80 != 0,
+        sequence: order.u16(&event[2..4]),
+        time: order.u32(&event[4..8]),
+        requestor: order.u32(&event[8..12]),
+        selection: order.u32(&event[12..16]),
+        target: order.u32(&event[16..20]),
+        property: order.u32(&event[20..24]),
+    }
+}
+
+/// The `SelectionNotify` an owner sends to complete a conversion.
+pub fn selection_notify(
+    order: Order,
+    time: u32,
+    requestor: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+) -> [u8; 32] {
+    let mut event = [0u8; 32];
+    event[0] = SELECTION_NOTIFY_EVENT;
+    event[4..8].copy_from_slice(&order.put_u32(time));
+    event[8..12].copy_from_slice(&order.put_u32(requestor));
+    event[12..16].copy_from_slice(&order.put_u32(selection));
+    event[16..20].copy_from_slice(&order.put_u32(target));
+    event[20..24].copy_from_slice(&order.put_u32(property));
+    event
 }
 
 pub struct Image {

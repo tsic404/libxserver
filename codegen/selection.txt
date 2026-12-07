@@ -6,11 +6,13 @@
 core CreateWindow
 core ConfigureWindow
 core ChangeWindowAttributes
-# G9 core startup subset, available in every profile (C-138-C-141).
+# G9 core startup subset, available in every profile (C-138-C-141), plus
+# the G13 selection conversion request (C-164).
 core GetWindowAttributes
 core DeleteProperty
 core SetSelectionOwner
 core GetSelectionOwner
+core ConvertSelection
 core GrabServer
 core UngrabServer
 core DestroyWindow

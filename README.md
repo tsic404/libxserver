@@ -69,10 +69,17 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `MapSubwindows` / `Expose` visibility sequence, and default-map color
   queries; the unit cases live in `tests/native_startup.rs`.
 - The G9 core startup requests are served in every profile:
-  `GetWindowAttributes`, `DeleteProperty` with `Deleted` notifications,
-  `GetSelectionOwner` always reporting no owner, and the void
-  `GrabServer`/`UngrabServer` pair; the unit cases live in
+  `GetWindowAttributes`, `DeleteProperty` with `Deleted` notifications, and
+  the void `GrabServer`/`UngrabServer` pair; the unit cases live in
   `tests/g9_core_startup.rs`.
+- Selection ownership is served in every profile: `SetSelectionOwner` applies
+  the timestamp rule, sends `SelectionClear` to a replaced or cleared owner
+  and retires ownership with the owner window or its connection;
+  `GetSelectionOwner` reports the committed owner, and `ConvertSelection`
+  routes a `SelectionRequest` to the live owner or answers property `None`
+  when unowned. Payloads stay opaque: the server neither transcodes nor
+  persists them. The unit cases live in `tests/selection_ownership.rs` and
+  `tests/selection_conversion.rs`.
 - `QueryBestSize` (97) is served in every profile: `LargestCursor` caps
   each axis at the setup screen size, while `FastestTile` and
   `FastestStipple` echo the requested dimensions; the unit cases live in

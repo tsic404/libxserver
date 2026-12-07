@@ -875,6 +875,7 @@ impl Server {
             20 => self.get_property(id, order, sequence, frame),
             22 => self.set_selection_owner(id, order, sequence, frame),
             23 => self.get_selection_owner(id, order, sequence, frame),
+            24 => self.convert_selection(id, order, sequence, frame),
             25 => self.send_event_request(id, order, sequence, frame),
             10 => self.unmap_window(id, order, sequence, frame),
             12 => self.configure_window(id, order, sequence, frame),
@@ -1776,7 +1777,7 @@ impl Server {
     }
 
     /// The connections one `SendEvent` reaches, or none (C-143).
-    fn send_event_targets(
+    pub(crate) fn send_event_targets(
         &self,
         destination: u32,
         event_mask: u32,
@@ -1878,6 +1879,21 @@ impl Server {
             .registry
             .find_name(b"MIT-SHM")
             .and_then(|entry| entry.event_base);
+        // `SelectionNotify` is the owner's answer in the `ConvertSelection`
+        // handshake, so it is the one non-ClientMessage layout `SendEvent`
+        // carries (C-164).
+        if code == 31 {
+            self.send_synthetic_selection_notify(
+                id,
+                order,
+                sequence,
+                request.destination,
+                request.event_mask,
+                request.propagate == 1,
+                &request.event,
+            );
+            return;
+        }
         if code != 33 && Some(code) != shm_completion {
             let error = if (2..=34).contains(&code) || self.extension_event_code(code) {
                 ERROR_IMPLEMENTATION

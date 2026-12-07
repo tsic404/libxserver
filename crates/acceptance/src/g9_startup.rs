@@ -582,7 +582,7 @@ pub fn property_deletion_rejects_bad_window_and_atom() -> Result<(), String> {
 /// TC-234: every defined selection atom starts unowned; invalid atoms are
 /// `BadAtom`; an unknown owner window is `BadWindow`; a committed owner is
 /// read back on another connection and cleared for `None`. `ConvertSelection`
-/// remains outside the served subset.
+/// is served rather than rejected (C-140, C-163, C-164).
 pub fn selection_owner_lookups_report_none() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = session::default_server();
@@ -690,18 +690,40 @@ pub fn selection_owner_lookups_report_none() -> Result<(), String> {
             "{order:?} cleared owner is still reported"
         );
 
-        let error = exchange_error(
+        // `ConvertSelection` is served, not rejected: with no owner the
+        // requestor receives `SelectionNotify` carrying property `None` and
+        // no X error (C-164).  The requestor must be a client-created window
+        // because the notify goes to its creator, and the root has none.
+        let requestor = a.xid(0x0F01);
+        create_window(
             &mut a,
             &mut server,
             order,
-            &core_wire::convert_selection(order, root, PRIMARY_ATOM, STRING_ATOM, WM_NAME_ATOM, 0),
+            requestor,
+            root,
+            &WindowAttributes::default(),
         );
+        a.send_and_pump(
+            &mut server,
+            &core_wire::convert_selection(
+                order,
+                requestor,
+                PRIMARY_ATOM,
+                STRING_ATOM,
+                WM_NAME_ATOM,
+                0,
+            ),
+        );
+        let notify = core_wire::parse_selection_notify(order, &a.packet());
         ensure!(
-            error.code == core_wire::ERROR_REQUEST && error.major == 24,
-            "{order:?} ConvertSelection: {error:?}"
+            notify.property == 0
+                && notify.requestor == requestor
+                && notify.selection == PRIMARY_ATOM
+                && notify.target == STRING_ATOM,
+            "{order:?} unowned conversion notify: {notify:?}"
         );
 
-        // Rejected requests changed no owner state and raised no event.
+        // Rejected lookups changed no owner state and raised no event.
         for selection in [xsettings, composite, PRIMARY_ATOM] {
             let reply = b.roundtrip(
                 &mut server,

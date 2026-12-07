@@ -568,6 +568,29 @@ pub fn decode_configure_window_request(order: ByteOrder, frame: &[u8]) -> WireRe
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConvertSelectionRequest {
+    pub requestor: u32,
+    pub selection: u32,
+    pub target: u32,
+    pub property: u32,
+    pub time: u32,
+}
+
+pub fn decode_convert_selection_request(order: ByteOrder, frame: &[u8]) -> WireResult<ConvertSelectionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(24, false)?;
+    c.require_units(6)?;
+    let requestor = c.read_u32()?;
+    let selection = c.read_u32()?;
+    let target = c.read_u32()?;
+    let property = c.read_u32()?;
+    let time = c.read_u32()?;
+    c.expect_end()?;
+    Ok(ConvertSelectionRequest { requestor, selection, target, property, time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CopyAreaRequest {
     pub src_drawable: u32,
     pub dst_drawable: u32,
