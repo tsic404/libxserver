@@ -25,7 +25,8 @@ use xserver_wire::generated::core::{
     decode_map_subwindows_request, decode_map_window_request, decode_poly_fill_arc_request,
     decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_best_size_request,
     decode_query_colors_request, decode_query_extension_request, decode_query_tree_request,
-    decode_send_event_request, decode_translate_coordinates_request, decode_ungrab_server_request,
+    decode_send_event_request, decode_set_selection_owner_request,
+    decode_translate_coordinates_request, decode_ungrab_server_request,
     decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
     encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
     encode_get_window_attributes_reply, encode_intern_atom_reply,
@@ -185,6 +186,15 @@ pub(crate) struct Window {
     pub(crate) shape: ShapeState,
     /// Colormap bound to this window; `None` after retirement (C-151, C-153).
     pub(crate) colormap: u32,
+}
+
+/// Current owner of one selection atom (C-140, C-163).  `None` keeps the
+/// last-change time for a cleared selection so stale changes stay ignored.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectionOwner {
+    pub(crate) client: Option<ClientId>,
+    pub(crate) window: u32,
+    pub(crate) last_changed: u32,
 }
 
 pub(crate) struct Pixmap {
@@ -393,6 +403,12 @@ pub struct Server {
     pub(crate) retained_bytes_used: usize,
     /// XFIXES region values owned by their creating connection (C-73, C-75).
     pub(crate) regions: BTreeMap<u32, crate::xfixes::RegionResource>,
+    /// Current selection owners by atom, including cleared last-change
+    /// times (C-140, C-163).
+    pub(crate) selection_owners: BTreeMap<u32, SelectionOwner>,
+    /// XFIXES `SelectSelectionInput` subscriptions keyed by
+    /// `(client, window, selection)` (C-165).
+    pub(crate) selection_inputs: BTreeMap<(ClientId, u32, u32), u32>,
     /// DAMAGE monitors, including their per-level accumulation (C-78–C-81).
     pub(crate) damage_monitors: BTreeMap<u32, crate::damage::DamageMonitor>,
     /// Present event selection contexts by client-owned context XID (C-104).
@@ -488,6 +504,8 @@ impl Server {
             poll,
             retained_bytes_used: width as usize * height as usize * 4,
             regions: BTreeMap::new(),
+            selection_owners: BTreeMap::new(),
+            selection_inputs: BTreeMap::new(),
             damage_monitors: BTreeMap::new(),
             present_contexts: BTreeMap::new(),
             present_work: Vec::new(),
@@ -855,6 +873,7 @@ impl Server {
             19 => self.delete_property(id, order, sequence, frame),
             17 => self.get_atom_name(id, order, sequence, frame),
             20 => self.get_property(id, order, sequence, frame),
+            22 => self.set_selection_owner(id, order, sequence, frame),
             23 => self.get_selection_owner(id, order, sequence, frame),
             25 => self.send_event_request(id, order, sequence, frame),
             10 => self.unmap_window(id, order, sequence, frame),
@@ -3373,8 +3392,64 @@ impl Server {
         }
     }
 
-    /// `GetSelectionOwner` (C-140): a defined selection atom always has no
-    /// owner; the lookup creates no state.
+    /// `SetSelectionOwner` (C-140, C-163): record or clear the owner, send
+    /// `SelectionClear` to a replaced owner, and notify XFIXES subscribers.
+    fn set_selection_owner(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_set_selection_owner_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 22, 0, error);
+                return;
+            }
+        };
+        if request.owner != 0 && !self.windows.contains_key(&request.owner) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.owner, 22, 0);
+            return;
+        }
+        if !self.atoms.is_defined(request.selection) {
+            self.send_error(id, ERROR_ATOM, sequence, request.selection, 22, 0);
+            return;
+        }
+        let now = self.now;
+        let time = if request.time == 0 { now } else { request.time };
+        let previous = self.selection_owners.get(&request.selection).copied();
+        if let Some(previous) = previous {
+            // A change before the recorded last-change time or after the
+            // server clock has no effect (C-163).
+            if time < previous.last_changed || time > now {
+                return;
+            }
+            if let Some(previous_client) = previous.client {
+                if request.owner == 0 || previous_client != id {
+                    let owner = previous.window;
+                    let selection = request.selection;
+                    self.send_event(previous_client, Some((id, sequence)), |order, seq| {
+                        selection_clear(order, seq, time, owner, selection)
+                    });
+                }
+            }
+        } else if time > now {
+            return;
+        }
+        self.selection_owners.insert(
+            request.selection,
+            SelectionOwner {
+                client: (request.owner != 0).then_some(id),
+                window: request.owner,
+                last_changed: time,
+            },
+        );
+        self.notify_selection_change(
+            Some((id, sequence)),
+            request.selection,
+            crate::xfixes::SELECTION_SET_OWNER,
+            request.owner,
+            time,
+        );
+    }
+
+    /// `GetSelectionOwner` (C-140): report the recorded owner or `None`; the
+    /// lookup creates no state.
     fn get_selection_owner(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_get_selection_owner_request(order, frame) {
             Ok(request) => request,
@@ -3387,10 +3462,64 @@ impl Server {
             self.send_error(id, ERROR_ATOM, sequence, request.selection, 23, 0);
             return;
         }
-        let reply = GetSelectionOwnerReply { owner: 0 };
+        let reply = GetSelectionOwnerReply {
+            owner: self
+                .selection_owners
+                .get(&request.selection)
+                .map(|owner| owner.window)
+                .unwrap_or(0),
+        };
         match encode_get_selection_owner_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 23, 0, error),
+        }
+    }
+
+    /// Clear ownership held through a destroyed window and tell XFIXES
+    /// subscribers (C-163, C-165).
+    fn drop_selection_owners_for_window(&mut self, window: u32, current: Option<(ClientId, u16)>) {
+        let dropped: Vec<(u32, u32)> = self
+            .selection_owners
+            .iter()
+            .filter(|(_, owner)| owner.window == window)
+            .map(|(atom, owner)| (*atom, owner.last_changed))
+            .collect();
+        for (selection, last_changed) in dropped {
+            if let Some(owner) = self.selection_owners.get_mut(&selection) {
+                owner.window = 0;
+                owner.client = None;
+            }
+            self.notify_selection_change(
+                current,
+                selection,
+                crate::xfixes::SELECTION_WINDOW_DESTROY,
+                0,
+                last_changed,
+            );
+        }
+    }
+
+    /// Clear the ownership a closing connection held and tell XFIXES
+    /// subscribers (C-163, C-165).
+    fn drop_selection_owners_for_client(&mut self, id: ClientId) {
+        let dropped: Vec<(u32, u32)> = self
+            .selection_owners
+            .iter()
+            .filter(|(_, owner)| owner.client == Some(id))
+            .map(|(atom, owner)| (*atom, owner.last_changed))
+            .collect();
+        for (selection, last_changed) in dropped {
+            if let Some(owner) = self.selection_owners.get_mut(&selection) {
+                owner.window = 0;
+                owner.client = None;
+            }
+            self.notify_selection_change(
+                None,
+                selection,
+                crate::xfixes::SELECTION_CLIENT_CLOSE,
+                0,
+                last_changed,
+            );
         }
     }
 
@@ -4515,6 +4644,8 @@ impl Server {
             parent.children.retain(|child| *child != window_id);
         }
         self.drop_damage_monitors(window_id);
+        self.drop_selection_inputs_for_window(window_id);
+        self.drop_selection_owners_for_window(window_id, current);
         self.present_window_destroyed(window_id);
         self.host_destroyed_window(window_id, window.surface, window.mapped, window.parent);
     }
@@ -4522,6 +4653,11 @@ impl Server {
     pub(crate) fn drop_client(&mut self, id: ClientId) {
         // Attachment IDs retire with the connection; shared pixmap pixels
         // keep their mapping until the last reference goes (C-131).
+        // Ownership and subscriptions end with the connection before its
+        // windows retire, so the close is reported once as a client close
+        // (C-163, C-165).
+        self.drop_client_selection_inputs(id);
+        self.drop_selection_owners_for_client(id);
         self.release_shm_attachments(id);
         let owned_windows: Vec<u32> = self
             .windows
@@ -4835,6 +4971,23 @@ fn property_notify(
     bytes[8..12].copy_from_slice(&order.put_u32(atom));
     bytes[12..16].copy_from_slice(&order.put_u32(time));
     bytes[16] = state;
+    bytes
+}
+
+/// `SelectionClear` (29) to the connection that was replaced as owner.
+fn selection_clear(
+    order: ByteOrder,
+    sequence: u16,
+    time: u32,
+    owner: u32,
+    selection: u32,
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 29;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(time));
+    bytes[8..12].copy_from_slice(&order.put_u32(owner));
+    bytes[12..16].copy_from_slice(&order.put_u32(selection));
     bytes
 }
 

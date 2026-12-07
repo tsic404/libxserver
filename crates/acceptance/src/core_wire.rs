@@ -780,6 +780,22 @@ pub fn parse_property_notify(order: Order, event: &[u8]) -> PropertyNotice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionClear {
+    pub time: u32,
+    pub owner: u32,
+    pub selection: u32,
+}
+
+pub fn parse_selection_clear(order: Order, event: &[u8]) -> SelectionClear {
+    assert_eq!(event[0], 29, "expected SelectionClear");
+    SelectionClear {
+        time: order.u32(&event[4..8]),
+        owner: order.u32(&event[8..12]),
+        selection: order.u32(&event[12..16]),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expose {
     pub window: u32,
     pub x: i16,

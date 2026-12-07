@@ -28,6 +28,59 @@ pub const LEVEL_RAW_RECTANGLES: u8 = 0;
 pub const LEVEL_DELTA_RECTANGLES: u8 = 1;
 pub const LEVEL_BOUNDING_BOX: u8 = 2;
 pub const LEVEL_NON_EMPTY: u8 = 3;
+
+pub const XFIXES_MINOR_SELECT_SELECTION_INPUT: u8 = 2;
+
+pub const SELECTION_SET_OWNER: u8 = 0;
+pub const SELECTION_WINDOW_DESTROY: u8 = 1;
+pub const SELECTION_CLIENT_CLOSE: u8 = 2;
+pub const SELECTION_EVENT_ALL: u32 = 0b111;
+pub const SELECTION_MASK_SET_OWNER: u32 = 1;
+pub const SELECTION_MASK_WINDOW_DESTROY: u32 = 2;
+pub const SELECTION_MASK_CLIENT_CLOSE: u32 = 4;
+
+/// `SelectSelectionInput`: one window, one selection and the event mask.
+pub fn select_selection_input(
+    order: Order,
+    major: u8,
+    window: u32,
+    selection: u32,
+    event_mask: u32,
+) -> Vec<u8> {
+    Raw::new()
+        .u8(major)
+        .u8(XFIXES_MINOR_SELECT_SELECTION_INPUT)
+        .u16(order, 4)
+        .u32(order, window)
+        .u32(order, selection)
+        .u32(order, event_mask)
+        .done()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionEvent {
+    pub subtype: u8,
+    pub sequence: u16,
+    pub window: u32,
+    pub owner: u32,
+    pub selection: u32,
+    pub timestamp: u32,
+    pub selection_timestamp: u32,
+}
+
+pub fn parse_selection_event(order: Order, bytes: &[u8]) -> SelectionEvent {
+    assert_eq!(bytes.len(), 32, "XFIXES SelectionNotify size");
+    SelectionEvent {
+        subtype: bytes[1],
+        sequence: order.u16(&bytes[2..4]),
+        window: order.u32(&bytes[4..8]),
+        owner: order.u32(&bytes[8..12]),
+        selection: order.u32(&bytes[12..16]),
+        timestamp: order.u32(&bytes[16..20]),
+        selection_timestamp: order.u32(&bytes[20..24]),
+    }
+}
+
 pub const MORE_BIT: u8 = 0x80;
 
 pub fn query_version(

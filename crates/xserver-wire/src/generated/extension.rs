@@ -238,6 +238,10 @@ pub const CP_POLY_MODE: u32 = 1024;
 pub const CP_DITHER: u32 = 2048;
 pub const CP_COMPONENT_ALPHA: u32 = 4096;
 pub const CP_MASK_DEFINED: u32 = 8191;
+pub const SELECTION_EVENT_MASK_SET_SELECTION_OWNER: u32 = 1;
+pub const SELECTION_EVENT_MASK_SELECTION_WINDOW_DESTROY: u32 = 2;
+pub const SELECTION_EVENT_MASK_SELECTION_CLIENT_CLOSE: u32 = 4;
+pub const SELECTION_EVENT_MASK_MASK_DEFINED: u32 = 7;
 pub const AXOPTION_SKPRESS_FB: u32 = 1;
 pub const AXOPTION_SKACCEPT_FB: u32 = 2;
 pub const AXOPTION_FEATURE_FB: u32 = 4;
@@ -2844,6 +2848,25 @@ pub fn encode_xfixes_query_version_reply(order: ByteOrder, sequence: u16, value:
     w.pad(16)?;
     Ok(w.finish())
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelectSelectionInputRequest {
+    pub window: u32,
+    pub selection: u32,
+    pub event_mask: u32,
+}
+
+pub fn decode_select_selection_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<SelectSelectionInputRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(4)?;
+    let window = c.read_u32()?;
+    let selection = c.read_u32()?;
+    let event_mask = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SelectSelectionInputRequest { window, selection, event_mask })
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetControlsRequest {

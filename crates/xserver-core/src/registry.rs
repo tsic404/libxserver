@@ -39,9 +39,12 @@ impl ExtensionKind {
             Self::Render => minors
                 .iter()
                 .all(|minor| matches!(minor, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 10 | 26 | 33)),
-            Self::XFixes => minors
-                .iter()
-                .all(|minor| matches!(minor, 0 | 5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20)),
+            Self::XFixes => minors.iter().all(|minor| {
+                matches!(
+                    minor,
+                    0 | 2 | 5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20
+                )
+            }),
             Self::Damage => minors.iter().all(|minor| *minor <= 4),
             Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
             Self::Present => minors.iter().all(|minor| *minor <= 4),
@@ -146,17 +149,18 @@ pub fn render_extension() -> ExtensionDescriptor {
     descriptor
 }
 
-/// The XFIXES 2.0 region subset plus `SetGCClipRegion` (C-72).  Region minors
-/// are 5, 10, 12-15, 17-20; `BadRegion` is relative error 0 and the selected
-/// implementation declares no events.
+/// The XFIXES 2.0 subset: `SelectSelectionInput` (C-165) plus the region
+/// minor set and `SetGCClipRegion` (C-72).  `SelectionNotify` is relative
+/// event 0 and `BadRegion` is relative error 0.
 pub fn xfixes_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "XFIXES",
-        &[0, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20],
+        &[0, 2, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20],
         ExtensionKind::XFixes,
     );
     descriptor.major_version = 2;
     descriptor.minor_version = 0;
+    descriptor.event_range = 1;
     descriptor.error_range = 1;
     descriptor
 }

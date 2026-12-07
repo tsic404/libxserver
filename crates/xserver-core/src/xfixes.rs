@@ -1,18 +1,22 @@
-//! XFIXES 2.0 region resources and GC region clips (C-72–C-76).
+//! XFIXES selection notifications, region resources and GC region clips
+//! (C-72–C-76, C-165).
 //!
 //! Regions are owned values: an operand must name a live region of the
 //! requesting connection, and a GC clip keeps a snapshot so destroying the
 //! source region never changes the installed clip.  Geometry is evaluated
 //! before clipping to the pixman 16-bit domain `[-32768, 32767)`.
 
-use xserver_wire::generated::core::{ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_REQUEST};
+use xserver_wire::generated::core::{
+    ERROR_ATOM, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+};
 use xserver_wire::generated::extension::{
     decode_copy_region_request, decode_create_region_request, decode_destroy_region_request,
     decode_fetch_region_request, decode_intersect_region_request, decode_region_extents_request,
-    decode_set_gcclip_region_request, decode_subtract_region_request,
-    decode_translate_region_request, decode_union_region_request,
+    decode_select_selection_input_request, decode_set_gcclip_region_request,
+    decode_subtract_region_request, decode_translate_region_request, decode_union_region_request,
     decode_xfixes_query_version_request, encode_fetch_region_reply,
     encode_xfixes_query_version_reply, FetchRegionReply, XFixesQueryVersionReply, RECTANGLE,
+    SELECTION_EVENT_MASK_MASK_DEFINED,
 };
 use xserver_wire::ByteOrder;
 
@@ -23,6 +27,13 @@ use crate::server::{ClientId, GcRegionClip, Server};
 const DOMAIN_LIMIT: i32 = 32767;
 /// Inclusive lower edge of the pixman 16-bit region domain.
 const DOMAIN_MIN: i32 = -32768;
+
+/// `SelectionNotify` subtype for a committed owner change (C-165).
+pub(crate) const SELECTION_SET_OWNER: u8 = 0;
+/// `SelectionNotify` subtype for the owner window disappearing.
+pub(crate) const SELECTION_WINDOW_DESTROY: u8 = 1;
+/// `SelectionNotify` subtype for the owner connection closing.
+pub(crate) const SELECTION_CLIENT_CLOSE: u8 = 2;
 
 pub(crate) struct RegionResource {
     pub(crate) owner: ClientId,
@@ -96,6 +107,13 @@ impl Server {
             .map(|resource| resource.region.clone())
     }
 
+    fn xfixes_selection_ready(&self, id: ClientId) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|client| client.xfixes_version)
+            .map(|(major, _)| major >= 1)
+            .unwrap_or(false)
+    }
     fn xfixes_region_ready(&self, id: ClientId) -> bool {
         self.clients
             .get(&id)
@@ -115,6 +133,14 @@ impl Server {
     ) {
         match minor {
             0 => self.xfixes_query_version(id, order, sequence, opcode, minor, frame),
+            2 => {
+                if !self.xfixes_selection_ready(id) {
+                    // Selection input is part of the 1.0 declaration (C-72).
+                    self.send_error(id, ERROR_REQUEST, sequence, 0, opcode, minor);
+                    return;
+                }
+                self.xfixes_select_selection_input(id, order, sequence, opcode, frame);
+            }
             5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 => {
                 if !self.xfixes_region_ready(id) {
                     // Region requests are part of the 2.0 declaration (C-72).
@@ -510,6 +536,123 @@ impl Server {
             });
         }
     }
+
+    fn xfixes_select_selection_input(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_select_selection_input_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 2, error);
+                return;
+            }
+        };
+        if !self.windows.contains_key(&request.window) {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, opcode, 2);
+            return;
+        }
+        if !self.atoms.is_defined(request.selection) {
+            self.send_error(id, ERROR_ATOM, sequence, request.selection, opcode, 2);
+            return;
+        }
+        if request.event_mask & !SELECTION_EVENT_MASK_MASK_DEFINED != 0 {
+            self.send_error(id, ERROR_VALUE, sequence, request.event_mask, opcode, 2);
+            return;
+        }
+        let key = (id, request.window, request.selection);
+        if request.event_mask == 0 {
+            self.selection_inputs.remove(&key);
+        } else {
+            self.selection_inputs.insert(key, request.event_mask);
+        }
+    }
+
+    /// Deliver one `SelectionNotify` to every subscription that selected the
+    /// matching subtype for `selection` (C-165).
+    pub(crate) fn notify_selection_change(
+        &mut self,
+        current: Option<(ClientId, u16)>,
+        selection: u32,
+        subtype: u8,
+        owner: u32,
+        selection_timestamp: u32,
+    ) {
+        let Some(event_base) = self
+            .registry
+            .find_name(b"XFIXES")
+            .and_then(|extension| extension.event_base)
+        else {
+            return;
+        };
+        let selected = 1u32 << subtype;
+        let targets: Vec<(ClientId, u32)> = self
+            .selection_inputs
+            .iter()
+            .filter_map(|(key, mask)| {
+                let (client, window, subscribed) = *key;
+                (subscribed == selection && *mask & selected != 0).then_some((client, window))
+            })
+            .collect();
+        let timestamp = self.now;
+        for (client, window) in targets {
+            self.send_event(client, current, |order, sequence| {
+                selection_notify(
+                    order,
+                    sequence,
+                    event_base,
+                    subtype,
+                    window,
+                    owner,
+                    selection,
+                    timestamp,
+                    selection_timestamp,
+                )
+            });
+        }
+    }
+
+    /// Drop subscriptions whose window is being destroyed (C-165).
+    pub(crate) fn drop_selection_inputs_for_window(&mut self, window: u32) {
+        self.selection_inputs
+            .retain(|(_, subscribed_window, _), _| *subscribed_window != window);
+    }
+
+    /// Drop the subscriptions a closing connection owned (C-165).
+    pub(crate) fn drop_client_selection_inputs(&mut self, id: ClientId) {
+        self.selection_inputs
+            .retain(|(client, _, _), _| *client != id);
+    }
+}
+
+/// `SelectionNotify` (relative event 0): the subscribing window, current
+/// owner, and both the delivery time and the ownership timestamp (C-165).
+#[allow(clippy::too_many_arguments)]
+fn selection_notify(
+    order: ByteOrder,
+    sequence: u16,
+    event_base: u8,
+    subtype: u8,
+    window: u32,
+    owner: u32,
+    selection: u32,
+    timestamp: u32,
+    selection_timestamp: u32,
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = event_base;
+    bytes[1] = subtype;
+    bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&order.put_u32(window));
+    bytes[8..12].copy_from_slice(&order.put_u32(owner));
+    bytes[12..16].copy_from_slice(&order.put_u32(selection));
+    bytes[16..20].copy_from_slice(&order.put_u32(timestamp));
+    bytes[20..24].copy_from_slice(&order.put_u32(selection_timestamp));
+    bytes
 }
 
 fn owns_xid(client: &crate::server::Client, xid: u32) -> bool {

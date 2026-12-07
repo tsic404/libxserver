@@ -579,8 +579,10 @@ pub fn property_deletion_rejects_bad_window_and_atom() -> Result<(), String> {
     Ok(())
 }
 
-/// TC-234: every defined selection atom reports no owner; invalid atoms are
-/// `BadAtom`; the unsupported selection requests still answer `BadRequest`.
+/// TC-234: every defined selection atom starts unowned; invalid atoms are
+/// `BadAtom`; an unknown owner window is `BadWindow`; a committed owner is
+/// read back on another connection and cleared for `None`. `ConvertSelection`
+/// remains outside the served subset.
 pub fn selection_owner_lookups_report_none() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = session::default_server();
@@ -618,16 +620,76 @@ pub fn selection_owner_lookups_report_none() -> Result<(), String> {
             );
         }
 
+        let missing = a.xid(0x0F00);
         let error = exchange_error(
             &mut a,
             &mut server,
             order,
-            &core_wire::set_selection_owner(order, root, PRIMARY_ATOM, 0),
+            &core_wire::set_selection_owner(order, missing, PRIMARY_ATOM, 0),
         );
         ensure!(
-            error.code == core_wire::ERROR_REQUEST && error.major == 22,
-            "{order:?} SetSelectionOwner: {error:?}"
+            error.code == core_wire::ERROR_WINDOW
+                && error.bad_value == missing
+                && error.major == 22,
+            "{order:?} SetSelectionOwner for a missing window: {error:?}"
         );
+        let error = exchange_error(
+            &mut a,
+            &mut server,
+            order,
+            &core_wire::set_selection_owner(order, root, UNDEFINED_ATOM, 0),
+        );
+        ensure!(
+            error.code == core_wire::ERROR_ATOM
+                && error.bad_value == UNDEFINED_ATOM
+                && error.major == 22,
+            "{order:?} SetSelectionOwner for an undefined atom: {error:?}"
+        );
+
+        // Rejected changes must leave the recorded owner untouched; a later
+        // successful write would otherwise hide a wrong commit (C-140, C-163).
+        let reply = b.roundtrip(
+            &mut server,
+            &core_wire::get_selection_owner(order, PRIMARY_ATOM),
+        );
+        ensure!(
+            core_wire::parse_selection_owner(order, &reply) == 0,
+            "{order:?} a rejected SetSelectionOwner recorded an owner"
+        );
+
+        a.send_and_pump(
+            &mut server,
+            &core_wire::set_selection_owner(order, root, PRIMARY_ATOM, 0),
+        );
+        let reply = b.roundtrip(
+            &mut server,
+            &core_wire::get_selection_owner(order, PRIMARY_ATOM),
+        );
+        ensure!(
+            core_wire::parse_selection_owner(order, &reply) == root,
+            "{order:?} committed owner is not readable from B"
+        );
+
+        // Clearing ownership from another connection replaces A and reports
+        // `SelectionClear` to it (C-163).
+        b.send_and_pump(
+            &mut server,
+            &core_wire::set_selection_owner(order, 0, PRIMARY_ATOM, 0),
+        );
+        let clear = core_wire::parse_selection_clear(order, &a.wait_event(&mut server));
+        ensure!(
+            clear.owner == root && clear.selection == PRIMARY_ATOM,
+            "{order:?} clear of the replaced owner: {clear:?}"
+        );
+        let reply = b.roundtrip(
+            &mut server,
+            &core_wire::get_selection_owner(order, PRIMARY_ATOM),
+        );
+        ensure!(
+            core_wire::parse_selection_owner(order, &reply) == 0,
+            "{order:?} cleared owner is still reported"
+        );
+
         let error = exchange_error(
             &mut a,
             &mut server,
