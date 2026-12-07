@@ -1,10 +1,11 @@
-//! XKEYBOARD 1.0 read subset: one static keyboard, committed state reads, and
-//! selected `StateNotify` delivery (C-85-C-99).
+//! XKEYBOARD 1.0 read subset: one static keyboard, committed state reads,
+//! selected `StateNotify` delivery and the core keyboard identity (C-85-C-99).
 //!
 //! The keyboard identity is fixed: device 3 is the sole seat, its single group
-//! is read-only, and its symbols and real modifiers follow C-89-C-92.  Write
-//! requests are outside the admitted set and therefore answer `BadRequest`
-//! without touching the session.
+//! is read-only, its symbols and real modifiers follow C-89-C-92, and
+//! `GetDeviceInfo` reports that identity without button or feedback records
+//! (C-170).  Write requests are outside the admitted set and therefore answer
+//! `BadRequest` without touching the session.
 
 use xserver_wire::generated::core::{
     ERROR_ACCESS, ERROR_ATOM, ERROR_MATCH, ERROR_REQUEST, ERROR_VALUE,
@@ -26,12 +27,14 @@ use crate::server::{ClientId, Server};
 const CORE_KEYBOARD: u16 = 0x0100;
 /// Every reply and event names the fixed keyboard as device 3 (C-88).
 pub(crate) const DEVICE_ID: u8 = 3;
+/// The name `GetDeviceInfo` reports for the sole keyboard (C-170).
+const KEYBOARD_NAME: &[u8] = b"libxserver keyboard";
 /// Lowest and highest X keycode the static map describes (C-89).
 const MIN_KEYCODE: u8 = 8;
 const MAX_KEYCODE: u8 = 255;
 
-/// The eleven admitted request minors (C-86).
-const REQUEST_MINORS: [u8; 11] = [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21];
+/// The twelve admitted request minors (C-86).
+const REQUEST_MINORS: [u8; 12] = [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21, 24];
 
 /// `MapPart` bits (C-92).
 const MAP_KEY_TYPES: u16 = 1 << 0;
@@ -500,6 +503,7 @@ impl Server {
             13 => self.xkb_get_indicator_map(id, order, sequence, opcode, minor, frame),
             15 => self.xkb_get_named_indicator(id, order, sequence, opcode, minor, frame),
             17 => self.xkb_get_names(id, order, sequence, opcode, minor, frame),
+            24 => self.xkb_get_device_info(id, order, sequence, opcode, minor, frame),
             _ => self.xkb_per_client_flags(id, order, sequence, opcode, minor, frame),
         }
     }
@@ -714,6 +718,65 @@ impl Server {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, opcode, minor, error),
         }
+    }
+
+    /// Report the C-88 identity for the sole keyboard (C-170): `GetDeviceInfo`
+    /// is admitted only with an empty feature mask and returns no button
+    /// actions or feedback records.
+    fn xkb_get_device_info(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_get_device_info_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_xkb_request_error(id, order, sequence, opcode, minor, error);
+                return;
+            }
+        };
+        if !self.accept_xkb_device(id, sequence, request.device_spec, opcode, minor) {
+            return;
+        }
+        // Any feature mask asks for records this identity read does not carry,
+        // so it stays out with the offending mask (C-170).
+        if request.wanted != 0 {
+            self.send_error(
+                id,
+                ERROR_VALUE,
+                sequence,
+                u32::from(request.wanted),
+                opcode,
+                minor,
+            );
+            return;
+        }
+        if request.all_buttons > 1 {
+            self.send_error(
+                id,
+                ERROR_VALUE,
+                sequence,
+                u32::from(request.all_buttons),
+                opcode,
+                minor,
+            );
+            return;
+        }
+        // present, supported, unsupported, nDeviceLedFBs, the returned button
+        // fields, totalBtns, hasOwnState, the default feedback IDs and devType
+        // stay zero: the keyboard has no buttons or LED feedback (C-170).
+        let mut out = reply_prefix(order, DEVICE_ID, sequence, 34);
+        out[16] = request.first_button;
+        out[17] = request.n_buttons;
+        out[32..34].copy_from_slice(&order.put_u16(KEYBOARD_NAME.len() as u16));
+        out.extend_from_slice(KEYBOARD_NAME);
+        pad_to_4(&mut out);
+        finish_reply(&mut out, order);
+        self.queue(id, out);
     }
 
     fn xkb_per_client_flags(
@@ -953,6 +1016,42 @@ fn decode_get_map_request(
         n_mod_map_keys,
         first_vmod_map_key,
         n_vmod_map_keys,
+    })
+}
+
+/// One `GetDeviceInfo` request (C-170).  The LED feedback selectors only
+/// matter for feedback records, which this read never returns, so decoding
+/// validates their width without keeping them.
+struct GetDeviceInfoRequest {
+    device_spec: u16,
+    wanted: u16,
+    all_buttons: u8,
+    first_button: u8,
+    n_buttons: u8,
+}
+
+fn decode_get_device_info_request(
+    order: ByteOrder,
+    frame: &[u8],
+) -> Result<GetDeviceInfoRequest, XkbRequestError> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(24, true)?;
+    c.require_units(4)?;
+    let device_spec = c.read_u16()?;
+    let wanted = c.read_u16()?;
+    let all_buttons = c.read_u8()?;
+    let first_button = c.read_u8()?;
+    let n_buttons = c.read_u8()?;
+    c.skip(1)?;
+    // `ledClass` and `ledID` select feedback records, which stay out.
+    c.skip(4)?;
+    c.expect_end()?;
+    Ok(GetDeviceInfoRequest {
+        device_spec,
+        wanted,
+        all_buttons,
+        first_button,
+        n_buttons,
     })
 }
 

@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(extensions[0].descriptor.name, "XKEYBOARD");
         assert_eq!(extensions[0].descriptor.major_version, 1);
         assert_eq!(extensions[0].descriptor.minor_version, 0);
-        assert_eq!(extensions[0].descriptor.request_minors.len(), 11);
+        assert_eq!(extensions[0].descriptor.request_minors.len(), 12);
         teardown(instance);
     }
 

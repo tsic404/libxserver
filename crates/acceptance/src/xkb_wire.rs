@@ -23,8 +23,9 @@ pub const GET_INDICATOR_MAP: u8 = 13;
 pub const GET_NAMED_INDICATOR: u8 = 15;
 pub const GET_NAMES: u8 = 17;
 pub const PER_CLIENT_FLAGS: u8 = 21;
+pub const GET_DEVICE_INFO: u8 = 24;
 
-pub const EXCLUDED_MINORS: [u8; 15] = [2, 3, 5, 7, 9, 11, 14, 16, 18, 19, 20, 22, 23, 24, 25];
+pub const EXCLUDED_MINORS: [u8; 14] = [2, 3, 5, 7, 9, 11, 14, 16, 18, 19, 20, 22, 23, 25];
 
 // EventType bits.
 pub const EV_NEW_KEYBOARD: u16 = 1 << 0;
@@ -215,6 +216,34 @@ pub fn get_names(order: Order, major: u8, device: u16, which: u32) -> Vec<u8> {
         GET_NAMES,
         3,
         Raw::new().u16(order, device).pad(2).u32(order, which),
+    )
+}
+
+pub fn get_device_info(
+    order: Order,
+    major: u8,
+    device: u16,
+    wanted: u16,
+    all_buttons: u8,
+    first_button: u8,
+    n_buttons: u8,
+) -> Vec<u8> {
+    request(
+        order,
+        major,
+        GET_DEVICE_INFO,
+        4,
+        Raw::new()
+            .u16(order, device)
+            .u16(order, wanted)
+            .u8(all_buttons)
+            .u8(first_button)
+            .u8(n_buttons)
+            .pad(1)
+            // ledClass and ledID select feedback records, which are never
+            // returned; the admitted read sends the defaults.
+            .u16(order, 0)
+            .u16(order, 0),
     )
 }
 
@@ -458,6 +487,46 @@ pub fn controls_result(order: Order, reply: &[u8]) -> ControlsReply {
             order.u32(&reply[56..60]),
         ],
         per_key_repeat,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeviceInfoReply {
+    pub device: u8,
+    pub present: u16,
+    pub supported: u16,
+    pub unsupported: u16,
+    pub n_device_led_fbs: u16,
+    pub first_btn_wanted: u8,
+    pub n_btns_wanted: u8,
+    pub first_btn_rtrn: u8,
+    pub n_btns_rtrn: u8,
+    pub total_btns: u8,
+    pub has_own_state: u8,
+    pub dflt_kbd_fb: u16,
+    pub dflt_led_fb: u16,
+    pub dev_type: u32,
+    pub name: Vec<u8>,
+}
+
+pub fn device_info_result(order: Order, reply: &[u8]) -> DeviceInfoReply {
+    let name_len = order.u16(&reply[32..34]) as usize;
+    DeviceInfoReply {
+        device: reply[1],
+        present: order.u16(&reply[8..10]),
+        supported: order.u16(&reply[10..12]),
+        unsupported: order.u16(&reply[12..14]),
+        n_device_led_fbs: order.u16(&reply[14..16]),
+        first_btn_wanted: reply[16],
+        n_btns_wanted: reply[17],
+        first_btn_rtrn: reply[18],
+        n_btns_rtrn: reply[19],
+        total_btns: reply[20],
+        has_own_state: reply[21],
+        dflt_kbd_fb: order.u16(&reply[22..24]),
+        dflt_led_fb: order.u16(&reply[24..26]),
+        dev_type: order.u32(&reply[28..32]),
+        name: reply[34..34 + name_len].to_vec(),
     }
 }
 

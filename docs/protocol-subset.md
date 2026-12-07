@@ -473,15 +473,15 @@ The pair selection also registers `DAMAGE` (major 1, minor 1) with
 `XKEYBOARD` extension independently of every other bit. `ListExtensions`
 reports it after the other names in bytewise order. It reserves ordinary event
 offset 0 (`StateNotify`, subtype 2 in the event data byte) and error offset 0
-(`Keyboard`). A selection whose eleven handlers are not all present returns
+(`Keyboard`). A selection whose twelve handlers are not all present returns
 `XSV_INVALID` without creating an instance.
 
 - The admitted requests are `UseExtension` (0), `SelectEvents` (1), `GetState`
   (4), `GetControls` (6), `GetMap` (8), `GetCompatMap` (10),
   `GetIndicatorState` (12), `GetIndicatorMap` (13), `GetNamedIndicator` (15),
-  `GetNames` (17), and `PerClientFlags` (21). Every other well-framed minor,
-  including all write requests, yields `BadRequest` and leaves the session
-  usable.
+  `GetNames` (17), `PerClientFlags` (21) and `GetDeviceInfo` (24). Every other
+  well-framed minor, including all write requests, yields `BadRequest` and
+  leaves the session usable.
 - `UseExtension` always reports server 1.0 and supports client major 1. Other
   admitted requests require a prior successful exchange on the same
   connection; without one they return `BadAccess`. A failed exchange does not
@@ -491,6 +491,11 @@ offset 0 (`StateNotify`, subtype 2 in the event data byte) and error offset 0
   Invalid frame shapes yield `BadLength`; undefined mask bits and invalid
   slices yield `BadValue`; overlapping or stray component fields yield
   `BadMatch`.
+- `GetDeviceInfo` is admitted only with an empty feature mask: it reports
+  device `3` and the keyboard name `libxserver keyboard`, with zero present,
+  supported and unsupported masks and no button action or LED feedback
+  records. A nonempty `wanted` mask, or an `allButtons` value above one, yields
+  `BadValue`; the read changes no state and produces no event.
 - The map is static: one group, X keycodes 8–255, the C-89 real modifier
   table, `qwertyuiop`/`asdfghjkl`/`zxcvbnm` on 24–33, 38–46 and 52–58 as
   `ALPHABETIC`, `1234567890` with `!@#$%^&*()` on 10–19 as `TWO_LEVEL`, and
