@@ -2773,7 +2773,7 @@ pub fn change_window_attributes_accepts_cursor_none() -> Result<(), String> {
             "{order:?} accepted Cursor=None changed the window state"
         );
 
-        // This server owns no cursor resources, so a nonzero ID is rejected.
+        // An ID that is not a live glyph cursor is rejected.
         expect_error(
             &mut client,
             &mut server,

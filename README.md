@@ -93,6 +93,12 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetWindowAttributes` reports it, defaulting to `False`; the hint saves no
   pixels, and an invalid boolean is `BadValue` and creates no window; the unit
   cases live in `tests/save_under.rs`.
+- The G13 core font requests are served in every profile: `OpenFont`,
+  `CloseFont` and `QueryFont` over a shipped public-domain bitmap catalog
+  (`fixed`, `8x13`, `7x13bold`, `cursor` and XLFD `*`/`?` patterns),
+  `ListFonts`, glyph cursors, and `PolyText8`/`ImageText8` with glyph
+  advances and image-text backgrounds; the unit cases live in
+  `tests/core_fonts.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
   `CopyArea` with window sources, exposure and DAMAGE reporting, and client

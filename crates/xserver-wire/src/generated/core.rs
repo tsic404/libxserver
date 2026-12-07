@@ -117,6 +117,7 @@ pub type COLORMAP = u32;
 pub type CURSOR = u32;
 pub type DRAWABLE = u32;
 pub type FONT = u32;
+pub type FONTABLE = u32;
 pub type GCONTEXT = u32;
 pub type PIXMAP = u32;
 pub type TIMESTAMP = u32;
@@ -531,6 +532,21 @@ pub fn decode_clear_area_request(order: ByteOrder, frame: &[u8]) -> WireResult<C
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CloseFontRequest {
+    pub font: u32,
+}
+
+pub fn decode_close_font_request(order: ByteOrder, frame: &[u8]) -> WireResult<CloseFontRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(46, false)?;
+    c.require_units(2)?;
+    let font = c.read_u32()?;
+    c.expect_end()?;
+    Ok(CloseFontRequest { font })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConfigureWindowRequest {
     pub window: u32,
     pub value_mask: u16,
@@ -781,6 +797,41 @@ pub fn decode_create_gc_request(order: ByteOrder, frame: &[u8]) -> WireResult<Cr
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateGlyphCursorRequest {
+    pub cid: u32,
+    pub source_font: u32,
+    pub mask_font: u32,
+    pub source_char: u16,
+    pub mask_char: u16,
+    pub fore_red: u16,
+    pub fore_green: u16,
+    pub fore_blue: u16,
+    pub back_red: u16,
+    pub back_green: u16,
+    pub back_blue: u16,
+}
+
+pub fn decode_create_glyph_cursor_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateGlyphCursorRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(94, false)?;
+    c.require_units(8)?;
+    let cid = c.read_u32()?;
+    let source_font = c.read_u32()?;
+    let mask_font = c.read_u32()?;
+    let source_char = c.read_u16()?;
+    let mask_char = c.read_u16()?;
+    let fore_red = c.read_u16()?;
+    let fore_green = c.read_u16()?;
+    let fore_blue = c.read_u16()?;
+    let back_red = c.read_u16()?;
+    let back_green = c.read_u16()?;
+    let back_blue = c.read_u16()?;
+    c.expect_end()?;
+    Ok(CreateGlyphCursorRequest { cid, source_font, mask_font, source_char, mask_char, fore_red, fore_green, fore_blue, back_red, back_green, back_blue })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreatePixmapRequest {
     pub depth: u8,
     pub pid: u32,
@@ -982,6 +1033,21 @@ pub fn decode_free_colormap_request(order: ByteOrder, frame: &[u8]) -> WireResul
     let cmap = c.read_u32()?;
     c.expect_end()?;
     Ok(FreeColormapRequest { cmap })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FreeCursorRequest {
+    pub cursor: u32,
+}
+
+pub fn decode_free_cursor_request(order: ByteOrder, frame: &[u8]) -> WireResult<FreeCursorRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(95, false)?;
+    c.require_units(2)?;
+    let cursor = c.read_u32()?;
+    c.expect_end()?;
+    Ok(FreeCursorRequest { cursor })
 }
 
 
@@ -1501,6 +1567,32 @@ pub fn decode_grab_server_request(order: ByteOrder, frame: &[u8]) -> WireResult<
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImageText8Request {
+    pub drawable: u32,
+    pub gc: u32,
+    pub x: i16,
+    pub y: i16,
+    pub string: Vec<u8>,
+}
+
+pub fn decode_image_text8_request(order: ByteOrder, frame: &[u8]) -> WireResult<ImageText8Request> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(76, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let string_len = header.data as usize;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let mut string = vec![0u8; string_len];
+    c.read_exact(&mut string)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(ImageText8Request { drawable, gc, x, y, string })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InternAtomRequest {
     pub only_if_exists: u8,
     pub name: Vec<u8>,
@@ -1674,6 +1766,27 @@ pub fn decode_map_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<M
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenFontRequest {
+    pub fid: u32,
+    pub name: Vec<u8>,
+}
+
+pub fn decode_open_font_request(order: ByteOrder, frame: &[u8]) -> WireResult<OpenFontRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(45, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let fid = c.read_u32()?;
+    let name_len = c.read_u16()? as usize;
+    c.skip(2)?;
+    let mut name = vec![0u8; name_len];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(OpenFontRequest { fid, name })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolyFillArcRequest {
     pub drawable: u32,
     pub gc: u32,
@@ -1722,6 +1835,36 @@ pub fn decode_poly_fill_rectangle_request(order: ByteOrder, frame: &[u8]) -> Wir
     }
     c.expect_end()?;
     Ok(PolyFillRectangleRequest { drawable, gc, rectangles })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolyText8Request {
+    pub drawable: u32,
+    pub gc: u32,
+    pub x: i16,
+    pub y: i16,
+    pub items: Vec<u8>,
+}
+
+pub fn decode_poly_text8_request(order: ByteOrder, frame: &[u8]) -> WireResult<PolyText8Request> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(74, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    if !c.remaining().is_multiple_of(1) {
+        return Err(WireError::bad_length("items", c.remaining() as u32));
+    }
+    let count = c.remaining() / 1;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(c.read_u8()?);
+    }
+    c.expect_end()?;
+    Ok(PolyText8Request { drawable, gc, x, y, items })
 }
 
 
@@ -1917,6 +2060,99 @@ pub fn encode_query_extension_reply(order: ByteOrder, sequence: u16, value: &Que
     w.write_u8(value.major_opcode)?;
     w.write_u8(value.first_event)?;
     w.write_u8(value.first_error)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryFontRequest {
+    pub font: u32,
+}
+
+pub fn decode_query_font_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryFontRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(47, false)?;
+    c.require_units(2)?;
+    let font = c.read_u32()?;
+    c.expect_end()?;
+    Ok(QueryFontRequest { font })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryFontReply {
+    pub min_bounds: CHARINFO,
+    pub max_bounds: CHARINFO,
+    pub min_char_or_byte2: u16,
+    pub max_char_or_byte2: u16,
+    pub default_char: u16,
+    pub draw_direction: u8,
+    pub min_byte1: u8,
+    pub max_byte1: u8,
+    pub all_chars_exist: u8,
+    pub font_ascent: i16,
+    pub font_descent: i16,
+    pub properties: Vec<FONTPROP>,
+    pub char_infos: Vec<CHARINFO>,
+}
+
+pub const QUERY_FONT_REPLY_MIN_BYTES: usize = 60;
+pub fn decode_query_font_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryFontReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let min_bounds = decode_charinfo(&mut c)?;
+    c.skip(4)?;
+    let max_bounds = decode_charinfo(&mut c)?;
+    c.skip(4)?;
+    let min_char_or_byte2 = c.read_u16()?;
+    let max_char_or_byte2 = c.read_u16()?;
+    let default_char = c.read_u16()?;
+    let properties_len = c.read_u16()? as usize;
+    let draw_direction = c.read_u8()?;
+    let min_byte1 = c.read_u8()?;
+    let max_byte1 = c.read_u8()?;
+    let all_chars_exist = c.read_u8()?;
+    let font_ascent = c.read_i16()?;
+    let font_descent = c.read_i16()?;
+    let char_infos_len = c.read_u32()? as usize;
+    let mut properties = Vec::with_capacity(properties_len);
+    for _ in 0..properties_len {
+        properties.push(decode_fontprop(&mut c)?);
+    }
+    let mut char_infos = Vec::with_capacity(char_infos_len);
+    for _ in 0..char_infos_len {
+        char_infos.push(decode_charinfo(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(QueryFontReply { min_bounds, max_bounds, min_char_or_byte2, max_char_or_byte2, default_char, draw_direction, min_byte1, max_byte1, all_chars_exist, font_ascent, font_descent, properties, char_infos })
+}
+
+
+pub fn encode_query_font_reply(order: ByteOrder, sequence: u16, value: &QueryFontReply) -> WireResult<Vec<u8>> {
+    let properties_len = value.properties.len();
+    if properties_len > u16::MAX as usize { return Err(WireError::value_too_large("properties_len")); }
+    let char_infos_len = value.char_infos.len();
+    let mut w = Writer::reply(order, 0, sequence, (60) + properties_len * 8 + char_infos_len * 12)?;
+    encode_charinfo(&mut w, &value.min_bounds)?;
+    w.pad(4)?;
+    encode_charinfo(&mut w, &value.max_bounds)?;
+    w.pad(4)?;
+    w.write_u16(value.min_char_or_byte2)?;
+    w.write_u16(value.max_char_or_byte2)?;
+    w.write_u16(value.default_char)?;
+    w.write_u16(properties_len as u16)?;
+    w.write_u8(value.draw_direction)?;
+    w.write_u8(value.min_byte1)?;
+    w.write_u8(value.max_byte1)?;
+    w.write_u8(value.all_chars_exist)?;
+    w.write_i16(value.font_ascent)?;
+    w.write_i16(value.font_descent)?;
+    w.write_u32(char_infos_len as u32)?;
+    for item in &value.properties {
+        encode_fontprop(&mut w, item)?;
+    }
+    for item in &value.char_infos {
+        encode_charinfo(&mut w, item)?;
+    }
     Ok(w.finish())
 }
 

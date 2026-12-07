@@ -1,4 +1,4 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup, probe closure and native xeyes startup, G13 selection)
+# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup, probe closure and native xeyes startup, G13 selection and core fonts)
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
@@ -39,7 +39,8 @@ at
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
 (C-72, C-84, C-140, C-161, C-162, C-163–C-165, C-171; AC-140, AC-165,
 AC-166, AC-167–AC-169, AC-171; TC-234, TC-270, TC-271, TC-272–TC-274,
-TC-277), and the ADR-007
+TC-277), including the core font addendum at the same commit
+(C-157; AC-161; TC-265–TC-266), and the ADR-007
 same-depth `CopyArea` landing at
 `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
 (C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293).
@@ -73,8 +74,8 @@ design-contract change, not an implementation detail.
 
 | Request | Opcode | Supported behavior |
 |---|---|---|
-| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`, with `CopyFromParent` class inheriting the parent's class and an undefined class a `BadValue` with the supplied value and no window; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default, a live matching client map, or `CopyFromParent` inheriting the parent's live map (`BadMatch` when that map is gone or the window is `InputOnly`), `BitGravity=NorthWest`, borders, event masks and a `SaveUnder` hint accepting either X11 boolean (C-53, C-151, C-154, C-161, C-162) |
-| `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` (the subset owns no cursor resources, so a nonzero ID is `BadCursor`); a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation` without changing any attribute (C-151, C-148) |
+| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`, with `CopyFromParent` class inheriting the parent's class and an undefined class a `BadValue` with the supplied value and no window; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default, a live matching client map, or `CopyFromParent` inheriting the parent's live map (`BadMatch` when that map is gone or the window is `InputOnly`), `BitGravity=NorthWest`, borders, event masks, a `SaveUnder` hint accepting either X11 boolean, and a live glyph cursor or `None` (C-53, C-151, C-154, C-157, C-161, C-162) |
+| `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` or a live glyph cursor (an unknown ID is `BadCursor`); a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation` without changing any attribute (C-151, C-148, C-157) |
 | `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, the bound colormap and installed status (a client map is bound but never installed), the save-under hint (omitted is `False`), backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138, C-151, C-161) |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
 | `MapWindow` | 8 | Idempotent map state and `MapNotify`; a window that becomes viewable, and its newly viewable children, receive `Expose` after the map notifications (C-56); `BadAlloc` when pixel storage or surface identities are exhausted |
@@ -103,10 +104,14 @@ design-contract change, not an implementation detail.
 | `SetInputFocus` | 42 | `None`, `PointerRoot`, or a viewable window with revert `None`/`PointerRoot`/`Parent`; `BadImplementation` while the seat is inactive |
 | `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
 | `QueryKeymap` | 44 | 32 bytes of pressed keycodes; all zero while the seat is inactive |
+| `OpenFont` | 45 | Resolves the alias `fixed`/`8x13`/`7x13bold`/`cursor`, the canonical XLFD name, or a `*`/`?` pattern against the shipped bitmap catalog; a name with no match gives `BadName` and claims no XID (C-157) |
+| `CloseFont` | 46 | Retires the font ID; a live GC keeps drawing the catalog glyphs it already references, and an unknown ID is `BadFont` (C-157) |
+| `QueryFont` | 47 | Reports the catalog `CHARINFO` bounds, metrics, default character and glyph list for a live font ID or a GC whose font is set; a non-fontable operand is `BadFont` (C-157) |
+| `ListFonts` | 49 | Names the shipped catalog entries whose canonical name or alias matches the pattern, capped by `max_names`; the reply is a bounded `STR` list and adds no runtime font listing service (C-8, C-157) |
 | `ListFontsWithInfo` | 50 | No fonts: exactly one 60-byte terminator with `name_len = 0` |
 | `CreatePixmap` | 53 | Depths 1, 4, 8, 24 and 32, storage initialized to zero, `BadAlloc` over the configured budget; another depth with valid operands is `BadValue` (C-36, C-61) |
 | `FreePixmap` | 54 | Release the resource; a second free of a retired XID is `BadPixmap` |
-| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`, `GraphicsExposures`, `FillStyle=Solid`/`Tiled`, and `SubwindowMode=ClipByChildren`; explicit tiles, other fill styles and `IncludeInferiors` are `BadImplementation`; the GC binds the drawable's depth and may outlive that drawable (C-147) |
+| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`, `GraphicsExposures`, `FillStyle=Solid`/`Tiled`, `Font` naming a live font or `None`, and `SubwindowMode=ClipByChildren`; explicit tiles, other fill styles and `IncludeInferiors` are `BadImplementation`, and a missing font is `BadFont`; the GC binds the drawable's depth and may outlive that drawable (C-147, C-157) |
 | `ChangeGC` | 56 | Same values with the same validation |
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
@@ -116,16 +121,21 @@ design-contract change, not an implementation detail.
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
 | `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127); the depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51), and other planar or depth-1 packed uploads are `BadImplementation` |
 | `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` at depth 24 and at depths 4, 8 and 32 (one byte per pixel for 4/8, four for 32, zero-padded 32-bit rows, visual `None`, high bits zero), and `BadImplementation` at depth 1; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at every depth; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
+| `PolyText8` | 74 | Draws glyph ink from the GC or font-shift font under the GC function, plane mask, drawable depth, child/shape clip and GC region clip; each item advances by its glyph widths plus its signed delta, and a truncated item list is `BadLength` before any pixel changes (C-157) |
+| `ImageText8` | 76 | Fills the font cell (`ascent + descent` high, overall advance wide) with the GC background, then paints the glyph ink with the GC foreground under the same clip and damage rules; an invalid or fontless GC is `BadFont` (C-157) |
 | `CreateColormap` | 78 | `AllocNone` on the advertised TrueColor visual for a live window; the map is never installed and emits no event; illegal allocation or an unadvertised visual is `BadValue`/`BadMatch`, an invalid or used ID is `BadIDChoice` (C-149) |
 | `FreeColormap` | 79 | Frees a live client map, clearing every surviving window with one `ColormapNotify` per `ColormapChange` subscriber; the setup default free is a no-op; missing or wrong-type maps are `BadColor` (C-152, C-153) |
 | `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts its advertised pixels, a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
+| `CreateGlyphCursor` | 94 | Builds a cursor from the source glyph and optional mask glyph with `BadFont` for a missing font and `BadValue` for an undefined glyph; the rejected create claims no XID (C-157) |
+| `FreeCursor` | 95 | Retires the cursor and clears every window reference; a missing cursor is `BadCursor` |
 | `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
 
 `ListExtensions` replies are written by the extension registry because the
 upstream schema describes the reply as a list of variable-length `STR`
-records. All other selected replies are generated.
+records; `ListFonts` writes the same shape from the shipped catalog. All
+other selected replies are generated.
 
 ## Events
 

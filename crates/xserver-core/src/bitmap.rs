@@ -126,4 +126,48 @@ impl Bitmap {
             }
         }
     }
+
+    /// Image-text background then glyph ink under the GC function and plane
+    /// mask, clipped to the bitmap and the caller's coverage test (C-157).
+    pub(crate) fn paint_text<F>(
+        &mut self,
+        gc: &Gc,
+        background: Option<Rect>,
+        glyphs: &[crate::font::TextGlyph<'_>],
+        covered: &F,
+    ) where
+        F: Fn(i32, i32) -> bool,
+    {
+        if let Some(rect) = background {
+            let background_gc = Gc {
+                foreground: gc.background,
+                ..*gc
+            };
+            let x0 = (rect.x as i32).max(0);
+            let y0 = (rect.y as i32).max(0);
+            let x1 = (rect.x as i32 + rect.width as i32).min(self.width as i32);
+            let y1 = (rect.y as i32 + rect.height as i32).min(self.height as i32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if !covered(x, y) {
+                        self.apply(x, y, &background_gc);
+                    }
+                }
+            }
+        }
+        for text in glyphs {
+            for (row, bits) in text.glyph.rows.iter().enumerate() {
+                for column in 0..32 {
+                    if bits & (1 << column) == 0 {
+                        continue;
+                    }
+                    let x = text.x + column;
+                    let y = text.top + row as i32;
+                    if !covered(x, y) {
+                        self.apply(x, y, gc);
+                    }
+                }
+            }
+        }
+    }
 }
