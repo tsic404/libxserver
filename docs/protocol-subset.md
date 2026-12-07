@@ -110,7 +110,7 @@ design-contract change, not an implementation detail.
 | `ChangeGC` | 56 | Same values with the same validation |
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
-| `CopyArea` | 62 | Equal-depth pixmap source and destination at depths 4, 8, 24 and 32, or a depth-24 pixmap source into a same-depth `InputOutput` window; a depth-1 bitmap operand is `BadImplementation`, a GC of another depth is `BadMatch`, and a window source stays outside the subset; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148) |
+| `CopyArea` | 62 | Equal-depth drawables at depths 4, 8, 24 and 32 with a matching GC, including a depth-24 `InputOutput` window source; a depth-1 bitmap operand is `BadImplementation`, while `InputOnly`, unequal depths and a GC of another depth are `BadMatch`; a window source supplies only its visible pixels, so obscured, out-of-bounds and nonviewable regions are holes; only bits inside the drawable depth participate; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148, C-160) |
 | `FillPoly` | 69 | Solid polygon fills on depth-24 `InputOutput` windows: `Origin` coordinates, all 16 GX functions, plane mask, foreground, child stacking, effective window clip and the GC region clip; `Complex`, `Nonconvex` and `Convex` are hints only and use the same scanline coverage; a pixmap of any depth and `Previous` coordinates answer `BadImplementation`, an out-of-range shape or coordinate mode is `BadValue`, and a rejected request changes no pixel, DAMAGE or frame (C-13, C-159) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
@@ -241,10 +241,10 @@ state. Unmatched releases are ignored.
   `BadImplementation` as applicable; `XYBitmap` on depths other than 1 and a
   `CreatePixmap` depth outside 1/4/8/24/32 -> `BadValue`.
 - Reparent/other visuals, colormap installation and color
-  allocation (`InstallColormap`, `AllocColor`, `AllocColorCells`), `CopyArea`
-  with a window source, bitmap backgrounds, `Prepend`/`Append` property
-  modes, font loading, keyboard mapping requests, pointer warping, passive
-  grabs, and cursor objects are outside the subset.
+  allocation (`InstallColormap`, `AllocColor`, `AllocColorCells`), bitmap
+  backgrounds, `Prepend`/`Append` property modes, font loading, keyboard
+  mapping requests, pointer warping, passive grabs, and cursor objects are
+  outside the subset.
 - No host callbacks, re-entry, threads, GPU sharing, or stable release ABI.
 
 ## Extensions
@@ -391,16 +391,18 @@ negotiation (C-142–C-153).
   coordinates from committed interior origins without clamping, and the
   topmost mapped immediate child containing the point including its border
   and input shape.
-- `CopyArea` copies between equal-depth pixmaps at depths 4, 8, 24 and 32, or
-  from a depth-24 pixmap into a same-depth `InputOutput` window. A depth-1
-  bitmap operand is `BadImplementation`; a GC of another depth is `BadMatch`;
-  a window source stays outside the subset. Only bits inside the drawable
-  depth participate. It applies the GC function and plane mask, clips to both
-  draws, child stacking, shape and the translated GC region clip, and reads
-  pre-copy pixels for overlap. Destination pixels with no source take a
-  solid window background or stay unchanged with `BackgroundPixmap=None`.
-  With `GraphicsExposures` on it sends one `GraphicsExposure` per hole ending
-  at `count=0`, or one `NoExposure`; DAMAGE covers only written pixels.
+- `CopyArea` copies between equal-depth drawables at depths 4, 8, 24 and 32,
+  including a depth-24 `InputOutput` window source. A depth-1 bitmap operand
+  is `BadImplementation`; `InputOnly`, unequal depths and a GC of another
+  depth are `BadMatch`. Only bits inside the drawable depth participate. A
+  window source supplies only its visible pixels, so obscured, out-of-bounds
+  and nonviewable source regions have no available pixels. It applies the GC
+  function and plane mask, clips to both draws, child stacking, shape and the
+  translated GC region clip, and reads pre-copy pixels for overlap.
+  Destination pixels with no source take a solid window background or stay
+  unchanged with `BackgroundPixmap=None`. With `GraphicsExposures` on it
+  sends one `GraphicsExposure` per hole ending at `count=0`, or one
+  `NoExposure`; DAMAGE covers only written pixels.
 - `CreateColormap` claims an ID for a read-only TrueColor map and never
   installs it. `QueryColors` decodes client maps with the C-60 masks and
   rejects any pixel with a set high byte. `CreateWindow` may bind a live map

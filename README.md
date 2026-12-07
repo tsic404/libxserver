@@ -95,9 +95,9 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   cases live in `tests/save_under.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
-  `CopyArea` with exposure and DAMAGE reporting, and client colormaps with
-  `CreateColormap`, `QueryColors`, `CWColormap` window binding and
-  `FreeColormap` retirement; the unit cases live in
+  `CopyArea` with window sources, exposure and DAMAGE reporting, and client
+  colormaps with `CreateColormap`, `QueryColors`, `CWColormap` window
+  binding and `FreeColormap` retirement; the unit cases live in
   `tests/g9_probe_core.rs`.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,

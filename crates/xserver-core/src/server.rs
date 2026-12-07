@@ -246,6 +246,23 @@ impl Pixmap {
     }
 }
 
+/// Copy source storage: a pixmap or a window's own pixels (C-146, C-160).
+enum CopySource<'a> {
+    Pixmap(&'a Pixmap),
+    Window(&'a Window),
+}
+
+impl CopySource<'_> {
+    /// Pre-copy pixel at a row-major index; the caller applies the drawable
+    /// depth mask (C-146).
+    fn read(&self, index: usize) -> u32 {
+        match self {
+            Self::Pixmap(pixmap) => pixmap.read_pixel(index),
+            Self::Window(window) => window.pixels.get(index).copied().unwrap_or(0),
+        }
+    }
+}
+
 pub(crate) struct GcResource {
     pub(crate) owner: ClientId,
     pub(crate) gc: Gc,
@@ -2123,7 +2140,8 @@ impl Server {
     }
 
     /// `CopyArea` (C-146-C-148): snapshot-consistent copy under the GC
-    /// function, plane mask and every destination clip.
+    /// function, plane mask and every destination clip.  A depth-24 window
+    /// source contributes only its visible pixels (C-160).
     fn copy_area(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_copy_area_request(order, frame) {
             Ok(request) => request,
@@ -2132,15 +2150,13 @@ impl Server {
                 return;
             }
         };
-        let src_window = self.windows.get(&request.src_drawable);
-        let src_pixmap = self.pixmaps.get(&request.src_drawable);
-        if src_window.is_none() && src_pixmap.is_none() {
+        let src_is_window = self.windows.contains_key(&request.src_drawable);
+        if !src_is_window && !self.pixmaps.contains_key(&request.src_drawable) {
             self.send_error(id, ERROR_DRAWABLE, sequence, request.src_drawable, 62, 0);
             return;
         }
-        let dst_window = self.windows.get(&request.dst_drawable);
-        let dst_pixmap = self.pixmaps.get(&request.dst_drawable);
-        if dst_window.is_none() && dst_pixmap.is_none() {
+        let dst_is_window = self.windows.contains_key(&request.dst_drawable);
+        if !dst_is_window && !self.pixmaps.contains_key(&request.dst_drawable) {
             self.send_error(id, ERROR_DRAWABLE, sequence, request.dst_drawable, 62, 0);
             return;
         }
@@ -2151,41 +2167,52 @@ impl Server {
         let gc = resource.gc;
         let gc_depth = resource.depth;
         let gc_clip = resource.region_clip.clone();
-        if src_window.map(|window| window.input_only).unwrap_or(false) {
+        let src_input_only = self
+            .windows
+            .get(&request.src_drawable)
+            .map(|window| window.input_only)
+            .unwrap_or(false);
+        if src_input_only {
             self.send_error(id, ERROR_MATCH, sequence, request.src_drawable, 62, 0);
             return;
         }
-        if dst_window.map(|window| window.input_only).unwrap_or(false) {
+        let dst_input_only = self
+            .windows
+            .get(&request.dst_drawable)
+            .map(|window| window.input_only)
+            .unwrap_or(false);
+        if dst_input_only {
             self.send_error(id, ERROR_MATCH, sequence, request.dst_drawable, 62, 0);
             return;
         }
-        let src_depth = src_window
+        let src_depth = self
+            .windows
+            .get(&request.src_drawable)
             .map(|window| window.depth)
-            .or_else(|| src_pixmap.map(|pixmap| pixmap.depth))
+            .or_else(|| {
+                self.pixmaps
+                    .get(&request.src_drawable)
+                    .map(|pixmap| pixmap.depth)
+            })
             .unwrap_or(0);
-        let dst_depth = dst_window
+        let dst_depth = self
+            .windows
+            .get(&request.dst_drawable)
             .map(|window| window.depth)
-            .or_else(|| dst_pixmap.map(|pixmap| pixmap.depth))
+            .or_else(|| {
+                self.pixmaps
+                    .get(&request.dst_drawable)
+                    .map(|pixmap| pixmap.depth)
+            })
             .unwrap_or(0);
         if src_depth != dst_depth {
             self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
             return;
         }
-        // Same-depth copies cover the advertised pixmap depths. A depth-1
-        // bitmap keeps planar storage and stays out (C-146). Window sources
-        // remain with C-160's available-pixel path.
-        if src_window.is_some() {
-            self.send_error(
-                id,
-                ERROR_IMPLEMENTATION,
-                sequence,
-                request.src_drawable,
-                62,
-                0,
-            );
-            return;
-        }
-        if !matches!(src_depth, 4 | 8 | 24 | 32) {
+        // Same-depth copies cover the advertised depths 4, 8, 24 and 32; a
+        // depth-1 bitmap keeps planar storage and stays out (C-146). A window
+        // source keeps C-160's depth-24 available-pixel path.
+        if !matches!(src_depth, 4 | 8 | 24 | 32) || (src_is_window && src_depth != 24) {
             self.send_error(
                 id,
                 ERROR_IMPLEMENTATION,
@@ -2200,16 +2227,27 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
             return;
         }
-        let (src_width, src_height) = {
-            let pixmap = src_pixmap.expect("copyable pixmap source");
+        let (src_width, src_height) = if let Some(window) = self.windows.get(&request.src_drawable)
+        {
+            (window.width, window.height)
+        } else {
+            let pixmap = self
+                .pixmaps
+                .get(&request.src_drawable)
+                .expect("source drawable");
             (pixmap.width, pixmap.height)
         };
-        let dst_is_window = dst_window.is_some();
-        let dst_width = dst_window
-            .map(|window| window.width)
-            .or_else(|| dst_pixmap.map(|pixmap| pixmap.width))
-            .unwrap_or(0);
-        let background = dst_window
+        let dst_width = if let Some(window) = self.windows.get(&request.dst_drawable) {
+            window.width
+        } else {
+            self.pixmaps
+                .get(&request.dst_drawable)
+                .map(|pixmap| pixmap.width)
+                .unwrap_or(0)
+        };
+        let background = self
+            .windows
+            .get(&request.dst_drawable)
             .map(|window| (window.background_pixel, window.background_none))
             .unwrap_or((0, true));
 
@@ -2243,12 +2281,20 @@ impl Server {
             u32::from(request.height),
         ));
         let destination = requested.intersect(&destination_clip);
-        let available = crate::region::Region::from_rect(crate::region::RegionRect::new(
+        let source_available = if src_is_window {
+            self.copy_source_region(request.src_drawable)
+        } else {
+            crate::region::Region::from_rect(crate::region::RegionRect::new(
+                0,
+                0,
+                u32::from(src_width),
+                u32::from(src_height),
+            ))
+        };
+        let available = source_available.translate(
             i32::from(request.dst_x) - i32::from(request.src_x),
             i32::from(request.dst_y) - i32::from(request.src_y),
-            u32::from(src_width),
-            u32::from(src_height),
-        ));
+        );
         let holes = destination.subtract(&available);
         let repaint_holes = dst_is_window && !background.1;
         let written = if repaint_holes {
@@ -2265,58 +2311,49 @@ impl Server {
         let dest_x = i32::from(request.dst_x);
         let dest_y = i32::from(request.dst_y);
 
-        if dst_is_window {
-            let mut updates: Vec<(usize, u32)> = Vec::new();
-            {
-                let window = self.windows.get(&request.dst_drawable).expect("window");
-                for rect in written.rects() {
-                    for y in rect.y..rect.bottom() as i32 {
-                        for x in rect.x..rect.right() as i32 {
-                            let index = y as usize * usize::from(dst_width) + x as usize;
-                            let value = if available.contains(x, y) {
-                                let sx = source_x + (x - dest_x);
-                                let sy = source_y + (y - dest_y);
-                                let source = self.pixmaps[&request.src_drawable]
-                                    .read_pixel(sy as usize * usize::from(src_width) + sx as usize)
-                                    & mask;
-                                let current = window.pixels[index] & mask;
-                                let result = gx(gc.function, source, current) & mask;
-                                (result & plane) | (current & !plane & mask)
-                            } else {
-                                background.0 & mask
-                            };
-                            updates.push((index, value));
-                        }
-                    }
-                }
-            }
-            if !updates.is_empty() {
-                let window = self.windows.get_mut(&request.dst_drawable).expect("window");
-                for (index, value) in updates {
-                    window.pixels[index] = value;
-                }
-            }
+        let source_storage = if let Some(pixmap) = self.pixmaps.get(&request.src_drawable) {
+            CopySource::Pixmap(pixmap)
         } else {
-            let mut updates: Vec<(usize, u32)> = Vec::new();
-            {
-                for rect in written.rects() {
-                    for y in rect.y..rect.bottom() as i32 {
-                        for x in rect.x..rect.right() as i32 {
-                            let index = y as usize * usize::from(dst_width) + x as usize;
-                            let sx = source_x + (x - dest_x);
-                            let sy = source_y + (y - dest_y);
-                            let source = self.pixmaps[&request.src_drawable]
-                                .read_pixel(sy as usize * usize::from(src_width) + sx as usize)
-                                & mask;
-                            let current =
-                                self.pixmaps[&request.dst_drawable].read_pixel(index) & mask;
-                            let result = gx(gc.function, source, current) & mask;
-                            updates.push((index, (result & plane) | (current & !plane & mask)));
-                        }
-                    }
+            CopySource::Window(
+                self.windows
+                    .get(&request.src_drawable)
+                    .expect("source drawable"),
+            )
+        };
+        let dest_window = self.windows.get(&request.dst_drawable);
+        let dest_pixmap = self.pixmaps.get(&request.dst_drawable);
+        let mut updates: Vec<(usize, u32)> = Vec::new();
+        for rect in written.rects() {
+            for y in rect.y..rect.bottom() as i32 {
+                for x in rect.x..rect.right() as i32 {
+                    let index = y as usize * usize::from(dst_width) + x as usize;
+                    let value = if available.contains(x, y) {
+                        let sx = source_x + (x - dest_x);
+                        let sy = source_y + (y - dest_y);
+                        let source_index = sy as usize * usize::from(src_width) + sx as usize;
+                        let source = source_storage.read(source_index) & mask;
+                        let current = if let Some(window) = dest_window {
+                            window.pixels.get(index).copied().unwrap_or(0) & mask
+                        } else if let Some(pixmap) = dest_pixmap {
+                            pixmap.read_pixel(index) & mask
+                        } else {
+                            0
+                        };
+                        let result = gx(gc.function, source, current) & mask;
+                        (result & plane) | (current & !plane & mask)
+                    } else {
+                        background.0 & mask
+                    };
+                    updates.push((index, value));
                 }
             }
-            let pixmap = &self.pixmaps[&request.dst_drawable];
+        }
+        if dst_is_window {
+            let window = self.windows.get_mut(&request.dst_drawable).expect("window");
+            for (index, value) in updates {
+                window.pixels[index] = value;
+            }
+        } else if let Some(pixmap) = self.pixmaps.get(&request.dst_drawable) {
             for (index, value) in updates {
                 pixmap.write_pixel(index, value);
             }
@@ -2365,6 +2402,112 @@ impl Server {
                 }
             }
         }
+    }
+
+    /// Available pixels of a window source: its own interior inside the
+    /// effective clip, limited to what is actually visible, with mapped
+    /// children removed.  Obscured, nonviewable and out-of-bounds regions
+    /// stay unavailable (C-41, C-146, C-160).
+    fn copy_source_region(&self, window_id: u32) -> crate::region::Region {
+        let Some(window) = self.windows.get(&window_id) else {
+            return crate::region::Region::empty();
+        };
+        let Some((origin_x, origin_y)) = self.window_root_origin(window_id) else {
+            return crate::region::Region::empty();
+        };
+        let mut region = self
+            .visible_interior_root(window_id)
+            .translate(-origin_x, -origin_y);
+        let bounds = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            0,
+            0,
+            u32::from(window.width),
+            u32::from(window.height),
+        ));
+        region = region
+            .intersect(&bounds)
+            .intersect(&self.effective_clip_region(window_id));
+        let children = self.child_clip_rects(window_id);
+        if !children.is_empty() {
+            let cover = crate::region::Region::from_rects(children.iter().map(|clip| {
+                crate::region::RegionRect::new(
+                    clip.x0,
+                    clip.y0,
+                    (clip.x1 - clip.x0) as u32,
+                    (clip.y1 - clip.y0) as u32,
+                )
+            }));
+            region = region.subtract(&cover);
+        }
+        region
+    }
+
+    /// Root-space interior of a viewable window clipped to every ancestor's
+    /// interior and minus every window stacked above it, so the result is
+    /// what the screen can show of the window's own pixels (C-13, C-160).
+    fn visible_interior_root(&self, window_id: u32) -> crate::region::Region {
+        let Some(window) = self.windows.get(&window_id) else {
+            return crate::region::Region::empty();
+        };
+        if !self.window_viewable(window_id) {
+            return crate::region::Region::empty();
+        }
+        let Some((origin_x, origin_y)) = self.window_root_origin(window_id) else {
+            return crate::region::Region::empty();
+        };
+        let mut region = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            origin_x,
+            origin_y,
+            u32::from(window.width),
+            u32::from(window.height),
+        ));
+        let mut current = window_id;
+        while current != self.root {
+            let Some(node) = self.windows.get(&current) else {
+                return crate::region::Region::empty();
+            };
+            let parent_id = node.parent;
+            let Some(parent) = self.windows.get(&parent_id) else {
+                return crate::region::Region::empty();
+            };
+            let Some(position) = parent.children.iter().position(|child| *child == current) else {
+                return crate::region::Region::empty();
+            };
+            for sibling_id in &parent.children[position + 1..] {
+                let Some(sibling) = self.windows.get(sibling_id) else {
+                    continue;
+                };
+                if sibling.input_only || !sibling.mapped {
+                    continue;
+                }
+                let Some((sibling_x, sibling_y)) = self.window_root_origin(*sibling_id) else {
+                    continue;
+                };
+                for rect in self.effective_bounding_region(*sibling_id).rects() {
+                    region = region.subtract(&crate::region::Region::from_rect(
+                        crate::region::RegionRect::new(
+                            sibling_x + rect.x,
+                            sibling_y + rect.y,
+                            rect.width,
+                            rect.height,
+                        ),
+                    ));
+                }
+            }
+            let Some((parent_x, parent_y)) = self.window_root_origin(parent_id) else {
+                return crate::region::Region::empty();
+            };
+            region = region.intersect(&crate::region::Region::from_rect(
+                crate::region::RegionRect::new(
+                    parent_x,
+                    parent_y,
+                    u32::from(parent.width),
+                    u32::from(parent.height),
+                ),
+            ));
+            current = parent_id;
+        }
+        region
     }
 
     /// Ordinary `Expose` batch for one window; a single rectangle ends the

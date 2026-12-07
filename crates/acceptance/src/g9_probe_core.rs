@@ -1011,13 +1011,15 @@ pub fn copy_area_translates_and_clips_pixels() -> Result<(), String> {
             8,
             "CopyArea into InputOnly",
         )?;
-        expect_error(
-            &mut client,
+        // A depth-24 InputOutput window is a valid copy source (C-160).
+        client.send_and_pump(
             &mut server,
-            &core_wire::copy_area(order, holey, destination, gc, 0, 0, 0, 0, 4, 4),
-            17,
-            "CopyArea from a window",
-        )?;
+            &core_wire::copy_area(order, holey, destination, gc, 10, 0, 0, 0, 4, 4),
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, destination, 1, 1)? == 0x0000_00AA,
+            "{order:?} window source did not supply its pixel"
+        );
         let shallow = client.xid(0x0330);
         create_pixmap(&mut client, &mut server, 8, shallow, 8, 8);
         let shallow_gc = client.xid(0x0331);
@@ -1738,12 +1740,13 @@ pub fn copy_area_reports_holes_and_damage() -> Result<(), String> {
             &mut damage_server,
             &damage_wire::damage_create(order, damage, quiet_monitor, quiet, 0),
         )?;
-        expect_error(
+        // An unmapped window source has no available pixels: the copy succeeds
+        // without writing the pixmap, repainting, or reporting DAMAGE (C-160,
+        // C-148).
+        commit(
             &mut reader,
             &mut damage_server,
             &core_wire::copy_area(order, solid, quiet, dgc, 0, 0, 0, 0, 4, 2),
-            17,
-            "CopyArea from a window leaves damage untouched",
         )?;
         commit(
             &mut reader,
@@ -3126,6 +3129,206 @@ pub fn send_event_delivers_a_synthetic_shm_completion() -> Result<(), String> {
         ensure!(
             !sender.has_pending(),
             "{order:?} core-only MIT-SHM code was delivered"
+        );
+    }
+    Ok(())
+}
+
+/// TC-269: a depth-24 window source supplies only its visible pixels.
+/// Obscured, out-of-bounds and nonviewable source regions become holes that
+/// take the destination background and report exposures (C-146-C-148, C-160).
+pub fn copy_area_copies_only_visible_window_pixels() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = session::default_server();
+        let mut client = Client::connect(&mut server, order);
+        let root = client.root;
+        let source_color = 0x0012_3456;
+        let cover_color = 0x0065_4321;
+        let destination_background = 0x0000_00AA;
+        let untouched_color = 0x0000_00CC;
+
+        let source = client.xid(0x0700);
+        let gc = client.xid(0x0701);
+        create_window(
+            &mut client,
+            &mut server,
+            source,
+            root,
+            20,
+            20,
+            8,
+            4,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        create_gc(&mut client, &mut server, gc, source, 0, &[]);
+        map_window(&mut client, &mut server, source);
+        fill(
+            &mut client,
+            &mut server,
+            source,
+            gc,
+            source_color,
+            &[(0, 0, 8, 4)],
+        );
+        // A sibling stacked above the source covers its right half; the copy
+        // must never read those pixels through it.
+        let cover = client.xid(0x0702);
+        create_window(
+            &mut client,
+            &mut server,
+            cover,
+            root,
+            24,
+            20,
+            4,
+            4,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        map_window(&mut client, &mut server, cover);
+        fill(
+            &mut client,
+            &mut server,
+            cover,
+            gc,
+            cover_color,
+            &[(0, 0, 4, 4)],
+        );
+
+        // A window destination repaints unavailable source pixels with its
+        // background (C-148).
+        let window_dest = client.xid(0x0703);
+        create_window(
+            &mut client,
+            &mut server,
+            window_dest,
+            root,
+            0,
+            0,
+            12,
+            4,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes {
+                background_pixel: Some(destination_background),
+                ..WindowAttributes::default()
+            },
+        );
+        map_window(&mut client, &mut server, window_dest);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::copy_area(order, source, window_dest, gc, 0, 0, 0, 0, 8, 4),
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, window_dest, 0, 0)? == source_color,
+            "{order:?} visible window source pixel was not copied"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, window_dest, 3, 3)? == source_color,
+            "{order:?} visible window source corner was not copied"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, window_dest, 4, 0)? == destination_background,
+            "{order:?} obscured source pixel did not take the destination background"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, window_dest, 7, 3)? == destination_background,
+            "{order:?} obscured source corner did not take the destination background"
+        );
+        let event = client.event();
+        let exposure = core_wire::parse_graphics_exposure(order, &event);
+        ensure!(
+            exposure.drawable == window_dest
+                && exposure.major == 62
+                && exposure.minor == 0
+                && exposure.count == 0
+                && exposure.x == 4
+                && exposure.y == 0
+                && exposure.width == 4
+                && exposure.height == 4,
+            "{order:?} obscured-source exposure is {exposure:?}"
+        );
+
+        // A pixmap destination keeps unavailable pixels and still reports the
+        // exposure; a request wider than the source is clipped at its bounds.
+        let pixmap_dest = client.xid(0x0704);
+        create_pixmap(&mut client, &mut server, 24, pixmap_dest, 12, 4);
+        fill(
+            &mut client,
+            &mut server,
+            pixmap_dest,
+            gc,
+            untouched_color,
+            &[(0, 0, 12, 4)],
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::copy_area(order, source, pixmap_dest, gc, 0, 0, 0, 0, 12, 4),
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, pixmap_dest, 0, 0)? == source_color,
+            "{order:?} pixmap destination missed the visible source pixel"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, pixmap_dest, 4, 0)? == untouched_color,
+            "{order:?} obscured source pixel overwrote the pixmap"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, pixmap_dest, 8, 0)? == untouched_color,
+            "{order:?} out-of-bounds source pixel overwrote the pixmap"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, pixmap_dest, 11, 3)? == untouched_color,
+            "{order:?} out-of-bounds source corner overwrote the pixmap"
+        );
+        let event = client.event();
+        let exposure = core_wire::parse_graphics_exposure(order, &event);
+        ensure!(
+            exposure.drawable == pixmap_dest
+                && exposure.major == 62
+                && exposure.count == 0
+                && exposure.x == 4
+                && exposure.y == 0
+                && exposure.width == 8
+                && exposure.height == 4,
+            "{order:?} clipped-source exposure is {exposure:?}"
+        );
+
+        // An unmapped source has no available pixels at all (C-160).
+        client.send_and_pump(&mut server, &core_wire::unmap_window(order, source));
+        let unmapped_dest = client.xid(0x0705);
+        create_pixmap(&mut client, &mut server, 24, unmapped_dest, 8, 4);
+        fill(
+            &mut client,
+            &mut server,
+            unmapped_dest,
+            gc,
+            untouched_color,
+            &[(0, 0, 8, 4)],
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::copy_area(order, source, unmapped_dest, gc, 0, 0, 0, 0, 8, 4),
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, unmapped_dest, 0, 0)? == untouched_color
+                && read_pixel(&mut client, &mut server, unmapped_dest, 7, 3)? == untouched_color,
+            "{order:?} unmapped source supplied pixels"
+        );
+        let event = client.event();
+        let exposure = core_wire::parse_graphics_exposure(order, &event);
+        ensure!(
+            exposure.drawable == unmapped_dest
+                && exposure.major == 62
+                && exposure.count == 0
+                && exposure.x == 0
+                && exposure.y == 0
+                && exposure.width == 8
+                && exposure.height == 4,
+            "{order:?} unmapped-source exposure is {exposure:?}"
         );
     }
     Ok(())
