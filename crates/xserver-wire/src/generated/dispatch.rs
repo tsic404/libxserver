@@ -19,6 +19,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "UnmapWindow", major_opcode: Some(10), minor_opcode: None, codec_only: true },
     RequestCodec { name: "ConfigureWindow", major_opcode: Some(12), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetGeometry", major_opcode: Some(14), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "QueryTree", major_opcode: Some(15), minor_opcode: None, codec_only: true },
     RequestCodec { name: "InternAtom", major_opcode: Some(16), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetAtomName", major_opcode: Some(17), minor_opcode: None, codec_only: true },
     RequestCodec { name: "ChangeProperty", major_opcode: Some(18), minor_opcode: None, codec_only: true },

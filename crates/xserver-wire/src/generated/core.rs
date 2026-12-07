@@ -1944,6 +1944,59 @@ pub fn encode_query_pointer_reply(order: ByteOrder, sequence: u16, value: &Query
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryTreeRequest {
+    pub window: u32,
+}
+
+pub fn decode_query_tree_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryTreeRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(15, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(QueryTreeRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryTreeReply {
+    pub root: u32,
+    pub parent: u32,
+    pub children: Vec<u32>,
+}
+
+pub const QUERY_TREE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_tree_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryTreeReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let root = c.read_u32()?;
+    let parent = c.read_u32()?;
+    let children_len = c.read_u16()? as usize;
+    c.skip(14)?;
+    let mut children = Vec::with_capacity(children_len);
+    for _ in 0..children_len {
+        children.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(QueryTreeReply { root, parent, children })
+}
+
+
+pub fn encode_query_tree_reply(order: ByteOrder, sequence: u16, value: &QueryTreeReply) -> WireResult<Vec<u8>> {
+    let children_len = value.children.len();
+    if children_len > u16::MAX as usize { return Err(WireError::value_too_large("children_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + children_len * 4)?;
+    w.write_u32(value.root)?;
+    w.write_u32(value.parent)?;
+    w.write_u16(children_len as u16)?;
+    w.pad(14)?;
+    for item in &value.children {
+        w.write_u32(*item)?;
+    }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendEventRequest {
     pub propagate: u8,
     pub destination: u32,
