@@ -1,0 +1,12 @@
+{"t_ms":431267582,"event":"output","width":1024,"height":768}
+{"t_ms":431267582,"event":"fds","poll":9,"listen":12,"loop":4}
+{"t_ms":431267582,"event":"ready","wayland_socket":"xsv-example","x11_socket":"/tmp/.X11-unix/X70","width":1024,"height":768,"extensions":255}
+{"t_ms":431267783,"event":"adopt","status":"OK"}
+{"t_ms":431267805,"event":"adopt","status":"OK"}
+{"t_ms":431269225,"event":"route","kind":"key","to":"native","keycode":46,"state":"press"}
+{"t_ms":431269326,"event":"route","kind":"key","to":"native","keycode":46,"state":"release"}
+{"t_ms":431269833,"event":"adopt","status":"OK"}
+{"t_ms":431270061,"event":"capture","path":"/home/tsic/multica_workspaces/tsic-dcc004f08782/tsi-4989-8ff471310948/workdir/libxserver/docs/probes/real-app-compatibility/apps/gtk4-widget-factory/frames/frame-1.ppm","width":1024,"height":768,"x_surfaces":0,"seat_active":false}
+{"t_ms":431270061,"event":"stack","order":[]}
+{"t_ms":431270175,"event":"adopt","status":"OK"}
+{"t_ms":431270284,"event":"xsv_destroy","status":"OK"}

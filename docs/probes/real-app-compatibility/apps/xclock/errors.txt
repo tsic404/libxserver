@@ -1,0 +1,4 @@
+0 S 14 error code=17 bad=16777217 minor=0 major=72
+0 S 18 error code=17 bad=16777219 minor=0 major=72
+0 S 20 error code=1 bad=45 minor=0 major=45
+0 S 21 error code=1 bad=47 minor=0 major=47

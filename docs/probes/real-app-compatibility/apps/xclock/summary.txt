@@ -1,0 +1,3 @@
+wire errors: 4
+x errors: 3
+exit: 1

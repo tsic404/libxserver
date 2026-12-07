@@ -1,0 +1,8 @@
+motion 160 160
+sleep 200
+button 1 press
+button 1 release
+sleep 200
+key 38 press
+key 38 release
+sleep 300

@@ -1,0 +1,6 @@
+app=electron-quick-start
+version=v39.2.6
+source=github.com/electron/electron-quick-start main.js, electron@39.2.6
+command=/home/tsic/src-dl/electron-quick-start/node_modules/electron/dist/electron --ozone-platform=x11 --disable-gpu /home/tsic/src-dl/electron-quick-start
+sandbox=enabled (no --no-sandbox)
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm

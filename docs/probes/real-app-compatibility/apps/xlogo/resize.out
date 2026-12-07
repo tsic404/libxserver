@@ -1,0 +1,5 @@
+Warning: XTEST extension unavailable on '(null)'. Some functionality may be disabled; See 'man xdotool' for more info.
+X Error of failed request:  BadRequest (invalid request code or no such operation)
+  Major opcode of failed request:  119 (X_GetModifierMapping)
+  Serial number of failed request:  9
+  Current serial number in output stream:  9

@@ -1,0 +1,131 @@
+Host
+  Arch Linux, kernel 7.3.6-zen1-2-zen, x86_64, 16 CPUs
+  software rendering only (no GPU path probed)
+
+Implementation under test
+  tsic404/libxserver master dde6eab8012d26cea8385b5ac8a4c360bb8e1c92
+  cargo 1.100.1 / rustc 1.100.1 (Arch rust 1:1.100.1-1)
+  build: cargo build --workspace
+  C ABI artifact: target/debug/libxserver.so
+
+Host compositor
+  example/xsv-compositor, built with:
+    PKG_CONFIG_PATH=/home/tsic/wlroots-prefix/lib/pkgconfig make -C example
+  wlroots 0.20.2 at /home/tsic/wlroots-prefix
+    (pkg-config module wlroots-0.20 = 0.20.2; make -C example check-deps passes)
+  weston 15.0.1-3, headless backend, pixman renderer:
+    weston --backend=headless-backend.so --renderer=pixman \
+      --socket=parent-wayland --width=<root+64> --height=<root+64> \
+      --no-config --idle-time=0
+  root size: 1024x768 for all rows; 1280x1024 for Electron
+  X11 socket: /tmp/.X11-unix/X<n>; auth MIT-MAGIC-COOKIE-1
+  cookie: 00112233445566778899aabbccddeeff
+  extension profile: xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm
+  xdpyinfo returns 10 extensions: DAMAGE, Generic Event Extension, MIT-SHM,
+    Present, RANDR, RENDER, SHAPE, XC-MISC, XFIXES, XKEYBOARD
+  wire recorder: example/uat/xwire.py (one log per row)
+  capture: SIGUSR1 to the compositor, frames through the normal scene render
+  seat input: example/input-driver through zwp_virtual_keyboard_v1 /
+    zwlr_virtual_pointer_v1 on the compositor's Wayland socket
+
+X.Org tools (packages)
+  xorg-xclock 1.2.1-1
+  xorg-xcalc 1.1.3-2
+  xorg-xlogo 1.0.7-1
+  commands:
+    xclock -geometry 300x300+10+10
+    xcalc  -geometry 400x400+10+10
+    xlogo  -geometry 300x300+10+10
+
+Mousepad (GTK3)
+  source: gitlab.xfce.org/apps/mousepad tag mousepad-0.6.5
+  prefix: /home/tsic/apps/mousepad-0.6.5
+  meson setup build -Dprefix=/home/tsic/apps/mousepad-0.6.5 \
+    -Dgtksourceview4=enabled -Dpolkit=disabled -Dgspell-plugin=enabled \
+    -Dshortcuts-plugin=enabled
+  system GTK3 1:3.24.52-2, gtksourceview4 4.8.4-2, libxfce4ui 4.20.2-1,
+    gspell 1.14.6-1
+  run under dbus-run-session (GtkApplication session-bus registration):
+    env GDK_BACKEND=x11 LD_LIBRARY_PATH=<prefix>/lib \
+      XDG_DATA_DIRS=<prefix>/share:/usr/share \
+      dbus-run-session -- <prefix>/bin/mousepad
+
+GTK4 widget factory
+  source: download.gnome.org gtk-4.20.3
+  prefix: /home/tsic/apps/gtk4-4.20.3
+  meson setup build -Dprefix=/home/tsic/apps/gtk4-4.20.3 \
+    -Dbuild-demos=true -Dbuild-tests=false -Dbuild-testsuite=false \
+    -Dbuild-examples=false -Dintrospection=disabled \
+    -Dmedia-gstreamer=disabled -Dvulkan=disabled -Ddocumentation=false \
+    -Dx11-backend=true -Dwayland-backend=true -Dtracker=disabled -Dcolord=disabled
+  build note: glib2 2.90.2-1 does not ship glib-mkenums; glib2-devel was
+    installed for the build
+  run:
+    env GDK_BACKEND=x11 LD_LIBRARY_PATH=<prefix>/lib \
+      XDG_DATA_DIRS=<prefix>/share:/usr/share \
+      <prefix>/bin/gtk4-widget-factory
+
+Qt5
+  source: qtbase-everywhere-opensource-src-5.15.18
+  prefix: /home/tsic/apps/qt5-5.15.18
+  configure -opensource -confirm-license -release -nomake examples \
+    -nomake tests -no-opengl -no-ssl -no-cups -xcb -no-feature-sql \
+    -no-feature-testlib -nomake tools
+  example: examples/widgets/animation/animatedtiles, built with qmake from
+    the installed prefix
+  run: env QT_QPA_PLATFORM=xcb LD_LIBRARY_PATH=<prefix>/lib animatedtiles
+
+Qt6
+  source: qtbase-everywhere-src-6.10.1
+  prefix: /home/tsic/apps/qt6-6.10.1
+  configure -opensource -confirm-license -release -nomake examples \
+    -nomake tests -no-opengl -no-ssl -no-cups -no-dbus -no-feature-sql \
+    -no-feature-testlib -no-feature-vulkan -qt-libmd4c
+  pinned rows and their pinned source paths:
+    widgets/animation/animatedtiles  absent at v6.10.1 (and v6.5.0/v6.8.0/
+      v6.9.3); v6.10.1 examples/widgets/animation lists only easing
+    widgets/mainwindows/application absent at v6.10.1; present through
+      v6.5.0, removed from v6.6.0 on
+  auxiliary rows (clearly labelled, not the pinned rows):
+    qt6-easing: examples/widgets/animation/easing from v6.10.1,
+      cmake -DCMAKE_PREFIX_PATH=/home/tsic/apps/qt6-6.10.1
+    qt6-application: example sources fetched from qtbase v6.5.0
+      (CMakeLists.txt main.cpp mainwindow.cpp mainwindow.h application.qrc
+      images/*.png), built against Qt 6.10.1
+  run: env QT_QPA_PLATFORM=xcb LD_LIBRARY_PATH=<prefix>/lib <binary>
+
+Electron
+  upstream github.com/electron/electron-quick-start (main.js unchanged)
+  electron 39.2.6 (npm devDependency pinned exactly, upstream package.json
+    otherwise unchanged)
+  node v26.13.1, npm 12.2.3
+  npm blocked the postinstall script; the official cached
+    electron-v39.2.6-linux-x64.zip (113,394,680 bytes) was extracted into
+    node_modules/electron/dist and path.txt written; the binary reports
+    v39.2.6
+  root 1280x1024
+  sandbox enabled: no --no-sandbox, no SYS_ADMIN
+  run: ELECTRON_ENABLE_LOGGING=1 <electron> --ozone-platform=x11 \
+    --disable-gpu <app>
+
+Reference server
+  Xvfb from xorg-server 21.1.26-1, DISPLAY=:<n>, -screen 0 <W>x<H>x24,
+  -auth with the same cookie, -nolisten tcp,
+  -fp /usr/share/fonts/misc,/usr/share/fonts/75dpi,/usr/share/fonts/100dpi
+  Xvfb was started with the same binaries, environment, geometry and cookie;
+  it is a difference reference only.
+  Reference capture: ffmpeg -f x11grab -video_size <W>x<H> -i :<n>.0
+  gtk4-widget-factory needed 6 s before its first frame; 3 s captured black.
+  Xorg font packages installed for this reference:
+    xorg-fonts-misc 1.0.4-2, xorg-fonts-75dpi, xorg-fonts-100dpi
+    mkfontdir was run on those directories to generate fonts.dir
+  xlsfonts on the reference lists 5124 fonts.
+
+Deviations recorded
+  1. wlroots 0.20.2 is prebuilt in /home/tsic/wlroots-prefix; not rebuilt.
+  2. xorg-fonts-* installed and mkfontdir run for the Xvfb reference.
+  3. glib2-devel installed for GTK's glib-mkenums.
+  4. Mousepad launched under dbus-run-session.
+  5. Qt6 pinned example paths absent; auxiliary rows built as above.
+  6. Electron zip extracted manually because npm blocked postinstall.
+  7. Software rendering only; no GPU.

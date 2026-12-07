@@ -1,0 +1,20 @@
+Pinned row asks for examples/widgets/animation/animatedtiles from qtbase v6.10.1, source tag build.
+The release tarball and the upstream tag both lack the requested path:
+
+animatedtiles (examples/widgets/animation/animatedtiles/main.cpp):
+  v6.5.0 HTTP 404
+  v6.8.0 HTTP 404
+  v6.9.3 HTTP 404
+  v6.10.1 HTTP 404
+
+examples/widgets/animation/CMakeLists.txt at v6.10.1:
+qt_internal_add_example(easing)
+
+Local tarball /home/tsic/src-dl/src/qtbase-everywhere-src-6.10.1/examples/widgets/animation contains only:
+CMakeLists.txt
+README
+animation.pro
+easing
+
+Auxiliary Qt6 animation probe used instead: examples/widgets/animation/easing from the
+same v6.10.1 tarball, recorded under apps/qt6-easing/.

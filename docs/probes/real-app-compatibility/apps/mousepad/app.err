@@ -1,0 +1,65 @@
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.a11y.Bus' requested by ':1.1' (uid=1000 pid=667057 comm="/home/tsic/apps/mousepad-0.6.5/bin/mousepad")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Successfully activated service 'org.a11y.Bus'
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.systemd1' requested by ':1.3' (uid=1000 pid=667069 comm="/usr/bin/dbus-broker-launch --config-file=/usr/sha")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.portal.Desktop' requested by ':1.0' (uid=1000 pid=667057 comm="/home/tsic/apps/mousepad-0.6.5/bin/mousepad")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.impl.portal.PermissionStore' requested by ':1.4' (uid=1000 pid=667074 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.PermissionStore'
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.portal.Documents' requested by ':1.4' (uid=1000 pid=667074 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Successfully activated service 'org.freedesktop.portal.Documents'
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.770: Choosing gtk.portal for org.freedesktop.impl.portal.Lockdown as a last-resort fallback
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.impl.portal.desktop.gtk' requested by ':1.4' (uid=1000 pid=667074 comm="/usr/lib/xdg-desktop-portal")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.systemd1' requested by ':1.3' (uid=1000 pid=667069 comm="/usr/bin/dbus-broker-launch --config-file=/usr/sha")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Successfully activated service 'org.freedesktop.impl.portal.desktop.gtk'
+
+** (xdg-desktop-portal-gtk:667100): WARNING **: 13:33:42.808: AT-SPI: Could not obtain desktop path or name
+
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='org.freedesktop.systemd1' requested by ':1.3' (uid=1000 pid=667069 comm="/usr/bin/dbus-broker-launch --config-file=/usr/sha")
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.809: Choosing gtk.portal for org.freedesktop.impl.portal.Access as a last-resort fallback
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activated service 'org.freedesktop.systemd1' failed: Process org.freedesktop.systemd1 exited with status 1
+
+** (xdg-desktop-portal-gtk:667100): WARNING **: 13:33:42.811: atk-bridge: GetRegisteredEvents returned message with unknown signature
+
+** (xdg-desktop-portal-gtk:667100): WARNING **: 13:33:42.811: atk-bridge: get_device_events_reply: unknown signature
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.822: Failed to load RealtimeKit property: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.823: Failed to load RealtimeKit property: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.823: Failed to load RealtimeKit property: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.823: Choosing gtk.portal for org.freedesktop.impl.portal.Settings as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.824: Choosing gtk.portal for org.freedesktop.impl.portal.FileChooser as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.825: Choosing gtk.portal for org.freedesktop.impl.portal.AppChooser as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.825: Choosing gtk.portal for org.freedesktop.impl.portal.Print as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.826: Choosing gtk.portal for org.freedesktop.impl.portal.Notification as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.827: Choosing gtk.portal for org.freedesktop.impl.portal.Inhibit as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.831: Failed to connect to PipeWire: Couldn't connect to PipeWire
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.831: Choosing gtk.portal for org.freedesktop.impl.portal.Account as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.832: Choosing gtk.portal for org.freedesktop.impl.portal.Email as a last-resort fallback
+
+(/usr/lib/xdg-desktop-portal:667074): xdg-desktop-portal-WARNING **: 13:33:42.833: Choosing gtk.portal for org.freedesktop.impl.portal.DynamicLauncher as a last-resort fallback
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Successfully activated service 'org.freedesktop.portal.Desktop'
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Activating service name='ca.desrt.dconf' requested by ':1.0' (uid=1000 pid=667057 comm="/home/tsic/apps/mousepad-0.6.5/bin/mousepad")
+dbus-daemon[667055]: [session uid=1000 pid=667055 pidfd=5] Successfully activated service 'ca.desrt.dconf'
+
+(mousepad:667057): Gdk-WARNING **: 13:33:43.029: The program 'mousepad' received an X Window System error.
+This probably reflects a bug in the program.
+The error was 'BadImplementation (server does not implement operation)'.
+  (Details: serial 181 error_code 17 request_code 62 (core protocol) minor_code 0)
+  (Note to programmers: normally, X errors are reported asynchronously;
+   that is, you will receive the error a while after causing it.
+   To debug your program, run it with the GDK_SYNCHRONIZE environment
+   variable to change this behavior. You can then get a meaningful
+   backtrace from your debugger if you break on the gdk_x_error() function.)

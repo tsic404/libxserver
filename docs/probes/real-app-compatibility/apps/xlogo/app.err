@@ -1,0 +1,5 @@
+Warning: Cannot convert string "xlogo32" to type Pixmap
+X Error of failed request:  BadRequest (invalid request code or no such operation)
+  Major opcode of failed request:  69 (X_FillPoly)
+  Serial number of failed request:  31
+  Current serial number in output stream:  35

@@ -1,0 +1,5 @@
+app=xclock
+version=xclock 1.2.1
+package=xorg-xclock 1.2.1-1
+command=/usr/bin/xclock  -geometry 300x300+10+10
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm

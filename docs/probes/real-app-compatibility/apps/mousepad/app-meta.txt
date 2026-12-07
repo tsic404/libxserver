@@ -1,0 +1,6 @@
+app=Mousepad
+version=/home/tsic/apps/mousepad-0.6.5/bin/mousepad: error while loading shared libraries: libmousepad.so.0: cannot open shared object file: No such file or directory
+source=gitlab.xfce.org/apps/mousepad tag mousepad-0.6.5, built with meson
+build=meson setup build -Dprefix=/home/tsic/apps/mousepad-0.6.5 -Dgtksourceview4=enabled -Dgspell-plugin=enabled
+command=dbus-run-session -- /home/tsic/apps/mousepad-0.6.5/bin/mousepad
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm

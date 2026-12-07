@@ -1,0 +1,34 @@
+Date: 2026-12-07 CST
+[13:34:02.119] weston 15.0.1
+               https://wayland.freedesktop.org
+               Bug reports to: https://gitlab.freedesktop.org/wayland/weston/issues/
+               Build: 15.0.1
+[13:34:02.119] Command line: weston --backend=headless-backend.so --renderer=pixman --socket=parent-wayland --width=1088 --height=832 --no-config --idle-time=0 --log=/home/tsic/multica_workspaces/tsic-dcc004f08782/tsi-4989-8ff471310948/workdir/libxserver/docs/probes/real-app-compatibility/apps/qt6-easing/weston.log
+[13:34:02.119] OS: Linux, 7.3.6-zen1-2-zen, #1 ZEN SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:16:24 +0000, x86_64
+[13:34:02.119] Flight recorder: enabled, scopes subscribed: log
+[13:34:02.119] Starting with no config file.
+[13:34:02.119] Output repaint window is 7 ms maximum.
+[13:34:02.119] Loading module '/usr/lib/libweston-15/headless-backend.so'
+[13:34:02.124] Using Pixman renderer
+[13:34:02.124] Registered plugin API 'weston_windowed_output_api_headless_v2' of size 16
+[13:34:02.124] Color manager: no-op
+                 protocol support: no
+[13:34:02.124] Color representation not supported by renderer
+[13:34:02.124] Output 'headless' attempts EOTF mode SDR and colorimetry mode default.
+[13:34:02.124] Output 'headless' using color profile: stock sRGB color profile
+[13:34:02.124] Output 'headless' enabled with head(s) headless
+[13:34:02.124] Compositor capabilities:
+               arbitrary surface rotation: yes
+               screen capture uses y-flip: no
+               cursor planes: no
+               arbitrary resolutions: no
+               view mask clipping: yes
+               explicit sync: no
+               color operations: no
+               color representation: no
+               presentation clock: CLOCK_MONOTONIC_RAW, id 4
+               presentation clock resolution: 0.000000001 s
+[13:34:02.124] Loading module '/usr/lib/weston/desktop-shell.so'
+[13:34:02.124] launching '/usr/lib/weston/weston-keyboard'
+[13:34:02.125] launching '/usr/lib/weston/weston-desktop-shell'
+[13:34:16.081] caught signal 15

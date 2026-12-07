@@ -1,0 +1,8 @@
+{"t_ms":431231734,"event":"ready"}
+{"t_ms":431231734,"event":"keyboard_ready"}
+{"t_ms":431231734,"event":"motion","x":160,"y":160}
+{"t_ms":431232135,"event":"button","button":1,"state":"press"}
+{"t_ms":431232235,"event":"button","button":1,"state":"release"}
+{"t_ms":431232636,"event":"key","keycode":38,"state":"press"}
+{"t_ms":431232736,"event":"key","keycode":38,"state":"release"}
+{"t_ms":431233238,"event":"script_done"}

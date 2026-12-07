@@ -1,0 +1,8 @@
+app=qt5-animatedtiles
+qt=/home/tsic/apps/qt5-5.15.18
+binary=/home/tsic/apps/examples/qt5-animatedtiles/animatedtiles
+command=/home/tsic/apps/examples/qt5-animatedtiles/animatedtiles 
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm
+QMake version 3.1
+Using Qt version 5.15.18 in /home/tsic/apps/qt5-5.15.18/lib
+qt-version=qt5-5.15.18

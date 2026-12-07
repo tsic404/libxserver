@@ -1,0 +1,8 @@
+app=qt6-application
+qt=/home/tsic/apps/qt6-6.10.1
+binary=/home/tsic/src-dl/qt6app/build/application
+command=/home/tsic/src-dl/qt6app/build/application 
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm
+QMake version 3.1
+Using Qt version 6.10.1 in /home/tsic/apps/qt6-6.10.1/lib
+qt-version=qt6-6.10.1

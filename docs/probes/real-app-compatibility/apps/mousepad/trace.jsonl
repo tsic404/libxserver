@@ -1,0 +1,17 @@
+{"t_ms":431264727,"event":"output","width":1024,"height":768}
+{"t_ms":431264727,"event":"fds","poll":9,"listen":12,"loop":4}
+{"t_ms":431264727,"event":"ready","wayland_socket":"xsv-example","x11_socket":"/tmp/.X11-unix/X70","width":1024,"height":768,"extensions":255}
+{"t_ms":431264933,"event":"adopt","status":"OK"}
+{"t_ms":431264968,"event":"adopt","status":"OK"}
+{"t_ms":431264974,"event":"adopt","status":"OK"}
+{"t_ms":431264986,"event":"adopt","status":"OK"}
+{"t_ms":431265059,"event":"adopt","status":"OK"}
+{"t_ms":431265066,"event":"adopt","status":"OK"}
+{"t_ms":431265314,"event":"adopt","status":"OK"}
+{"t_ms":431266292,"event":"route","kind":"key","to":"native","keycode":46,"state":"press"}
+{"t_ms":431266392,"event":"route","kind":"key","to":"native","keycode":46,"state":"release"}
+{"t_ms":431266900,"event":"adopt","status":"OK"}
+{"t_ms":431267130,"event":"capture","path":"/home/tsic/multica_workspaces/tsic-dcc004f08782/tsi-4989-8ff471310948/workdir/libxserver/docs/probes/real-app-compatibility/apps/mousepad/frames/frame-1.ppm","width":1024,"height":768,"x_surfaces":0,"seat_active":false}
+{"t_ms":431267130,"event":"stack","order":[]}
+{"t_ms":431267245,"event":"adopt","status":"OK"}
+{"t_ms":431267370,"event":"xsv_destroy","status":"OK"}

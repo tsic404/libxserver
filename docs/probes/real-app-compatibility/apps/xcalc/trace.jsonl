@@ -1,0 +1,8 @@
+{"t_ms":431230411,"event":"output","width":1024,"height":768}
+{"t_ms":431230411,"event":"fds","poll":9,"listen":12,"loop":4}
+{"t_ms":431230411,"event":"ready","wayland_socket":"xsv-example","x11_socket":"/tmp/.X11-unix/X70","width":1024,"height":768,"extensions":255}
+{"t_ms":431230615,"event":"adopt","status":"OK"}
+{"t_ms":431230621,"event":"adopt","status":"OK"}
+{"t_ms":431231033,"event":"adopt","status":"OK"}
+{"t_ms":431231038,"event":"adopt","status":"OK"}
+{"t_ms":431231096,"event":"xsv_destroy","status":"OK"}

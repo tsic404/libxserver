@@ -1,0 +1,5 @@
+Warning: Cannot convert string "calculator" to type Pixmap
+X Error of failed request:  BadRequest (invalid request code or no such operation)
+  Major opcode of failed request:  45 (X_OpenFont)
+  Serial number of failed request:  9
+  Current serial number in output stream:  10

@@ -1,0 +1,6 @@
+app=xlogo
+version=xlogo 1.0.7
+package=xorg-xlogo 1.0.7-1
+command=/usr/bin/xlogo  -geometry 300x300+10+10
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm
+map-window-id=0x01000001

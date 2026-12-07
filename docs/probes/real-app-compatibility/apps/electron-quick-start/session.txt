@@ -1,0 +1,10 @@
+probe=electron-quick-start
+started_utc=2026-12-07T05:34:30Z
+kernel=Linux 7.3.6-zen1-2-zen x86_64
+weston=weston 15.0.1
+wlroots=0.20.2
+compositor=/home/tsic/multica_workspaces/tsic-dcc004f08782/tsi-4989-8ff471310948/workdir/libxserver/example/xsv-compositor
+width=1280
+height=1024
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm
+cookie=00112233445566778899aabbccddeeff

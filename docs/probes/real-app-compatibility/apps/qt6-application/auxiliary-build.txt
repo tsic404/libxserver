@@ -1,0 +1,3 @@
+This directory holds the auxiliary Qt6 probe built from the v6.5.0 example source
+because examples/widgets/mainwindows/application is absent at v6.10.1.
+See source-availability.txt for the tag checks.

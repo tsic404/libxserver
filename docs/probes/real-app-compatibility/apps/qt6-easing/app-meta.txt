@@ -1,0 +1,8 @@
+app=qt6-easing
+qt=/home/tsic/apps/qt6-6.10.1
+binary=/home/tsic/apps/examples/qt6-easing/easing
+command=/home/tsic/apps/examples/qt6-easing/easing 
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm
+QMake version 3.1
+Using Qt version 6.10.1 in /home/tsic/apps/qt6-6.10.1/lib
+qt-version=qt6-6.10.1

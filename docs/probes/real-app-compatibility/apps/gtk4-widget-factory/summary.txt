@@ -1,0 +1,3 @@
+wire errors: 2
+x errors: 0
+exit: 134

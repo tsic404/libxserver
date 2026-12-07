@@ -1,0 +1,14 @@
+{"t_ms":431270465,"event":"output","width":1024,"height":768}
+{"t_ms":431270465,"event":"fds","poll":9,"listen":12,"loop":4}
+{"t_ms":431270465,"event":"ready","wayland_socket":"xsv-example","x11_socket":"/tmp/.X11-unix/X70","width":1024,"height":768,"extensions":255}
+{"t_ms":431270671,"event":"adopt","status":"OK"}
+{"t_ms":431270686,"event":"adopt","status":"OK"}
+{"t_ms":431279066,"event":"capture","path":"/home/tsic/multica_workspaces/tsic-dcc004f08782/tsi-4989-8ff471310948/workdir/libxserver/docs/probes/real-app-compatibility/apps/qt5-animatedtiles/frames/frame-1.ppm","width":1024,"height":768,"x_surfaces":0,"seat_active":false}
+{"t_ms":431279066,"event":"stack","order":[]}
+{"t_ms":431280087,"event":"route","kind":"key","to":"native","keycode":46,"state":"press"}
+{"t_ms":431280187,"event":"route","kind":"key","to":"native","keycode":46,"state":"release"}
+{"t_ms":431280694,"event":"adopt","status":"OK"}
+{"t_ms":431284081,"event":"capture","path":"/home/tsic/multica_workspaces/tsic-dcc004f08782/tsi-4989-8ff471310948/workdir/libxserver/docs/probes/real-app-compatibility/apps/qt5-animatedtiles/frames/frame-2.ppm","width":1024,"height":768,"x_surfaces":0,"seat_active":false}
+{"t_ms":431284081,"event":"stack","order":[]}
+{"t_ms":431284196,"event":"adopt","status":"OK"}
+{"t_ms":431284321,"event":"xsv_destroy","status":"OK"}

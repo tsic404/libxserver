@@ -1,0 +1,4 @@
+X Error of failed request:  BadRequest (invalid request code or no such operation)
+  Major opcode of failed request:  24 (X_ConvertSelection)
+  Serial number of failed request:  12
+  Current serial number in output stream:  12

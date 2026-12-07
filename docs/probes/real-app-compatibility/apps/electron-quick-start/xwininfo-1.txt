@@ -1,0 +1,6 @@
+X Error: 1: Bad Request
+  Request Major code: 15
+  Serial number of failed request: 6
+
+xwininfo: Window id: 0x25 (the root window) (has no name)
+xwininfo: error: Can't query window tree.

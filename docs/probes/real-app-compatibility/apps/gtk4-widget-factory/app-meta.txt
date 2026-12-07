@@ -1,0 +1,5 @@
+app=gtk4-widget-factory
+version=gtk4-widget-factory 4.20.3
+source=download.gnome.org gtk-4.20.3, -Dbuild-demos=true
+command=/home/tsic/apps/gtk4-4.20.3/bin/gtk4-widget-factory
+extensions=xc-misc,shape,render,xfixes-damage,present,xkb,randr,shm

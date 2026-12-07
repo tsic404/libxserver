@@ -1,0 +1,8 @@
+0 S 71 error code=3 bad=0 minor=0 major=3
+0 S 72 error code=9 bad=0 minor=0 major=14
+0 S 105 error code=1 bad=0 minor=2 major=136
+3 S 71 error code=3 bad=0 minor=0 major=3
+3 S 72 error code=9 bad=0 minor=0 major=14
+3 S 105 error code=1 bad=0 minor=2 major=136
+0 S 181 error code=17 bad=16777225 minor=0 major=62
+0 S 183 error code=17 bad=13 minor=8 major=133
