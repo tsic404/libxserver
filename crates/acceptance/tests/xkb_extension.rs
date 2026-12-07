@@ -98,3 +98,9 @@ fn per_client_flags__round_trip_without_extra_events() -> Result<(), String> {
     // TC-160 / AC-96.
     acceptance::xkb_protocol::per_client_flags__round_trip_without_extra_events()
 }
+
+#[test]
+fn device_info__reports_core_keyboard_identity() -> Result<(), String> {
+    // TC-276 / AC-171.
+    acceptance::xkb_protocol::device_info__reports_core_keyboard_identity()
+}

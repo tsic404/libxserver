@@ -50,7 +50,7 @@ impl ExtensionKind {
             Self::Xkb => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
-                declared == [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21]
+                declared == [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21, 24]
             }
             Self::Randr => {
                 let mut declared = minors.to_vec();
@@ -190,7 +190,7 @@ pub fn present_extension() -> ExtensionDescriptor {
 pub fn xkb_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "XKEYBOARD",
-        &[0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21],
+        &[0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21, 24],
         ExtensionKind::Xkb,
     );
     descriptor.major_version = 1;

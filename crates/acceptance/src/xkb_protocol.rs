@@ -1755,3 +1755,122 @@ pub fn per_client_flags__round_trip_without_extra_events() -> Result<(), String>
     }
     Ok(())
 }
+
+/// TC-276 / AC-171: `GetDeviceInfo` reports the core keyboard identity with no
+/// records, no event and no state change; other devices and feature masks stay
+/// outside the admitted read.
+pub fn device_info__reports_core_keyboard_identity() -> Result<(), String> {
+    for order in ORDERS {
+        let mut server = xkb::server();
+        let mut client = Client::connect(&mut server, order);
+        let (major, _, keyboard) = xkb::identity(&mut client, &mut server, order)?;
+
+        // The identity read is gated like every other admitted minor.
+        let error = session::expect_error(
+            &mut client,
+            &mut server,
+            &xkb::get_device_info(order, major, xkb::CORE_KEYBOARD, 0, 0, 0, 0),
+        );
+        ensure!(
+            error.code == BAD_ACCESS,
+            "{order:?} unnegotiated GetDeviceInfo gave {}",
+            error.code
+        );
+        negotiate(&mut client, &mut server, order, major)?;
+
+        let before = state(&mut client, &mut server, order, major, xkb::CORE_KEYBOARD);
+        for spec in [xkb::CORE_KEYBOARD, u16::from(xkb::DEVICE_ID)] {
+            let reply = client.roundtrip(
+                &mut server,
+                &xkb::get_device_info(order, major, spec, 0, 0, 0, 0),
+            );
+            let info = xkb::device_info_result(order, &reply);
+            ensure!(
+                reply[0] == 1
+                    && order.u32(&reply[4..8]) == ((reply.len() - 32) / 4) as u32
+                    && reply.len() == (34 + info.name.len()).div_ceil(4) * 4,
+                "{order:?} selector {spec:#x} reply framing {}",
+                reply.len()
+            );
+            ensure!(
+                info.device == 3,
+                "{order:?} selector {spec:#x} reported device {}",
+                info.device
+            );
+            ensure!(
+                info.present == 0
+                    && info.supported == 0
+                    && info.unsupported == 0
+                    && info.n_device_led_fbs == 0
+                    && info.first_btn_rtrn == 0
+                    && info.n_btns_rtrn == 0
+                    && info.total_btns == 0
+                    && info.has_own_state == 0
+                    && info.dflt_kbd_fb == 0
+                    && info.dflt_led_fb == 0
+                    && info.dev_type == 0,
+                "{order:?} selector {spec:#x} reported records {info:?}"
+            );
+            ensure!(
+                info.name.as_slice() == b"libxserver keyboard".as_slice(),
+                "{order:?} selector {spec:#x} name {:?}",
+                info.name
+            );
+        }
+        ensure!(
+            !client.has_pending(),
+            "{order:?} GetDeviceInfo produced an event"
+        );
+        let after = state(&mut client, &mut server, order, major, xkb::CORE_KEYBOARD);
+        ensure!(
+            before == after,
+            "{order:?} identity read changed the state: {before:?} vs {after:?}"
+        );
+
+        // Other devices and any nonempty feature mask stay out.
+        for spec in [4u16, 0x0200, 0x0101] {
+            let error = session::expect_error(
+                &mut client,
+                &mut server,
+                &xkb::get_device_info(order, major, spec, 0, 0, 0, 0),
+            );
+            ensure!(
+                error.code == keyboard && error.bad_value == u32::from(spec),
+                "{order:?} device {spec:#x} gave code {} value {:?}",
+                error.code,
+                error.bad_value
+            );
+        }
+        let error = session::expect_error(
+            &mut client,
+            &mut server,
+            &xkb::get_device_info(order, major, xkb::CORE_KEYBOARD, 1 << 1, 0, 0, 0),
+        );
+        ensure!(
+            error.code == BAD_VALUE && error.bad_value == 0x2,
+            "{order:?} button-action feature mask gave {} {:?}",
+            error.code,
+            error.bad_value
+        );
+        let error = session::expect_error(
+            &mut client,
+            &mut server,
+            &xkb::get_device_info(order, major, xkb::CORE_KEYBOARD, 0, 2, 0, 0),
+        );
+        ensure!(
+            error.code == BAD_VALUE && error.bad_value == 0x2,
+            "{order:?} invalid allButtons gave {} {:?}",
+            error.code,
+            error.bad_value
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} rejected identity reads produced an event"
+        );
+        ensure!(
+            state(&mut client, &mut server, order, major, xkb::CORE_KEYBOARD) == before,
+            "{order:?} rejected identity reads changed the state"
+        );
+    }
+    Ok(())
+}

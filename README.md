@@ -100,10 +100,11 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   pixmap through XFIXES regions and child/SHAPE clipping on the synthetic
   60 Hz clock. Completions never wait for host frames or lease returns, and
   other Generic Event users stay absent.
-- The `xkb` profile registers the XKEYBOARD 1.0 read subset: eleven admitted
-  requests over one fixed device 3, a static group-1 map and modifier table,
-  names in the shared atom table, committed state reads, and selected
-  `StateNotify`; write requests and other excluded minors return `BadRequest`.
+- The `xkb` profile registers the XKEYBOARD 1.0 read subset: twelve admitted
+  requests over one fixed device 3, the core-keyboard identity read, a static
+  group-1 map and modifier table, names in the shared atom table, committed
+  state reads, and selected `StateNotify`; write requests and other excluded
+  minors return `BadRequest`.
 - The `randr` profile registers the RANDR 1.6 static read subset: seventeen
   admitted requests over one fixed output, CRTC, mode and monitor derived from
   the configured root, `X11-1` in the shared atom table, negotiated framing up
