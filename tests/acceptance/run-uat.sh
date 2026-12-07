@@ -14,7 +14,8 @@ for script in tests/acceptance/TC-34/run.sh tests/acceptance/TC-35/run.sh \
     tests/acceptance/TC-185/run.sh tests/acceptance/TC-203/run.sh \
     tests/acceptance/TC-205/run.sh tests/acceptance/TC-225/run.sh \
     tests/acceptance/TC-226/run.sh tests/acceptance/TC-148/run.sh \
-    tests/acceptance/TC-264/run.sh tests/acceptance/TC-209/run.sh; do
+    tests/acceptance/TC-264/run.sh tests/acceptance/TC-209/run.sh \
+    tests/acceptance/host-window-operations-session/run.sh; do
     echo "== $script =="
     "$script"
 done

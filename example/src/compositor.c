@@ -17,6 +17,7 @@
  */
 #define _GNU_SOURCE
 #include "libxserver.h"
+#include "host-xwm.h"
 
 #include <assert.h>
 #include <drm_fourcc.h>
@@ -68,6 +69,25 @@
 #define DISPATCH_BUDGET 1024
 #define SURFACE_KIND_X 1
 #define SURFACE_KIND_NATIVE 2
+/* Host-drawn window chrome: the resize frame and the close control.  It is
+ * not X content, so input on it is served by the host, never injected (C-167). */
+#define SURFACE_KIND_X_CHROME 3
+#define CHROME_PART_FRAME 1
+#define CHROME_PART_CLOSE 2
+/* Four frame strips (top, bottom, left, right) plus the close control. */
+#define CHROME_TOP 0
+#define CHROME_BOTTOM 1
+#define CHROME_LEFT 2
+#define CHROME_RIGHT 3
+#define CHROME_CLOSE 4
+#define CHROME_COUNT 5
+/* Frame thickness in root pixels; the ring and title strip sit outside the
+ * client interior so the X window keeps the geometry the client asked for. */
+#define CHROME_BORDER 12
+#define CHROME_TITLE 28
+#define CHROME_CLOSE_WIDTH 24
+#define CHROME_CLOSE_INSET 4
+#define MIN_HOST_WINDOW 64
 
 struct server;
 struct xsv_surface;
@@ -77,6 +97,7 @@ struct tiny_toplevel;
  * native ones without guessing from pointers. */
 struct node_tag {
     int kind;
+    int part; /* CHROME_PART_* for chrome nodes, 0 otherwise */
     void *owner;
 };
 
@@ -137,6 +158,12 @@ struct xsv_surface {
     uint32_t pending_width;
     uint32_t pending_height;
     uint32_t pending_stride;
+    /* Host-drawn chrome around the client interior (C-167): four frame strips
+     * and the close control.  They sit outside the interior rectangle so the
+     * client's own geometry and pixels are untouched, and they are host input,
+     * never X content. */
+    struct wlr_scene_rect *chrome[CHROME_COUNT];
+    struct node_tag chrome_tag[CHROME_COUNT];
 };
 
 /* A delivered frame whose presentation was delayed past the surface lifetime.
@@ -186,6 +213,8 @@ struct server {
     xsv_instance *xsv;
     int x_listen_fd;
     char x_socket[108];
+    uint8_t cookie[64];
+    size_t cookie_len;
     struct wlr_scene_tree *x_tree;
     struct wl_list xsurfaces;
     struct wl_list retired_leases;
@@ -194,6 +223,18 @@ struct server {
     int x_buttons_down;
     uint32_t consumed_shortcut_keys[16];
     size_t consumed_shortcut_key_count;
+
+    /* Host window operations (C-167): the host is its own authenticated X11
+     * client, so it never needs an XID from the ABI (C-16). */
+    struct host_xwm *xwm;
+    /* Host-side resize drag.  It never touches the X seat: the host chrome is
+     * not X content, so the client sees only the resulting configure. */
+    bool resize_active;
+    uint32_t resize_window;
+    double resize_start_x;
+    double resize_start_y;
+    uint32_t resize_start_width;
+    uint32_t resize_start_height;
 
     /* UAT instrumentation */
     FILE *trace;
@@ -512,6 +553,188 @@ static void xsv_surface_bring_to_stacking(struct xsv_surface *surface) {
     }
 }
 
+/* ------------------------------------------------------- host window chrome */
+
+/* The host draws the frame and close control the user aims at (C-167).  The
+ * strips lie strictly outside the client interior rectangle, so the client's
+ * own geometry and pixels are never covered by host chrome and a delayed frame
+ * still presents as the interior only. */
+static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
+    static const float frame_color[4] = {0.16f, 0.17f, 0.20f, 1.0f};
+    static const float close_color[4] = {0.82f, 0.24f, 0.24f, 1.0f};
+    if (surface->is_override) {
+        /* Override-redirect windows have no frame and no close control. */
+        for (int index = 0; index < CHROME_COUNT; index++) {
+            if (surface->chrome[index] != NULL) {
+                wlr_scene_node_set_enabled(&surface->chrome[index]->node, false);
+            }
+        }
+        return;
+    }
+    if (surface->chrome[CHROME_TOP] == NULL) {
+        for (int index = 0; index < CHROME_COUNT; index++) {
+            surface->chrome[index] = wlr_scene_rect_create(
+                surface->tree, 1, 1,
+                index == CHROME_CLOSE ? close_color : frame_color);
+            if (surface->chrome[index] == NULL) {
+                continue;
+            }
+            surface->chrome_tag[index].kind = SURFACE_KIND_X_CHROME;
+            surface->chrome_tag[index].part =
+                index == CHROME_CLOSE ? CHROME_PART_CLOSE : CHROME_PART_FRAME;
+            surface->chrome_tag[index].owner = surface;
+            surface->chrome[index]->node.data = &surface->chrome_tag[index];
+        }
+    }
+    for (int index = 0; index < CHROME_COUNT; index++) {
+        if (surface->chrome[index] == NULL) {
+            return;
+        }
+    }
+    int width = (int)surface->width;
+    int height = (int)surface->height;
+    struct {
+        int x, y, width, height;
+    } layout[CHROME_COUNT] = {
+        [CHROME_TOP] = {-CHROME_BORDER, -CHROME_TITLE,
+                        width + 2 * CHROME_BORDER, CHROME_TITLE},
+        [CHROME_BOTTOM] = {-CHROME_BORDER, height, width + 2 * CHROME_BORDER,
+                           CHROME_BORDER},
+        [CHROME_LEFT] = {-CHROME_BORDER, 0, CHROME_BORDER, height},
+        [CHROME_RIGHT] = {width, 0, CHROME_BORDER, height},
+        [CHROME_CLOSE] = {width - CHROME_CLOSE_WIDTH - CHROME_CLOSE_INSET,
+                          -CHROME_TITLE + CHROME_CLOSE_INSET, CHROME_CLOSE_WIDTH,
+                          CHROME_TITLE - 2 * CHROME_CLOSE_INSET},
+    };
+    if (layout[CHROME_CLOSE].x < -CHROME_BORDER) {
+        layout[CHROME_CLOSE].x = -CHROME_BORDER;
+    }
+    for (int index = 0; index < CHROME_COUNT; index++) {
+        wlr_scene_node_set_enabled(&surface->chrome[index]->node, true);
+        wlr_scene_rect_set_size(surface->chrome[index], layout[index].width,
+                                layout[index].height);
+        wlr_scene_node_set_position(&surface->chrome[index]->node, layout[index].x,
+                                    layout[index].y);
+    }
+}
+
+/* Resolve the XID of the window this surface presents.  The host asks its own
+ * X11 connection and passes the surfaces stacked above as occluders: a point
+ * inside another window would name that window, so the host probes points the
+ * occluders leave visible and accepts a hit only when its geometry is this
+ * surface's rectangle.  The ABI surface identity stays opaque (C-16). */
+static uint32_t surface_window_id(struct server *server,
+                                  const struct xsv_surface *surface) {
+    if (server->xwm == NULL) {
+        return 0;
+    }
+    struct host_xwm_rect occluders[64];
+    size_t count = 0;
+    for (struct wl_list *item = server->xsurfaces.next;
+         item != &server->xsurfaces &&
+         count < sizeof(occluders) / sizeof(occluders[0]);
+         item = item->next) {
+        struct xsv_surface *other = wl_container_of(item, other, link);
+        if (other == surface || !other->is_mapped) {
+            continue;
+        }
+        if (other->stacking <= surface->stacking) {
+            continue;
+        }
+        occluders[count].x = other->x;
+        occluders[count].y = other->y;
+        occluders[count].width = other->width;
+        occluders[count].height = other->height;
+        count++;
+    }
+    struct host_xwm_rect target = {
+        .x = surface->x,
+        .y = surface->y,
+        .width = surface->width,
+        .height = surface->height,
+    };
+    return host_xwm_resolve(server->xwm, occluders, count, &target);
+}
+
+static void host_resize_trace(struct server *server, uint32_t window, int width,
+                              int height, bool ok) {
+    trace_json(server,
+               "\"event\":\"host_resize\",\"window\":%u,\"width\":%d,\"height\":%d,"
+               "\"status\":\"%s\"",
+               window, width, height, ok ? "OK" : "FAILED");
+}
+
+static void host_close_trace(struct server *server, uint32_t window,
+                             enum host_xwm_close result) {
+    const char *name = result == HOST_XWM_CLOSE_ROUTED    ? "ROUTED"
+                       : result == HOST_XWM_CLOSE_UNDECLARED ? "UNDECLARED"
+                                                             : "FAILED";
+    trace_json(server, "\"event\":\"host_close\",\"window\":%u,\"result\":\"%s\"",
+               window, name);
+}
+
+/* Drag the frame to resize the interior.  The pointer delta is applied to the
+ * configured size; the client keeps its own position and learns the new size
+ * from ConfigureNotify. */
+static void host_resize_update(struct server *server, double lx, double ly) {
+    int width = (int)server->resize_start_width + (int)(lx - server->resize_start_x);
+    int height = (int)server->resize_start_height + (int)(ly - server->resize_start_y);
+    if (width < MIN_HOST_WINDOW) {
+        width = MIN_HOST_WINDOW;
+    }
+    if (height < MIN_HOST_WINDOW) {
+        height = MIN_HOST_WINDOW;
+    }
+    bool ok = host_xwm_resize(server->xwm, server->resize_window, (uint32_t)width,
+                              (uint32_t)height);
+    host_resize_trace(server, server->resize_window, width, height, ok);
+    xsv_pump(server);
+}
+
+static void host_resize_begin(struct server *server, struct xsv_surface *surface,
+                              double lx, double ly) {
+    uint32_t window = surface_window_id(server, surface);
+    if (window == 0) {
+        trace_json(server, "\"event\":\"host_resize\",\"window\":0,\"status\":\"NO_WINDOW\"");
+        return;
+    }
+    server->resize_active = true;
+    server->resize_window = window;
+    server->resize_start_x = lx;
+    server->resize_start_y = ly;
+    server->resize_start_width = surface->width;
+    server->resize_start_height = surface->height;
+    trace_json(server,
+               "\"event\":\"host_resize_begin\",\"window\":%u,\"x\":%d,\"y\":%d,"
+               "\"width\":%u,\"height\":%u",
+               window, (int)lx, (int)ly, surface->width, surface->height);
+}
+
+static void host_resize_end(struct server *server) {
+    if (!server->resize_active) {
+        return;
+    }
+    server->resize_active = false;
+    trace_json(server, "\"event\":\"host_resize_end\",\"window\":%u",
+               server->resize_window);
+    server->resize_window = 0;
+}
+
+/* ICCCM normal close: route WM_DELETE_WINDOW to the client that declared it.
+ * The host never kills the process (C-167). */
+static void host_close_window(struct server *server, struct xsv_surface *surface) {
+    uint32_t window = surface_window_id(server, surface);
+    if (window == 0 || server->xwm == NULL) {
+        host_close_trace(server, window, HOST_XWM_CLOSE_FAILED);
+        return;
+    }
+    enum host_xwm_close result = host_xwm_request_close(server->xwm, window);
+    host_close_trace(server, window, result);
+    /* The routed message is an ordinary X event: dispatch it so the client's
+     * own exit reaches the loop in this same iteration. */
+    xsv_pump(server);
+}
+
 static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
                                uint32_t width, uint32_t height, uint32_t stacking,
                                bool is_override) {
@@ -550,6 +773,7 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
     if (surface->node != NULL) {
         wlr_scene_buffer_set_dest_size(surface->node, (int)width, (int)height);
     }
+    xsv_surface_chrome_layout(surface);
     xsv_surface_bring_to_stacking(surface);
     trace_json(server,
                "\"event\":\"upsert\",\"surface\":%llu,\"x\":%d,\"y\":%d,\"width\":%u,"
@@ -846,14 +1070,38 @@ static struct wlr_surface *native_surface_at(struct server *server, double lx,
 
 /* --------------------------------------------------------------- cursor */
 
+/* Chrome hit: returns the surface and its chrome part, or NULL when the point
+ * is not on host-drawn window chrome. */
+static struct xsv_surface *chrome_surface_at(struct server *server,
+                                             struct node_tag *tag, int *part) {
+    (void)server;
+    if (tag == NULL || tag->kind != SURFACE_KIND_X_CHROME) {
+        return NULL;
+    }
+    *part = tag->part;
+    return tag->owner;
+}
+
 static void handle_cursor_motion(struct server *server, double lx, double ly,
                                  uint32_t time) {
+    if (server->resize_active) {
+        /* The host owns this drag: no X pointer event is produced, the client
+         * only sees the resulting ConfigureNotify (C-167). */
+        host_resize_update(server, lx, ly);
+        return;
+    }
     struct node_tag *tag = tag_at(server, lx, ly);
     if (tag != NULL && tag->kind == SURFACE_KIND_X) {
         if (!server->seat_active) {
             activate_seat(server, lx, ly);
         }
         inject_pointer(server, XSV_INPUT_MOTION, 0, time);
+        return;
+    }
+    if (tag != NULL && tag->kind == SURFACE_KIND_X_CHROME) {
+        /* Chrome belongs to the host: it neither activates the X seat nor
+         * produces X pointer events (C-167). */
+        wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
         return;
     }
     if (server->seat_active) {
@@ -898,10 +1146,39 @@ static void server_cursor_motion_absolute(struct wl_listener *listener, void *da
                          event->time_msec);
 }
 
+/* Host chrome press: the resize ring starts a host drag, the close control
+ * routes WM_DELETE_WINDOW.  Neither reaches the X seat (C-167). */
+static void handle_chrome_press(struct server *server, struct xsv_surface *surface,
+                                int part, double lx, double ly) {
+    if (part == CHROME_PART_CLOSE) {
+        host_close_window(server, surface);
+        return;
+    }
+    host_resize_begin(server, surface, lx, ly);
+}
+
 static void server_cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_button);
     struct wlr_pointer_button_event *event = data;
     struct node_tag *tag = tag_at(server, server->cursor->x, server->cursor->y);
+    int part = 0;
+    struct xsv_surface *chrome = chrome_surface_at(server, tag, &part);
+    if (chrome != NULL) {
+        if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && event->button == 1) {
+            handle_chrome_press(server, chrome, part, server->cursor->x,
+                                server->cursor->y);
+        } else if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            host_resize_end(server);
+        }
+        return;
+    }
+    if (server->resize_active) {
+        /* A press or release during the host drag stays with the host. */
+        if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+            host_resize_end(server);
+        }
+        return;
+    }
     if ((tag != NULL && tag->kind == SURFACE_KIND_X) || server->seat_active) {
         if (!server->seat_active) {
             activate_seat(server, server->cursor->x, server->cursor->y);
@@ -1512,11 +1789,10 @@ static bool parse_extensions(const char *list, uint32_t *mask) {
 }
 
 static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t extensions) {
-    uint8_t cookie[64];
-    size_t cookie_len = 0;
+    server->cookie_len = 0;
     if (cookie_hex != NULL) {
         size_t length = strlen(cookie_hex);
-        if (length % 2 != 0 || length / 2 > sizeof(cookie)) {
+        if (length % 2 != 0 || length / 2 > sizeof(server->cookie)) {
             fprintf(stderr, "cookie must be an even-length hex string\n");
             return false;
         }
@@ -1526,7 +1802,7 @@ static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t e
                 fprintf(stderr, "invalid cookie hex\n");
                 return false;
             }
-            cookie[cookie_len++] = (uint8_t)value;
+            server->cookie[server->cookie_len++] = (uint8_t)value;
         }
     }
     xsv_config config;
@@ -1546,8 +1822,8 @@ static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t e
     config.max_leases = 64;
     config.max_queued_input = 64;
     config.max_output_bytes = 1u * 1024u * 1024u;
-    config.cookie = cookie_len > 0 ? cookie : NULL;
-    config.cookie_len = (uint32_t)cookie_len;
+    config.cookie = server->cookie_len > 0 ? server->cookie : NULL;
+    config.cookie_len = (uint32_t)server->cookie_len;
     config.enabled_extensions = extensions;
     xsv_status status = xsv_create(&config, &server->xsv);
     if (status != XSV_OK) {
@@ -1556,6 +1832,36 @@ static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t e
     }
     return true;
 }
+
+/* Open the host's own X11 connection to the instance it is embedding.  The
+ * socketpair peer is adopted by the library, so the module speaks X11 on this
+ * end exactly like any other client (C-167). */
+static void host_xwm_pump(void *context) {
+    xsv_pump(context);
+}
+
+static struct host_xwm *open_host_xwm(struct server *server) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+        return NULL;
+    }
+    xsv_status status = xsv_adopt_client(server->xsv, pair[0]);
+    if (status != XSV_OK) {
+        close(pair[0]);
+        close(pair[1]);
+        return NULL;
+    }
+    struct host_xwm *xwm =
+        host_xwm_open(pair[1], server->cookie, server->cookie_len, host_xwm_pump,
+                      server);
+    if (xwm == NULL) {
+        close(pair[1]);
+        return NULL;
+    }
+    xsv_pump(server);
+    return xwm;
+}
+
 
 /* ---------------------------------------------------------------- startup */
 
@@ -1729,6 +2035,18 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* The host's own authenticated X11 connection: it is how window
+     * operations address a visible window without the ABI exposing an XID
+     * (C-16, C-167).  Failure is not fatal; chrome operations then report
+     * FAILED instead of guessing. */
+    server.xwm = open_host_xwm(&server);
+    if (server.xwm == NULL) {
+        trace_json(&server, "\"event\":\"host_xwm\",\"status\":\"UNAVAILABLE\"");
+    } else {
+        trace_json(&server, "\"event\":\"host_xwm\",\"status\":\"OK\",\"root\":%u",
+                   host_xwm_root(server.xwm));
+    }
+
     int poll_fd = xsv_poll_fd(server.xsv);
     if (poll_fd < 0) {
         fprintf(stderr, "xsv_poll_fd failed\n");
@@ -1799,6 +2117,10 @@ int main(int argc, char *argv[]) {
     if (server.xsv != NULL) {
         close(server.x_listen_fd);
         unlink(server.x_socket);
+        /* Close the host connection before the library stops so its descriptor
+         * is not adopted by a stopped instance. */
+        host_xwm_close(server.xwm);
+        server.xwm = NULL;
         xsv_stop(server.xsv);
         for (struct wl_list *item = server.retired_leases.next;
              item != &server.retired_leases;) {
