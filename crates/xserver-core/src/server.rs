@@ -99,9 +99,6 @@ pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION
     | GC_SUBWINDOW_MODE
     | GC_GRAPHICS_EXPOSURES;
 
-/// The startup upload shape frozen by C-51.
-const PUT_IMAGE_WIDTH: u16 = 48;
-const PUT_IMAGE_HEIGHT: u16 = 32;
 const XID_MASK: u32 = 0x0003_FFFF;
 const XID_BASE_START: u32 = 0x0100_0000;
 /// Unconsumed XC-MISC grants per connection (C-35).
@@ -1406,7 +1403,7 @@ impl Server {
         }
     }
 
-    /// Core `PutImage` for the frozen depth-1 `XYPixmap` startup upload (C-51).
+    /// Core `PutImage` depth-1 `XYPixmap` uploads (C-51, C-158).
     fn put_image(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_put_image_request(order, frame) {
             Ok(request) => request,
@@ -1419,8 +1416,8 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.format as u32, 72, 0);
             return;
         }
-        // `ZPixmap` is the packed upload in every profile (C-126); the
-        // depth-1 `XYPixmap` case keeps C-51 unchanged.
+        // `ZPixmap` is the packed upload in every profile (C-126); depth-1
+        // `XYPixmap` follows C-158's in-bounds planar form.
         if request.format == 2 {
             self.put_image_zpixmap(id, sequence, &request);
             return;
@@ -1429,18 +1426,19 @@ impl Server {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 72, 0);
             return;
         }
-        let drawable_depth = if let Some(window) = self.windows.get(&request.drawable) {
-            if window.input_only {
-                self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+        let (drawable_depth, drawable_width, drawable_height) =
+            if let Some(window) = self.windows.get(&request.drawable) {
+                if window.input_only {
+                    self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+                    return;
+                }
+                (window.depth, window.width, window.height)
+            } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
+                (pixmap.depth, pixmap.width, pixmap.height)
+            } else {
+                self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
                 return;
-            }
-            window.depth
-        } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
-            pixmap.depth
-        } else {
-            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
-            return;
-        };
+            };
         let Some(gc) = self.gcs.get(&request.gc) else {
             self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 72, 0);
             return;
@@ -1457,12 +1455,13 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.left_pad as u32, 72, 0);
             return;
         }
-        // C-51 freezes the startup upload at 48x32 and destination (0, 0).
-        if request.width != PUT_IMAGE_WIDTH
-            || request.height != PUT_IMAGE_HEIGHT
-            || request.dst_x != 0
-            || request.dst_y != 0
-        {
+        // C-158 admits only uploads whose declared extent fits the drawable;
+        // other well-formed planar uploads stay outside the subset (C-126).
+        let fits_drawable = request.dst_x >= 0
+            && request.dst_y >= 0
+            && i32::from(request.dst_x) + i32::from(request.width) <= i32::from(drawable_width)
+            && i32::from(request.dst_y) + i32::from(request.height) <= i32::from(drawable_height);
+        if !fits_drawable {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 72, 0);
             return;
         }
@@ -1484,10 +1483,11 @@ impl Server {
         // padding ignored: only `width` bits of each row are image data.
         for y in 0..request.height as usize {
             let row = y * stride;
+            let dst_y = i32::from(request.dst_y) + y as i32;
             for x in 0..request.width as i32 {
                 let byte = request.data[row + x as usize / 8];
                 let bit = byte & (1 << (x as usize % 8)) != 0;
-                bitmap.set(x, y as i32, bit);
+                bitmap.set(i32::from(request.dst_x) + x, dst_y, bit);
             }
         }
     }

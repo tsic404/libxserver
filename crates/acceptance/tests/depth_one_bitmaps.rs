@@ -28,6 +28,18 @@ fn get_image_formats__distinguish_drawable_depths() -> Result<(), String> {
 }
 
 #[test]
+fn planar_upload__uses_declared_size_and_rejects_mismatched_payload() -> Result<(), String> {
+    // TC-267 / AC-162.
+    acceptance::depth_one_bitmaps::planar_upload_uses_declared_size_and_rejects_mismatched_payload()
+}
+
+#[test]
+fn planar_upload__honours_nonzero_in_bounds_offset() -> Result<(), String> {
+    // TC-267 / AC-162: an accepted upload writes at its declared destination.
+    acceptance::depth_one_bitmaps::planar_upload_honours_nonzero_in_bounds_offset()
+}
+
+#[test]
 fn oversized_pixmap_requests__return_bad_alloc_before_allocating() -> Result<(), String> {
     // C-25 preflight regression: a 65535x65535 request must not allocate.
     acceptance::depth_one_bitmaps::oversized_pixmap_requests_fail_before_allocating()
