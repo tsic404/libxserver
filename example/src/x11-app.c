@@ -71,6 +71,12 @@
 #define EVENT_MAP_NOTIFY 19
 #define EVENT_UNMAP_NOTIFY 18
 #define EVENT_DESTROY_NOTIFY 17
+#define EVENT_CONFIGURE_NOTIFY 22
+#define EVENT_CLIENT_MESSAGE 33
+
+#define OP_INTERN_ATOM 16
+#define OP_CHANGE_PROPERTY 18
+#define ATOM_ATOM 4u
 
 #define INPUT_MASK_KEY_PRESS (1u << 0)
 #define INPUT_MASK_KEY_RELEASE (1u << 1)
@@ -100,14 +106,23 @@ struct client {
     uint32_t root;
     uint32_t main_window;
     uint32_t popup_window;
+    uint32_t dialog_window;
     uint32_t main_gc;
     uint32_t popup_gc;
+    uint32_t atom_wm_protocols;
+    uint32_t atom_wm_delete_window;
+    uint32_t atom_wm_transient_for;
     double main_color[3];
     double popup_color[3];
+    uint16_t main_width;
+    uint16_t main_height;
     bool grabbed;
     bool grab_pending;
     bool focus_set;
     bool popup_mapped;
+    /* The client declared WM_DELETE_WINDOW and must exit on its own when the
+     * host routes it (C-167): the host never kills the process. */
+    bool close_requested;
     int event_lines;
 };
 
@@ -463,6 +478,46 @@ static void event_from_bytes(struct client *client, const uint8_t *event) {
         log_event(client, "\"event\":\"destroy_notify\",\"window\":%u",
                   get32(event + 4));
         break;
+    case EVENT_CONFIGURE_NOTIFY: {
+        uint32_t window = get32(event + 4);
+        /* ConfigureNotify carries `above` (the sibling) before the window
+         * geometry, so x/y/width/height start at byte 16. */
+        uint16_t width = (uint16_t)get16(event + 20);
+        uint16_t height = (uint16_t)get16(event + 22);
+        log_event(client, "\"event\":\"configure_notify\",\"window\":%u,"
+                          "\"above\":%u,\"x\":%d,\"y\":%d,\"width\":%u,"
+                          "\"height\":%u",
+                  window, get32(event + 12), get16(event + 16),
+                  get16(event + 18), width, height);
+        if (window == client->main_window && width > 24 && height > 24) {
+            /* Repaint the interior at the geometry the host configured, which
+             * is what the visible frame must show after a host resize. */
+            client->main_width = width;
+            client->main_height = height;
+            poly_fill(client, client->main_window, client->main_gc, 12, 12,
+                      (uint16_t)(width - 24), (uint16_t)(height - 24));
+            log_event(client, "\"event\":\"repaint\",\"window\":%u,\"width\":%u,"
+                              "\"height\":%u",
+                      window, width, height);
+        }
+        break;
+    }
+    case EVENT_CLIENT_MESSAGE: {
+        uint32_t window = get32(event + 4);
+        uint32_t message_type = get32(event + 8);
+        uint32_t data0 = get32(event + 12);
+        log_event(client, "\"event\":\"client_message\",\"synthetic\":%s,"
+                          "\"format\":%u,\"window\":%u,\"type\":%u,\"data0\":%u,"
+                          "\"data1\":%u",
+                  (event[0] & 0x80u) != 0 ? "true" : "false", event[1], window,
+                  message_type, data0, get32(event + 16));
+        if (client->atom_wm_protocols != 0 && message_type == client->atom_wm_protocols &&
+            data0 == client->atom_wm_delete_window) {
+            client->close_requested = true;
+            log_event(client, "\"event\":\"delete_window\",\"window\":%u", window);
+        }
+        break;
+    }
     default:
         break;
     }
@@ -491,6 +546,90 @@ static int read_packet(struct client *client, uint8_t *out, size_t capacity) {
         return -1;
     }
     return out[0];
+}
+
+/* ------------------------------------------------------------- properties */
+
+/* InternAtom is the one synchronous round trip this client makes.  Earlier
+ * requests (map, attributes) produce events rather than replies, so read up to
+ * the reply and log whatever arrives in between. */
+static uint32_t intern_atom(struct client *client, const char *name) {
+    size_t length = strlen(name);
+    size_t padded = (length + 3u) & ~(size_t)3u;
+    uint8_t request[128];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_INTERN_ATOM;
+    put16(request + 2, (uint16_t)((8u + padded) / 4u));
+    put16(request + 4, (uint16_t)length);
+    memcpy(request + 8, name, length);
+    if (!write_all(client->fd, request, 8 + padded)) {
+        return 0;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        uint8_t reply[256];
+        int type = read_packet(client, reply, sizeof(reply));
+        if (type < 0) {
+            return 0;
+        }
+        if (type == 1) {
+            return get32(reply + 8);
+        }
+        if (type == 0) {
+            log_event(client, "\"event\":\"error\",\"code\":%u,\"request\":%u",
+                      reply[1], (uint16_t)(reply[10] | (reply[11] << 8)));
+            return 0;
+        }
+        event_from_bytes(client, reply);
+    }
+    return 0;
+}
+
+static void set_atom_property(struct client *client, uint32_t window,
+                              uint32_t property, uint32_t value) {
+    uint8_t request[28];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CHANGE_PROPERTY;
+    request[1] = 0; /* Replace */
+    put16(request + 2, 7);
+    put32(request + 4, window);
+    put32(request + 8, property);
+    put32(request + 12, ATOM_ATOM);
+    request[16] = 32; /* format */
+    put32(request + 20, 1); /* one atom */
+    put32(request + 24, value);
+    write_all(client->fd, request, sizeof(request));
+}
+
+/* ICCCM 2.0 close: WM_DELETE_WINDOW in WM_PROTOCOLS is how the client tells
+ * the host that it wants a normal close instead of connection loss. */
+static void declare_delete_window(struct client *client, uint32_t window) {
+    client->atom_wm_protocols = intern_atom(client, "WM_PROTOCOLS");
+    client->atom_wm_delete_window = intern_atom(client, "WM_DELETE_WINDOW");
+    uint32_t transient_for = intern_atom(client, "WM_TRANSIENT_FOR");
+    log_event(client, "\"event\":\"protocols\",\"wm_protocols\":%u,"
+                      "\"wm_delete_window\":%u,\"wm_transient_for\":%u",
+              client->atom_wm_protocols, client->atom_wm_delete_window,
+              transient_for);
+    if (client->atom_wm_protocols == 0 || client->atom_wm_delete_window == 0) {
+        return;
+    }
+    set_atom_property(client, window, client->atom_wm_protocols,
+                      client->atom_wm_delete_window);
+    log_event(client, "\"event\":\"delete_window_declared\",\"window\":%u",
+              window);
+}
+
+static void declare_transient_for(struct client *client, uint32_t window,
+                                  uint32_t owner) {
+    if (client->atom_wm_transient_for == 0) {
+        client->atom_wm_transient_for = intern_atom(client, "WM_TRANSIENT_FOR");
+    }
+    if (client->atom_wm_transient_for == 0) {
+        return;
+    }
+    set_atom_property(client, window, client->atom_wm_transient_for, owner);
+    log_event(client, "\"event\":\"transient_for\",\"window\":%u,\"owner\":%u",
+              window, owner);
 }
 
 /* ---------------------------------------------------------------- colours */
@@ -956,6 +1095,10 @@ int main(int argc, char *argv[]) {
     int popup_h = 120;
     int popup_delay_ms = 500;
     int exit_after_ms = 6000;
+    int dialog_x = -1;
+    int dialog_y = 0;
+    int dialog_w = 0;
+    int dialog_h = 0;
     client.main_color[0] = 0.0;
     client.main_color[1] = 0.3;
     client.main_color[2] = 0.9;
@@ -973,6 +1116,8 @@ int main(int argc, char *argv[]) {
         {"popup-delay-ms", required_argument, NULL, 'd'},
         {"exit-after-ms", required_argument, NULL, 'e'},
         {"no-popup", no_argument, NULL, 'n'},
+        {"protocols", required_argument, NULL, 'W'},
+        {"dialog", required_argument, NULL, 'D'},
         {"shape-demo", no_argument, NULL, 'S'},
         {"shape-inset", required_argument, NULL, 'i'},
         {"shape-size", required_argument, NULL, 'z'},
@@ -980,6 +1125,7 @@ int main(int argc, char *argv[]) {
         {NULL, 0, NULL, 0},
     };
     bool make_popup = true;
+    bool declare_close = false;
     bool shape_demo = false;
     bool render_demo = false;
     int shape_inset = 20;
@@ -999,6 +1145,9 @@ int main(int argc, char *argv[]) {
         case 'd': popup_delay_ms = atoi(optarg); break;
         case 'e': exit_after_ms = atoi(optarg); break;
         case 'n': make_popup = false; break;
+        case 'W': declare_close = strcmp(optarg, "delete-window") == 0; break;
+        case 'D': sscanf(optarg, "%d,%d,%d,%d", &dialog_x, &dialog_y, &dialog_w,
+                         &dialog_h); break;
         case 'S': shape_demo = true; break;
         case 'i': shape_inset = atoi(optarg); break;
         case 'z': sscanf(optarg, "%d,%d", &shape_width, &shape_height); break;
@@ -1039,8 +1188,11 @@ int main(int argc, char *argv[]) {
     }
     client.main_window = new_id(&client);
     client.popup_window = new_id(&client);
+    client.dialog_window = new_id(&client);
     client.main_gc = new_id(&client);
     client.popup_gc = new_id(&client);
+    client.main_width = (uint16_t)main_w;
+    client.main_height = (uint16_t)main_h;
     log_event(&client, "\"event\":\"setup\",\"root\":%u,\"main\":%u,\"popup\":%u",
               client.root, client.main_window, client.popup_window);
 
@@ -1055,6 +1207,21 @@ int main(int argc, char *argv[]) {
               (uint16_t)(main_w - 24), (uint16_t)(main_h - 24));
     log_event(&client, "\"event\":\"main_mapped\",\"geometry\":\"%d,%d,%d,%d\"",
               main_x, main_y, main_w, main_h);
+
+    if (declare_close) {
+        declare_delete_window(&client, client.main_window);
+    }
+    if (dialog_w > 0 && dialog_h > 0) {
+        /* A transient the host must place with the main window (C-167). */
+        uint32_t dialog_values[1] = {WATCH_MASK};
+        create_window(&client, client.dialog_window, client.root,
+                      (int16_t)dialog_x, (int16_t)dialog_y, (uint16_t)dialog_w,
+                      (uint16_t)dialog_h, 0, 1, 0, CW_EVENT_MASK, dialog_values, 1);
+        declare_transient_for(&client, client.dialog_window, client.main_window);
+        map_window(&client, client.dialog_window);
+        log_event(&client, "\"event\":\"dialog_mapped\",\"geometry\":\"%d,%d,%d,%d\"",
+                  dialog_x, dialog_y, dialog_w, dialog_h);
+    }
 
     uint64_t start = now_ms();
     bool popup_pending = make_popup;
@@ -1117,6 +1284,12 @@ int main(int argc, char *argv[]) {
             ungrab_pointer(&client);
             client.grabbed = false;
             log_event(&client, "\"event\":\"ungrab\"");
+        }
+        if (client.close_requested) {
+            /* The host asked for a normal close; this process retires itself
+             * and its windows instead of being killed (C-167). */
+            log_event(&client, "\"event\":\"normal_close\"");
+            break;
         }
     }
     log_event(&client, "\"event\":\"closing\"");

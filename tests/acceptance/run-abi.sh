@@ -7,7 +7,8 @@ cd "$(dirname "$0")/../.."
 cargo build --quiet --offline -p xserver-abi
 for script in tests/acceptance/TC-2[0-9]/run.sh tests/acceptance/TC-3[0-3]/run.sh \
     tests/acceptance/TC-52/run.sh tests/acceptance/TC-78/run.sh \
-    tests/acceptance/TC-119/run.sh tests/acceptance/xfixes-damage-uat/run.sh; do
+    tests/acceptance/TC-119/run.sh tests/acceptance/xfixes-damage-uat/run.sh \
+    tests/acceptance/host-window-operations/run.sh; do
     echo "== $script =="
     "$script"
 done

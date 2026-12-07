@@ -5,7 +5,10 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let Some(case) = std::env::args().nth(1) else {
-        eprintln!("usage: acceptance TC-20 ... TC-33|TC-52|TC-78|TC-119|xfixes-damage-uat");
+        eprintln!(
+            "usage: acceptance TC-20 ... TC-33|TC-52|TC-78|TC-119|xfixes-damage-uat|\
+host-window-operations"
+        );
         return ExitCode::FAILURE;
     };
     let result = match case.as_str() {
@@ -14,6 +17,7 @@ fn main() -> ExitCode {
         "TC-78" => acceptance::chost::run_shape_demo(),
         "TC-119" => acceptance::chost::run_render_demo(),
         "xfixes-damage-uat" => acceptance::xfixes_damage_uat::run(),
+        "host-window-operations" => acceptance::host_window_operations::run(),
         other => {
             eprintln!("unknown case `{other}`");
             return ExitCode::FAILURE;
