@@ -36,6 +36,7 @@ const PICT_OP_OFFSET: u8 = 2;
 const OP_CLEAR: u8 = 0;
 const OP_SRC: u8 = 1;
 const OP_OVER: u8 = 3;
+const OP_SATURATE: u8 = 13;
 
 const REPEAT_NONE: u32 = 0;
 const REPEAT_NORMAL: u32 = 1;
@@ -184,28 +185,30 @@ impl Sample {
         }
     }
 
-    fn channel_code(value: u64) -> u32 {
+    fn channel_code(value: u128, denominator: u128) -> u32 {
         // One rounding from the composed rational to the destination code.
-        (((value * 255) + WIDE_DENOMINATOR / 2) / WIDE_DENOMINATOR).min(255) as u32
+        (((value * 255) + denominator / 2) / denominator).min(255) as u32
     }
 }
 
 /// Composed channels keep full precision until the destination code is
 /// chosen: one rounding, ties up (C-67).
 struct Wide {
-    red: u64,
-    green: u64,
-    blue: u64,
-    alpha: u64,
+    red: u128,
+    green: u128,
+    blue: u128,
+    alpha: u128,
+    /// One in the same scale as the channel numerators.
+    denominator: u128,
 }
 
-const WIDE_DENOMINATOR: u64 = 65535 * 65535 * 65535;
+const WIDE_DENOMINATOR: u128 = 65535 * 65535 * 65535;
 
 impl Wide {
     fn encode(&self, format: RenderFormat) -> u32 {
-        let code = Sample::channel_code;
+        let code = |value: u128| Sample::channel_code(value, self.denominator);
         match format {
-            RenderFormat::A1 => u32::from(self.alpha >= WIDE_DENOMINATOR / 2),
+            RenderFormat::A1 => u32::from(self.alpha >= self.denominator / 2),
             RenderFormat::A8 => code(self.alpha),
             RenderFormat::Xrgb24 => {
                 (code(self.red) << 16) | (code(self.green) << 8) | code(self.blue)
@@ -220,33 +223,75 @@ impl Wide {
     }
 }
 
-/// Apply `Clear`, `Src` or `Over` to a masked source sample (C-67).
+/// Apply `Clear`, `Src`, `Over` or `Saturate` to a masked source sample
+/// (C-67, C-169).
 fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
-    let mask = u64::from(mask);
-    let wide = |channel: u16| u64::from(channel) * mask * 65535;
-    // `src.a * mask` is the inverse-coverage numerator over 65535^2.
-    let source_alpha = u64::from(source.alpha) * mask;
-    let squared = 65535u64 * 65535;
+    let mask = u128::from(mask);
+    // A masked source channel over the `65535^3` scale.
+    let wide = |channel: u16| u128::from(channel) * mask * 65535;
+    // `src.a * mask` is the masked source alpha `As` over 65535^2.
+    let source_alpha = u128::from(source.alpha) * mask;
+    let squared = 65535u128 * 65535;
     let inverse = squared - source_alpha;
-    let over = |channel: u16, destination: u16| wide(channel) + u64::from(destination) * inverse;
+    let over = |channel: u16, destination: u16| wide(channel) + u128::from(destination) * inverse;
+    let destination_wide = || Wide {
+        red: u128::from(destination.red) * squared,
+        green: u128::from(destination.green) * squared,
+        blue: u128::from(destination.blue) * squared,
+        alpha: u128::from(destination.alpha) * squared,
+        denominator: WIDE_DENOMINATOR,
+    };
     match op {
         OP_CLEAR => Wide {
             red: 0,
             green: 0,
             blue: 0,
             alpha: 0,
+            denominator: WIDE_DENOMINATOR,
         },
         OP_SRC => Wide {
             red: wide(source.red),
             green: wide(source.green),
             blue: wide(source.blue),
             alpha: wide(source.alpha),
+            denominator: WIDE_DENOMINATOR,
         },
+        OP_SATURATE => {
+            if source_alpha == 0 {
+                return destination_wide();
+            }
+            let uncovered = 65535 - u128::from(destination.alpha);
+            // `min(1, (1 - Ad) / As)` reaches one once the uncovered part of
+            // the destination fits inside the masked source.
+            if uncovered * 65535 >= source_alpha {
+                return Wide {
+                    red: u128::from(destination.red) * squared + wide(source.red),
+                    green: u128::from(destination.green) * squared + wide(source.green),
+                    blue: u128::from(destination.blue) * squared + wide(source.blue),
+                    alpha: u128::from(destination.alpha) * squared + wide(source.alpha),
+                    denominator: WIDE_DENOMINATOR,
+                };
+            }
+            // Scaling by `(1 - Ad) / As` cancels the mask, leaving `src.a` as
+            // the source denominator; the destination term takes it too so
+            // the final code is rounded once.
+            let source_alpha_code = u128::from(source.alpha);
+            let source_term = |channel: u16| u128::from(channel) * uncovered * squared;
+            let destination_term = |channel: u16| u128::from(channel) * squared * source_alpha_code;
+            Wide {
+                red: destination_term(destination.red) + source_term(source.red),
+                green: destination_term(destination.green) + source_term(source.green),
+                blue: destination_term(destination.blue) + source_term(source.blue),
+                alpha: destination_term(destination.alpha) + source_term(source.alpha),
+                denominator: WIDE_DENOMINATOR * source_alpha_code,
+            }
+        }
         _ => Wide {
             red: over(source.red, destination.red),
             green: over(source.green, destination.green),
             blue: over(source.blue, destination.blue),
             alpha: over(source.alpha, destination.alpha),
+            denominator: WIDE_DENOMINATOR,
         },
     }
 }
@@ -1276,7 +1321,7 @@ impl Server {
     }
 
     fn composite(&mut self, id: ClientId, sequence: u16, opcode: u8, request: &CompositeRequest) {
-        let Some(op) = self.validate_operator(id, sequence, opcode, 8, request.op) else {
+        let Some(op) = self.validate_operator(id, sequence, opcode, 8, request.op, true) else {
             return;
         };
         let Some(src) = self.owned_picture(id, sequence, opcode, 8, request.src) else {
@@ -1371,7 +1416,7 @@ impl Server {
         opcode: u8,
         request: &FillRectanglesRequest,
     ) {
-        let Some(op) = self.validate_operator(id, sequence, opcode, 26, request.op) else {
+        let Some(op) = self.validate_operator(id, sequence, opcode, 26, request.op, false) else {
             return;
         };
         let Some(dst) = self.owned_picture(id, sequence, opcode, 26, request.dst) else {
@@ -1436,7 +1481,7 @@ impl Server {
     }
 
     fn trapezoids(&mut self, id: ClientId, sequence: u16, opcode: u8, request: &TrapezoidsRequest) {
-        let Some(op) = self.validate_operator(id, sequence, opcode, 10, request.op) else {
+        let Some(op) = self.validate_operator(id, sequence, opcode, 10, request.op, false) else {
             return;
         };
         let mask_format = if request.mask_format == 0 {
@@ -1569,6 +1614,8 @@ impl Server {
         self.report_render_damage(id, sequence, &dst, written);
     }
 
+    /// `Saturate` is admitted only where the design enables it (C-169, C-70).
+    #[allow(clippy::too_many_arguments)]
     fn validate_operator(
         &mut self,
         id: ClientId,
@@ -1576,6 +1623,7 @@ impl Server {
         opcode: u8,
         minor: u16,
         op: u8,
+        is_saturate_admitted: bool,
     ) -> Option<u8> {
         if !operator_defined(op) {
             self.render_error(id, sequence, PICT_OP_OFFSET, u32::from(op), opcode, minor);
@@ -1583,6 +1631,7 @@ impl Server {
         }
         match op {
             OP_CLEAR | OP_SRC | OP_OVER => Some(op),
+            OP_SATURATE if is_saturate_admitted => Some(op),
             _ => {
                 self.send_error(
                     id,
