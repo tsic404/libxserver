@@ -75,6 +75,11 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   each axis at the setup screen size, while `FastestTile` and
   `FastestStipple` echo the requested dimensions; the unit cases live in
   `tests/query_best_size.rs`.
+- `QueryTree` (15) is served in every profile: the reply carries the root,
+  the window's parent (`None` on the root) and its immediate children in
+  bottom-to-top order, with unmapped and `InputOnly` windows listed and
+  host surfaces absent; a non-window XID is `BadWindow`; the unit cases
+  live in `tests/query_tree.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
   `CopyArea` with exposure and DAMAGE reporting, and client colormaps with

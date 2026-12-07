@@ -24,21 +24,21 @@ use xserver_wire::generated::core::{
     decode_grab_server_request, decode_intern_atom_request, decode_list_fonts_with_info_request,
     decode_map_subwindows_request, decode_map_window_request, decode_poly_fill_arc_request,
     decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_best_size_request,
-    decode_query_colors_request, decode_query_extension_request, decode_send_event_request,
-    decode_translate_coordinates_request, decode_ungrab_server_request,
+    decode_query_colors_request, decode_query_extension_request, decode_query_tree_request,
+    decode_send_event_request, decode_translate_coordinates_request, decode_ungrab_server_request,
     decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
     encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
     encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
-    encode_query_extension_reply, encode_translate_coordinates_reply, GetAtomNameReply,
-    GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
+    encode_query_extension_reply, encode_query_tree_reply, encode_translate_coordinates_reply,
+    GetAtomNameReply, GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
     GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryBestSizeReply,
-    QueryColorsReply, QueryExtensionReply, TranslateCoordinatesReply, CONFIG_WINDOW_MASK_DEFINED,
-    CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL, CW_COLORMAP, CW_CURSOR,
-    CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP,
-    ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
-    ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
-    EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
+    QueryColorsReply, QueryExtensionReply, QueryTreeReply, TranslateCoordinatesReply,
+    CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
+    CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
+    ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE,
+    ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE,
+    ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
     EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FILL_STYLE, GC_FOREGROUND, GC_FUNCTION,
     GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
@@ -860,6 +860,7 @@ impl Server {
             10 => self.unmap_window(id, order, sequence, frame),
             12 => self.configure_window(id, order, sequence, frame),
             14 => self.get_geometry(id, order, sequence, frame),
+            15 => self.query_tree(id, order, sequence, frame),
             40 => self.translate_coordinates(id, order, sequence, frame),
             26 => self.grab_pointer(id, order, sequence, frame),
             27 => self.ungrab_pointer(id, order, sequence, frame),
@@ -3186,6 +3187,39 @@ impl Server {
         match encode_get_geometry_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 14, 0, error),
+        }
+    }
+
+    /// `QueryTree` (C-171): the instance root, the window's parent (`None`
+    /// on the root) and its immediate children in bottom-to-top stacking
+    /// order. Unmapped and `InputOnly` windows stay in the tree; host
+    /// surfaces are presentation records derived from these windows, never
+    /// extra tree nodes.
+    fn query_tree(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_query_tree_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 15, 0, error);
+                return;
+            }
+        };
+        let Some(window) = self.windows.get(&request.window) else {
+            self.send_error(id, ERROR_WINDOW, sequence, request.window, 15, 0);
+            return;
+        };
+        let reply = QueryTreeReply {
+            root: self.root,
+            parent: if request.window == self.root {
+                0
+            } else {
+                window.parent
+            },
+            // The stored child order is bottom-to-top, like the wire reply.
+            children: window.children.clone(),
+        };
+        match encode_query_tree_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 15, 0, error),
         }
     }
 

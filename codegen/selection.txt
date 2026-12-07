@@ -16,6 +16,7 @@ core DestroyWindow
 core MapWindow
 core MapSubwindows
 core GetGeometry
+core QueryTree
 core InternAtom
 core ChangeProperty
 core GetProperty

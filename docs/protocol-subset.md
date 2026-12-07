@@ -35,7 +35,9 @@ at
 `tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
 (C-67/C-70; AC-135; TC-120, TC-260), and the core size query addendum at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
-(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264).
+(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), and the G13 window tree
+addendum at `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
+(C-171; AC-171; TC-277).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -70,6 +72,7 @@ design-contract change, not an implementation detail.
 | `UnmapWindow` | 10 | Idempotent unmap with `UnmapNotify`; an active grab on the window ends |
 | `ConfigureWindow` | 12 | Interior position, nonzero size and border width; sibling/stack-mode restacking (`Above`, `Below`; `TopIf`, `BottomIf`, `Opposite` by any or the given sibling's occlusion, computed from the final geometry) with the resulting `above` in `ConfigureNotify`; undefined mask bits, zero size or stack-mode above 4 are `BadValue`, while root, a foreign or self sibling, or a sibling without a stack-mode are `BadMatch` (C-12, C-13) |
 | `GetGeometry` | 14 | Windows and pixmaps; `InputOnly` reports depth 0 and border 0 |
+| `QueryTree` | 15 | The instance root, the window's parent (`None` on the root) and its immediate children in bottom-to-top stacking order; unmapped and `InputOnly` children stay listed, host surfaces are presentation records rather than tree nodes, a non-window XID is `BadWindow`, and the read changes no tree, focus, pixels or notifications (C-171) |
 | `InternAtom` | 16 | Exact-name lookup; `only-if-exists` returns `None` without creating; predefined names keep their X11 IDs and interned names keep one ID per instance (C-47) |
 | `GetAtomName` | 17 | Exact name bytes for any predefined or interned atom, without a terminator, padded to four bytes; `None` or an undefined ID is `BadAtom` (C-142) |
 | `ChangeProperty` | 18 | `Replace` only: stores the type, format 8/16/32 and payload, preserving `STRING` bytes and decoding format 32 in client order; each commit sends one `PropertyNotify` to `PropertyChange` subscribers (C-49, C-50) |
