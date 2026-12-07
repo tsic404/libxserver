@@ -89,6 +89,10 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   bottom-to-top order, with unmapped and `InputOnly` windows listed and
   host surfaces absent; a non-window XID is `BadWindow`; the unit cases
   live in `tests/query_tree.rs`.
+- `CreateWindow` accepts the `CWSaveUnder` hint with either X11 boolean and
+  `GetWindowAttributes` reports it, defaulting to `False`; the hint saves no
+  pixels, and an invalid boolean is `BadValue` and creates no window; the unit
+  cases live in `tests/save_under.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
   `CopyArea` with exposure and DAMAGE reporting, and client colormaps with

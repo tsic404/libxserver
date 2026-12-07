@@ -38,6 +38,7 @@ pub mod region_oracle;
 pub mod render_protocol;
 pub mod render_wire;
 pub mod same_depth_copy;
+pub mod save_under;
 pub mod selection_conversion;
 pub mod selection_ownership;
 pub mod session;
