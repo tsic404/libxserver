@@ -35,11 +35,13 @@ at
 `tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
 (C-67/C-70; AC-135; TC-120, TC-260), and the core size query addendum at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
-(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), and the G13 addendum at
+(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), the G13 addendum at
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
 (C-72, C-84, C-140, C-163, C-165, C-171; AC-140, AC-167, AC-169, AC-171;
-TC-234, TC-272, TC-274, TC-277). `ConvertSelection` and the conversion path
-(C-164) remain outside this subset.
+TC-234, TC-272, TC-274, TC-277), and the ADR-007 same-depth `CopyArea` landing
+at `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
+(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293). `ConvertSelection` and
+the conversion path (C-164) remain outside this subset.
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -101,7 +103,7 @@ design-contract change, not an implementation detail.
 | `ChangeGC` | 56 | Same values with the same validation |
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
-| `CopyArea` | 62 | Depth-24 pixmap source to a same-depth pixmap or `InputOutput` window; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148) |
+| `CopyArea` | 62 | Equal-depth pixmap source and destination at depths 4, 8, 24 and 32, or a depth-24 pixmap source into a same-depth `InputOutput` window; a depth-1 bitmap operand is `BadImplementation`, a GC of another depth is `BadMatch`, and a window source stays outside the subset; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
 | `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127); the depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51), and other planar or depth-1 packed uploads are `BadImplementation` |
@@ -371,10 +373,13 @@ negotiation (C-142–C-153).
   coordinates from committed interior origins without clamping, and the
   topmost mapped immediate child containing the point including its border
   and input shape.
-- `CopyArea` copies depth-24 pixmap pixels into a same-depth pixmap or
-  `InputOutput` window. It applies the GC function and plane mask, clips to
-  both draws, child stacking, shape and the translated GC region clip, and
-  reads pre-copy pixels for overlap. Destination pixels with no source take a
+- `CopyArea` copies between equal-depth pixmaps at depths 4, 8, 24 and 32, or
+  from a depth-24 pixmap into a same-depth `InputOutput` window. A depth-1
+  bitmap operand is `BadImplementation`; a GC of another depth is `BadMatch`;
+  a window source stays outside the subset. Only bits inside the drawable
+  depth participate. It applies the GC function and plane mask, clips to both
+  draws, child stacking, shape and the translated GC region clip, and reads
+  pre-copy pixels for overlap. Destination pixels with no source take a
   solid window background or stay unchanged with `BackgroundPixmap=None`.
   With `GraphicsExposures` on it sends one `GraphicsExposure` per hole ending
   at `count=0`, or one `NoExposure`; DAMAGE covers only written pixels.

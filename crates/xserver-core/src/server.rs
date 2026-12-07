@@ -2139,7 +2139,10 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
             return;
         }
-        if src_window.is_some() || src_depth != 24 {
+        // Same-depth copies cover the advertised pixmap depths. A depth-1
+        // bitmap keeps planar storage and stays out (C-146). Window sources
+        // remain with C-160's available-pixel path.
+        if src_window.is_some() {
             self.send_error(
                 id,
                 ERROR_IMPLEMENTATION,
@@ -2150,12 +2153,23 @@ impl Server {
             );
             return;
         }
-        if gc_depth != 24 {
+        if !matches!(src_depth, 4 | 8 | 24 | 32) {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.src_drawable,
+                62,
+                0,
+            );
+            return;
+        }
+        if gc_depth != src_depth {
             self.send_error(id, ERROR_MATCH, sequence, request.gc, 62, 0);
             return;
         }
         let (src_width, src_height) = {
-            let pixmap = src_pixmap.expect("depth-24 pixmap source");
+            let pixmap = src_pixmap.expect("copyable pixmap source");
             (pixmap.width, pixmap.height)
         };
         let dst_is_window = dst_window.is_some();
@@ -2210,7 +2224,10 @@ impl Server {
         } else {
             destination.subtract(&holes)
         };
-        let plane = gc.plane_mask & PIXEL_MASK;
+        // Only bits inside the drawable depth take part (C-13, C-146); a
+        // depth-24 window keeps the 24-bit mask.
+        let mask = depth_mask(src_depth);
+        let plane = gc.plane_mask & mask;
         let source_x = i32::from(request.src_x);
         let source_y = i32::from(request.src_y);
         let dest_x = i32::from(request.dst_x);
@@ -2229,12 +2246,12 @@ impl Server {
                                 let sy = source_y + (y - dest_y);
                                 let source = self.pixmaps[&request.src_drawable]
                                     .read_pixel(sy as usize * usize::from(src_width) + sx as usize)
-                                    & PIXEL_MASK;
-                                let current = window.pixels[index] & PIXEL_MASK;
-                                let result = gx(gc.function, source, current) & PIXEL_MASK;
-                                (result & plane) | (current & !plane & PIXEL_MASK)
+                                    & mask;
+                                let current = window.pixels[index] & mask;
+                                let result = gx(gc.function, source, current) & mask;
+                                (result & plane) | (current & !plane & mask)
                             } else {
-                                background.0 & PIXEL_MASK
+                                background.0 & mask
                             };
                             updates.push((index, value));
                         }
@@ -2258,12 +2275,11 @@ impl Server {
                             let sy = source_y + (y - dest_y);
                             let source = self.pixmaps[&request.src_drawable]
                                 .read_pixel(sy as usize * usize::from(src_width) + sx as usize)
-                                & PIXEL_MASK;
+                                & mask;
                             let current =
-                                self.pixmaps[&request.dst_drawable].read_pixel(index) & PIXEL_MASK;
-                            let result = gx(gc.function, source, current) & PIXEL_MASK;
-                            updates
-                                .push((index, (result & plane) | (current & !plane & PIXEL_MASK)));
+                                self.pixmaps[&request.dst_drawable].read_pixel(index) & mask;
+                            let result = gx(gc.function, source, current) & mask;
+                            updates.push((index, (result & plane) | (current & !plane & mask)));
                         }
                     }
                 }

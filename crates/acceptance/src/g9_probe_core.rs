@@ -1029,13 +1029,60 @@ pub fn copy_area_translates_and_clips_pixels() -> Result<(), String> {
             8,
             "CopyArea across unequal depths",
         )?;
-        expect_error(
+        // Equal depths at depth 8 copy (C-146, ADR-007). Two distinct
+        // pixmaps: the destination starts on another value, so a copy that
+        // wrote nothing and one that wrote outside the request both fail.
+        for x in 0..8i16 {
+            fill(
+                &mut client,
+                &mut server,
+                shallow,
+                shallow_gc,
+                0x0000_0010 + x as u32,
+                &[(x, 0, 1, 8)],
+            );
+        }
+        let shallow_destination = client.xid(0x0332);
+        create_pixmap(&mut client, &mut server, 8, shallow_destination, 8, 8);
+        fill(
             &mut client,
             &mut server,
-            &core_wire::copy_area(order, shallow, shallow, shallow_gc, 0, 0, 0, 0, 4, 4),
-            17,
-            "CopyArea with equal non-24 depths",
-        )?;
+            shallow_destination,
+            shallow_gc,
+            0x0000_005A,
+            &[(0, 0, 8, 8)],
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::copy_area(
+                order,
+                shallow,
+                shallow_destination,
+                shallow_gc,
+                0,
+                0,
+                2,
+                1,
+                4,
+                4,
+            ),
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, shallow_destination, 2, 1)? == 0x0000_0010,
+            "{order:?} equal-depth depth-8 copy did not write the source origin"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, shallow_destination, 5, 4)? == 0x0000_0013,
+            "{order:?} equal-depth depth-8 copy did not translate the source column"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, shallow_destination, 6, 1)? == 0x0000_005A,
+            "{order:?} equal-depth depth-8 copy wrote past the request width"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, shallow_destination, 0, 0)? == 0x0000_005A,
+            "{order:?} equal-depth depth-8 copy wrote outside the request"
+        );
         expect_error(
             &mut client,
             &mut server,
