@@ -981,6 +981,7 @@ impl Server {
             99 => self.list_extensions(id, order, sequence, frame),
             94 => self.create_glyph_cursor(id, order, sequence, frame),
             95 => self.free_cursor(id, order, sequence, frame),
+            117 => self.get_pointer_mapping(id, order, sequence, frame),
             other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
         }
     }

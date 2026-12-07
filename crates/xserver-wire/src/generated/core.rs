@@ -1278,6 +1278,48 @@ pub fn encode_get_input_focus_reply(order: ByteOrder, sequence: u16, value: &Get
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetPointerMappingRequest {
+}
+
+pub fn decode_get_pointer_mapping_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetPointerMappingRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(117, false)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(GetPointerMappingRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetPointerMappingReply {
+    pub map: Vec<u8>,
+}
+
+pub const GET_POINTER_MAPPING_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_pointer_mapping_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetPointerMappingReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let map_len = header.data as usize;
+    c.skip(24)?;
+    let mut map = vec![0u8; map_len];
+    c.read_exact(&mut map)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(GetPointerMappingReply { map })
+}
+
+
+pub fn encode_get_pointer_mapping_reply(order: ByteOrder, sequence: u16, value: &GetPointerMappingReply) -> WireResult<Vec<u8>> {
+    let map_len = value.map.len();
+    if map_len > u8::MAX as usize { return Err(WireError::value_too_large("map_len")); }
+    let mut w = Writer::reply(order, map_len as u8, sequence, (32) + map_len.div_ceil(4) * 4)?;
+    w.pad(24)?;
+    w.write_bytes(&value.map)?;
+    w.pad((4 - (value.map.len() % 4)) % 4)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetPropertyRequest {
     pub delete: u8,
     pub window: u32,

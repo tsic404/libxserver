@@ -29,6 +29,7 @@ pub mod host_xsettings;
 pub mod native_startup;
 pub mod output_admission;
 pub mod pixel_budget;
+pub mod pointer_mapping;
 pub mod present;
 pub mod probe_depths;
 pub mod profile_selection;

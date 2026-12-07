@@ -53,6 +53,7 @@ core QueryPointer
 core SetInputFocus
 core GetInputFocus
 core QueryKeymap
+core GetPointerMapping
 core QueryExtension
 
 # Standard extensions qualify each request with the input's extension-xname.
