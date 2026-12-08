@@ -14,35 +14,38 @@ use std::time::Instant;
 
 use xserver_wire::generated::core::{
     decode_change_gc_request, decode_change_property_request,
-    decode_change_window_attributes_request, decode_clear_area_request,
+    decode_change_window_attributes_request, decode_clear_area_request, decode_close_font_request,
     decode_configure_window_request, decode_copy_area_request, decode_create_colormap_request,
-    decode_create_gc_request, decode_create_pixmap_request, decode_create_window_request,
-    decode_delete_property_request, decode_destroy_window_request, decode_fill_poly_request,
-    decode_free_colormap_request, decode_free_gc_request, decode_free_pixmap_request,
-    decode_get_atom_name_request, decode_get_geometry_request, decode_get_image_request,
-    decode_get_property_request, decode_get_selection_owner_request,
-    decode_get_window_attributes_request, decode_grab_server_request, decode_intern_atom_request,
+    decode_create_gc_request, decode_create_glyph_cursor_request, decode_create_pixmap_request,
+    decode_create_window_request, decode_delete_property_request, decode_destroy_window_request,
+    decode_fill_poly_request, decode_free_colormap_request, decode_free_cursor_request,
+    decode_free_gc_request, decode_free_pixmap_request, decode_get_atom_name_request,
+    decode_get_geometry_request, decode_get_image_request, decode_get_property_request,
+    decode_get_selection_owner_request, decode_get_window_attributes_request,
+    decode_grab_server_request, decode_image_text8_request, decode_intern_atom_request,
     decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
-    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request, decode_put_image_request,
-    decode_query_best_size_request, decode_query_colors_request, decode_query_extension_request,
+    decode_open_font_request, decode_poly_fill_arc_request, decode_poly_fill_rectangle_request,
+    decode_poly_text8_request, decode_put_image_request, decode_query_best_size_request,
+    decode_query_colors_request, decode_query_extension_request, decode_query_font_request,
     decode_query_tree_request, decode_send_event_request, decode_set_selection_owner_request,
     decode_translate_coordinates_request, decode_ungrab_server_request,
     decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
     encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
     encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
-    encode_query_extension_reply, encode_query_tree_reply, encode_translate_coordinates_reply,
-    GetAtomNameReply, GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
-    GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryBestSizeReply,
-    QueryColorsReply, QueryExtensionReply, QueryTreeReply, TranslateCoordinatesReply,
+    encode_query_extension_reply, encode_query_font_reply, encode_query_tree_reply,
+    encode_translate_coordinates_reply, GetAtomNameReply, GetGeometryReply, GetImageReply,
+    GetPropertyReply, GetSelectionOwnerReply, GetWindowAttributesReply, InternAtomReply,
+    ListFontsWithInfoReply, QueryBestSizeReply, QueryColorsReply, QueryExtensionReply,
+    QueryFontReply, QueryTreeReply, TranslateCoordinatesReply, CHARINFO,
     CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
     CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, CW_SAVE_UNDER,
-    ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT,
-    ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST,
-    ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE,
-    EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FILL_STYLE,
-    GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED, GC_PLANE_MASK,
-    GC_SUBWINDOW_MODE, GC_TILE, RGB,
+    ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_FONT,
+    ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_NAME,
+    ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE,
+    EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND,
+    GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED,
+    GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -82,12 +85,11 @@ pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_OVERRIDE_REDIRECT
     | CW_SAVE_UNDER
     | CW_EVENT_MASK
-    | CW_COLORMAP;
+    | CW_COLORMAP
+    | CW_CURSOR;
 /// `ChangeWindowAttributes` keeps the G2 attribute set, the core
-/// `BackgroundPixmap=None` form GTK3 sends before mapping and the
-/// `Cursor=None` reset GTK3 sends when the pointer enters its window;
-/// bitmap backgrounds and cursor resources stay outside the subset
-/// (C-53, C-148).
+/// `BackgroundPixmap=None` form GTK3 sends before mapping and the live
+/// glyph-cursor references C-157 admits.
 pub(crate) const SUPPORTED_CW_CHANGE: u32 = CW_BACK_PIXMAP
     | CW_BACK_PIXEL
     | CW_BORDER_PIXEL
@@ -102,6 +104,7 @@ pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION
     | GC_BACKGROUND
     | GC_FILL_STYLE
     | GC_TILE
+    | GC_FONT
     | GC_SUBWINDOW_MODE
     | GC_GRAPHICS_EXPOSURES;
 
@@ -192,6 +195,9 @@ pub(crate) struct Window {
     pub(crate) shape: ShapeState,
     /// Colormap bound to this window; `None` after retirement (C-151, C-153).
     pub(crate) colormap: u32,
+    /// Live glyph cursor, or `None`; a freed cursor clears every reference
+    /// (C-157).
+    pub(crate) cursor: u32,
 }
 
 /// Current owner of one selection atom (C-140, C-163).  `None` keeps the
@@ -271,6 +277,9 @@ pub(crate) struct GcResource {
     pub(crate) depth: u8,
     /// Snapshot installed by `SetGCClipRegion` with its signed origin (C-76).
     pub(crate) region_clip: Option<GcRegionClip>,
+    /// Font a text request uses; the catalog entry outlives `CloseFont`
+    /// (C-157).
+    pub(crate) font: Option<&'static crate::font::CatalogFont>,
 }
 
 /// One client-created TrueColor map (C-149, C-150).
@@ -278,6 +287,24 @@ pub(crate) struct ColormapResource {
     pub(crate) owner: ClientId,
     /// Advertised C-60 visual that `CreateWindow` must match (C-151).
     pub(crate) visual: u32,
+}
+
+/// One `OpenFont` resource: the owner and the static catalog entry it bound.
+pub(crate) struct FontResource {
+    pub(crate) owner: ClientId,
+    pub(crate) font: &'static crate::font::CatalogFont,
+}
+
+/// One `CreateGlyphCursor` resource built from shipped glyph ink (C-157).
+pub(crate) struct CursorResource {
+    pub(crate) owner: ClientId,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) x_hot: i16,
+    pub(crate) y_hot: i16,
+    /// Source ink and mask rows in cursor space, one bit per column.
+    pub(crate) source: Vec<u32>,
+    pub(crate) mask: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -406,6 +433,10 @@ pub struct Server {
     /// Client-created TrueColor maps (C-149); the setup default stays in
     /// `setup`.
     pub(crate) colormaps: BTreeMap<u32, ColormapResource>,
+    /// Client-open fonts from the shipped catalog (C-157).
+    pub(crate) fonts: BTreeMap<u32, FontResource>,
+    /// Glyph cursors built from those fonts (C-157).
+    pub(crate) cursors: BTreeMap<u32, CursorResource>,
     /// RENDER pictures by owner XID (C-64).
     pub(crate) pictures: BTreeMap<u32, Picture>,
     /// Pixmaps freed while a picture still names their pixels (C-64).
@@ -492,6 +523,7 @@ impl Server {
             background_pixel: 0,
             border_pixel: 0,
             colormap: setup::ROOT_COLORMAP,
+            cursor: 0,
             selections: BTreeMap::new(),
             children: Vec::new(),
             pixels: vec![0; width as usize * height as usize],
@@ -520,6 +552,8 @@ impl Server {
             pixmaps: BTreeMap::new(),
             gcs: BTreeMap::new(),
             colormaps: BTreeMap::new(),
+            fonts: BTreeMap::new(),
+            cursors: BTreeMap::new(),
             pictures: BTreeMap::new(),
             retired_pixmaps: BTreeMap::new(),
             next_retired_pixmap: 1,
@@ -920,6 +954,10 @@ impl Server {
             42 => self.set_input_focus(id, order, sequence, frame),
             43 => self.get_input_focus(id, order, sequence, frame),
             44 => self.query_keymap(id, order, sequence, frame),
+            45 => self.open_font(id, order, sequence, frame),
+            46 => self.close_font(id, order, sequence, frame),
+            47 => self.query_font(id, order, sequence, frame),
+            49 => self.list_fonts(id, order, sequence, frame),
             50 => self.list_fonts_with_info(id, order, sequence, frame),
             53 => self.create_pixmap(id, order, sequence, frame),
             54 => self.free_pixmap(id, order, sequence, frame),
@@ -929,6 +967,8 @@ impl Server {
             69 => self.fill_poly(id, order, sequence, frame),
             70 => self.poly_fill_rectangle(id, order, sequence, frame),
             71 => self.poly_fill_arc(id, order, sequence, frame),
+            74 => self.poly_text8(id, order, sequence, frame),
+            76 => self.image_text8(id, order, sequence, frame),
             73 => self.get_image(id, order, sequence, frame),
             61 => self.clear_area(id, order, sequence, frame),
             72 => self.put_image(id, order, sequence, frame),
@@ -939,6 +979,8 @@ impl Server {
             78 => self.create_colormap(id, order, sequence, frame),
             79 => self.free_colormap(id, order, sequence, frame),
             99 => self.list_extensions(id, order, sequence, frame),
+            94 => self.create_glyph_cursor(id, order, sequence, frame),
+            95 => self.free_cursor(id, order, sequence, frame),
             other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
         }
     }
@@ -2658,6 +2700,16 @@ impl Server {
                 value
             }
         };
+        let cursor = match request.value_list.cursor {
+            None | Some(0) => 0,
+            Some(value) => {
+                if !self.cursors.contains_key(&value) {
+                    self.send_error(id, ERROR_CURSOR, sequence, value, 1, 0);
+                    return;
+                }
+                value
+            }
+        };
         // A solid `BackgroundPixel` is the window background; a bitmap
         // background stays outside the subset (C-53, C-148).
         let background_none = match request.value_list.background_pixmap {
@@ -2727,6 +2779,7 @@ impl Server {
             border_pixel: border,
             background_none,
             colormap,
+            cursor,
             properties: BTreeMap::new(),
             selections,
             children: Vec::new(),
@@ -2814,7 +2867,7 @@ impl Server {
             }
         }
         if let Some(cursor) = request.value_list.cursor {
-            if cursor != 0 {
+            if cursor != 0 && !self.cursors.contains_key(&cursor) {
                 self.send_error(id, ERROR_CURSOR, sequence, cursor, 2, 0);
                 return;
             }
@@ -2838,6 +2891,9 @@ impl Server {
         }
         if let Some(mask) = request.value_list.event_mask {
             window.selections.insert(id, mask);
+        }
+        if let Some(value) = request.value_list.cursor {
+            window.cursor = value;
         }
     }
 
@@ -3776,6 +3832,466 @@ impl Server {
         }
     }
 
+    // --------------------------------------------------- core bitmap fonts
+
+    fn open_font(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_open_font_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 45, 0, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !owns_xid(client, request.fid) || self.resource_used(request.fid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.fid, 45, 0);
+            return;
+        }
+        let Some(font) = crate::font::resolve(&request.name) else {
+            // A missing name claims no XID (C-157).
+            self.send_error(id, ERROR_NAME, sequence, request.fid, 45, 0);
+            return;
+        };
+        self.fonts
+            .insert(request.fid, FontResource { owner: id, font });
+        self.consume_grant(id, request.fid);
+    }
+
+    fn close_font(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_close_font_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 46, 0, error);
+                return;
+            }
+        };
+        // Live GCs keep the catalog entry, so only the ID retires (C-157).
+        if self.fonts.remove(&request.font).is_none() {
+            self.send_error(id, ERROR_FONT, sequence, request.font, 46, 0);
+        }
+    }
+
+    fn query_font(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_query_font_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 47, 0, error);
+                return;
+            }
+        };
+        let font = self
+            .fonts
+            .get(&request.font)
+            .map(|resource| resource.font)
+            .or_else(|| {
+                self.gcs
+                    .get(&request.font)
+                    .and_then(|resource| resource.font)
+            });
+        let Some(font) = font else {
+            self.send_error(id, ERROR_FONT, sequence, request.font, 47, 0);
+            return;
+        };
+        let reply = QueryFontReply {
+            min_bounds: charinfo(font.min_bounds),
+            max_bounds: charinfo(font.max_bounds),
+            min_char_or_byte2: font.first_char,
+            max_char_or_byte2: font.last_char,
+            default_char: font.default_char,
+            draw_direction: 0,
+            min_byte1: 0,
+            max_byte1: 0,
+            all_chars_exist: u8::from(font.all_chars_exist),
+            font_ascent: font.ascent,
+            font_descent: font.descent,
+            properties: Vec::new(),
+            char_infos: (font.first_char..=font.last_char)
+                .map(|code| charinfo(crate::font::char_bounds(font, code)))
+                .collect(),
+        };
+        match encode_query_font_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 47, 0, error),
+        }
+    }
+
+    /// `ListFonts` names the shipped catalog; the reply list is a bounded
+    /// `STR` sequence the flat generator cannot express (C-8, C-157).
+    fn list_fonts(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        if frame.len() < 8 {
+            self.send_error(id, ERROR_LENGTH, sequence, frame.len() as u32, 49, 0);
+            return;
+        }
+        let max_names = order.u16([frame[4], frame[5]]) as usize;
+        let pattern_len = order.u16([frame[6], frame[7]]) as usize;
+        let pattern_end = 8 + pattern_len;
+        let padded_end = 8 + pattern_len.div_ceil(4) * 4;
+        if padded_end != frame.len() || pattern_end > frame.len() {
+            self.send_error(id, ERROR_LENGTH, sequence, frame.len() as u32, 49, 0);
+            return;
+        }
+        let names = crate::font::list_names(&frame[8..pattern_end], max_names);
+        let mut payload = Vec::new();
+        for name in &names {
+            let bytes = name.as_bytes();
+            payload.push(bytes.len() as u8);
+            payload.extend_from_slice(bytes);
+        }
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        let mut bytes = vec![0u8; 32];
+        bytes[0] = 1;
+        bytes[2..4].copy_from_slice(&order.put_u16(sequence));
+        bytes[4..8].copy_from_slice(&order.put_u32((payload.len() / 4) as u32));
+        bytes[8..10].copy_from_slice(&order.put_u16(names.len() as u16));
+        bytes.extend_from_slice(&payload);
+        self.queue(id, bytes);
+    }
+
+    /// Resolve the drawable, the GC depth and the GC's font in request order.
+    fn text_context(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc_id: u32,
+        major: u8,
+    ) -> Option<(Gc, &'static crate::font::CatalogFont, Option<GcRegionClip>)> {
+        let (gc, gc_clip) = self.fill_gc(id, sequence, drawable, gc_id, major)?;
+        let Some(font) = self.gcs.get(&gc_id).and_then(|resource| resource.font) else {
+            self.send_error(id, ERROR_FONT, sequence, 0, major, 0);
+            return None;
+        };
+        Some((gc, font, gc_clip))
+    }
+
+    fn poly_text8(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_poly_text8_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 74, 0, error);
+                return;
+            }
+        };
+        let Some((gc, mut font, gc_clip)) =
+            self.text_context(id, sequence, request.drawable, request.gc, 74)
+        else {
+            return;
+        };
+        let items = match parse_text_items(&request.items, &self.fonts) {
+            Ok(items) => items,
+            Err(TextItemError::Length) => {
+                self.send_error(
+                    id,
+                    ERROR_LENGTH,
+                    sequence,
+                    request.items.len() as u32,
+                    74,
+                    0,
+                );
+                return;
+            }
+            Err(TextItemError::Font(font_id)) => {
+                self.send_error(id, ERROR_FONT, sequence, font_id, 74, 0);
+                return;
+            }
+        };
+        let mut glyphs = Vec::new();
+        let mut pen_x = request.x as i32;
+        let baseline = request.y as i32;
+        for item in items {
+            match item {
+                TextItem::Font(shifted) => font = shifted,
+                TextItem::Text { chars, delta } => {
+                    for code in chars {
+                        let Some(glyph) = font.text_glyph(u16::from(*code)) else {
+                            continue;
+                        };
+                        glyphs.push(crate::font::TextGlyph {
+                            x: pen_x + i32::from(glyph.left),
+                            top: baseline - i32::from(glyph.ascent),
+                            glyph,
+                        });
+                        pen_x += i32::from(glyph.advance);
+                    }
+                    pen_x += delta;
+                }
+            }
+        }
+        self.paint_text_glyphs(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            None,
+            &glyphs,
+            74,
+        );
+    }
+
+    fn image_text8(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_image_text8_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 76, 0, error);
+                return;
+            }
+        };
+        let Some((gc, font, gc_clip)) =
+            self.text_context(id, sequence, request.drawable, request.gc, 76)
+        else {
+            return;
+        };
+        let mut glyphs = Vec::new();
+        let mut pen_x = request.x as i32;
+        let mut advance = 0i32;
+        for code in &request.string {
+            let Some(glyph) = font.text_glyph(u16::from(*code)) else {
+                continue;
+            };
+            glyphs.push(crate::font::TextGlyph {
+                x: pen_x + i32::from(glyph.left),
+                top: request.y as i32 - i32::from(glyph.ascent),
+                glyph,
+            });
+            pen_x += i32::from(glyph.advance);
+            advance += i32::from(glyph.advance);
+        }
+        // Image text fills the font cell first, then paints the ink (C-157).
+        let background = Rect {
+            x: request.x,
+            y: saturating_i16(i32::from(request.y) - i32::from(font.ascent)),
+            width: advance.max(0).min(u16::MAX as i32) as u16,
+            height: (i32::from(font.ascent) + i32::from(font.descent))
+                .max(0)
+                .min(u16::MAX as i32) as u16,
+        };
+        self.paint_text_glyphs(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            Some(background),
+            &glyphs,
+            76,
+        );
+    }
+
+    fn create_glyph_cursor(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_create_glyph_cursor_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 94, 0, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !owns_xid(client, request.cid) || self.resource_used(request.cid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, 94, 0);
+            return;
+        }
+        let Some(source) = self.fonts.get(&request.source_font) else {
+            self.send_error(id, ERROR_FONT, sequence, request.source_font, 94, 0);
+            return;
+        };
+        let source = source.font;
+        let mask_font = if request.mask_font == 0 {
+            None
+        } else {
+            match self.fonts.get(&request.mask_font) {
+                Some(resource) => Some(resource.font),
+                None => {
+                    self.send_error(id, ERROR_FONT, sequence, request.mask_font, 94, 0);
+                    return;
+                }
+            }
+        };
+        let Some(source_glyph) = source.glyph(request.source_char) else {
+            self.send_error(id, ERROR_VALUE, sequence, request.source_char as u32, 94, 0);
+            return;
+        };
+        let mask_glyph = match mask_font {
+            Some(mask) => match mask.glyph(request.mask_char) {
+                Some(glyph) => Some(glyph),
+                None => {
+                    self.send_error(id, ERROR_VALUE, sequence, request.mask_char as u32, 94, 0);
+                    return;
+                }
+            },
+            None => None,
+        };
+        // Cursor metrics follow the mask glyph when one is supplied; the
+        // source ink is placed at the resulting hot spot.
+        let metrics = mask_glyph.unwrap_or(source_glyph);
+        let mut width = i32::from(metrics.right) - i32::from(metrics.left);
+        let mut height = i32::from(metrics.descent) + i32::from(metrics.ascent);
+        let x_hot = if metrics.left > 0 {
+            width += i32::from(metrics.left);
+            0
+        } else {
+            let hot = -i32::from(metrics.left);
+            if metrics.right < 0 {
+                width -= i32::from(metrics.right);
+            }
+            hot
+        };
+        let y_hot = if metrics.ascent < 0 {
+            height -= i32::from(metrics.ascent);
+            0
+        } else {
+            let hot = i32::from(metrics.ascent);
+            if metrics.descent < 0 {
+                height -= i32::from(metrics.descent);
+            }
+            hot
+        };
+        let width = width.max(0).min(u16::MAX as i32) as u16;
+        let height = height.max(0).min(u16::MAX as i32) as u16;
+        let source_rows = cursor_rows(source_glyph, width, height, x_hot, y_hot);
+        let mask_rows = match mask_glyph {
+            Some(glyph) => cursor_rows(glyph, width, height, x_hot, y_hot),
+            None => vec![u32::MAX; height as usize],
+        };
+        self.cursors.insert(
+            request.cid,
+            CursorResource {
+                owner: id,
+                width,
+                height,
+                x_hot: saturating_i16(x_hot),
+                y_hot: saturating_i16(y_hot),
+                source: source_rows,
+                mask: mask_rows,
+            },
+        );
+        self.consume_grant(id, request.cid);
+    }
+
+    fn free_cursor(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_free_cursor_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 95, 0, error);
+                return;
+            }
+        };
+        if self.cursors.remove(&request.cursor).is_none() {
+            self.send_error(id, ERROR_CURSOR, sequence, request.cursor, 95, 0);
+            return;
+        }
+        for window in self.windows.values_mut() {
+            if window.cursor == request.cursor {
+                window.cursor = 0;
+            }
+        }
+    }
+
+    /// One text request's committed pixels: background cell first (for image
+    /// text), then glyph ink, under the same clip and damage rules as fills.
+    fn paint_text_glyphs(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        background: Option<Rect>,
+        glyphs: &[crate::font::TextGlyph<'_>],
+        major: u8,
+    ) {
+        let clips = self.child_clip_rects(drawable);
+        let clip_region = self
+            .windows
+            .contains_key(&drawable)
+            .then(|| self.effective_clip_region(drawable));
+        let mut rects: Vec<Rect> = Vec::new();
+        if let Some(rect) = background {
+            if rect.width > 0 && rect.height > 0 {
+                rects.push(rect);
+            }
+        }
+        for text in glyphs {
+            let width = i32::from(text.glyph.right) - i32::from(text.glyph.left);
+            let height = text.glyph.height();
+            if width <= 0 || height <= 0 {
+                continue;
+            }
+            rects.push(Rect {
+                x: saturating_i16(text.x),
+                y: saturating_i16(text.top),
+                width: width.min(u16::MAX as i32) as u16,
+                height: height.min(u16::MAX as i32) as u16,
+            });
+        }
+        let damage_region = self.fill_damage_region(
+            drawable,
+            gc_clip,
+            &FillShape::Rectangles(&rects),
+            &clips,
+            clip_region.as_ref(),
+        );
+        let covered = |x: i32, y: i32| {
+            clips.iter().any(|clip| clip.contains(x, y))
+                || clip_region
+                    .as_ref()
+                    .map(|region| !region.contains(x, y))
+                    .unwrap_or(false)
+                || gc_clip
+                    .map(|clip| !clip.region.contains(x - clip.x, y - clip.y))
+                    .unwrap_or(false)
+        };
+        if let Some(window) = self.windows.get_mut(&drawable) {
+            crate::font::paint_text(
+                &mut window.pixels,
+                window.width,
+                window.height,
+                gc,
+                background,
+                glyphs,
+                &covered,
+                PIXEL_MASK,
+            );
+            self.host_draw_window(drawable, &rects);
+            self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
+            return;
+        }
+        let Some(pixmap) = self.pixmaps.get_mut(&drawable) else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, drawable, major, 0);
+            return;
+        };
+        if let Some(bitmap) = pixmap.bitmap.as_mut() {
+            bitmap.paint_text(gc, background, glyphs, &covered);
+        } else if let Some(shared) = pixmap.shared.as_mut() {
+            let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
+            crate::font::paint_text(
+                shared,
+                width,
+                height,
+                gc,
+                background,
+                glyphs,
+                &covered,
+                depth_mask(depth),
+            );
+        } else {
+            let mask = depth_mask(pixmap.depth);
+            crate::font::paint_text(
+                &mut *pixmap.pixels.borrow_mut(),
+                pixmap.width,
+                pixmap.height,
+                gc,
+                background,
+                glyphs,
+                &covered,
+                mask,
+            );
+        }
+        self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
+    }
+
     fn create_pixmap(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_create_pixmap_request(order, frame) {
             Ok(request) => request,
@@ -3944,6 +4460,16 @@ impl Server {
             self.send_error(id, code, sequence, bad, 55, 0);
             return;
         }
+        let font = match request.value_list.font {
+            None | Some(0) => None,
+            Some(font_id) => match self.fonts.get(&font_id) {
+                Some(resource) => Some(resource.font),
+                None => {
+                    self.send_error(id, ERROR_FONT, sequence, font_id, 55, 0);
+                    return;
+                }
+            },
+        };
         let values = GcValues {
             function: request.value_list.function,
             plane_mask: request.value_list.plane_mask,
@@ -3966,6 +4492,7 @@ impl Server {
                 gc,
                 depth: drawable_depth,
                 region_clip: None,
+                font,
             },
         );
         self.consume_grant(id, request.cid);
@@ -4009,11 +4536,29 @@ impl Server {
             subwindow_mode: request.value_list.subwindow_mode,
             graphics_exposures: request.value_list.graphics_exposures,
         };
+        // A mask without GCFont leaves the GC's font alone; only a named
+        // value replaces it, so an unrelated attribute change cannot turn a
+        // text GC fontless (C-157).
+        let font = match request.value_list.font {
+            None => None,
+            Some(0) => Some(None),
+            Some(font_id) => match self.fonts.get(&font_id) {
+                Some(resource) => Some(Some(resource.font)),
+                None => {
+                    self.send_error(id, ERROR_FONT, sequence, font_id, 56, 0);
+                    return;
+                }
+            },
+        };
         let Some(resource) = self.gcs.get_mut(&request.gc) else {
             return;
         };
         if let Err((code, bad)) = apply_gc_values(&mut resource.gc, &values) {
             self.send_error(id, code, sequence, bad, 56, 0);
+            return;
+        }
+        if let Some(font) = font {
+            resource.font = font;
         }
     }
 
@@ -4750,6 +5295,8 @@ impl Server {
             || self.pixmaps.contains_key(&xid)
             || self.gcs.contains_key(&xid)
             || self.colormaps.contains_key(&xid)
+            || self.fonts.contains_key(&xid)
+            || self.cursors.contains_key(&xid)
             || self.pictures.contains_key(&xid)
             || self.regions.contains_key(&xid)
             || self.damage_monitors.contains_key(&xid)
@@ -5000,6 +5547,21 @@ impl Server {
             }
         }
         self.gcs.retain(|_, gc| gc.owner != id);
+        self.fonts.retain(|_, font| font.owner != id);
+        let retired_cursors: Vec<u32> = self
+            .cursors
+            .iter()
+            .filter(|(_, cursor)| cursor.owner == id)
+            .map(|(cursor, _)| *cursor)
+            .collect();
+        for cursor_id in retired_cursors {
+            self.cursors.remove(&cursor_id);
+            for window in self.windows.values_mut() {
+                if window.cursor == cursor_id {
+                    window.cursor = 0;
+                }
+            }
+        }
         self.regions.retain(|_, region| region.owner != id);
         self.drop_client_damage(id);
         self.xi2_client_gone(id);
@@ -5040,6 +5602,101 @@ impl<'a> FillShape<'a> {
             FillShape::Polygon(_) => None,
         }
     }
+}
+
+/// One `PolyText8` item: a font shift or a byte string with its signed
+/// advance adjustment.  Font shifts carry a big-endian font ID on the wire
+/// regardless of the connection order.
+enum TextItem<'a> {
+    Font(&'static crate::font::CatalogFont),
+    Text { chars: &'a [u8], delta: i32 },
+}
+
+enum TextItemError {
+    Length,
+    Font(u32),
+}
+
+fn parse_text_items<'a>(
+    items: &'a [u8],
+    fonts: &BTreeMap<u32, FontResource>,
+) -> Result<Vec<TextItem<'a>>, TextItemError> {
+    let mut parsed = Vec::new();
+    let mut at = 0;
+    // The request pads the item list to a 4-byte boundary; a tail shorter
+    // than an item header is that padding, not an item (C-157).  Only a
+    // declared item length that overruns the request is `BadLength`.
+    while items.len() - at > 2 {
+        let length = items[at] as usize;
+        if length == 255 {
+            let Some(id) = items.get(at + 1..at + 5) else {
+                return Err(TextItemError::Length);
+            };
+            let font_id = u32::from_be_bytes([id[0], id[1], id[2], id[3]]);
+            let Some(resource) = fonts.get(&font_id) else {
+                return Err(TextItemError::Font(font_id));
+            };
+            parsed.push(TextItem::Font(resource.font));
+            at += 5;
+            continue;
+        }
+        let Some(body) = items.get(at..at + 2 + length) else {
+            return Err(TextItemError::Length);
+        };
+        parsed.push(TextItem::Text {
+            chars: &body[2..],
+            delta: i32::from(body[1] as i8),
+        });
+        at += 2 + length;
+    }
+    Ok(parsed)
+}
+
+fn charinfo(bounds: crate::font::Bounds) -> CHARINFO {
+    CHARINFO {
+        left_side_bearing: bounds.left,
+        right_side_bearing: bounds.right,
+        character_width: bounds.width,
+        ascent: bounds.ascent,
+        descent: bounds.descent,
+        attributes: bounds.attributes,
+    }
+}
+
+fn saturating_i16(value: i32) -> i16 {
+    value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// Cursor-space rows for one glyph: source ink shifted to the hot spot and
+/// clipped to the cursor bitmap.
+fn cursor_rows(
+    glyph: &'static crate::font::CatalogGlyph,
+    width: u16,
+    height: u16,
+    x_hot: i32,
+    y_hot: i32,
+) -> Vec<u32> {
+    let mut rows = vec![0u32; height as usize];
+    let ink_width = i32::from(glyph.right) - i32::from(glyph.left);
+    for (row, bits) in glyph.rows.iter().enumerate() {
+        let target_row = y_hot + row as i32;
+        if target_row < 0 || target_row >= i32::from(height) {
+            continue;
+        }
+        let mut shifted = 0u32;
+        for column in 0..ink_width.max(0) {
+            if bits & (1 << column) == 0 {
+                continue;
+            }
+            let target_column = x_hot + column;
+            if target_column < 0 || target_column >= i32::from(width) {
+                continue;
+            }
+            shifted |= 1 << target_column;
+        }
+        rows[target_row as usize] |= shifted;
+    }
+    rows
 }
 
 fn arc_bounding_rect(arc: &Arc) -> Rect {

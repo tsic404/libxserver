@@ -8,6 +8,7 @@
 pub mod allocation_exhaustion;
 pub mod allocation_reuse;
 pub mod chost;
+pub mod core_fonts;
 pub mod core_only_profile;
 pub mod core_wire;
 pub mod damage_protocol;

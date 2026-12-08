@@ -175,3 +175,14 @@ extension XInputExtension:XIChangeCursor
 extension XInputExtension:XIGetClientPointer
 extension XInputExtension:XIGrabDevice
 extension XInputExtension:XIUngrabDevice
+
+# G13 bounded core bitmap fonts (C-157).  OpenFont resolves the shipped
+# catalog by alias or XLFD pattern; ListFonts names the same catalog without
+# adding the ListFontsWithInfo listing service (C-8).
+core OpenFont
+core CloseFont
+core QueryFont
+core PolyText8
+core ImageText8
+core CreateGlyphCursor
+core FreeCursor

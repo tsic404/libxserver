@@ -14,6 +14,8 @@ pub mod bitmap;
 pub mod damage;
 pub mod draw;
 pub mod embed;
+pub(crate) mod font;
+mod font_data;
 pub mod host;
 pub mod input;
 pub mod poll;
