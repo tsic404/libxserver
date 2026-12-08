@@ -36,12 +36,13 @@ use xserver_wire::generated::core::{
     GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryBestSizeReply,
     QueryColorsReply, QueryExtensionReply, QueryTreeReply, TranslateCoordinatesReply,
     CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
-    CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, ERROR_ALLOC,
-    ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT, ERROR_IDCHOICE,
-    ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE,
-    ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
-    EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FILL_STYLE, GC_FOREGROUND, GC_FUNCTION,
-    GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
+    CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, CW_SAVE_UNDER,
+    ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_GCONTEXT,
+    ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_PIXMAP, ERROR_REQUEST,
+    ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE,
+    EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_FILL_STYLE,
+    GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED, GC_PLANE_MASK,
+    GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -79,6 +80,7 @@ pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_BORDER_PIXEL
     | CW_BIT_GRAVITY
     | CW_OVERRIDE_REDIRECT
+    | CW_SAVE_UNDER
     | CW_EVENT_MASK
     | CW_COLORMAP;
 /// `ChangeWindowAttributes` keeps the G2 attribute set, the core
@@ -167,6 +169,8 @@ pub(crate) struct Window {
     pub(crate) input_only: bool,
     pub(crate) mapped: bool,
     pub(crate) override_redirect: bool,
+    /// `CWSaveUnder` creation hint; reported back, saves no pixels (C-161).
+    pub(crate) save_under: bool,
     /// Creation-time `BitGravity`; C-53 windows omit it and report Forget.
     pub(crate) bit_gravity: u8,
     pub(crate) background_pixel: u32,
@@ -462,6 +466,7 @@ impl Server {
             input_only: false,
             mapped: true,
             override_redirect: false,
+            save_under: false,
             bit_gravity: 0,
             background_pixel: 0,
             border_pixel: 0,
@@ -2522,6 +2527,14 @@ impl Server {
                 return;
             }
         }
+        let save_under = match request.value_list.save_under {
+            None | Some(0) => false,
+            Some(1) => true,
+            Some(value) => {
+                self.send_error(id, ERROR_VALUE, sequence, value, 1, 0);
+                return;
+            }
+        };
         if request.width == 0 || request.height == 0 {
             self.send_error(id, ERROR_VALUE, sequence, request.width as u32, 1, 0);
             return;
@@ -2558,6 +2571,7 @@ impl Server {
             input_only,
             mapped: false,
             override_redirect,
+            save_under,
             bit_gravity,
             background_pixel: background,
             border_pixel: border,
@@ -3381,7 +3395,7 @@ impl Server {
                 win_gravity: 1,
                 backing_planes: 0xFFFF_FFFF,
                 backing_pixel: 0,
-                save_under: 0,
+                save_under: u8::from(window.save_under),
                 // A client map is bound but never installed; the setup
                 // default keeps its installed true (C-151).
                 map_is_installed: u8::from(

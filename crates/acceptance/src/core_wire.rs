@@ -11,6 +11,7 @@ pub const CW_BACK_PIXEL: u32 = 1 << 1;
 pub const CW_BORDER_PIXEL: u32 = 1 << 3;
 pub const CW_BIT_GRAVITY: u32 = 1 << 4;
 pub const CW_OVERRIDE_REDIRECT: u32 = 1 << 9;
+pub const CW_SAVE_UNDER: u32 = 1 << 10;
 pub const CW_EVENT_MASK: u32 = 1 << 11;
 pub const CW_COLORMAP: u32 = 1 << 13;
 pub const CW_CURSOR: u32 = 1 << 14;
@@ -53,6 +54,7 @@ pub struct WindowAttributes {
     pub border_pixel: Option<u32>,
     pub bit_gravity: Option<u32>,
     pub override_redirect: Option<bool>,
+    pub save_under: Option<bool>,
     pub event_mask: Option<u32>,
     pub colormap: Option<u32>,
     pub cursor: Option<u32>,
@@ -66,6 +68,7 @@ impl Default for WindowAttributes {
             border_pixel: None,
             bit_gravity: None,
             override_redirect: None,
+            save_under: None,
             event_mask: None,
             colormap: None,
             cursor: None,
@@ -94,6 +97,10 @@ fn attribute_mask_and_values(order: Order, attributes: &WindowAttributes) -> (u3
     }
     if let Some(value) = attributes.override_redirect {
         mask |= CW_OVERRIDE_REDIRECT;
+        values.push(u32::from(value));
+    }
+    if let Some(value) = attributes.save_under {
+        mask |= CW_SAVE_UNDER;
         values.push(u32::from(value));
     }
     if let Some(value) = attributes.event_mask {
