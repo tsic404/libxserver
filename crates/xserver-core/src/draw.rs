@@ -7,12 +7,20 @@ pub struct Gc {
     pub plane_mask: u32,
     pub foreground: u32,
     pub background: u32,
-    /// `FillStyle` committed by `CreateGC`/`ChangeGC`; 0 is the only
-    /// style thin lines admit, while fills keep C-147's `Tiled` form
-    /// (C-147, C-199).
+    /// `FillStyle` committed by `CreateGC`/`ChangeGC`; 0 is solid, and a
+    /// depth-24 drawable also admits 1 with one explicit 2x2 tile (C-147,
+    /// C-192). Painting under `Tiled` is refused, so tile pixels never reach
+    /// a draw.
     pub fill_style: u8,
     /// Whether `CopyArea` emits `GraphicsExposure`/`NoExposure` (C-147).
     pub graphics_exposures: bool,
+    /// Admitted line width and cap style pair (C-193); `0`/`1` are the
+    /// defaults of a GC created without those fields.
+    pub line_width: u16,
+    pub cap_style: u8,
+    /// Whether `CreateGC` bound a live tile.  Painting under `Tiled` with a
+    /// bound tile is refused (C-194), so the tiles never reach a draw.
+    pub has_tile: bool,
 }
 
 impl Default for Gc {
@@ -24,6 +32,9 @@ impl Default for Gc {
             background: 0,
             fill_style: 0,
             graphics_exposures: true,
+            line_width: 0,
+            cap_style: 1,
+            has_tile: false,
         }
     }
 }
@@ -34,6 +45,17 @@ pub struct Rect {
     pub y: i16,
     pub width: u16,
     pub height: u16,
+}
+
+/// A rectangle whose origin is not limited to the protocol's signed 16-bit
+/// wire fields, so `PolyRectangle` keeps wide coordinates until fill and
+/// damage computation (C-195).
+#[derive(Clone, Copy, Debug)]
+pub struct WideRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +120,42 @@ pub fn fill_rectangles<P, F>(
         let y0 = rectangle.y.max(0) as i32;
         let x1 = (rectangle.x as i32 + rectangle.width as i32).min(drawable_width as i32);
         let y1 = (rectangle.y as i32 + rectangle.height as i32).min(drawable_height as i32);
+        for y in y0..y1 {
+            let row = y as usize * drawable_width as usize;
+            for x in x0..x1 {
+                if covered(x, y) {
+                    continue;
+                }
+                let index = row + x as usize;
+                let destination = pixels.pixel(index) & mask;
+                let result = gx(gc.function, source, destination) & mask;
+                pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+            }
+        }
+    }
+}
+
+/// Fill each wide rectangle in request order under the same GC, clipping and
+/// overlap rules as [`fill_rectangles`] (C-195).
+pub fn fill_wide_rectangles<P, F>(
+    pixels: &mut P,
+    drawable_width: u16,
+    drawable_height: u16,
+    gc: &Gc,
+    rectangles: &[WideRect],
+    covered: F,
+    mask: u32,
+) where
+    P: PixelStore + ?Sized,
+    F: Fn(i32, i32) -> bool,
+{
+    let plane = gc.plane_mask & mask;
+    let source = gc.foreground & plane;
+    for rectangle in rectangles {
+        let x0 = rectangle.x.max(0);
+        let y0 = rectangle.y.max(0);
+        let x1 = (rectangle.x.saturating_add(rectangle.width as i32)).min(drawable_width as i32);
+        let y1 = (rectangle.y.saturating_add(rectangle.height as i32)).min(drawable_height as i32);
         for y in y0..y1 {
             let row = y as usize * drawable_width as usize;
             for x in x0..x1 {

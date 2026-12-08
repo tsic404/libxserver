@@ -923,6 +923,36 @@ pub fn encode_echo32_reply(order: ByteOrder, sequence: u16, value: &Echo32Reply)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FakeInputRequest {
+    pub type_: u8,
+    pub detail: u8,
+    pub time: u32,
+    pub root: u32,
+    pub rootX: i16,
+    pub rootY: i16,
+    pub deviceid: u8,
+}
+
+pub fn decode_fake_input_request(order: ByteOrder, frame: &[u8]) -> WireResult<FakeInputRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(9)?;
+    let type_ = c.read_u8()?;
+    let detail = c.read_u8()?;
+    c.skip(2)?;
+    let time = c.read_u32()?;
+    let root = c.read_u32()?;
+    c.skip(8)?;
+    let rootX = c.read_i16()?;
+    let rootY = c.read_i16()?;
+    c.skip(7)?;
+    let deviceid = c.read_u8()?;
+    c.expect_end()?;
+    Ok(FakeInputRequest { type_, detail, time, root, rootX, rootY, deviceid })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FetchRegionRequest {
     pub region: u32,
 }
@@ -1801,49 +1831,6 @@ pub fn encode_get_screen_size_range_reply(order: ByteOrder, sequence: u16, value
     w.write_u16(value.max_width)?;
     w.write_u16(value.max_height)?;
     w.pad(16)?;
-    Ok(w.finish())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GetVersionRequest {
-    pub client_major_version: u16,
-    pub client_minor_version: u16,
-}
-
-pub fn decode_get_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetVersionRequest> {
-    let mut c = Cursor::new(frame, order);
-    let _header = c.request_header(0, true)?;
-    c.require_units(2)?;
-    let client_major_version = c.read_u16()?;
-    let client_minor_version = c.read_u16()?;
-    c.expect_end()?;
-    Ok(GetVersionRequest { client_major_version, client_minor_version })
-}
-
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GetVersionReply {
-    pub server_major_version: u16,
-    pub server_minor_version: u16,
-}
-
-pub const GET_VERSION_REPLY_MIN_BYTES: usize = 32;
-pub fn decode_get_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetVersionReply> {
-    let mut c = Cursor::new(frame, order);
-    let header = c.reply_header()?;
-    if header.extra_units != 0 { return Err(WireError::bad_length("GetVersionReply", header.extra_units)); }
-    let server_major_version = c.read_u16()?;
-    let server_minor_version = c.read_u16()?;
-    c.skip(c.remaining())?;
-    c.expect_end()?;
-    Ok(GetVersionReply { server_major_version, server_minor_version })
-}
-
-
-pub fn encode_get_version_reply(order: ByteOrder, sequence: u16, value: &GetVersionReply) -> WireResult<Vec<u8>> {
-    let mut w = Writer::reply(order, 0, sequence, 32)?;
-    w.write_u16(value.server_major_version)?;
-    w.write_u16(value.server_minor_version)?;
     Ok(w.finish())
 }
 
@@ -2910,6 +2897,49 @@ pub fn decode_union_region_request(order: ByteOrder, frame: &[u8]) -> WireResult
     Ok(UnionRegionRequest { source1, source2, destination })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetVersionRequest {
+    pub client_major_version: u16,
+    pub client_minor_version: u16,
+}
+
+pub fn decode_get_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(2)?;
+    let client_major_version = c.read_u16()?;
+    let client_minor_version = c.read_u16()?;
+    c.expect_end()?;
+    Ok(GetVersionRequest { client_major_version, client_minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetVersionReply {
+    pub server_major_version: u16,
+    pub server_minor_version: u16,
+}
+
+pub const GET_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetVersionReply", header.extra_units)); }
+    let server_major_version = c.read_u16()?;
+    let server_minor_version = c.read_u16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetVersionReply { server_major_version, server_minor_version })
+}
+
+
+pub fn encode_get_version_reply(order: ByteOrder, sequence: u16, value: &GetVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.server_major_version)?;
+    w.write_u16(value.server_minor_version)?;
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct XFixesQueryVersionRequest {

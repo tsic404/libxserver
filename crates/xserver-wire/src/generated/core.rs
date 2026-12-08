@@ -2026,6 +2026,32 @@ pub fn decode_poly_line_request(order: ByteOrder, frame: &[u8]) -> WireResult<Po
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolyRectangleRequest {
+    pub drawable: u32,
+    pub gc: u32,
+    pub rectangles: Vec<RECTANGLE>,
+}
+
+pub fn decode_poly_rectangle_request(order: ByteOrder, frame: &[u8]) -> WireResult<PolyRectangleRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(67, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("rectangles", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut rectangles = Vec::with_capacity(count);
+    for _ in 0..count {
+        rectangles.push(decode_rectangle(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(PolyRectangleRequest { drawable, gc, rectangles })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolySegmentRequest {
     pub drawable: u32,
     pub gc: u32,

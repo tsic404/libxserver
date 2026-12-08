@@ -6,7 +6,7 @@
 
 use xserver_core::profile::{
     select_with_linked, ProfileError, ENABLED_RENDER, ENABLED_SHAPE, ENABLED_XC_MISC,
-    ENABLED_XFIXES_DAMAGE, ENABLED_XKB,
+    ENABLED_XFIXES_DAMAGE, ENABLED_XKB, ENABLED_XTEST,
 };
 use xserver_core::{xkb_extension, ExtensionRegistry, Server, ServerConfig};
 
@@ -231,8 +231,15 @@ pub fn profile__advertises_xkb_only_when_selected() -> Result<(), String> {
         );
         ensure!(
             matches!(
-                select_with_linked(0x200, 0x200),
-                Err(ProfileError::UnknownBits(0x200))
+                select_with_linked(ENABLED_XTEST, 0),
+                Err(ProfileError::Unavailable("XTEST"))
+            ),
+            "{order:?} unlinked XTEST selection was accepted"
+        );
+        ensure!(
+            matches!(
+                select_with_linked(0x400, 0x400),
+                Err(ProfileError::UnknownBits(0x400))
             ),
             "{order:?} unknown selection bit was accepted"
         );
@@ -1880,6 +1887,247 @@ pub fn device_info__reports_core_keyboard_identity() -> Result<(), String> {
             state(&mut client, &mut server, order, major, xkb::CORE_KEYBOARD) == before,
             "{order:?} rejected identity reads changed the state"
         );
+    }
+    Ok(())
+}
+
+/// C-92: the reply uses the XKB wire offsets from the locked `xkb.xml`, not
+/// the core reply layout.  Two unused bytes follow the length, then the
+/// keycode bounds, and `present` sits at 12..14.  Reading the encoder and the
+/// decoder through one shared offset assumption would certify the wrong
+/// layout, so this case checks the raw bytes.
+pub fn get_map__reply_uses_the_xkb_wire_offsets() -> Result<(), String> {
+    for order in ORDERS {
+        let mut server = xkb::server();
+        let mut client = Client::connect(&mut server, order);
+        let (major, _, _) = xkb::identity(&mut client, &mut server, order)?;
+        negotiate(&mut client, &mut server, order, major)?;
+
+        let reply = client.roundtrip(&mut server, &xkb::get_map(order, major, full_map()));
+        ensure!(
+            reply.len() == 32 + order.u32(&reply[4..8]) as usize * 4,
+            "{order:?} reply length {} disagrees with the header",
+            reply.len()
+        );
+        ensure!(
+            order.u16(&reply[8..10]) == 0,
+            "{order:?} the unused word after the length is not zero"
+        );
+        ensure!(
+            reply[10] == 8 && reply[11] == 255,
+            "{order:?} keycode bounds are {}/{}",
+            reply[10],
+            reply[11]
+        );
+        ensure!(
+            order.u16(&reply[12..14]) == 0x00FF,
+            "{order:?} present at 12..14 is {:#06x}",
+            order.u16(&reply[12..14])
+        );
+        ensure!(
+            reply[14] == 0 && reply[15] == 4 && reply[16] == 4,
+            "{order:?} type counts are {}/{}/{}",
+            reply[14],
+            reply[15],
+            reply[16]
+        );
+        ensure!(
+            reply[17] == 8 && order.u16(&reply[18..20]) == 89 && reply[20] == 248,
+            "{order:?} symbol counts are {}/{}/{}",
+            reply[17],
+            order.u16(&reply[18..20]),
+            reply[20]
+        );
+    }
+    Ok(())
+}
+
+/// TC-305 / AC-194: the fixed key types report their level names only when
+/// requested, and the counts agree with the `GetMap` type widths.
+pub fn level_names__follow_the_fixed_key_types() -> Result<(), String> {
+    const EXPECTED: [&[u8]; 7] = [
+        b"Any", b"Base", b"Shift", b"Base", b"Caps", b"Base", b"Number",
+    ];
+    for (label, enabled) in [
+        ("xkb", ENABLED_XKB),
+        ("xkb+xtest", ENABLED_XKB | ENABLED_XTEST),
+    ] {
+        for order in ORDERS {
+            let mut server = session::server_with_extensions(enabled);
+            let mut client = Client::connect(&mut server, order);
+            let (major, _, _) = xkb::identity(&mut client, &mut server, order)?;
+            negotiate(&mut client, &mut server, order, major)?;
+            let lead = format!("{label} {order:?}");
+
+            // Level names alone: four count bytes and seven atoms, length 8.
+            let reply = client.roundtrip(
+                &mut server,
+                &xkb::get_names(order, major, xkb::CORE_KEYBOARD, xkb::NAME_KT_LEVEL_NAMES),
+            );
+            ensure!(
+                reply[0] == 1 && reply.len() == 64,
+                "{lead}: level-only reply {} bytes",
+                reply.len()
+            );
+            ensure!(
+                order.u32(&reply[4..8]) == 8,
+                "{lead}: level-only length {}",
+                order.u32(&reply[4..8])
+            );
+            let names = xkb::names_result(order, &reply);
+            ensure!(
+                names.which == xkb::NAME_KT_LEVEL_NAMES,
+                "{lead}: level-only which {:#x}",
+                names.which
+            );
+            ensure!(
+                names.n_types == 4 && names.n_kt_levels == 7,
+                "{lead}: level-only header nTypes {} nKTLevels {}",
+                names.n_types,
+                names.n_kt_levels
+            );
+            ensure!(
+                names.level_counts == [1u8, 2, 2, 2],
+                "{lead}: level counts {:?}",
+                names.level_counts
+            );
+            ensure!(
+                names.level_names.len() == 7,
+                "{lead}: {} level atoms",
+                names.level_names.len()
+            );
+            ensure!(
+                names.type_names.is_empty()
+                    && names.group_names_atoms.is_empty()
+                    && names.key_names.is_empty(),
+                "{lead}: level-only reply carried other name data"
+            );
+
+            // The counts agree with the type widths in GetMap.
+            let types = map(
+                &mut client,
+                &mut server,
+                order,
+                major,
+                MapFields {
+                    device_spec: xkb::CORE_KEYBOARD,
+                    full: xkb::MAP_KEY_TYPES,
+                    ..MapFields::default()
+                },
+            );
+            ensure!(
+                types.present == xkb::MAP_KEY_TYPES && types.types.len() == 4 && types.length_ok,
+                "{lead}: GetMap types {:?}",
+                types.present
+            );
+            ensure!(
+                types
+                    .types
+                    .iter()
+                    .map(|key_type| key_type.num_levels)
+                    .collect::<Vec<_>>()
+                    == [1u8, 2, 2, 2],
+                "{lead}: GetMap widths {:?}",
+                types
+                    .types
+                    .iter()
+                    .map(|key_type| key_type.num_levels)
+                    .collect::<Vec<_>>()
+            );
+
+            // Each atom resolves on a second connection.
+            let mut second = Client::connect(&mut server, order);
+            let mut resolved = Vec::new();
+            for atom in &names.level_names {
+                let reply = second.roundtrip(&mut server, &core_wire::get_atom_name(order, *atom));
+                ensure!(
+                    reply[0] == 1,
+                    "{lead}: GetAtomName {atom} failed with code {}",
+                    reply[1]
+                );
+                resolved.push(core_wire::parse_atom_name(order, &reply));
+            }
+            ensure!(
+                resolved
+                    == EXPECTED
+                        .iter()
+                        .map(|name| name.to_vec())
+                        .collect::<Vec<_>>(),
+                "{lead}: level name atoms {resolved:?}"
+            );
+
+            // Requesting every defined NameDetail bit leaves the reply mask
+            // unchanged: unsupported bits are cleared, and only the level
+            // payload follows the request that keeps the level bit.
+            let supported = xkb::NAME_KEY_TYPE_NAMES
+                | xkb::NAME_KT_LEVEL_NAMES
+                | xkb::NAME_GROUP_NAMES
+                | xkb::NAME_KEY_NAMES;
+            let defined = 0x3fff_u32;
+            let reply = client.roundtrip(
+                &mut server,
+                &xkb::get_names(order, major, xkb::CORE_KEYBOARD, defined),
+            );
+            let full = xkb::names_result(order, &reply);
+            let full_len = 32
+                + full.type_names.len() * 4
+                + 4
+                + full.level_names.len() * 4
+                + full.group_names_atoms.len() * 4
+                + full.key_names.len() * 4;
+            ensure!(
+                reply.len() == full_len && order.u32(&reply[4..8]) as usize == (full_len - 32) / 4,
+                "{lead}: all-bits reply {} bytes, length {}, parsed {full_len}",
+                reply.len(),
+                order.u32(&reply[4..8])
+            );
+            ensure!(
+                full.which == supported
+                    && full.n_types == 4
+                    && full.n_kt_levels == 7
+                    && full.level_counts == [1u8, 2, 2, 2]
+                    && full.level_names == names.level_names
+                    && full.type_names.len() == 4
+                    && full.group_names_atoms.len() == 1
+                    && full.key_names.len() == 248,
+                "{lead}: all-bits reply {:?}",
+                (
+                    full.which,
+                    full.n_types,
+                    full.n_kt_levels,
+                    full.type_names.len(),
+                    full.group_names_atoms.len(),
+                    full.key_names.len()
+                )
+            );
+            let without = defined & !xkb::NAME_KT_LEVEL_NAMES;
+            let reply = client.roundtrip(
+                &mut server,
+                &xkb::get_names(order, major, xkb::CORE_KEYBOARD, without),
+            );
+            let rest = xkb::names_result(order, &reply);
+            ensure!(
+                reply.len() == full_len - 4 - full.level_names.len() * 4
+                    && order.u32(&reply[4..8]) as usize == (reply.len() - 32) / 4,
+                "{lead}: no-level reply {} bytes",
+                reply.len()
+            );
+            ensure!(
+                rest.which == supported & !xkb::NAME_KT_LEVEL_NAMES
+                    && rest.n_kt_levels == 0
+                    && rest.level_counts.is_empty()
+                    && rest.level_names.is_empty(),
+                "{lead}: cleared level bit returned level data (nKTLevels {}, which {:#x})",
+                rest.n_kt_levels,
+                rest.which
+            );
+            ensure!(
+                rest.type_names == full.type_names
+                    && rest.group_names_atoms == full.group_names_atoms
+                    && rest.key_names == full.key_names,
+                "{lead}: clearing the level bit changed other names"
+            );
+        }
     }
     Ok(())
 }

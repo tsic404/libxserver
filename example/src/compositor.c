@@ -145,6 +145,10 @@ struct xsv_surface {
     struct wl_list link;
     struct server *server;
     uint64_t id;
+    /* Mapping generation: increments on every unmapped -> mapped transition,
+     * so a remap of the same protocol id is distinguishable from the mapping
+     * that was focused before (C-167). */
+    uint64_t generation;
     struct wlr_scene_tree *tree;
     struct wlr_scene_buffer *node;
     struct node_tag tag;
@@ -178,6 +182,10 @@ struct retired_lease {
     uint64_t token;
     struct wl_event_source *timer;
 };
+/* X buttons are wire values 1..255; four 64-bit words cover every one of
+ * them, so a press of 1 and a press of 33 are tracked independently. */
+#define X_BUTTON_WORDS 4
+
 
 struct server {
     struct wl_display *wl_display;
@@ -223,7 +231,19 @@ struct server {
     struct wl_list retired_leases;
     size_t x_surface_count;
     bool seat_active;
-    int x_buttons_down;
+    /* XID most recently given X keyboard focus by the host (C-167). */
+    uint32_t focused_x_window;
+    /* Surface whose top-level XID the host last focused, and the mapping
+     * generation that held it. */
+    uint64_t focused_x_surface_id;
+    uint64_t focused_x_generation;
+    /* X-seat buttons whose press was accepted and whose release is pending.
+     * Indexed by the full wire button number, so two legal buttons never
+     * share a slot. */
+    uint64_t x_buttons_held[X_BUTTON_WORDS];
+    /* Buttons whose press reached X before the seat retired; their release
+     * must not cross to the native scene. */
+    uint64_t x_buttons_orphaned[X_BUTTON_WORDS];
     uint32_t consumed_shortcut_keys[16];
     size_t consumed_shortcut_key_count;
 
@@ -662,6 +682,66 @@ static uint32_t surface_window_id(struct server *server,
     return host_xwm_resolve(server->xwm, occluders, count, &target);
 }
 
+/* The host is the nested X session's window manager, so it also places X
+ * keyboard focus on the window it activates.  The library keeps the X focus
+ * state and its cancellation rules (C-20, C-22); the host only addresses the
+ * visible client through its own authenticated connection. */
+static struct xsv_surface *xsv_surface_by_id(struct server *server, uint64_t id) {
+    for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
+         item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        if (surface->id == id) {
+            return surface;
+        }
+    }
+    return NULL;
+}
+
+static void focus_x_surface(struct server *server, struct xsv_surface *surface) {
+    if (surface == NULL || !server->seat_active || !surface->is_mapped ||
+        surface->is_override) {
+        return;
+    }
+    /* Snapshot identity before resolving the XID: that host roundtrip
+     * dispatches XSV events, so this record may be destroyed or remapped by
+     * the time it returns. */
+    uint64_t surface_id = surface->id;
+    uint64_t generation = surface->generation;
+    uint32_t window = surface_window_id(server, surface);
+    if (window == 0) {
+        return;
+    }
+    struct xsv_surface *current = xsv_surface_by_id(server, surface_id);
+    bool same_mapping = server->seat_active && current != NULL &&
+                        current->is_mapped && !current->is_override &&
+                        current->generation == generation;
+    if (!same_mapping) {
+        trace_json(server, "\"event\":\"host_focus\",\"window\":%u,\"status\":\"FAILED\"",
+                   window);
+        return;
+    }
+    if (window == server->focused_x_window &&
+        surface_id == server->focused_x_surface_id &&
+        generation == server->focused_x_generation) {
+        return;
+    }
+    bool accepted = host_xwm_set_focus(server->xwm, window);
+    /* The focus roundtrip dispatches too: cache only the same mapping, still
+     * mapped and still under an active seat.  A remap must be focused again,
+     * and a retired surface never writes the cache back. */
+    current = accepted ? xsv_surface_by_id(server, surface_id) : NULL;
+    bool established = server->seat_active && current != NULL &&
+                       current->is_mapped && !current->is_override &&
+                       current->generation == generation;
+    if (established) {
+        server->focused_x_window = window;
+        server->focused_x_surface_id = surface_id;
+        server->focused_x_generation = generation;
+    }
+    trace_json(server, "\"event\":\"host_focus\",\"window\":%u,\"status\":\"%s\"",
+               window, established ? "OK" : "FAILED");
+}
+
 static void host_resize_trace(struct server *server, uint32_t window, int width,
                               int height, bool ok) {
     trace_json(server,
@@ -773,6 +853,9 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
     surface->height = height;
     surface->stacking = stacking;
     surface->is_override = is_override;
+    if (!surface->is_mapped) {
+        surface->generation++;
+    }
     surface->is_mapped = true;
     wlr_scene_node_set_enabled(&surface->tree->node, true);
     wlr_scene_node_set_position(&surface->tree->node, x, y);
@@ -797,6 +880,14 @@ static void xsv_surface_hide(struct server *server, uint64_t id) {
             continue;
         }
         surface->is_mapped = false;
+        /* Only the target that actually held the host focus can invalidate it;
+         * an unrelated surface leaving must not let a later motion override a
+         * client's chosen child focus. */
+        if (surface->id == server->focused_x_surface_id) {
+            server->focused_x_window = 0;
+            server->focused_x_surface_id = 0;
+            server->focused_x_generation = 0;
+        }
         wlr_scene_node_set_enabled(&surface->tree->node, false);
         trace_json(server, "\"event\":\"hide\",\"surface\":%llu",
                    (unsigned long long)id);
@@ -815,6 +906,11 @@ static void xsv_surface_destroy(struct server *server, uint64_t id) {
         wl_list_remove(&surface->link);
         server->x_surface_count--;
         surface->is_mapped = false;
+        if (surface->id == server->focused_x_surface_id) {
+            server->focused_x_window = 0;
+            server->focused_x_surface_id = 0;
+            server->focused_x_generation = 0;
+        }
         trace_json(server, "\"event\":\"destroy\",\"surface\":%llu",
                    (unsigned long long)id);
         /* Destroying the subtree drops the scene's buffer reference, which
@@ -950,6 +1046,33 @@ static int handle_x_listen(int fd, uint32_t mask, void *data) {
     }
 }
 
+static bool x_buttons_has(const uint64_t words[X_BUTTON_WORDS], uint32_t button) {
+    return button < X_BUTTON_WORDS * 64 &&
+           (words[button / 64] & (UINT64_C(1) << (button % 64))) != 0;
+}
+
+static void x_buttons_put(uint64_t words[X_BUTTON_WORDS], uint32_t button,
+                          bool down) {
+    if (button >= X_BUTTON_WORDS * 64) {
+        return;
+    }
+    uint64_t bit = UINT64_C(1) << (button % 64);
+    if (down) {
+        words[button / 64] |= bit;
+    } else {
+        words[button / 64] &= ~bit;
+    }
+}
+
+static bool x_buttons_any(const uint64_t words[X_BUTTON_WORDS]) {
+    for (size_t i = 0; i < X_BUTTON_WORDS; i++) {
+        if (words[i] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* --------------------------------------------------------- seat handoff */
 
 static void deactivate_seat(struct server *server) {
@@ -967,10 +1090,19 @@ static void deactivate_seat(struct server *server) {
     trace_json(server, "\"event\":\"seat\",\"active\":false,\"status\":\"%s\"",
                status_name(status));
     server->seat_active = false;
+    /* Presses already accepted by X keep their receiver; a later release
+     * must not surface on the native scene. */
+    for (size_t i = 0; i < X_BUTTON_WORDS; i++) {
+        server->x_buttons_orphaned[i] |= server->x_buttons_held[i];
+        server->x_buttons_held[i] = 0;
+    }
     /* The library has not committed the cancellation yet; a positive-budget
      * dispatch does that before anything else (C-21). */
     xsv_pump(server);
     focus_native(server, server->focused_native);
+    server->focused_x_window = 0;
+    server->focused_x_surface_id = 0;
+    server->focused_x_generation = 0;
 }
 
 static void activate_seat(struct server *server, double x, double y) {
@@ -994,8 +1126,8 @@ static void activate_seat(struct server *server, double x, double y) {
     wlr_seat_pointer_clear_focus(server->seat);
 }
 
-static void inject_pointer(struct server *server, uint32_t kind, uint32_t button,
-                           uint32_t time) {
+static xsv_status inject_pointer(struct server *server, uint32_t kind,
+                                 uint32_t button, uint32_t time) {
     xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
         .size = sizeof(xsv_input),
         .abi_version = xsv_abi_version(),
@@ -1011,6 +1143,7 @@ static void inject_pointer(struct server *server, uint32_t kind, uint32_t button
                kind, (int)server->cursor->x, (int)server->cursor->y, button,
                status_name(status));
     xsv_pump(server);
+    return status;
 }
 
 static void inject_key(struct server *server, uint32_t keycode, bool pressed,
@@ -1074,6 +1207,20 @@ static struct wlr_surface *native_surface_at(struct server *server, double lx,
     return NULL;
 }
 
+/* Restore native pointer focus before an event is delivered after an X seat
+ * handoff; the X activation path leaves the seat without a native pointer
+ * focus, and a plain notify_button would otherwise be dropped. */
+static void enter_native_pointer(struct server *server, double lx, double ly) {
+    double sx = 0;
+    double sy = 0;
+    struct wlr_surface *surface = native_surface_at(server, lx, ly, &sx, &sy);
+    if (surface != NULL) {
+        wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
+    } else {
+        wlr_seat_pointer_clear_focus(server->seat);
+    }
+}
+
 /* --------------------------------------------------------------- cursor */
 
 /* Chrome hit: returns the surface and its chrome part, or NULL when the point
@@ -1100,9 +1247,15 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
     if (tag != NULL && tag->kind == SURFACE_KIND_X) {
         if (!server->seat_active) {
             activate_seat(server, lx, ly);
+            /* Activation dispatch may retire the surface the old tag named;
+             * resolve the target again before dereferencing it. */
+            tag = tag_at(server, lx, ly);
         }
-        inject_pointer(server, XSV_INPUT_MOTION, 0, time);
-        return;
+        if (tag != NULL && tag->kind == SURFACE_KIND_X) {
+            focus_x_surface(server, tag->owner);
+            inject_pointer(server, XSV_INPUT_MOTION, 0, time);
+            return;
+        }
     }
     if (tag != NULL && tag->kind == SURFACE_KIND_X_CHROME) {
         /* Chrome belongs to the host: it neither activates the X seat nor
@@ -1111,7 +1264,7 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
         return;
     }
     if (server->seat_active) {
-        if (server->x_buttons_down == 0 && tag != NULL &&
+        if (!x_buttons_any(server->x_buttons_held) && tag != NULL &&
             tag->kind == SURFACE_KIND_NATIVE) {
             /* No button held: hand the seat back to the native scene. */
             deactivate_seat(server);
@@ -1163,6 +1316,39 @@ static void handle_chrome_press(struct server *server, struct xsv_surface *surfa
     host_resize_begin(server, surface, lx, ly);
 }
 
+/* The X seat can lose its last surface while a button is in flight: deliver
+ * the event to the native scene instead of recording it as held.  Without a
+ * native surface under the cursor there is no receiver, so record that and
+ * drop the event instead of claiming a native route. */
+static void deliver_native_button(struct server *server,
+                                  const struct wlr_pointer_button_event *event) {
+    double sx = 0;
+    double sy = 0;
+    struct node_tag *tag = tag_at(server, server->cursor->x, server->cursor->y);
+    uint32_t action = event->state == WL_POINTER_BUTTON_STATE_PRESSED ? 2 : 3;
+    struct wlr_surface *surface =
+        native_surface_at(server, server->cursor->x, server->cursor->y, &sx, &sy);
+    if (surface == NULL) {
+        trace_json(server,
+                   "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"none\","
+                   "\"action\":%u,\"x\":%d,\"y\":%d,\"button\":%u",
+                   action, (int)server->cursor->x, (int)server->cursor->y,
+                   event->button);
+        return;
+    }
+    wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
+    wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button,
+                                   event->state);
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && tag != NULL) {
+        focus_toplevel(toplevel_from_tag(tag));
+    }
+    trace_json(server,
+               "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"native\","
+               "\"action\":%u,\"x\":%d,\"y\":%d,\"button\":%u",
+               action, (int)server->cursor->x, (int)server->cursor->y,
+               event->button);
+}
+
 static void server_cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_button);
     struct wlr_pointer_button_event *event = data;
@@ -1185,21 +1371,64 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         }
         return;
     }
+    uint32_t button = event->button;
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        /* A fresh press owns the button again. */
+        x_buttons_put(server->x_buttons_orphaned, button, false);
+    } else if (x_buttons_has(server->x_buttons_orphaned, button)) {
+        /* The press reached X before the seat retired; keep the release with
+         * that receiver instead of handing it to the native scene. */
+        x_buttons_put(server->x_buttons_orphaned, button, false);
+        trace_json(server,
+                   "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"none\",\"action\":3,"
+                   "\"x\":%d,\"y\":%d,\"button\":%u",
+                   (int)server->cursor->x, (int)server->cursor->y, event->button);
+        return;
+    }
     if ((tag != NULL && tag->kind == SURFACE_KIND_X) || server->seat_active) {
         if (!server->seat_active) {
             activate_seat(server, server->cursor->x, server->cursor->y);
+            tag = tag_at(server, server->cursor->x, server->cursor->y);
         }
-        if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-            server->x_buttons_down++;
-        } else if (server->x_buttons_down > 0) {
-            server->x_buttons_down--;
+        if (tag != NULL && tag->kind == SURFACE_KIND_X) {
+            focus_x_surface(server, tag->owner);
+            /* DESTROY/HIDE produced by the focus requests may still be in the
+             * event queue; drain it before deciding the route. */
+            xsv_pump(server);
         }
-        inject_pointer(server,
-                       event->state == WL_POINTER_BUTTON_STATE_PRESSED
-                           ? XSV_INPUT_BUTTON_PRESS
-                           : XSV_INPUT_BUTTON_RELEASE,
-                       event->button, event->time_msec);
+        if (!server->seat_active) {
+            /* The focus roundtrip retired the X target. */
+            deliver_native_button(server, event);
+            return;
+        }
+        xsv_status injected = inject_pointer(
+            server, event->state == WL_POINTER_BUTTON_STATE_PRESSED
+                        ? XSV_INPUT_BUTTON_PRESS
+                        : XSV_INPUT_BUTTON_RELEASE,
+            event->button, event->time_msec);
+        if (!server->seat_active) {
+            if (injected == XSV_OK) {
+                /* embed applies the input before the retire, so X already
+                 * received this event; keep it with that receiver. */
+                x_buttons_put(server->x_buttons_orphaned, button,
+                              event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+                return;
+            }
+            /* The injection was refused and the X target retired: nothing
+             * reached X, so this event belongs to the native scene. */
+            deliver_native_button(server, event);
+            return;
+        }
+        if (injected == XSV_OK) {
+            x_buttons_put(server->x_buttons_held, button,
+                          event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+        }
         return;
+    }
+    if (server->seat->pointer_state.focused_surface == NULL) {
+        /* A handoff from the X seat clears the native pointer focus; restore
+         * the surface under the cursor so this button has a receiver. */
+        enter_native_pointer(server, server->cursor->x, server->cursor->y);
     }
     wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button,
                                    event->state);
@@ -1771,6 +2000,7 @@ static bool extension_bit(const char *name, uint32_t *bit) {
         {"randr", XSV_EXTENSION_RANDR},
         {"shm", XSV_EXTENSION_SHM},
         {"xi2", XSV_EXTENSION_XI2},
+        {"xtest", XSV_EXTENSION_XTEST},
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(name, names[i].name) == 0) {
@@ -1917,7 +2147,8 @@ static void usage(const char *program) {
             "  --width N --height N     output size (default %d x %d)\n"
             "  --extensions LIST        comma-separated extension profile\n"
             "                           (core, xc-misc, shape, render,\n"
-            "                            xfixes-damage, present, xkb, randr, shm)\n"
+            "                            xfixes-damage, present, xkb, randr, shm,\n"
+            "                            xi2, xtest)\n"
             "  --capture-dir PATH       SIGUSR1 writes frame-N.ppm here\n"
             "  --trace PATH             write JSON-lines transitions\n"
             "  --present-delay-ms N     hold presented X frames for N ms\n"

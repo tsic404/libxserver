@@ -24,6 +24,8 @@ pub const ENABLED_RANDR: u32 = 0x40;
 pub const ENABLED_SHM: u32 = 0x80;
 /// `enabled_extensions` bit selecting XInput 2.0 for the nested seat (C-174).
 pub const ENABLED_XI2: u32 = 0x100;
+/// `enabled_extensions` bit selecting XTEST 2.1 input tooling (C-181).
+pub const ENABLED_XTEST: u32 = 0x200;
 
 /// Linked-implementation bits.  The public mask selects extensions, while
 /// these name the implementations a build carries.  XFIXES and DAMAGE share
@@ -42,6 +44,8 @@ pub const LINKED_RANDR: u32 = 0x2000;
 pub const LINKED_SHM: u32 = 0x4000;
 /// A build without the XI2 handlers cannot serve the `xi2` selection (C-174).
 pub const LINKED_XI2: u32 = 0x8000;
+/// A build without the XTEST handlers cannot serve the selection (C-181).
+pub const LINKED_XTEST: u32 = 0x10_000;
 
 /// Bits a host may select.  Anything else is an unknown selection (C-32).
 const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
@@ -52,7 +56,8 @@ const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
     | ENABLED_XKB
     | ENABLED_RANDR
     | ENABLED_SHM
-    | ENABLED_XI2;
+    | ENABLED_XI2
+    | ENABLED_XTEST;
 
 /// Every implementation this artifact carries.
 const LINKED_BITS: u32 = ENABLED_XC_MISC
@@ -65,7 +70,8 @@ const LINKED_BITS: u32 = ENABLED_XC_MISC
     | LINKED_XKB
     | LINKED_RANDR
     | LINKED_SHM
-    | LINKED_XI2;
+    | LINKED_XI2
+    | LINKED_XTEST;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -92,6 +98,9 @@ pub fn select_with_linked(
     if enabled & !SELECTABLE_BITS != 0 {
         return Err(ProfileError::UnknownBits(enabled & !SELECTABLE_BITS));
     }
+    // XTEST is selected independently of every other bit (C-181), but the
+    // combined selection adds the fixed-group XKB request (C-186).
+    let xtest_selected = enabled & ENABLED_XTEST != 0;
     let mut selected = Vec::new();
     if enabled & ENABLED_XC_MISC != 0 {
         if linked & ENABLED_XC_MISC == 0 {
@@ -157,7 +166,11 @@ pub fn select_with_linked(
         if linked & LINKED_XKB == 0 {
             return Err(ProfileError::Unavailable("XKEYBOARD"));
         }
-        let xkb = crate::registry::xkb_extension();
+        let xkb = if xtest_selected {
+            crate::registry::xkb_extension_with_latch_lock_state()
+        } else {
+            crate::registry::xkb_extension()
+        };
         if !xkb.is_complete() {
             return Err(ProfileError::Unavailable("XKEYBOARD"));
         }
@@ -200,6 +213,18 @@ pub fn select_with_linked(
         }
         selected.push(xinput);
         generic_selected = true;
+    }
+    if xtest_selected {
+        // The handler covers exactly its declared requests; an incomplete
+        // implementation refuses the whole selection (C-181).
+        if linked & LINKED_XTEST == 0 {
+            return Err(ProfileError::Unavailable("XTEST"));
+        }
+        let xtest = crate::registry::xtest_extension();
+        if !xtest.is_complete() {
+            return Err(ProfileError::Unavailable("XTEST"));
+        }
+        selected.push(xtest);
     }
     if generic_selected {
         selected.push(crate::registry::generic_event_extension());

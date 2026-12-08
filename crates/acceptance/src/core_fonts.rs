@@ -600,17 +600,22 @@ pub fn paints_ink_advances_and_image_background() -> Result<(), String> {
             &poly_text8(order, poly, poly_gc, 0, 11, &items),
         );
         let data = read_bitmap(&mut client, &mut server, order, poly, 16, 13);
+        // The first item's delta of 3 moves the pen before "A", so its ink is
+        // at x=5 and "B" follows at x=12 (C-197).
         ensure!(
-            bitmap_bit(&data, 16, 2, 4),
-            "{order:?} PolyText8 'A' ink missing"
+            bitmap_bit(&data, 16, 5, 4),
+            "{order:?} PolyText8 delta did not move the first item"
         );
-        // The first item's delta of 3 moves "B" from x=6 to x=9.
+        ensure!(
+            !bitmap_bit(&data, 16, 2, 4),
+            "{order:?} PolyText8 drew before its item delta"
+        );
         ensure!(
             bitmap_bit(&data, 16, 9, 4),
             "{order:?} PolyText8 delta ignored"
         );
         ensure!(
-            !bitmap_bit(&data, 16, 13, 4),
+            !bitmap_bit(&data, 16, 6, 4),
             "{order:?} PolyText8 delta misplaced"
         );
 
@@ -945,41 +950,49 @@ pub fn fixed_alias_items__keep_ink_and_deltas_through_the_live_gc() -> Result<()
             ),
         );
 
-        // Four label bytes in two items, each with its own delta. The 6-pixel
-        // advance puts "LU" at columns 0 and 6; the first delta moves "WE" to
-        // 16 and 22 instead of 12 and 18.
+        // C-197: each item's delta moves the pen before its own text.  A
+        // 6-pixel advance and the 4-pixel first delta put "LU" at columns 4
+        // and 10; the pen ends at 16, so the 3-pixel second delta puts "WE"
+        // at 19 and 25.
         let mut label = text_item(b"LU", 4);
         label.extend(text_item(b"WE", 3));
         client.send_and_pump(&mut server, &poly_text8(order, drawn, gc, 0, 11, &label));
         let bitmap = read_bitmap(&mut client, &mut server, order, drawn, WIDTH, HEIGHT);
 
-        for (index, cell) in [0u16, 6, 16, 22].into_iter().enumerate() {
+        for (index, cell) in [4u16, 10, 19, 25].into_iter().enumerate() {
             ensure!(
                 (0..HEIGHT).any(|y| (cell..cell + 6).any(|x| !bitmap_bit(&bitmap, WIDTH, x, y))),
                 "{order:?} label cell {index} at column {cell} carries no ink"
             );
         }
         ensure!(
-            (0..HEIGHT).all(|y| (12..16).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))),
-            "{order:?} the first item delta did not move the second item four columns"
+            (0..HEIGHT).all(|y| (0..4).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))
+                && (16..19).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))),
+            "{order:?} an item delta did not move only its own text"
         );
         ensure!(
-            (0..HEIGHT).all(|y| (28..WIDTH).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))),
+            (0..HEIGHT).all(|y| (31..WIDTH).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))),
             "{order:?} the label wrote past its four cells"
         );
 
-        // The second item's delta only moves what would follow it, so the same
-        // four bytes with a different trailing delta draw the same ink.
-        let mut zero_trailing = text_item(b"LU", 4);
-        zero_trailing.extend(text_item(b"WE", 0));
+        // Zeroing the second item's delta leaves "LU" where it was and pulls
+        // "WE" back three columns, so each delta belongs to its own item.
+        let mut zero_second = text_item(b"LU", 4);
+        zero_second.extend(text_item(b"WE", 0));
         client.send_and_pump(
             &mut server,
-            &poly_text8(order, trailing, gc, 0, 11, &zero_trailing),
+            &poly_text8(order, trailing, gc, 0, 11, &zero_second),
         );
-        let same = read_bitmap(&mut client, &mut server, order, trailing, WIDTH, HEIGHT);
+        let pulled = read_bitmap(&mut client, &mut server, order, trailing, WIDTH, HEIGHT);
+        for (index, cell) in [4u16, 10, 16, 22].into_iter().enumerate() {
+            ensure!(
+                (0..HEIGHT).any(|y| (cell..cell + 6).any(|x| !bitmap_bit(&pulled, WIDTH, x, y))),
+                "{order:?} zero second delta cell {index} at column {cell} carries no ink"
+            );
+        }
         ensure!(
-            same == bitmap,
-            "{order:?} the trailing item delta moved the label's own ink"
+            (0..HEIGHT).all(|y| (28..WIDTH).all(|x| bitmap_bit(&pulled, WIDTH, x, y))),
+            "{order:?} zero second delta wrote past its four cells"
         );
 
         // Close the font ID and repeat the same label through its live GC.

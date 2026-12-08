@@ -72,6 +72,7 @@ pub const MAP_VIRTUAL_MOD_MAP: u16 = 1 << 7;
 
 // NameDetail bits.
 pub const NAME_KEYCODES: u32 = 1 << 0;
+pub const NAME_KT_LEVEL_NAMES: u32 = 1 << 7;
 pub const NAME_KEY_TYPE_NAMES: u32 = 1 << 6;
 pub const NAME_INDICATOR_NAMES: u32 = 1 << 8;
 pub const NAME_KEY_NAMES: u32 = 1 << 9;
@@ -722,7 +723,10 @@ pub struct NamesReply {
     pub virtual_mods: u16,
     pub first_key: u8,
     pub n_keys: u8,
+    pub n_kt_levels: u16,
     pub type_names: Vec<u32>,
+    pub level_counts: Vec<u8>,
+    pub level_names: Vec<u32>,
     pub group_names_atoms: Vec<u32>,
     pub key_names: Vec<[u8; 4]>,
 }
@@ -738,6 +742,23 @@ pub fn names_result(order: Order, reply: &[u8]) -> NamesReply {
         for _ in 0..n_types {
             type_names.push(order.u32(&reply[offset..offset + 4]));
             offset += 4;
+        }
+    }
+    let mut level_counts = Vec::new();
+    let mut level_names = Vec::new();
+    if which & NAME_KT_LEVEL_NAMES != 0 {
+        for _ in 0..n_types {
+            level_counts.push(reply[offset]);
+            offset += 1;
+        }
+        while (offset - 32) % 4 != 0 {
+            offset += 1;
+        }
+        for count in &level_counts {
+            for _ in 0..*count {
+                level_names.push(order.u32(&reply[offset..offset + 4]));
+                offset += 4;
+            }
         }
     }
     let mut group_names_atoms = Vec::new();
@@ -769,7 +790,10 @@ pub fn names_result(order: Order, reply: &[u8]) -> NamesReply {
         virtual_mods: order.u16(&reply[16..18]),
         first_key: reply[18],
         n_keys,
+        n_kt_levels: order.u16(&reply[26..28]),
         type_names,
+        level_counts,
+        level_names,
         group_names_atoms,
         key_names,
     }

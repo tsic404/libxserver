@@ -33,6 +33,8 @@ core FreeGC
 # C-199).
 core FillPoly
 core PolyFillRectangle
+# G13 calculator button outlines (C-195).
+core PolyRectangle
 core PolyFillArc
 core PolyLine
 core PolySegment
@@ -69,7 +71,7 @@ core QueryExtension
 extension Echo32
 
 # Standard XC-MISC 1.1 (vendor/xcb-proto-1.17.0/src/xc_misc.xml).
-extension GetVersion
+extension XC-MISC:GetVersion
 extension GetXIDRange
 extension GetXIDList
 
@@ -190,6 +192,13 @@ extension XInputExtension:XIChangeCursor
 extension XInputExtension:XIGetClientPointer
 extension XInputExtension:XIGrabDevice
 extension XInputExtension:XIUngrabDevice
+
+# XTEST 2.1 input tooling subset (vendor/xcb-proto-1.17.0/src/xtest.xml, C-181).
+# `CompareCursor` (1) and `GrabControl` (3) stay outside the admitted set and
+# answer BadRequest; `FakeInput` (2) carries one core event description.  The
+# version exchange is hand-encoded from the same XML: `GetVersion` also exists
+# in XC-MISC, and the generator's collision prefix would rename that codec.
+extension FakeInput
 
 # G13 bounded core bitmap fonts (C-157).  OpenFont resolves the shipped
 # catalog by alias or XLFD pattern; ListFonts names the same catalog without

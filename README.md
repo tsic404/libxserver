@@ -34,6 +34,11 @@ feedback.
 G9 adds the XKEYBOARD 1.0 read subset: one static single-group keyboard, map,
 name, control, compatibility and indicator reads, committed `GetState`
 snapshots, and `StateNotify` for clients that select it.
+The input tooling addendum adds the fixed core keyboard reads
+(`GetModifierMapping` and `GetKeyboardMapping`), the opt-in XTEST 2.1 input
+tooling subset, and the combined XKEYBOARD group lock the tooling needs. The
+default-map color addendum adds bounded `AllocColor`/`AllocNamedColor` over
+the C-60 TrueColor visual and the XKB `KTLevelNames` read.
 
 The startup subset adds atom and property requests, the depth-1 `XYPixmap`
 upload, startup window attributes, `ClearArea`, `MapSubwindows`, default-map
@@ -152,6 +157,23 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   group-1 map and modifier table, names in the shared atom table, committed
   state reads, and selected `StateNotify`; write requests and other excluded
   minors return `BadRequest`.
+- `GetModifierMapping` (119) and `GetKeyboardMapping` (101) are served in
+  every profile: the fixed eight-pair modifier map and two level-ordered
+  symbols per keycode over 8–255, readable before the seat is active, with the
+  setters still `BadRequest`; the unit cases live in
+  `tests/keyboard_mapping.rs`.
+- `AllocColor` (84) and `AllocNamedColor` (85) are served in every profile on
+  the setup default map: numeric components round to the nearest eight-bit
+  channel and named colors come from the locked X.Org rgb 1.1.0 table with
+  ASCII case folding; neither request reserves a cell or XID, and the default
+  map's `QueryColors` still rejects an allocated pixel; the unit cases live in
+  `tests/color_allocation.rs`.
+- The `xtest` profile registers the XTEST 2.1 subset: `GetVersion` reports 2.1
+  and `FakeInput` commits one immediate core key, button or clamped motion
+  event through the same seat authority, focus, grabs and state as host input,
+  with duplicate presses and unmatched releases ignored; with `xkb` also
+  selected the fixed-group `LatchLockState` is admitted as a void no-op. The
+  unit cases live in `tests/xtest_extension.rs`.
 - The `randr` profile registers the RANDR 1.6 static read subset: seventeen
   admitted requests over one fixed output, CRTC, mode and monitor derived from
   the configured root, `X11-1` in the shared atom table, negotiated framing up
@@ -191,6 +213,15 @@ AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and the G9 core startup addendum
 is pinned at `806d9e61c70badf542ec70393ab7722d22823776` (C-138–C-141;
 AC-138–AC-142). G11 is pinned at
 `9180b0d3d1cb800dd37004ef54394b36321ee271` (C-114–C-125; AC-113–AC-124). The
+core keyboard and XTEST addendum is pinned at
+`0407d9ffd73e874a681c9a8425161d6811108366` (C-179–C-186; AC-187–AC-193;
+TC-294–TC-304), and the default-map color addendum at
+`91236c74769d21b317abb4e2830a84175a6d06c2` (C-93, C-187–C-189;
+AC-194–AC-196; TC-305–TC-307), and the calculator core addendum at
+`55d1b24d1ceaf770a5d3807b1eb017051391eb55` (C-190–C-197; AC-197–AC-202;
+TC-308–TC-314), and ADR-011 wide DAMAGE (accepted) at
+`5bf9e3da8452df2fb8db383c9249f46805728a32` (C-73, C-74, C-76, C-79–C-83,
+C-195; AC-76, AC-78–AC-79, AC-201; TC-313, TC-326–TC-328). The
 declared and locked wire subset is
 [`docs/protocol-subset.md`](docs/protocol-subset.md); the public C header is
 [`include/libxserver.h`](include/libxserver.h).
@@ -204,6 +235,18 @@ The build input is the unmodified upstream release **xcb-proto 1.17.0**:
   `2c1bacd2110f4799f74de6ebb714b94cf6f80fb112316b1219480fd22562148c`
 - Vendored files: `vendor/xcb-proto-1.17.0/`
 - Per-file integrity lock: `lock/xcb-proto-1.17.0.sha256`
+
+Default-map color names come from the unmodified X.Org **rgb 1.1.0** release
+(<https://www.x.org/releases/individual/app/rgb-1.1.0.tar.xz>), vendored under
+`vendor/rgb-1.1.0/` with `lock/rgb-1.1.0.sha256`. The binary embeds that table,
+so neither host files nor locale affect a lookup.
+
+The shipped Symbol face is `symb12.bdf` from the unmodified X.Org
+**font-adobe-75dpi 1.0.4** release
+(<https://www.x.org/releases/individual/font/font-adobe-75dpi-1.0.4.tar.xz>),
+vendored with its notices under `vendor/font-adobe-75dpi-1.0.4/` and
+`lock/font-adobe-75dpi-1.0.4.sha256`. The catalog embeds its metrics and ink
+rows, so no host font or scaling participates.
 
 The generator verifies every locked file before reading it and fails on any
 mismatch. `<import>` elements resolve only inside the locked release, so

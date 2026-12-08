@@ -11,6 +11,7 @@
 
 pub mod atoms;
 pub mod bitmap;
+pub mod color;
 pub mod damage;
 pub mod draw;
 pub mod embed;
@@ -34,20 +35,22 @@ pub mod shm;
 pub mod xfixes;
 pub mod xinput;
 pub mod xkb;
+pub mod xtest;
 pub use bitmap::Bitmap;
 pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
 pub use profile::{
     ProfileError, ENABLED_PRESENT, ENABLED_RANDR, ENABLED_RENDER, ENABLED_SHAPE, ENABLED_SHM,
-    ENABLED_XC_MISC, ENABLED_XFIXES_DAMAGE, ENABLED_XI2, ENABLED_XKB,
+    ENABLED_XC_MISC, ENABLED_XFIXES_DAMAGE, ENABLED_XI2, ENABLED_XKB, ENABLED_XTEST,
 };
 pub use region::{Region, RegionRect};
 pub use registry::{
     damage_extension, generic_event_extension, present_extension, randr_extension,
     render_extension, shape_extension, shm_extension, test_extension, test_registry,
-    xc_misc_extension, xfixes_extension, xinput_extension, xkb_extension, ExtensionDescriptor,
-    ExtensionKind, ExtensionRegistry, RegistryError,
+    xc_misc_extension, xfixes_extension, xinput_extension, xkb_extension,
+    xkb_extension_with_latch_lock_state, xtest_extension, ExtensionDescriptor, ExtensionKind,
+    ExtensionRegistry, RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

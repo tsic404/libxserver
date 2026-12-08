@@ -104,3 +104,15 @@ fn device_info__reports_core_keyboard_identity() -> Result<(), String> {
     // TC-276 / AC-171.
     acceptance::xkb_protocol::device_info__reports_core_keyboard_identity()
 }
+
+#[test]
+fn level_names__follow_the_fixed_key_types() -> Result<(), String> {
+    // TC-305 / AC-194.
+    acceptance::xkb_protocol::level_names__follow_the_fixed_key_types()
+}
+
+#[test]
+fn get_map__reply_uses_the_xkb_wire_offsets() -> Result<(), String> {
+    // C-92 wire layout.
+    acceptance::xkb_protocol::get_map__reply_uses_the_xkb_wire_offsets()
+}

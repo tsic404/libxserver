@@ -78,4 +78,9 @@ bool host_xwm_resize(struct host_xwm *xwm, uint32_t window, uint32_t width,
  * Never kills the client. */
 enum host_xwm_close host_xwm_request_close(struct host_xwm *xwm, uint32_t window);
 
+/* Set the X input focus to a root child the host has identified.  Revert is
+ * PointerRoot, so a destroyed focus window falls back to the window under the
+ * pointer instead of leaving the session without a key target. */
+bool host_xwm_set_focus(struct host_xwm *xwm, uint32_t window);
+
 #endif /* XSV_HOST_XWM_H */

@@ -427,7 +427,7 @@ impl Server {
             .map(|(id, _)| *id)
             .collect();
         for id in monitors {
-            self.record_damage(id, region, current);
+            self.record_damage(id, &region, current);
         }
     }
 
@@ -512,6 +512,10 @@ impl Server {
                 areas.push(RegionRect::new(0, 0, geometry.2 as u32, geometry.3 as u32))
             }
         }
+        let areas = wire_damage_areas(areas);
+        if areas.is_empty() {
+            return;
+        }
         let last = areas.len().saturating_sub(1);
         for (index, area) in areas.iter().enumerate() {
             let more = index != last;
@@ -535,6 +539,38 @@ impl Server {
         self.damage_monitors
             .retain(|_, monitor| monitor.owner != id);
     }
+}
+
+/// Map a logical DAMAGE report to the wire form (ADR-011 A).  Every exact
+/// rectangle is kept when all origins and extents fit.  Otherwise one
+/// enclosing rectangle carries the tight bounds, moving only a minimum axis
+/// coordinate greater than 32767 back to 32767 and keeping both far edges; it
+/// may include pixels outside the effective draw clip and always clears `more`.
+fn wire_damage_areas(areas: Vec<RegionRect>) -> Vec<RegionRect> {
+    if areas.is_empty() {
+        return Vec::new();
+    }
+    let exact = areas.iter().all(|area| {
+        i16::try_from(area.x).is_ok()
+            && i16::try_from(area.y).is_ok()
+            && area.width <= u32::from(u16::MAX)
+            && area.height <= u32::from(u16::MAX)
+    });
+    if exact {
+        return areas;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for area in &areas {
+        x0 = x0.min(area.x);
+        y0 = y0.min(area.y);
+        x1 = x1.max(area.x.saturating_add(area.width as i32));
+        y1 = y1.max(area.y.saturating_add(area.height as i32));
+    }
+    let x0 = x0.min(i32::from(i16::MAX));
+    let y0 = y0.min(i32::from(i16::MAX));
+    let width = (x1 - x0).clamp(0, i32::from(u16::MAX)) as u32;
+    let height = (y1 - y0).clamp(0, i32::from(u16::MAX)) as u32;
+    vec![RegionRect::new(x0, y0, width, height)]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -566,4 +602,43 @@ fn damage_notify(
     bytes[28..30].copy_from_slice(&order.put_u16(geometry.2));
     bytes[30..32].copy_from_slice(&order.put_u16(geometry.3));
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_damage_areas__keeps_an_exact_crossing() {
+        let areas = wire_damage_areas(vec![RegionRect::new(3, 32761, 2, 18)]);
+        assert_eq!(
+            (areas[0].x, areas[0].y, areas[0].width, areas[0].height),
+            (3, 32761, 2, 18)
+        );
+    }
+
+    #[test]
+    fn wire_damage_areas__uses_one_enclosing_rectangle_for_wide_bottom() {
+        let areas = wire_damage_areas(vec![
+            RegionRect::new(3, 32759, 12, 2),
+            RegionRect::new(3, 32761, 2, 18),
+            RegionRect::new(13, 32761, 2, 18),
+            RegionRect::new(3, 32779, 12, 2),
+        ]);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(
+            (areas[0].x, areas[0].y, areas[0].width, areas[0].height),
+            (3, 32759, 12, 22)
+        );
+    }
+
+    #[test]
+    fn wire_damage_areas__moves_only_the_high_minimum_origin() {
+        let areas = wire_damage_areas(vec![RegionRect::new(3, 32779, 12, 2)]);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(
+            (areas[0].x, areas[0].y, areas[0].width, areas[0].height),
+            (3, 32767, 12, 14)
+        );
+    }
 }
