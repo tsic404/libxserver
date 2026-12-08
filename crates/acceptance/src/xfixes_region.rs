@@ -245,7 +245,10 @@ pub fn profiles_and_ranges_advertise_the_pair() -> Result<(), String> {
             extension_identity(&mut client, &mut server, order, b"DAMAGE")
                 .ok_or("DAMAGE missing")?;
         ensure!(xfixes_major != damage_major, "{order:?} opcodes collide");
-        ensure!(xfixes_event == 0, "{order:?} XFIXES declared an event base");
+        ensure!(
+            xfixes_event >= 64 && xfixes_event < 128 && xfixes_event != damage_event,
+            "{order:?} XFIXES event base {xfixes_event}"
+        );
         ensure!(
             damage_event >= 64 && damage_event < 128,
             "{order:?} DAMAGE event base {damage_event}"

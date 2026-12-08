@@ -2044,6 +2044,25 @@ pub fn decode_set_input_focus_request(order: ByteOrder, frame: &[u8]) -> WireRes
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetSelectionOwnerRequest {
+    pub owner: u32,
+    pub selection: u32,
+    pub time: u32,
+}
+
+pub fn decode_set_selection_owner_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetSelectionOwnerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(22, false)?;
+    c.require_units(4)?;
+    let owner = c.read_u32()?;
+    let selection = c.read_u32()?;
+    let time = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SetSelectionOwnerRequest { owner, selection, time })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TranslateCoordinatesRequest {
     pub src_window: u32,
     pub dst_window: u32,

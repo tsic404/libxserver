@@ -9,6 +9,7 @@ core ChangeWindowAttributes
 # G9 core startup subset, available in every profile (C-138-C-141).
 core GetWindowAttributes
 core DeleteProperty
+core SetSelectionOwner
 core GetSelectionOwner
 core GrabServer
 core UngrabServer
@@ -84,6 +85,8 @@ extension TranslateRegion
 extension RegionExtents
 extension FetchRegion
 extension SetGCClipRegion
+# XFIXES selection-input notifications (vendor/xcb-proto-1.17.0/src/xfixes.xml).
+extension XFIXES:SelectSelectionInput
 
 # DAMAGE 1.1 (vendor/xcb-proto-1.17.0/src/damage.xml).
 extension DAMAGE:QueryVersion

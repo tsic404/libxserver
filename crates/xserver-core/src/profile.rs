@@ -207,8 +207,8 @@ pub fn request_sets_complete(xfixes: &ExtensionDescriptor, damage: &ExtensionDes
     let mut damage_minors = damage.request_minors.clone();
     damage_minors.sort_unstable();
     xfixes.name == "XFIXES"
-        && xfixes_minors == [0, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20]
-        && xfixes.event_range == 0
+        && xfixes_minors == [0, 2, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20]
+        && xfixes.event_range == 1
         && xfixes.error_range == 1
         && damage.name == "DAMAGE"
         && damage_minors == [0, 1, 2, 3, 4]

@@ -25,6 +25,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "ChangeProperty", major_opcode: Some(18), minor_opcode: None, codec_only: true },
     RequestCodec { name: "DeleteProperty", major_opcode: Some(19), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetProperty", major_opcode: Some(20), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "SetSelectionOwner", major_opcode: Some(22), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetSelectionOwner", major_opcode: Some(23), minor_opcode: None, codec_only: true },
     RequestCodec { name: "SendEvent", major_opcode: Some(25), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GrabPointer", major_opcode: Some(26), minor_opcode: None, codec_only: true },
@@ -198,6 +199,7 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
         minor_version: 0,
         requests: &[
             RequestCodec { name: "QueryVersion", major_opcode: None, minor_opcode: Some(0), codec_only: true },
+            RequestCodec { name: "SelectSelectionInput", major_opcode: None, minor_opcode: Some(2), codec_only: true },
             RequestCodec { name: "CreateRegion", major_opcode: None, minor_opcode: Some(5), codec_only: true },
             RequestCodec { name: "DestroyRegion", major_opcode: None, minor_opcode: Some(10), codec_only: true },
             RequestCodec { name: "CopyRegion", major_opcode: None, minor_opcode: Some(12), codec_only: true },

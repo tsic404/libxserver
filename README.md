@@ -21,9 +21,11 @@ SHAPE 1.1 profile with client regions, effective clip/input, notifications,
 and shape-aware frames. G7 adds the standard RENDER 0.11 subset: picture
 formats, per-owner pictures with clips, software compositing and trapezoid
 coverage, depth-8/32 pixmaps, and RENDER writes in host frames. G8 adds the
-standard XFIXES 2.0 region subset with `SetGCClipRegion` and DAMAGE 1.1 on one
-paired profile: region geometry and GC clips restrict core fills, and
-committed writes produce owner-scoped `DamageNotify` reports at four levels.
+standard XFIXES 2.0 subset with `SelectSelectionInput`, `SetGCClipRegion` and
+DAMAGE 1.1 on one paired profile: selection ownership changes and retirement
+reach subscribing windows as `SelectionNotify`, region geometry and GC clips
+restrict core fills, and committed writes produce owner-scoped `DamageNotify`
+reports at four levels.
 G10 adds the restricted Generic Event envelope and the Present 1.0 software
 copy subset on the paired profile: version negotiation, `SelectInput`,
 `PresentPixmap`, `NotifyMSC`, `QueryCapabilities`, the four Present events,

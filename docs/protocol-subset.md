@@ -35,9 +35,11 @@ at
 `tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
 (C-67/C-70; AC-135; TC-120, TC-260), and the core size query addendum at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
-(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), and the G13 window tree
-addendum at `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
-(C-171; AC-171; TC-277).
+(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), and the G13 addendum at
+`tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
+(C-72, C-84, C-140, C-163, C-165, C-171; AC-140, AC-167, AC-169, AC-171;
+TC-234, TC-272, TC-274, TC-277). `ConvertSelection` and the conversion path
+(C-164) remain outside this subset.
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -78,7 +80,8 @@ design-contract change, not an implementation detail.
 | `ChangeProperty` | 18 | `Replace` only: stores the type, format 8/16/32 and payload, preserving `STRING` bytes and decoding format 32 in client order; each commit sends one `PropertyNotify` to `PropertyChange` subscribers (C-49, C-50) |
 | `DeleteProperty` | 19 | Removes one committed property without a reply and keeps the atom defined; each `PropertyChange` subscriber gets one `PropertyNotify` with `state = Deleted` only for an actual removal, while an absent property is a successful no-op; a non-window XID is `BadWindow`, `None` or an undefined atom is `BadAtom` (C-139) |
 | `GetProperty` | 20 | `delete=False`; `long-offset`/`long-length` window, empty reply with type `None` and format 0 for an absent property, and no allocation from the read limit (C-48) |
-| `GetSelectionOwner` | 23 | Every defined selection atom reports owner `None` in a 32-byte reply without creating atom or ownership state; `None` or an undefined atom is `BadAtom` (C-140) |
+| `SetSelectionOwner` | 22 | Records the owner window for a defined selection atom, or clears it for `None`; `CurrentTime` uses server time, and a stamp before the recorded last change or after server time is ignored. A replacement sends `SelectionClear` to the previous owner connection; an unknown atom or missing window is `BadAtom` or `BadWindow` without change (C-140, C-163) |
+| `GetSelectionOwner` | 23 | Reports the recorded owner window, or `None` when unowned, in a 32-byte reply without creating atom or ownership state; `None` or an undefined atom is `BadAtom` (C-140, C-163) |
 | `SendEvent` | 25 | One 32-byte event delivered once to each connection whose selection intersects the mask, or to the destination window's creator when the mask is zero; `propagate=True` ascends to the first matching ancestor; `ClientMessage` formats 8/16/32 are re-encoded in the recipient order with the synthetic bit and recipient sequence; other core layouts, `PointerWindow`/`InputFocus`, unknown codes and illegal masks are rejected before delivery (C-143, C-144) |
 | `GrabPointer` | 26 | Active pointer grab while the seat is active; `confine_to` and `cursor` must be zero |
 | `UngrabPointer` | 27 | Ends the pointer grab |
@@ -406,16 +409,29 @@ and `QueryExtension` reports a dynamic major in 128–255 with zero bases.
   commit; a failed create leaves it intact. Freeing the resource or closing the connection makes the
   ID eligible again. A reply that cannot be admitted commits no grant.
 
-## XFIXES 2.0 regions
+## XFIXES 2.0 selection input and regions
 
 `xsv_config` version 2 with `XSV_EXTENSION_XFIXES_DAMAGE` (`0x8`) registers the
 standard `XFIXES` extension together with `DAMAGE` 1.1. Either both are present
 or the selection fails; a partial pair never creates an instance. XFIXES
-declares no ordinary events and `BadRegion` at relative error 0.
+declares `SelectionNotify` at relative event 0 and `BadRegion` at relative
+error 0.
 
 - `QueryVersion` (minor 0) caps the offered pair at 2.0 in major/minor order,
-  per connection. Region requests require a negotiated major of at least 2.
-  Excluded and out-of-set minors yield `BadRequest`.
+  per connection. `SelectSelectionInput` requires a negotiated major of at
+  least 1; region requests require at least 2. Excluded and out-of-set minors
+  yield `BadRequest`.
+- `SelectSelectionInput` (minor 2) subscribes one live window to
+  `SetSelectionOwner` (0), `SelectionWindowDestroy` (1) and
+  `SelectionClientClose` (2) for one defined selection atom; a zero mask
+  removes that subscription and a later nonzero mask installs it again. An
+  unknown window, undefined atom or mask bit outside `0x7` is `BadWindow`,
+  `BadAtom` or `BadValue` and leaves the existing subscription untouched.
+- Each committed ownership change sends one `SelectionNotify` per matching
+  subscription with the subscriber's window, the current owner (or `None` for
+  retirement), the selection, the server time and the ownership timestamp.
+  Rejected changes send none, and destroying the subscribing window or closing
+  its connection drops the subscription.
 - `CreateRegion` (minor 5) claims an ID and installs the union of its
   rectangles; `DestroyRegion` (10) releases it. Origins are signed, sizes are
   unsigned, zero-area rectangles contribute nothing, and geometry is clipped
