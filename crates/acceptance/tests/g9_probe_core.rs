@@ -92,3 +92,9 @@ fn send_event__delivers_a_synthetic_shm_completion_to_the_creator() -> Result<()
     // TC-242 / AC-145.
     acceptance::g9_probe_core::send_event_delivers_a_synthetic_shm_completion()
 }
+
+#[test]
+fn copy_area__window_source_supplies_only_visible_pixels() -> Result<(), String> {
+    // TC-269 / AC-164.
+    acceptance::g9_probe_core::copy_area_copies_only_visible_window_pixels()
+}
