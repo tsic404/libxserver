@@ -37,9 +37,9 @@ at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
 (C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), the G13 addendum at
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
-(C-72, C-84, C-140, C-161, C-162, C-163–C-165, C-171; AC-140, AC-165,
+(C-72, C-84, C-140, C-161, C-162, C-163–C-165, C-171, C-172; AC-140, AC-165,
 AC-166, AC-167–AC-169, AC-171; TC-234, TC-270, TC-271, TC-272–TC-274,
-TC-277), including the core font addendum at the same commit
+TC-277, TC-278), including the core font addendum at the same commit
 (C-157; AC-161; TC-265–TC-266), and the ADR-007
 same-depth `CopyArea` landing at
 `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
@@ -131,6 +131,7 @@ design-contract change, not an implementation detail.
 | `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
+| `GetPointerMapping` | 117 | One 40-byte reply naming the single seat's X button map in wire order: `map_len` 5 with buttons 1 through 5 mapped to themselves, padded to one 8-byte list block. The read changes no state and emits no event, and the seat has no remapping request (C-172) |
 
 `ListExtensions` replies are written by the extension registry because the
 upstream schema describes the reply as a list of variable-length `STR`

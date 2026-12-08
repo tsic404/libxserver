@@ -99,6 +99,10 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `ListFonts`, glyph cursors, and `PolyText8`/`ImageText8` with glyph
   advances and image-text backgrounds; the unit cases live in
   `tests/core_fonts.rs`.
+- `GetPointerMapping` (117) is served in every profile and reports the
+  single seat's identity button map, buttons 1 through 5 to themselves;
+  the read changes no state and emits no event; the unit cases live in
+  `tests/pointer_mapping.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
   `CopyArea` with window sources, exposure and DAMAGE reporting, and client

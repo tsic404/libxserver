@@ -6,12 +6,13 @@
 //! instance was created in embedded mode.
 
 use xserver_wire::generated::core::{
-    decode_get_input_focus_request, decode_grab_keyboard_request, decode_grab_pointer_request,
-    decode_query_keymap_request, decode_query_pointer_request, decode_set_input_focus_request,
-    decode_ungrab_keyboard_request, decode_ungrab_pointer_request, encode_get_input_focus_reply,
+    decode_get_input_focus_request, decode_get_pointer_mapping_request,
+    decode_grab_keyboard_request, decode_grab_pointer_request, decode_query_keymap_request,
+    decode_query_pointer_request, decode_set_input_focus_request, decode_ungrab_keyboard_request,
+    decode_ungrab_pointer_request, encode_get_input_focus_reply, encode_get_pointer_mapping_reply,
     encode_grab_pointer_reply, encode_query_keymap_reply, encode_query_pointer_reply,
-    GetInputFocusReply, GrabPointerReply, QueryKeymapReply, QueryPointerReply, ERROR_ACCESS,
-    ERROR_IMPLEMENTATION, ERROR_MATCH, ERROR_VALUE, ERROR_WINDOW,
+    GetInputFocusReply, GetPointerMappingReply, GrabPointerReply, QueryKeymapReply,
+    QueryPointerReply, ERROR_ACCESS, ERROR_IMPLEMENTATION, ERROR_MATCH, ERROR_VALUE, ERROR_WINDOW,
 };
 use xserver_wire::ByteOrder;
 
@@ -1381,6 +1382,29 @@ impl Server {
         match encode_query_keymap_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 44, 0, error),
+        }
+    }
+
+    /// `GetPointerMapping` (117): the single seat's X button mapping in wire
+    /// order (C-172).  Buttons 1-5 map to themselves; the read changes no
+    /// state and emits no event, and no remapping or XTEST injection exists.
+    pub(crate) fn get_pointer_mapping(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        if let Err(error) = decode_get_pointer_mapping_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 117, 0, error);
+            return;
+        }
+        let reply = GetPointerMappingReply {
+            map: vec![1, 2, 3, 4, 5],
+        };
+        match encode_get_pointer_mapping_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 117, 0, error),
         }
     }
 

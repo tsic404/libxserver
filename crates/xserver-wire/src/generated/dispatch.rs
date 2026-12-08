@@ -65,6 +65,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "FreeCursor", major_opcode: Some(95), minor_opcode: None, codec_only: true },
     RequestCodec { name: "QueryBestSize", major_opcode: Some(97), minor_opcode: None, codec_only: true },
     RequestCodec { name: "QueryExtension", major_opcode: Some(98), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "GetPointerMapping", major_opcode: Some(117), minor_opcode: None, codec_only: true },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
