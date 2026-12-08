@@ -160,3 +160,14 @@ extension Detach
 extension MIT-SHM:PutImage
 extension MIT-SHM:GetImage
 extension CreatePixmap
+
+# XInput 2.0 single-seat subset (vendor/xcb-proto-1.17.0/src/xinput.xml).
+# The extension name is XInputExtension; `Input` is its protocol-name prefix,
+# so generated types carry that prefix where request names collide.
+extension XInputExtension:GetExtensionVersion
+extension XInputExtension:XIQueryVersion
+extension XInputExtension:XIQueryPointer
+extension XInputExtension:XIChangeCursor
+extension XInputExtension:XIGetClientPointer
+extension XInputExtension:XIGrabDevice
+extension XInputExtension:XIUngrabDevice

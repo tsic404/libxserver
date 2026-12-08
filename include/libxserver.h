@@ -50,6 +50,12 @@ extern "C" {
 #define XSV_EXTENSION_RANDR (1u << 6)
 /* MIT-SHM 1.2 SysV subset, independent of the other bits (C-128). */
 #define XSV_EXTENSION_SHM (1u << 7)
+/*
+ * XInput 2.0 for the nested seat, independent of the other bits (C-174).  It
+ * shares the Generic Event Extension with Present but selects no Present
+ * feature.
+ */
+#define XSV_EXTENSION_XI2 (1u << 8)
 
 typedef struct xsv_instance xsv_instance;
 

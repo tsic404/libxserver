@@ -532,7 +532,9 @@ fn load_into(
                     if is_root { root_scope.as_deref() } else { None },
                 )?;
             }
-            "doc" | "event" | "eventcopy" => {}
+            // Declares fixed-size payloads for SendExtensionEvent; the
+            // selected codecs never spell that request.
+            "doc" | "event" | "eventcopy" | "eventstruct" => {}
             other => {
                 return Err(GenError::new(
                     &file,

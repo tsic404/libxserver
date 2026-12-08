@@ -224,6 +224,60 @@ pub type SEG = u32;
 
 pub type VISUALID = u32;
 
+pub type CURSOR = u32;
+
+pub type DeviceId = u16;
+
+pub type FP1616 = i32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GroupInfo {
+    pub base: u8,
+    pub latched: u8,
+    pub locked: u8,
+    pub effective: u8,
+}
+
+pub fn decode_group_info(c: &mut Cursor<'_>) -> WireResult<GroupInfo> {
+    let base = c.read_u8()?;
+    let latched = c.read_u8()?;
+    let locked = c.read_u8()?;
+    let effective = c.read_u8()?;
+    Ok(GroupInfo { base, latched, locked, effective })
+}
+
+pub fn encode_group_info(w: &mut Writer, value: &GroupInfo) -> WireResult<()> {
+    w.write_u8(value.base)?;
+    w.write_u8(value.latched)?;
+    w.write_u8(value.locked)?;
+    w.write_u8(value.effective)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModifierInfo {
+    pub base: u32,
+    pub latched: u32,
+    pub locked: u32,
+    pub effective: u32,
+}
+
+pub fn decode_modifier_info(c: &mut Cursor<'_>) -> WireResult<ModifierInfo> {
+    let base = c.read_u32()?;
+    let latched = c.read_u32()?;
+    let locked = c.read_u32()?;
+    let effective = c.read_u32()?;
+    Ok(ModifierInfo { base, latched, locked, effective })
+}
+
+pub fn encode_modifier_info(w: &mut Writer, value: &ModifierInfo) -> WireResult<()> {
+    w.write_u32(value.base)?;
+    w.write_u32(value.latched)?;
+    w.write_u32(value.locked)?;
+    w.write_u32(value.effective)?;
+    Ok(())
+}
+
 pub const CP_REPEAT: u32 = 1;
 pub const CP_ALPHA_MAP: u32 = 2;
 pub const CP_ALPHA_XORIGIN: u32 = 4;
@@ -2865,6 +2919,322 @@ pub fn decode_select_selection_input_request(order: ByteOrder, frame: &[u8]) -> 
     let event_mask = c.read_u32()?;
     c.expect_end()?;
     Ok(SelectSelectionInputRequest { window, selection, event_mask })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetExtensionVersionRequest {
+    pub name: Vec<u8>,
+}
+
+pub fn decode_get_extension_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetExtensionVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(1, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let name_len = c.read_u16()? as usize;
+    c.skip(2)?;
+    let mut name = vec![0u8; name_len];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(GetExtensionVersionRequest { name })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetExtensionVersionReply {
+    pub xi_reply_type: u8,
+    pub server_major: u16,
+    pub server_minor: u16,
+    pub present: u8,
+}
+
+pub const GET_EXTENSION_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_extension_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetExtensionVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetExtensionVersionReply", header.extra_units)); }
+    let xi_reply_type = header.data;
+    let server_major = c.read_u16()?;
+    let server_minor = c.read_u16()?;
+    let present = c.read_u8()?;
+    c.skip(19)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetExtensionVersionReply { xi_reply_type, server_major, server_minor, present })
+}
+
+
+pub fn encode_get_extension_version_reply(order: ByteOrder, sequence: u16, value: &GetExtensionVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.xi_reply_type, sequence, 32)?;
+    w.write_u16(value.server_major)?;
+    w.write_u16(value.server_minor)?;
+    w.write_u8(value.present)?;
+    w.pad(19)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIChangeCursorRequest {
+    pub window: u32,
+    pub cursor: u32,
+    pub deviceid: u16,
+}
+
+pub fn decode_xichange_cursor_request(order: ByteOrder, frame: &[u8]) -> WireResult<XIChangeCursorRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(42, true)?;
+    c.require_units(4)?;
+    let window = c.read_u32()?;
+    let cursor = c.read_u32()?;
+    let deviceid = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(XIChangeCursorRequest { window, cursor, deviceid })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIGetClientPointerRequest {
+    pub window: u32,
+}
+
+pub fn decode_xiget_client_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResult<XIGetClientPointerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(45, true)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(XIGetClientPointerRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIGetClientPointerReply {
+    pub set: u8,
+    pub deviceid: u16,
+}
+
+pub const XIGET_CLIENT_POINTER_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_xiget_client_pointer_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XIGetClientPointerReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("XIGetClientPointerReply", header.extra_units)); }
+    let set = c.read_u8()?;
+    c.skip(1)?;
+    let deviceid = c.read_u16()?;
+    c.skip(20)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(XIGetClientPointerReply { set, deviceid })
+}
+
+
+pub fn encode_xiget_client_pointer_reply(order: ByteOrder, sequence: u16, value: &XIGetClientPointerReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u8(value.set)?;
+    w.pad(1)?;
+    w.write_u16(value.deviceid)?;
+    w.pad(20)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIGrabDeviceRequest {
+    pub window: u32,
+    pub time: u32,
+    pub cursor: u32,
+    pub deviceid: u16,
+    pub mode: u8,
+    pub paired_device_mode: u8,
+    pub owner_events: u8,
+    pub mask: Vec<u32>,
+}
+
+pub fn decode_xigrab_device_request(order: ByteOrder, frame: &[u8]) -> WireResult<XIGrabDeviceRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(51, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let window = c.read_u32()?;
+    let time = c.read_u32()?;
+    let cursor = c.read_u32()?;
+    let deviceid = c.read_u16()?;
+    let mode = c.read_u8()?;
+    let paired_device_mode = c.read_u8()?;
+    let owner_events = c.read_u8()?;
+    c.skip(1)?;
+    let mask_len = c.read_u16()? as usize;
+    let mut mask = Vec::with_capacity(mask_len);
+    for _ in 0..mask_len {
+        mask.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(XIGrabDeviceRequest { window, time, cursor, deviceid, mode, paired_device_mode, owner_events, mask })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIGrabDeviceReply {
+    pub status: u8,
+}
+
+pub const XIGRAB_DEVICE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_xigrab_device_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XIGrabDeviceReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("XIGrabDeviceReply", header.extra_units)); }
+    let status = c.read_u8()?;
+    c.skip(23)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(XIGrabDeviceReply { status })
+}
+
+
+pub fn encode_xigrab_device_reply(order: ByteOrder, sequence: u16, value: &XIGrabDeviceReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u8(value.status)?;
+    w.pad(23)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIQueryPointerRequest {
+    pub window: u32,
+    pub deviceid: u16,
+}
+
+pub fn decode_xiquery_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResult<XIQueryPointerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(40, true)?;
+    c.require_units(3)?;
+    let window = c.read_u32()?;
+    let deviceid = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(XIQueryPointerRequest { window, deviceid })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIQueryPointerReply {
+    pub root: u32,
+    pub child: u32,
+    pub root_x: i32,
+    pub root_y: i32,
+    pub win_x: i32,
+    pub win_y: i32,
+    pub same_screen: u8,
+    pub mods: ModifierInfo,
+    pub group: GroupInfo,
+    pub buttons: Vec<u32>,
+}
+
+pub const XIQUERY_POINTER_REPLY_MIN_BYTES: usize = 56;
+pub fn decode_xiquery_pointer_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XIQueryPointerReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let root = c.read_u32()?;
+    let child = c.read_u32()?;
+    let root_x = c.read_i32()?;
+    let root_y = c.read_i32()?;
+    let win_x = c.read_i32()?;
+    let win_y = c.read_i32()?;
+    let same_screen = c.read_u8()?;
+    c.skip(1)?;
+    let buttons_len = c.read_u16()? as usize;
+    let mods = decode_modifier_info(&mut c)?;
+    let group = decode_group_info(&mut c)?;
+    let mut buttons = Vec::with_capacity(buttons_len);
+    for _ in 0..buttons_len {
+        buttons.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(XIQueryPointerReply { root, child, root_x, root_y, win_x, win_y, same_screen, mods, group, buttons })
+}
+
+
+pub fn encode_xiquery_pointer_reply(order: ByteOrder, sequence: u16, value: &XIQueryPointerReply) -> WireResult<Vec<u8>> {
+    let buttons_len = value.buttons.len();
+    if buttons_len > u16::MAX as usize { return Err(WireError::value_too_large("buttons_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (56) + buttons_len * 4)?;
+    w.write_u32(value.root)?;
+    w.write_u32(value.child)?;
+    w.write_i32(value.root_x)?;
+    w.write_i32(value.root_y)?;
+    w.write_i32(value.win_x)?;
+    w.write_i32(value.win_y)?;
+    w.write_u8(value.same_screen)?;
+    w.pad(1)?;
+    w.write_u16(buttons_len as u16)?;
+    encode_modifier_info(&mut w, &value.mods)?;
+    encode_group_info(&mut w, &value.group)?;
+    for item in &value.buttons {
+        w.write_u32(*item)?;
+    }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIQueryVersionRequest {
+    pub major_version: u16,
+    pub minor_version: u16,
+}
+
+pub fn decode_xiquery_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<XIQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(47, true)?;
+    c.require_units(2)?;
+    let major_version = c.read_u16()?;
+    let minor_version = c.read_u16()?;
+    c.expect_end()?;
+    Ok(XIQueryVersionRequest { major_version, minor_version })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIQueryVersionReply {
+    pub major_version: u16,
+    pub minor_version: u16,
+}
+
+pub const XIQUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_xiquery_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XIQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("XIQueryVersionReply", header.extra_units)); }
+    let major_version = c.read_u16()?;
+    let minor_version = c.read_u16()?;
+    c.skip(20)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(XIQueryVersionReply { major_version, minor_version })
+}
+
+
+pub fn encode_xiquery_version_reply(order: ByteOrder, sequence: u16, value: &XIQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.major_version)?;
+    w.write_u16(value.minor_version)?;
+    w.pad(20)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XIUngrabDeviceRequest {
+    pub time: u32,
+    pub deviceid: u16,
+}
+
+pub fn decode_xiungrab_device_request(order: ByteOrder, frame: &[u8]) -> WireResult<XIUngrabDeviceRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(52, true)?;
+    c.require_units(3)?;
+    let time = c.read_u32()?;
+    let deviceid = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(XIUngrabDeviceRequest { time, deviceid })
 }
 
 
