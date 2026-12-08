@@ -488,6 +488,308 @@ pub fn image_formats_distinguish_drawable_depths() -> Result<(), String> {
     Ok(())
 }
 
+/// AC-162 / TC-267: a depth-1 `XYPixmap` upload uses its declared size, and a
+/// payload that does not match the padded shape leaves the pixmap unchanged.
+pub fn planar_upload_uses_declared_size_and_rejects_mismatched_payload() -> Result<(), String> {
+    const SIZE: u16 = 48;
+    const STRIDE: usize = 8;
+
+    fn pattern(x: u16, y: u16) -> bool {
+        match (x, y) {
+            (0, 0) => true,
+            (1, 0) => false,
+            (46, 47) => false,
+            (47, 47) => true,
+            _ => (u32::from(x) * 3 + u32::from(y) * 5) % 11 < 4,
+        }
+    }
+
+    for order in [Order::Le, Order::Be] {
+        ensure!(
+            pattern(0, 0) && !pattern(1, 0) && !pattern(46, SIZE - 1) && pattern(47, SIZE - 1),
+            "{order:?} upload pattern is not asymmetrical in both probe rows"
+        );
+        let mut uploaded = vec![0u8; STRIDE * SIZE as usize];
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                if pattern(x, y) {
+                    uploaded[y as usize * STRIDE + x as usize / 8] |= 1 << (x as usize % 8);
+                }
+            }
+            // Nonzero row padding must not reach the stored bitmap (C-51).
+            uploaded[y as usize * STRIDE + 6] = 0xFF;
+            uploaded[y as usize * STRIDE + 7] = 0xFF;
+        }
+
+        let mut server = default_server();
+        let mut client = Client::connect(&mut server, order);
+        let pixmap = client.xid(1);
+        let gc = client.xid(2);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_pixmap(order, 1, pixmap, client.root, SIZE, SIZE),
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_gc(order, gc, pixmap, 0, &[]),
+        );
+
+        client.send_and_pump(
+            &mut server,
+            &core_wire::put_image(order, 1, pixmap, gc, SIZE, SIZE, 0, 0, 0, 1, &uploaded),
+        );
+        let pixels = read_bitmap(
+            &mut client,
+            &mut server,
+            order,
+            pixmap,
+            SIZE,
+            SIZE,
+            0xFFFF_FFFF,
+        );
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                ensure!(
+                    bitmap_bit(&pixels, SIZE, x, y) == pattern(x, y),
+                    "{order:?} uploaded pixel ({x},{y}) read back as {}",
+                    bitmap_bit(&pixels, SIZE, x, y)
+                );
+            }
+        }
+        for (row, bytes) in pixels.chunks_exact(STRIDE).enumerate() {
+            ensure!(
+                bytes[6] == 0 && bytes[7] == 0,
+                "{order:?} read-back row {row} kept input padding {bytes:?}"
+            );
+        }
+
+        // The frozen 48x32 payload is shorter than this 48x48 padded shape.
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &core_wire::put_image(
+                order,
+                1,
+                pixmap,
+                gc,
+                SIZE,
+                SIZE,
+                0,
+                0,
+                0,
+                1,
+                &uploaded[..256],
+            ),
+        );
+        ensure!(
+            error.code == core_wire::ERROR_LENGTH && error.major == 72,
+            "{order:?} 48x48 upload with a 48x32 payload answered major {} code {}",
+            error.major,
+            error.code
+        );
+        let after_short = read_bitmap(
+            &mut client,
+            &mut server,
+            order,
+            pixmap,
+            SIZE,
+            SIZE,
+            0xFFFF_FFFF,
+        );
+        ensure!(
+            after_short == pixels,
+            "{order:?} rejected short payload changed the pixmap"
+        );
+
+        // A payload longer than the padded shape is equally inconsistent with
+        // the declared size and must not write any pixel.
+        let mut oversized = uploaded.clone();
+        oversized.extend_from_slice(&[0xFF; 8]);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::put_image(order, 1, pixmap, gc, SIZE, SIZE, 0, 0, 0, 1, &oversized),
+        );
+        // The queued result for the rejected upload precedes this read-back
+        // reply; reading it first keeps the stream aligned.
+        client.send_and_pump(
+            &mut server,
+            &core_wire::get_image(order, 0, pixmap, 0, 0, SIZE, SIZE, 0xFFFF_FFFF),
+        );
+        let first = client.packet();
+        ensure!(
+            first[0] == 0,
+            "{order:?} oversized payload was accepted instead of returning BadLength"
+        );
+        let error = parse_error(order, &first);
+        ensure!(
+            error.code == core_wire::ERROR_LENGTH && error.major == 72,
+            "{order:?} 48x48 upload with a 392-byte payload answered major {} code {}",
+            error.major,
+            error.code
+        );
+        let after_long = core_wire::parse_image(order, &client.packet());
+        ensure!(
+            after_long.depth == 1 && after_long.visual == 0 && after_long.data == pixels,
+            "{order:?} rejected oversized payload changed the pixmap"
+        );
+
+        // Repeating C-51's 48x32 upload still works in the larger drawable.
+        client.send_and_pump(
+            &mut server,
+            &core_wire::put_image(order, 1, pixmap, gc, SIZE, 32, 0, 0, 0, 1, &uploaded[..256]),
+        );
+        let after_repeat = read_bitmap(
+            &mut client,
+            &mut server,
+            order,
+            pixmap,
+            SIZE,
+            SIZE,
+            0xFFFF_FFFF,
+        );
+        ensure!(
+            after_repeat == pixels,
+            "{order:?} repeated 48x32 upload changed the read-back"
+        );
+
+        for (dst_x, dst_y) in [(1i16, 0i16), (-1, 0)] {
+            let error = expect_error(
+                &mut client,
+                &mut server,
+                &core_wire::put_image(
+                    order, 1, pixmap, gc, SIZE, SIZE, dst_x, dst_y, 0, 1, &uploaded,
+                ),
+            );
+            ensure!(
+                error.code == ERROR_BAD_IMPLEMENTATION && error.major == 72,
+                "{order:?} out-of-bounds upload at ({dst_x},{dst_y}) answered major {} code {}",
+                error.major,
+                error.code
+            );
+            let after_reject = read_bitmap(
+                &mut client,
+                &mut server,
+                order,
+                pixmap,
+                SIZE,
+                SIZE,
+                0xFFFF_FFFF,
+            );
+            ensure!(
+                after_reject == pixels,
+                "{order:?} rejected out-of-bounds upload at ({dst_x},{dst_y}) changed the pixmap"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// C-158 / AC-162 / TC-267: an accepted depth-1 `XYPixmap` upload writes at its
+/// declared in-bounds destination offset instead of the drawable origin.
+pub fn planar_upload_honours_nonzero_in_bounds_offset() -> Result<(), String> {
+    const PIXMAP: u16 = 48;
+    const WIDTH: u16 = 40;
+    const HEIGHT: u16 = 40;
+    const DST_X: i16 = 4;
+    const DST_Y: i16 = 4;
+    const STRIDE: usize = 8;
+
+    fn pattern(x: u16, y: u16) -> bool {
+        // The origin bit is clear while the pre-filled drawable bit is set, so
+        // a write at (0,0) cannot satisfy the read-back either.
+        match (x, y) {
+            (0, 0) => false,
+            (1, 0) => true,
+            _ => (u32::from(x) * 7 + u32::from(y) * 3) % 13 < 5,
+        }
+    }
+
+    for order in [Order::Le, Order::Be] {
+        ensure!(
+            !pattern(0, 0) && pattern(1, 0),
+            "{order:?} offset pattern is not distinguishable at the origin"
+        );
+        ensure!(
+            (0..HEIGHT).any(|y| (0..WIDTH).any(|x| pattern(x, y)))
+                && (0..HEIGHT).any(|y| (0..WIDTH).any(|x| !pattern(x, y))),
+            "{order:?} offset pattern does not contain both bit values"
+        );
+        let mut uploaded = vec![0u8; STRIDE * HEIGHT as usize];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                if pattern(x, y) {
+                    uploaded[y as usize * STRIDE + x as usize / 8] |= 1 << (x as usize % 8);
+                }
+            }
+        }
+
+        let mut server = default_server();
+        let mut client = Client::connect(&mut server, order);
+        let pixmap = client.xid(1);
+        let gc = client.xid(2);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_pixmap(order, 1, pixmap, client.root, PIXMAP, PIXMAP),
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_gc(order, gc, pixmap, core_wire::GC_FOREGROUND, &[1]),
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::poly_fill_rectangles(order, pixmap, gc, &[(0, 0, PIXMAP, PIXMAP)]),
+        );
+        let before = read_bitmap(
+            &mut client,
+            &mut server,
+            order,
+            pixmap,
+            PIXMAP,
+            PIXMAP,
+            0xFFFF_FFFF,
+        );
+        ensure!(
+            (0..PIXMAP).all(|y| (0..PIXMAP).all(|x| bitmap_bit(&before, PIXMAP, x, y))),
+            "{order:?} pre-fill did not set every pixel"
+        );
+
+        client.send_and_pump(
+            &mut server,
+            &core_wire::put_image(
+                order, 1, pixmap, gc, WIDTH, HEIGHT, DST_X, DST_Y, 0, 1, &uploaded,
+            ),
+        );
+        let after = read_bitmap(
+            &mut client,
+            &mut server,
+            order,
+            pixmap,
+            PIXMAP,
+            PIXMAP,
+            0xFFFF_FFFF,
+        );
+        for y in 0..PIXMAP {
+            for x in 0..PIXMAP {
+                let inside = x >= DST_X as u16
+                    && x < DST_X as u16 + WIDTH
+                    && y >= DST_Y as u16
+                    && y < DST_Y as u16 + HEIGHT;
+                let expected = if inside {
+                    pattern(x - DST_X as u16, y - DST_Y as u16)
+                } else {
+                    true
+                };
+                ensure!(
+                    bitmap_bit(&after, PIXMAP, x, y) == expected,
+                    "{order:?} pixel ({x},{y}) reads {} after an upload at ({DST_X},{DST_Y})",
+                    bitmap_bit(&after, PIXMAP, x, y)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Review follow-up: an outsized `CreatePixmap` is rejected by the budget
 /// preflight before either storage form is allocated (C-25).
 pub fn oversized_pixmap_requests_fail_before_allocating() -> Result<(), String> {
