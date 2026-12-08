@@ -215,6 +215,21 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
         ],
     },
     ExtensionCodec {
+        xname: "XInputExtension",
+        name: "Input",
+        major_version: 2,
+        minor_version: 4,
+        requests: &[
+            RequestCodec { name: "GetExtensionVersion", major_opcode: None, minor_opcode: Some(1), codec_only: true },
+            RequestCodec { name: "XIQueryPointer", major_opcode: None, minor_opcode: Some(40), codec_only: true },
+            RequestCodec { name: "XIChangeCursor", major_opcode: None, minor_opcode: Some(42), codec_only: true },
+            RequestCodec { name: "XIGetClientPointer", major_opcode: None, minor_opcode: Some(45), codec_only: true },
+            RequestCodec { name: "XIQueryVersion", major_opcode: None, minor_opcode: Some(47), codec_only: true },
+            RequestCodec { name: "XIGrabDevice", major_opcode: None, minor_opcode: Some(51), codec_only: true },
+            RequestCodec { name: "XIUngrabDevice", major_opcode: None, minor_opcode: Some(52), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
         xname: "XKEYBOARD",
         name: "xkb",
         major_version: 1,

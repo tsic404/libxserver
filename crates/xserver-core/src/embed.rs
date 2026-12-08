@@ -670,6 +670,8 @@ impl Server {
         }
         self.host.seat.pointer_grab = None;
         self.host.seat.keyboard_grab = None;
+        // A cancelled seat releases the XI2 grab with the core grabs (C-178).
+        self.xi2_grab = None;
         let path = std::mem::take(&mut self.host.seat.pointer_path);
         for window in path.iter().rev().copied() {
             if self.windows.contains_key(&window) {
@@ -879,6 +881,21 @@ impl Server {
                 mode,
             )
         });
+        // The same crossing as an XI2 record for clients that selected it
+        // (C-176).  Pointer crossings name the master pointer.
+        let evtype = if kind == ENTER_NOTIFY {
+            crate::xinput::ENTER
+        } else {
+            crate::xinput::LEAVE
+        };
+        self.emit_xi2_crossing(
+            evtype,
+            mode,
+            detail,
+            crate::xinput::MASTER_POINTER,
+            window,
+            false,
+        );
     }
 
     fn emit_focus(&mut self, window: u32, kind: u8, detail: u8, mode: u8) {
@@ -888,9 +905,35 @@ impl Server {
         self.deliver_to_window(window, FOCUS_CHANGE_MASK, |order, sequence| {
             focus_event(order, kind, detail, sequence, window, mode)
         });
+        // XI2 focus records name the master keyboard (C-176).
+        let evtype = if kind == FOCUS_IN {
+            crate::xinput::FOCUS_IN
+        } else {
+            crate::xinput::FOCUS_OUT
+        };
+        self.emit_xi2_crossing(
+            evtype,
+            mode,
+            detail,
+            crate::xinput::MASTER_KEYBOARD,
+            window,
+            true,
+        );
     }
 
     fn emit_pointer_event(&mut self, kind: u8, detail: u8, mask: u32) {
+        // The XI2 motion record is independent of the core selection that
+        // routes the core event (C-175, C-176).
+        let xi2_window = self.pointer_target();
+        // Motion carries the two relative axes the device pair advertises
+        // (C-177); a relative delta is zero for a reported absolute position.
+        self.emit_xi2_device(
+            crate::xinput::MOTION,
+            0,
+            crate::xinput::MASTER_POINTER,
+            xi2_window,
+            vec![0, 0],
+        );
         let Some((window, owner)) = self.pointer_route(mask) else {
             return;
         };
@@ -963,6 +1006,19 @@ impl Server {
         } else {
             BUTTON_RELEASE_MASK
         };
+        let xi2_evtype = if press {
+            crate::xinput::BUTTON_PRESS
+        } else {
+            crate::xinput::BUTTON_RELEASE
+        };
+        let xi2_window = self.pointer_target();
+        self.emit_xi2_device(
+            xi2_evtype,
+            u32::from(button),
+            crate::xinput::MASTER_POINTER,
+            xi2_window,
+            Vec::new(),
+        );
         let Some((window, owner)) = self.pointer_route(mask) else {
             return;
         };
@@ -1001,6 +1057,18 @@ impl Server {
             FocusTarget::PointerRoot => self.pointer_target(),
             FocusTarget::Window(window) => window,
         };
+        let xi2_evtype = if press {
+            crate::xinput::KEY_PRESS
+        } else {
+            crate::xinput::KEY_RELEASE
+        };
+        self.emit_xi2_device(
+            xi2_evtype,
+            u32::from(keycode),
+            crate::xinput::MASTER_KEYBOARD,
+            target,
+            Vec::new(),
+        );
         let grab = self.host.seat.keyboard_grab;
         let (window, owner) = match grab {
             Some(grab) if !grab.owner_events => {

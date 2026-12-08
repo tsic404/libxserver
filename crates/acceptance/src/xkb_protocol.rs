@@ -231,8 +231,8 @@ pub fn profile__advertises_xkb_only_when_selected() -> Result<(), String> {
         );
         ensure!(
             matches!(
-                select_with_linked(0x100, 0x100),
-                Err(ProfileError::UnknownBits(0x100))
+                select_with_linked(0x200, 0x200),
+                Err(ProfileError::UnknownBits(0x200))
             ),
             "{order:?} unknown selection bit was accepted"
         );

@@ -1748,6 +1748,7 @@ static bool extension_bit(const char *name, uint32_t *bit) {
         {"xkb", XSV_EXTENSION_XKB},
         {"randr", XSV_EXTENSION_RANDR},
         {"shm", XSV_EXTENSION_SHM},
+        {"xi2", XSV_EXTENSION_XI2},
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(name, names[i].name) == 0) {

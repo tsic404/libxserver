@@ -25,6 +25,7 @@ pub enum ExtensionKind {
     Xkb,
     Randr,
     Shm,
+    XInput,
 }
 
 impl ExtensionKind {
@@ -65,6 +66,12 @@ impl ExtensionKind {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [0, 1, 2, 3, 4, 5]
+            }
+            // The XI2 subset declares exactly its admitted minors (C-173).
+            Self::XInput => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [1, 40, 42, 45, 46, 47, 48, 51, 52, 59]
             }
         }
     }
@@ -230,6 +237,23 @@ pub fn shm_extension() -> ExtensionDescriptor {
     descriptor.minor_version = 2;
     descriptor.event_range = 1;
     descriptor.error_range = 1;
+    descriptor
+}
+
+/// The XInput 2.0 single-seat subset (C-173, C-174).  It reports 2.0 rather
+/// than the locked XML's 2.4, reserves no ordinary event codes because every
+/// record travels as a Generic Event, and claims the five contiguous errors
+/// `BadDevice` through `BadClass`.
+pub fn xinput_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "XInputExtension",
+        &[1, 40, 42, 45, 46, 47, 48, 51, 52, 59],
+        ExtensionKind::XInput,
+    );
+    descriptor.major_version = 2;
+    descriptor.minor_version = 0;
+    descriptor.event_range = 0;
+    descriptor.error_range = 5;
     descriptor
 }
 

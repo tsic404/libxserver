@@ -74,5 +74,7 @@ pub mod xfixes_damage_uat;
 pub mod xfixes_damage_wire;
 pub mod xfixes_region;
 pub mod xfixes_selection;
+pub mod xi2_wire;
+pub mod xinput_protocol;
 pub mod xkb_protocol;
 pub mod xkb_wire;

@@ -657,6 +657,55 @@ mod tests {
     }
 
     #[test]
+    fn version_2_xi2_selection__creates_instance_with_the_shared_envelope() {
+        // The `xi2` bit selects XInputExtension plus the shared Generic Event
+        // Extension and depends on no other bit (C-174).
+        let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+        cfg.enabled_extensions = xserver_core::ENABLED_XI2;
+        let instance = create(&cfg).expect("xi2 selection");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        let registry = unsafe { &(*instance).server.registry() };
+        let names: Vec<&str> = registry
+            .extensions()
+            .iter()
+            .map(|extension| extension.descriptor.name.as_str())
+            .collect();
+        assert_eq!(names, ["Generic Event Extension", "XInputExtension"]);
+        let xinput = registry
+            .find_name(b"XInputExtension")
+            .expect("XInputExtension registered");
+        assert_eq!(xinput.descriptor.major_version, 2);
+        assert_eq!(xinput.descriptor.minor_version, 0);
+        assert_eq!(xinput.descriptor.error_range, 5);
+        assert_eq!(xinput.event_base, None);
+        teardown(instance);
+
+        // Both producers on one selection still register the envelope once.
+        cfg.enabled_extensions = xserver_core::ENABLED_XI2
+            | xserver_core::ENABLED_PRESENT
+            | xserver_core::ENABLED_XFIXES_DAMAGE;
+        let instance = create(&cfg).expect("xi2 with present");
+        // SAFETY: `create` returned a live instance for this owner thread.
+        let registry = unsafe { &(*instance).server.registry() };
+        let names: Vec<&str> = registry
+            .extensions()
+            .iter()
+            .map(|extension| extension.descriptor.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "DAMAGE",
+                "Generic Event Extension",
+                "Present",
+                "XFIXES",
+                "XInputExtension"
+            ]
+        );
+        teardown(instance);
+    }
+
+    #[test]
     fn version_2_unknown_bits__return_invalid_without_instance() {
         let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
         cfg.enabled_extensions = 1 << 31;

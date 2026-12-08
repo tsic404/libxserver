@@ -12,6 +12,7 @@ pub mod present;
 pub mod reply_stream;
 pub mod semantics;
 pub mod writer;
+pub mod xi2;
 
 #[rustfmt::skip]
 pub mod generated;

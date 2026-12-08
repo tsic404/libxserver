@@ -255,7 +255,8 @@ state. Unmatched releases are ignored.
 - `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
   bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), `0x8` (XFIXES plus
   DAMAGE as a pair), `0x10` (Present with Generic Events), `0x20`
-  (XKEYBOARD), `0x40` (RANDR) and `0x80` (MIT-SHM) are selectable; unknown
+  (XKEYBOARD), `0x40` (RANDR), `0x80` (MIT-SHM) and `0x100` (XInput 2.0) are
+  selectable; unknown
   bits or selections this artifact does not link return `XSV_INVALID` without
   creating an instance. Version 1 records keep their v0 behavior and ignore
   trailing bytes. The profile is fixed per instance.
@@ -682,3 +683,52 @@ order; it reserves ordinary event offset 0 (`Completion`) and error offset 0
   bytes until released.
 - `AttachFd` (6), `CreateSegment` (7) and unknown minors answer `BadRequest`
   without adopting a descriptor.
+
+## XInput 2.0 single-seat subset
+
+`xsv_config` version 2 with `XSV_EXTENSION_XI2` (`0x100`) registers
+`XInputExtension` at 2.0, independently of every other bit. It shares the one
+`Generic Event Extension` registration with Present: whichever bit is selected
+registers it once, and each producer dispatches on its own discovered major
+opcode. Selecting neither `0x10` nor `0x100` advertises no Generic Event
+Extension. A build missing either the XI2 handlers or the Generic Event
+envelope refuses the selection with `XSV_INVALID`.
+
+- `GetExtensionVersion` (1) reports `present = 1` and 2.0. `XIQueryVersion`
+  (47) answers 2.0 for an offer of at least 2.0; a major below 2 is `BadValue`.
+- `XIQueryPointer` (40) reports the committed seat position in FP1616 relative
+  to the requested window. `XIChangeCursor` (42) accepts `None`; a cursor
+  resource is `BadCursor`, because cursor resources stay outside the subset.
+  `XIGetClientPointer` (45) names the master pointer.
+- `XISelectEvents` (46) replaces this connection's mask per
+  `(window, device selector)`; a zero-length mask clears it. The effective mask
+  is the union of `XIAllDevices`, `XIAllMasterDevices` and the concrete device.
+  `Hierarchy` is only selectable for `XIAllDevices` (`BadValue` otherwise).
+  Touch, raw input and hierarchy changes are outside the subset.
+- `XIQueryDevice` (48) reports only the fixed master pair: device 2 is the
+  master pointer with a button class and two relative axes; device 3 is the
+  master keyboard with the C-88 keycode class over 8-255. `XIAllDevices` and
+  `XIAllMasterDevices` both list the pair; a concrete selector lists one.
+- `XIGrabDevice` (51) and `XIUngrabDevice` (52) keep XI2 grab semantics inside
+  C-20-C-23 seat authority. A grab names one concrete device: the `XIAll*`
+  selectors are `BadDevice`, a keyboard grab never takes pointer records and a
+  pointer grab never takes keyboard records. While the grab holds its device,
+  that device's selected records go to the grabbing connection on the grab
+  window and its unselected records are discarded instead of reaching the
+  subscribers; the other device keeps ordinary routing. `XIUngrabDevice`
+  releases only the device the connection actually holds, so a wrong device
+  changes nothing. Window retirement, disconnect and seat cancellation release
+  the affected grab, and a window reusing the retired ID does not inherit it.
+- `XIGetProperty` (59) reports an absent property: type `None`, format zero and
+  an empty value.
+- Errors occupy five contiguous codes from `first_error`: `BadDevice`,
+  `BadEvent`, `BadMode`, `DeviceBusy` and `BadClass`. `first_event` is zero
+  because every record travels as a Generic Event. An invalid device selector
+  is `BadDevice` with the supplied selector; any other well-framed minor is
+  `BadRequest`.
+- Records use type 35, the discovered XI2 major, the recipient's sequence and
+  a length in four-byte units beyond the first 32 bytes. `XIDeviceEvent`
+  carries key press/release (2/3), button press/release (4/5) and motion (6);
+  the crossing and focus shapes carry enter/leave (7/8) and focus in/out
+  (9/10). Only clients whose live subscriptions select the record on the event
+  window or one of its ancestors receive it.

@@ -152,6 +152,8 @@ pub(crate) struct Client {
     pub(crate) present_version: Option<(u32, u32)>,
     /// MIT-SHM attachments; only this connection may name them (C-131).
     pub(crate) shm: crate::shm::ShmClientState,
+    /// XI2 version and live subscriptions (C-173, C-175).
+    pub(crate) xi2: crate::xinput::Xi2ClientState,
 }
 
 pub(crate) struct Window {
@@ -428,6 +430,8 @@ pub struct Server {
     pub(crate) atoms: crate::atoms::Atoms,
     /// Logical X server time handed to events; one tick per request (C-50).
     pub(crate) now: u32,
+    /// The one admitted XI2 device grab, if any (C-178).
+    pub(crate) xi2_grab: Option<crate::xinput::Xi2Grab>,
 }
 
 impl Server {
@@ -520,6 +524,7 @@ impl Server {
             present_next_order: 1,
             atoms: crate::atoms::Atoms::new(),
             now: 0,
+            xi2_grab: None,
         })
     }
 
@@ -589,6 +594,7 @@ impl Server {
                 xkb: crate::xkb::XkbClientState::default(),
                 randr: crate::randr::RandrClientState::default(),
                 shm: crate::shm::ShmClientState::default(),
+                xi2: crate::xinput::Xi2ClientState::default(),
             },
         );
         Ok(id)
@@ -963,6 +969,7 @@ impl Server {
             }
             ExtensionKind::Randr => self.handle_randr(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Shm => self.handle_shm(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::XInput => self.handle_xinput(id, order, sequence, opcode, minor, frame),
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }
@@ -4792,6 +4799,7 @@ impl Server {
         self.drop_damage_monitors(window_id);
         self.drop_selection_inputs_for_window(window_id);
         self.drop_selection_owners_for_window(window_id, current);
+        self.xi2_window_destroyed(window_id);
         self.present_window_destroyed(window_id);
         self.host_destroyed_window(window_id, window.surface, window.mapped, window.parent);
     }
@@ -4851,6 +4859,7 @@ impl Server {
         self.gcs.retain(|_, gc| gc.owner != id);
         self.regions.retain(|_, region| region.owner != id);
         self.drop_client_damage(id);
+        self.xi2_client_gone(id);
         self.present_client_gone(id);
         self.clients.remove(&id);
         self.host_client_gone(id);

@@ -22,6 +22,8 @@ pub const ENABLED_XKB: u32 = 0x20;
 pub const ENABLED_RANDR: u32 = 0x40;
 /// `enabled_extensions` bit adding the MIT-SHM 1.2 SysV subset (C-128).
 pub const ENABLED_SHM: u32 = 0x80;
+/// `enabled_extensions` bit selecting XInput 2.0 for the nested seat (C-174).
+pub const ENABLED_XI2: u32 = 0x100;
 
 /// Linked-implementation bits.  The public mask selects extensions, while
 /// these name the implementations a build carries.  XFIXES and DAMAGE share
@@ -38,6 +40,8 @@ pub const LINKED_XKB: u32 = 0x1000;
 pub const LINKED_RANDR: u32 = 0x2000;
 /// A build without the SysV backing cannot serve the SHM selection (C-128).
 pub const LINKED_SHM: u32 = 0x4000;
+/// A build without the XI2 handlers cannot serve the `xi2` selection (C-174).
+pub const LINKED_XI2: u32 = 0x8000;
 
 /// Bits a host may select.  Anything else is an unknown selection (C-32).
 const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
@@ -47,7 +51,8 @@ const SELECTABLE_BITS: u32 = ENABLED_XC_MISC
     | ENABLED_PRESENT
     | ENABLED_XKB
     | ENABLED_RANDR
-    | ENABLED_SHM;
+    | ENABLED_SHM
+    | ENABLED_XI2;
 
 /// Every implementation this artifact carries.
 const LINKED_BITS: u32 = ENABLED_XC_MISC
@@ -59,7 +64,8 @@ const LINKED_BITS: u32 = ENABLED_XC_MISC
     | LINKED_PRESENT
     | LINKED_XKB
     | LINKED_RANDR
-    | LINKED_SHM;
+    | LINKED_SHM
+    | LINKED_XI2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileError {
@@ -122,6 +128,10 @@ pub fn select_with_linked(
         selected.push(damage);
         selected.push(xfixes);
     }
+    // Present and XI2 both speak through the one Generic Event Extension
+    // registration; whichever is selected registers it exactly once
+    // (C-100, C-101, C-174).
+    let mut generic_selected = false;
     if enabled & ENABLED_PRESENT != 0 {
         // Present is defined in terms of Generic Events and uses XFIXES
         // regions; its selection neither implies nor omits the pair (C-100).
@@ -139,8 +149,8 @@ pub fn select_with_linked(
         if !present_request_sets_complete(&generic, &present) {
             return Err(ProfileError::Unavailable("Present"));
         }
-        selected.push(generic);
         selected.push(present);
+        generic_selected = true;
     }
     if enabled & ENABLED_XKB != 0 {
         // The selection needs every admitted request minor (C-85, C-86).
@@ -174,6 +184,25 @@ pub fn select_with_linked(
             return Err(ProfileError::Unavailable("MIT-SHM"));
         }
         selected.push(shm);
+    }
+    if enabled & ENABLED_XI2 != 0 {
+        // XI2 declares its own request set plus the shared GE envelope, and
+        // depends on no other selection bit (C-174).
+        if linked & LINKED_GENERIC_EVENT == 0 {
+            return Err(ProfileError::Unavailable("Generic Event Extension"));
+        }
+        if linked & LINKED_XI2 == 0 {
+            return Err(ProfileError::Unavailable("XInputExtension"));
+        }
+        let xinput = crate::registry::xinput_extension();
+        if !xinput.is_complete() {
+            return Err(ProfileError::Unavailable("XInputExtension"));
+        }
+        selected.push(xinput);
+        generic_selected = true;
+    }
+    if generic_selected {
+        selected.push(crate::registry::generic_event_extension());
     }
     Ok(selected)
 }
