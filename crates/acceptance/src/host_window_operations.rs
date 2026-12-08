@@ -47,6 +47,7 @@ pub fn run() -> Result<(), String> {
         .args(["-I"])
         .arg(root.join("example/src"))
         .arg(root.join("tests/c/xsv_host_xwm.c"))
+        .arg(root.join("example/src/host-x11.c"))
         .arg(root.join("example/src/host-xwm.c"))
         .args(["-L"])
         .arg(&work)

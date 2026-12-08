@@ -33,6 +33,12 @@ that only links `-lxserver`.
 - Writes a JSON-lines trace (`--trace`) of surface/stacking/seat/routing
   transitions and, on `SIGUSR1`, captures the rendered output frame to
   `frame-N.ppm` through the compositor's normal render path.
+- Provides the nested session's XSettings service from a host-owned X client:
+  a live `_XSETTINGS_S0` manager selection whose settings window carries a
+  readable `_XSETTINGS_SETTINGS` property (an empty settings list), which GTK
+  and Qt resolve before reading any setting (C-166). `SIGUSR2` stops that
+  owner; its selection then clears through the ordinary client-disconnect
+  cleanup (C-163).
 
 `--present-delay-ms N` holds presented X frames for N ms, including after the
 surface is retired, which is what TC-35 exercises.

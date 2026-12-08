@@ -24,6 +24,7 @@ pub mod grant_reply_limits;
 pub mod granted_ids;
 pub mod harness;
 pub mod host_window_operations;
+pub mod host_xsettings;
 pub mod native_startup;
 pub mod output_admission;
 pub mod pixel_budget;

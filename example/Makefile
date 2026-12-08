@@ -56,8 +56,10 @@ $(eval $(call PROTOCOL_RULES,xdg-shell,xdg-shell))
 $(eval $(call PROTOCOL_RULES,virtual-keyboard-unstable-v1,virtual-keyboard-unstable-v1))
 $(eval $(call PROTOCOL_RULES,wlr-virtual-pointer-unstable-v1,wlr-virtual-pointer-unstable-v1))
 
-xsv-compositor: src/compositor.c src/host-xwm.c src/host-xwm.h | $(BUILD)
-	$(CC) $(SERVER_CFLAGS) -o $@ src/compositor.c src/host-xwm.c $(SERVER_LIBS)
+xsv-compositor: src/compositor.c src/host-x11.c src/host-x11.h src/host-xwm.c \
+		src/host-xwm.h src/host-xsettings.c src/host-xsettings.h | $(BUILD)
+	$(CC) $(SERVER_CFLAGS) -o $@ src/compositor.c src/host-x11.c src/host-xwm.c \
+		src/host-xsettings.c $(SERVER_LIBS)
 
 native-app: src/native-app.c $(BUILD)/xdg-shell-client-protocol.c \
 		$(BUILD)/xdg-shell-client-protocol.h
