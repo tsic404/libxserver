@@ -2405,6 +2405,7 @@ impl Server {
         let parent = self.windows.get(&request.parent).expect("parent exists");
         let parent_input_only = parent.input_only;
         let parent_depth = parent.depth;
+        let parent_colormap = parent.colormap;
         // `class=CopyFromParent` inherits the live parent's class and then
         // follows the same validation as that explicit class (C-154).
         let class = if request.class == 0 {
@@ -2454,9 +2455,9 @@ impl Server {
             self.send_error(id, code, sequence, bad, 1, 0);
             return;
         }
-        // `CWColormap` names the setup default or a live client map with the
-        // matching C-60 visual; `InputOnly` windows report no map (C-53,
-        // C-151).
+        // `CWColormap` names the setup default, a live client map with the
+        // matching C-60 visual, or `CopyFromParent` inheriting the parent's
+        // live map; `InputOnly` windows report no map (C-53, C-151, C-162).
         let colormap = match request.value_list.colormap {
             None => {
                 if input_only {
@@ -2464,6 +2465,24 @@ impl Server {
                 } else {
                     setup::ROOT_COLORMAP
                 }
+            }
+            Some(0) => {
+                // The inherited map must match an `InputOutput` visual and
+                // still be live; a retired parent map is `None` (C-153).
+                let parent_map_is_live = parent_colormap == setup::ROOT_COLORMAP
+                    || self
+                        .colormaps
+                        .get(&parent_colormap)
+                        .is_some_and(|map| map.visual == setup::ROOT_VISUAL);
+                if input_only {
+                    self.send_error(id, ERROR_MATCH, sequence, 0, 1, 0);
+                    return;
+                }
+                if parent_colormap == 0 || !parent_map_is_live {
+                    self.send_error(id, ERROR_MATCH, sequence, request.parent, 1, 0);
+                    return;
+                }
+                parent_colormap
             }
             Some(value) if value == setup::ROOT_COLORMAP => {
                 if input_only {

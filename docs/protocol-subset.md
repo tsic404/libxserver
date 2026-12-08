@@ -37,9 +37,10 @@ at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
 (C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), the G13 addendum at
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
-(C-72, C-84, C-140, C-163–C-165, C-171; AC-140, AC-167–AC-169, AC-171;
-TC-234, TC-272–TC-274, TC-277), and the ADR-007 same-depth `CopyArea` landing
-at `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
+(C-72, C-84, C-140, C-162, C-163–C-165, C-171; AC-140, AC-166,
+AC-167–AC-169, AC-171; TC-234, TC-271, TC-272–TC-274, TC-277), and the ADR-007
+same-depth `CopyArea` landing at
+`tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
 (C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293).
 
 The solid polygon fill contract is declared separately, on the same G13
@@ -71,7 +72,7 @@ design-contract change, not an implementation detail.
 
 | Request | Opcode | Supported behavior |
 |---|---|---|
-| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`, with `CopyFromParent` class inheriting the parent's class and an undefined class a `BadValue` with the supplied value and no window; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default or a live matching client map, `BitGravity=NorthWest`, borders and event masks (C-53, C-151, C-154) |
+| `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`, with `CopyFromParent` class inheriting the parent's class and an undefined class a `BadValue` with the supplied value and no window; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default, a live matching client map, or `CopyFromParent` inheriting the parent's live map (`BadMatch` when that map is gone or the window is `InputOnly`), `BitGravity=NorthWest`, borders and event masks (C-53, C-151, C-154, C-162) |
 | `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` (the subset owns no cursor resources, so a nonzero ID is `BadCursor`); a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation` without changing any attribute (C-151, C-148) |
 | `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, the bound colormap and installed status (a client map is bound but never installed), backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138, C-151) |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
@@ -402,10 +403,12 @@ negotiation (C-142–C-153).
   installs it. `QueryColors` decodes client maps with the C-60 masks and
   rejects any pixel with a set high byte. `CreateWindow` may bind a live map
   on a depth-24 `InputOutput` window; `GetWindowAttributes` reports it with
-  `map_is_installed=False`. `FreeColormap` retires the ID, clears every
-  surviving binding to `None`, and sends one `ColormapNotify` with
-  `new=True`, `state=Uninstalled` per `ColormapChange` subscriber. The setup
-  default is never retired by a free.
+  `map_is_installed=False`. An explicit `CopyFromParent` (wire 0) inherits
+  the parent window's live map, including the setup default; a retired
+  parent map or an `InputOnly` child is a `BadMatch` with no window.
+  `FreeColormap` retires the ID, clears every surviving binding to `None`,
+  and sends one `ColormapNotify` with `new=True`, `state=Uninstalled` per
+  `ColormapChange` subscriber. The setup default is never retired by a free.
 
 ## XC-MISC 1.1
 
