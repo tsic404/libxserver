@@ -12,12 +12,15 @@
  *
  * The process also produces the UAT evidence: a JSON-lines trace of surface,
  * seat and routing transitions and on-demand captures of the rendered output
- * (SIGUSR1 writes capture-N.ppm).  Captures go through the normal scene render
- * path with the compositor's own pixman output buffer.
+ * (SIGUSR1 writes capture-N.ppm).  SIGUSR2 stops the host-owned XSettings
+ * client so its selection clears while the session keeps running.  Captures go
+ * through the normal scene render path with the compositor's own pixman output
+ * buffer.
  */
 #define _GNU_SOURCE
 #include "libxserver.h"
 #include "host-xwm.h"
+#include "host-xsettings.h"
 
 #include <assert.h>
 #include <drm_fourcc.h>
@@ -227,6 +230,9 @@ struct server {
     /* Host window operations (C-167): the host is its own authenticated X11
      * client, so it never needs an XID from the ABI (C-16). */
     struct host_xwm *xwm;
+    /* Host-side XSettings owner (C-166): a second authenticated X11 client
+     * carrying the live `_XSETTINGS_S0` selection and its settings window. */
+    struct host_xsettings *xsettings;
     /* Host-side resize drag.  It never touches the X seat: the host chrome is
      * not X content, so the client sees only the resulting configure. */
     bool resize_active;
@@ -1534,6 +1540,22 @@ static int handle_sigusr1(int signal_number, void *data) {
     return 0;
 }
 
+/* Stop the host-owned settings client on request.  Closing its connection is
+ * the owner exit whose ordinary cleanup C-163 defines; the session and the
+ * window-operations client stay alive. */
+static int handle_sigusr2(int signal_number, void *data) {
+    (void)signal_number;
+    struct server *server = data;
+    if (server->xsettings == NULL) {
+        return 0;
+    }
+    host_xsettings_close(server->xsettings);
+    server->xsettings = NULL;
+    xsv_pump(server);
+    trace_json(server, "\"event\":\"host_xsettings\",\"status\":\"STOPPED\"");
+    return 0;
+}
+
 static void output_frame(struct wl_listener *listener, void *data) {
     (void)data;
     struct tiny_output *output = wl_container_of(listener, output, frame);
@@ -1835,32 +1857,54 @@ static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t e
 }
 
 /* Open the host's own X11 connection to the instance it is embedding.  The
- * socketpair peer is adopted by the library, so the module speaks X11 on this
- * end exactly like any other client (C-167). */
-static void host_xwm_pump(void *context) {
+ * socketpair peer is adopted by the library, so the host module speaks X11 on
+ * this end exactly like any other client (C-166, C-167). */
+static void host_pump(void *context) {
     xsv_pump(context);
 }
 
-static struct host_xwm *open_host_xwm(struct server *server) {
+/* Adopt one end of a fresh stream and return the other, or -1 when the host
+ * cannot own another client. */
+static int open_host_fd(struct server *server) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
-        return NULL;
+        return -1;
     }
     xsv_status status = xsv_adopt_client(server->xsv, pair[0]);
     if (status != XSV_OK) {
         close(pair[0]);
         close(pair[1]);
+        return -1;
+    }
+    return pair[1];
+}
+
+static struct host_xwm *open_host_xwm(struct server *server) {
+    int fd = open_host_fd(server);
+    if (fd < 0) {
         return NULL;
     }
-    struct host_xwm *xwm =
-        host_xwm_open(pair[1], server->cookie, server->cookie_len, host_xwm_pump,
-                      server);
+    struct host_xwm *xwm = host_xwm_open(
+        fd, server->cookie, server->cookie_len, host_pump, server);
     if (xwm == NULL) {
-        close(pair[1]);
         return NULL;
     }
     xsv_pump(server);
     return xwm;
+}
+
+static struct host_xsettings *open_host_xsettings(struct server *server) {
+    int fd = open_host_fd(server);
+    if (fd < 0) {
+        return NULL;
+    }
+    struct host_xsettings *settings = host_xsettings_open(
+        fd, server->cookie, server->cookie_len, host_pump, server);
+    if (settings == NULL) {
+        return NULL;
+    }
+    xsv_pump(server);
+    return settings;
 }
 
 
@@ -2048,6 +2092,18 @@ int main(int argc, char *argv[]) {
                    host_xwm_root(server.xwm));
     }
 
+    /* The host-owned XSettings client (C-166): GTK and Qt resolve this live
+     * `_XSETTINGS_S0` owner before they read any setting.  Failure is not
+     * fatal; the rest of the session still runs. */
+    server.xsettings = open_host_xsettings(&server);
+    if (server.xsettings == NULL) {
+        trace_json(&server, "\"event\":\"host_xsettings\",\"status\":\"UNAVAILABLE\"");
+    } else {
+        trace_json(&server,
+                   "\"event\":\"host_xsettings\",\"status\":\"OK\",\"window\":%u",
+                   host_xsettings_window(server.xsettings));
+    }
+
     int poll_fd = xsv_poll_fd(server.xsv);
     if (poll_fd < 0) {
         fprintf(stderr, "xsv_poll_fd failed\n");
@@ -2056,6 +2112,7 @@ int main(int argc, char *argv[]) {
 
     wl_event_loop_add_signal(loop, SIGUSR1, handle_sigusr1, &server);
     wl_event_loop_add_signal(loop, SIGINT, handle_sigterm, &server);
+    wl_event_loop_add_signal(loop, SIGUSR2, handle_sigusr2, &server);
     wl_event_loop_add_signal(loop, SIGTERM, handle_sigterm, &server);
 
     const char *socket = wayland_socket;
@@ -2118,8 +2175,10 @@ int main(int argc, char *argv[]) {
     if (server.xsv != NULL) {
         close(server.x_listen_fd);
         unlink(server.x_socket);
-        /* Close the host connection before the library stops so its descriptor
-         * is not adopted by a stopped instance. */
+        /* Close both host connections before the library stops so their
+         * descriptors are not adopted by a stopped instance. */
+        host_xsettings_close(server.xsettings);
+        server.xsettings = NULL;
         host_xwm_close(server.xwm);
         server.xwm = NULL;
         xsv_stop(server.xsv);

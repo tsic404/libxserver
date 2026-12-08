@@ -37,8 +37,8 @@ enum host_xwm_close {
 
 /* Speak X11 on `fd`, an already connected stream of the instance's own
  * listener (the caller adopted the peer end with xsv_adopt_client).  Takes
- * ownership of `fd` on success.  Returns NULL when the setup handshake fails.
- */
+ * ownership of `fd` in every case; returns NULL when the setup handshake or
+ * an atom request fails. */
 struct host_xwm *host_xwm_open(int fd, const uint8_t *cookie, size_t cookie_len,
                                host_xwm_pump_fn pump, void *pump_context);
 void host_xwm_close(struct host_xwm *xwm);

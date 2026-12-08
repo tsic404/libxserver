@@ -7,7 +7,7 @@ fn main() -> ExitCode {
     let Some(case) = std::env::args().nth(1) else {
         eprintln!(
             "usage: acceptance TC-20 ... TC-33|TC-52|TC-78|TC-119|xfixes-damage-uat|\
-host-window-operations"
+host-window-operations|xsettings-owner"
         );
         return ExitCode::FAILURE;
     };
@@ -18,6 +18,7 @@ host-window-operations"
         "TC-119" => acceptance::chost::run_render_demo(),
         "xfixes-damage-uat" => acceptance::xfixes_damage_uat::run(),
         "host-window-operations" => acceptance::host_window_operations::run(),
+        "xsettings-owner" => acceptance::host_xsettings::run(),
         other => {
             eprintln!("unknown case `{other}`");
             return ExitCode::FAILURE;
