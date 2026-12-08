@@ -17,15 +17,15 @@ use xserver_wire::generated::core::{
     decode_change_window_attributes_request, decode_clear_area_request,
     decode_configure_window_request, decode_copy_area_request, decode_create_colormap_request,
     decode_create_gc_request, decode_create_pixmap_request, decode_create_window_request,
-    decode_delete_property_request, decode_destroy_window_request, decode_free_colormap_request,
-    decode_free_gc_request, decode_free_pixmap_request, decode_get_atom_name_request,
-    decode_get_geometry_request, decode_get_image_request, decode_get_property_request,
-    decode_get_selection_owner_request, decode_get_window_attributes_request,
-    decode_grab_server_request, decode_intern_atom_request, decode_list_fonts_with_info_request,
-    decode_map_subwindows_request, decode_map_window_request, decode_poly_fill_arc_request,
-    decode_poly_fill_rectangle_request, decode_put_image_request, decode_query_best_size_request,
-    decode_query_colors_request, decode_query_extension_request, decode_query_tree_request,
-    decode_send_event_request, decode_set_selection_owner_request,
+    decode_delete_property_request, decode_destroy_window_request, decode_fill_poly_request,
+    decode_free_colormap_request, decode_free_gc_request, decode_free_pixmap_request,
+    decode_get_atom_name_request, decode_get_geometry_request, decode_get_image_request,
+    decode_get_property_request, decode_get_selection_owner_request,
+    decode_get_window_attributes_request, decode_grab_server_request, decode_intern_atom_request,
+    decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
+    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request, decode_put_image_request,
+    decode_query_best_size_request, decode_query_colors_request, decode_query_extension_request,
+    decode_query_tree_request, decode_send_event_request, decode_set_selection_owner_request,
     decode_translate_coordinates_request, decode_ungrab_server_request,
     decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
     encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
@@ -55,7 +55,10 @@ use xserver_wire::{
 };
 
 use crate::bitmap::Bitmap;
-use crate::draw::{depth_mask, fill_arcs, fill_rectangles, gx, Arc, Gc, Rect, PIXEL_MASK};
+use crate::draw::{
+    depth_mask, fill_arcs, fill_polygon, fill_rectangles, gx, polygon_bounds, Arc, Gc, Rect,
+    PIXEL_MASK,
+};
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
 use crate::present::{PresentContext, PresentWork, RetainedSource};
@@ -895,6 +898,7 @@ impl Server {
             55 => self.create_gc(id, order, sequence, frame),
             56 => self.change_gc(id, order, sequence, frame),
             60 => self.free_gc(id, order, sequence, frame),
+            69 => self.fill_poly(id, order, sequence, frame),
             70 => self.poly_fill_rectangle(id, order, sequence, frame),
             71 => self.poly_fill_arc(id, order, sequence, frame),
             73 => self.get_image(id, order, sequence, frame),
@@ -3911,6 +3915,56 @@ impl Server {
         );
     }
 
+    fn fill_poly(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_fill_poly_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 69, 0, error);
+                return;
+            }
+        };
+        // `Complex` and `Nonconvex` are hints, not alternate geometries; the
+        // scanline fill draws every admitted path the same way.
+        if request.shape > 2 {
+            self.send_error(id, ERROR_VALUE, sequence, request.shape as u32, 69, 0);
+            return;
+        }
+        match request.coordinate_mode {
+            0 => {}
+            1 => {
+                // C-159 admits `Origin` only; `Previous` is well framed but
+                // outside the subset (C-13).
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, 1, 69, 0);
+                return;
+            }
+            other => {
+                self.send_error(id, ERROR_VALUE, sequence, other as u32, 69, 0);
+                return;
+            }
+        }
+        let Some((gc, gc_clip)) = self.fill_gc(id, sequence, request.drawable, request.gc, 69)
+        else {
+            return;
+        };
+        if request.points.len() < 3 {
+            return;
+        }
+        let points: Vec<(i16, i16)> = request
+            .points
+            .iter()
+            .map(|point| (point.x, point.y))
+            .collect();
+        self.fill_drawable(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            69,
+            FillShape::Polygon(&points),
+        );
+    }
+
     /// Resolve the GC and enforce the drawable's depth (C-36).
     fn fill_gc(
         &mut self,
@@ -3987,6 +4041,17 @@ impl Server {
                     )
                 })
                 .collect(),
+            FillShape::Polygon(points) => polygon_bounds(points)
+                .map(|rect| {
+                    crate::region::RegionRect::new(
+                        rect.x as i32,
+                        rect.y as i32,
+                        rect.width as u32,
+                        rect.height as u32,
+                    )
+                })
+                .into_iter()
+                .collect(),
         };
         let mut region = crate::region::Region::from_rects(geometry).intersect(&bounds);
         if let Some(clip_region) = clip_region {
@@ -4057,22 +4122,38 @@ impl Server {
                     arcs,
                     covered,
                 ),
+                FillShape::Polygon(points) => fill_polygon(
+                    &mut window.pixels,
+                    window.width,
+                    window.height,
+                    gc,
+                    points,
+                    covered,
+                    PIXEL_MASK,
+                ),
             }
             let damage: Vec<Rect> = match shape {
                 FillShape::Rectangles(rectangles) => rectangles.to_vec(),
                 FillShape::Arcs(arcs) => arcs.iter().map(arc_bounding_rect).collect(),
+                FillShape::Polygon(points) => polygon_bounds(points).into_iter().collect(),
             };
             self.host_draw_window(drawable, &damage);
             self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
             return;
         }
+        // C-159 admits polygons on `InputOutput` windows only; a pixmap is a
+        // valid drawable but outside the subset (C-13).
+        let Some(shape) = shape.into_pixmap() else {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, drawable, major, 0);
+            return;
+        };
         // Depths 4, 8 and 32 gain only solid `PolyFillRectangle` (C-13).
         let pixels_only_depth = self
             .pixmaps
             .get(&drawable)
             .map(|pixmap| matches!(pixmap.depth, 4 | 8 | 32))
             .unwrap_or(false);
-        if pixels_only_depth && matches!(&shape, FillShape::Arcs(_)) {
+        if pixels_only_depth && matches!(&shape, PixmapShape::Arcs(_)) {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, drawable, major, 0);
             return;
         }
@@ -4082,24 +4163,24 @@ impl Server {
         };
         if let Some(bitmap) = pixmap.bitmap.as_mut() {
             match shape {
-                FillShape::Rectangles(rectangles) => {
+                PixmapShape::Rectangles(rectangles) => {
                     bitmap.fill_rectangles(gc, rectangles, covered)
                 }
-                FillShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, covered),
+                PixmapShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, covered),
             }
         } else if let Some(shared) = pixmap.shared.as_mut() {
             let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
             let mask = depth_mask(depth);
             match shape {
-                FillShape::Rectangles(rectangles) => {
+                PixmapShape::Rectangles(rectangles) => {
                     fill_rectangles(shared, width, height, gc, rectangles, covered, mask)
                 }
-                FillShape::Arcs(arcs) => fill_arcs(shared, width, height, gc, arcs, covered),
+                PixmapShape::Arcs(arcs) => fill_arcs(shared, width, height, gc, arcs, covered),
             }
         } else {
             let mask = depth_mask(pixmap.depth);
             match shape {
-                FillShape::Rectangles(rectangles) => fill_rectangles(
+                PixmapShape::Rectangles(rectangles) => fill_rectangles(
                     &mut *pixmap.pixels.borrow_mut(),
                     pixmap.width,
                     pixmap.height,
@@ -4108,7 +4189,7 @@ impl Server {
                     covered,
                     mask,
                 ),
-                FillShape::Arcs(arcs) => fill_arcs(
+                PixmapShape::Arcs(arcs) => fill_arcs(
                     &mut *pixmap.pixels.borrow_mut(),
                     pixmap.width,
                     pixmap.height,
@@ -4755,6 +4836,25 @@ pub(crate) enum ImageReadError {
 enum FillShape<'a> {
     Rectangles(&'a [Rect]),
     Arcs(&'a [Arc]),
+    /// One closed path in drawable coordinates (C-159).
+    Polygon(&'a [(i16, i16)]),
+}
+
+/// Rectangle and arc fills keep the C-13 pixmap set; polygons are window-only
+/// (C-159).
+enum PixmapShape<'a> {
+    Rectangles(&'a [Rect]),
+    Arcs(&'a [Arc]),
+}
+
+impl<'a> FillShape<'a> {
+    fn into_pixmap(self) -> Option<PixmapShape<'a>> {
+        match self {
+            FillShape::Rectangles(rectangles) => Some(PixmapShape::Rectangles(rectangles)),
+            FillShape::Arcs(arcs) => Some(PixmapShape::Arcs(arcs)),
+            FillShape::Polygon(_) => None,
+        }
+    }
 }
 
 fn arc_bounding_rect(arc: &Arc) -> Rect {

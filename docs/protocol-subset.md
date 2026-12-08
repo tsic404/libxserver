@@ -41,6 +41,11 @@ at
 TC-234, TC-272–TC-274, TC-277), and the ADR-007 same-depth `CopyArea` landing
 at `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
 (C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293).
+
+The solid polygon fill contract is declared separately, on the same G13
+design commit:
+`tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
+(C-159; AC-163; TC-268).
 Codecs come from the locked upstream
 `xcb-proto` release through `codegen/selection.txt`; requests outside both the
 selection and this document are intentionally absent. Changing this subset is a
@@ -104,6 +109,7 @@ design-contract change, not an implementation detail.
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
 | `CopyArea` | 62 | Equal-depth pixmap source and destination at depths 4, 8, 24 and 32, or a depth-24 pixmap source into a same-depth `InputOutput` window; a depth-1 bitmap operand is `BadImplementation`, a GC of another depth is `BadMatch`, and a window source stays outside the subset; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148) |
+| `FillPoly` | 69 | Solid polygon fills on depth-24 `InputOutput` windows: `Origin` coordinates, all 16 GX functions, plane mask, foreground, child stacking, effective window clip and the GC region clip; `Complex`, `Nonconvex` and `Convex` are hints only and use the same scanline coverage; a pixmap of any depth and `Previous` coordinates answer `BadImplementation`, an out-of-range shape or coordinate mode is `BadValue`, and a rejected request changes no pixel, DAMAGE or frame (C-13, C-159) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
 | `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127); the depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51), and other planar or depth-1 packed uploads are `BadImplementation` |

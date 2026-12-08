@@ -21,6 +21,7 @@ pub const ERROR_MATCH: u8 = 8;
 pub const ERROR_DRAWABLE: u8 = 9;
 pub const ERROR_COLORMAP: u8 = 12;
 pub const ERROR_GCONTEXT: u8 = 13;
+pub const ERROR_IMPLEMENTATION: u8 = 17;
 pub const ERROR_REQUEST: u8 = 1;
 pub const ERROR_LENGTH: u8 = 16;
 pub const ERROR_VALUE: u8 = 2;
@@ -237,6 +238,29 @@ pub fn change_gc(order: Order, gc: u32, mask: u32, values: &[u32]) -> Vec<u8> {
 
 pub fn free_gc(order: Order, gc: u32) -> Vec<u8> {
     Raw::new().u8(60).u8(0).u16(order, 2).u32(order, gc).done()
+}
+
+pub fn fill_poly(
+    order: Order,
+    drawable: u32,
+    gc: u32,
+    shape: u8,
+    coordinate_mode: u8,
+    points: &[(i16, i16)],
+) -> Vec<u8> {
+    let mut raw = Raw::new()
+        .u8(69)
+        .u8(0)
+        .u16(order, 4 + points.len() as u16)
+        .u32(order, drawable)
+        .u32(order, gc)
+        .u8(shape)
+        .u8(coordinate_mode)
+        .pad(2);
+    for (x, y) in points {
+        raw = raw.i16(order, *x).i16(order, *y);
+    }
+    raw.done()
 }
 
 pub fn poly_fill_rectangles(
