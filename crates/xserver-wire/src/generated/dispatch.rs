@@ -48,6 +48,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "FreeGC", major_opcode: Some(60), minor_opcode: None, codec_only: true },
     RequestCodec { name: "ClearArea", major_opcode: Some(61), minor_opcode: None, codec_only: true },
     RequestCodec { name: "CopyArea", major_opcode: Some(62), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "FillPoly", major_opcode: Some(69), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyFillRectangle", major_opcode: Some(70), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyFillArc", major_opcode: Some(71), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PutImage", major_opcode: Some(72), minor_opcode: None, codec_only: true },

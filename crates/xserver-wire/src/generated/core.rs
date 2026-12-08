@@ -202,6 +202,24 @@ pub fn encode_fontprop(w: &mut Writer, value: &FONTPROP) -> WireResult<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct POINT {
+    pub x: i16,
+    pub y: i16,
+}
+
+pub fn decode_point(c: &mut Cursor<'_>) -> WireResult<POINT> {
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    Ok(POINT { x, y })
+}
+
+pub fn encode_point(w: &mut Writer, value: &POINT) -> WireResult<()> {
+    w.write_i16(value.x)?;
+    w.write_i16(value.y)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RECTANGLE {
     pub x: i16,
     pub y: i16,
@@ -918,6 +936,37 @@ pub fn decode_destroy_window_request(order: ByteOrder, frame: &[u8]) -> WireResu
     let window = c.read_u32()?;
     c.expect_end()?;
     Ok(DestroyWindowRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FillPolyRequest {
+    pub drawable: u32,
+    pub gc: u32,
+    pub shape: u8,
+    pub coordinate_mode: u8,
+    pub points: Vec<POINT>,
+}
+
+pub fn decode_fill_poly_request(order: ByteOrder, frame: &[u8]) -> WireResult<FillPolyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(69, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    let shape = c.read_u8()?;
+    let coordinate_mode = c.read_u8()?;
+    c.skip(2)?;
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("points", c.remaining() as u32));
+    }
+    let count = c.remaining() / 4;
+    let mut points = Vec::with_capacity(count);
+    for _ in 0..count {
+        points.push(decode_point(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(FillPolyRequest { drawable, gc, shape, coordinate_mode, points })
 }
 
 

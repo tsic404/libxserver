@@ -29,6 +29,8 @@ core FreePixmap
 core CreateGC
 core ChangeGC
 core FreeGC
+# G13 solid polygon fill for real Xt clients (C-159).
+core FillPoly
 core PolyFillRectangle
 core PolyFillArc
 core GetImage

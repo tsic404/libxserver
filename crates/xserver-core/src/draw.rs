@@ -208,3 +208,83 @@ pub fn fill_arcs<P, F>(
         }
     }
 }
+
+/// Tight bounding rectangle of a polygon path, or `None` when it has no
+/// points. Coordinates stay drawable-local and may lie outside the drawable.
+pub fn polygon_bounds(points: &[(i16, i16)]) -> Option<Rect> {
+    let &(first_x, first_y) = points.first()?;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first_x, first_y, first_x, first_y);
+    for &(x, y) in &points[1..] {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    Some(Rect {
+        x: min_x,
+        y: min_y,
+        width: (max_x as i32 - min_x as i32) as u16,
+        height: (max_y as i32 - min_y as i32) as u16,
+    })
+}
+
+/// Depth-24 solid polygon fill under the GC function, plane mask, and
+/// foreground (C-13, C-159).
+///
+/// Rows sample pixel centers and use the even-odd rule, so the shape hint the
+/// client sends never changes the result. The half-open edge test keeps a
+/// shared vertex and a horizontal edge from being crossed twice, which would
+/// leave a hole or double coverage on the request's own boundary.
+pub fn fill_polygon<P, F>(
+    pixels: &mut P,
+    drawable_width: u16,
+    drawable_height: u16,
+    gc: &Gc,
+    points: &[(i16, i16)],
+    covered: F,
+    mask: u32,
+) where
+    P: PixelStore + ?Sized,
+    F: Fn(i32, i32) -> bool,
+{
+    let Some(bounds) = polygon_bounds(points) else {
+        return;
+    };
+    if points.len() < 3 {
+        return;
+    }
+    let plane = gc.plane_mask & mask;
+    let source = gc.foreground & plane;
+    let top = (bounds.y as i32).max(0);
+    let bottom = (bounds.y as i32 + bounds.height as i32).min(drawable_height as i32);
+    let mut crossings: Vec<f64> = Vec::with_capacity(points.len());
+    for y in top..bottom {
+        let sample_y = y as f64 + 0.5;
+        crossings.clear();
+        for index in 0..points.len() {
+            let (ax, ay) = points[index];
+            let (bx, by) = points[(index + 1) % points.len()];
+            let (ax, ay, bx, by) = (ax as f64, ay as f64, bx as f64, by as f64);
+            if (ay <= sample_y && sample_y < by) || (by <= sample_y && sample_y < ay) {
+                let t = (sample_y - ay) / (by - ay);
+                crossings.push(ax + t * (bx - ax));
+            }
+        }
+        crossings.sort_by(|left, right| left.total_cmp(right));
+        for span in crossings.chunks_exact(2) {
+            // The smallest x whose center is strictly right of the edge.
+            let start = ((span[0] - 0.5).floor() as i32 + 1).max(0);
+            // The first x whose center is no longer left of the opposite edge.
+            let end = ((span[1] - 0.5).ceil() as i32).min(drawable_width as i32);
+            for x in start..end {
+                if covered(x, y) {
+                    continue;
+                }
+                let index = y as usize * drawable_width as usize + x as usize;
+                let destination = pixels.pixel(index) & mask;
+                let result = gx(gc.function, source, destination) & mask;
+                pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+            }
+        }
+    }
+}
