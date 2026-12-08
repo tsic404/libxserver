@@ -129,3 +129,15 @@ fn operand_failures__are_classified_and_recoverable() -> Result<(), String> {
     // TC-120 / AC-72.
     acceptance::render_protocol::operand_failures_are_classified()
 }
+
+#[test]
+fn saturate__scales_the_source_by_destination_alpha() -> Result<(), String> {
+    // TC-279 / AC-172.
+    acceptance::render_protocol::saturate_scales_the_source_by_destination_alpha()
+}
+
+#[test]
+fn saturate__stays_out_of_fill_rectangles() -> Result<(), String> {
+    // TC-279 / AC-172.
+    acceptance::render_protocol::saturate_stays_out_of_fill_rectangles()
+}

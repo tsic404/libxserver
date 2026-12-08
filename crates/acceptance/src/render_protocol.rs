@@ -3173,3 +3173,437 @@ pub fn render_writes_appear_in_frames() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// TC-279: `Composite(Saturate)` scales the masked premultiplied source by
+/// `min(1, (1 - Ad) / As)`, keeps the destination when `As=0`, leaves an
+/// opaque destination unchanged and honours the picture clip (AC-172, C-169).
+pub fn saturate_scales_the_source_by_destination_alpha() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = render_server();
+        let (mut client, major, _) = attach(&mut server, order);
+        let destination = client.xid(1);
+        let destination_picture = client.xid(2);
+        let source = client.xid(3);
+        let source_picture = client.xid(4);
+        let mask = client.xid(5);
+        let mask_picture = client.xid(6);
+        create_pixmap(&mut client, &mut server, 32, destination, 2, 2);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            destination,
+            destination_picture,
+            render::FORMAT_ARGB32,
+            0,
+            &[],
+        );
+        create_pixmap(&mut client, &mut server, 32, source, 2, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            source,
+            source_picture,
+            render::FORMAT_ARGB32,
+            0,
+            &[],
+        );
+        create_pixmap(&mut client, &mut server, 8, mask, 1, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            mask,
+            mask_picture,
+            render::FORMAT_A8,
+            0,
+            &[],
+        );
+        let destination_color = |red: u16, green: u16, blue: u16, alpha: u16| Color {
+            red,
+            green,
+            blue,
+            alpha,
+        };
+        let saturate = |client: &mut Client,
+                        server: &mut Server,
+                        src: u32,
+                        mask: u32,
+                        dst: u32,
+                        width: u16,
+                        height: u16| {
+            client.send_and_pump(
+                server,
+                &render::composite(
+                    client.order,
+                    major,
+                    render::OP_SATURATE,
+                    src,
+                    mask,
+                    dst,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    width,
+                    height,
+                ),
+            );
+        };
+        let paint = |client: &mut Client,
+                     server: &mut Server,
+                     picture: u32,
+                     color: Color,
+                     rects: &[(i16, i16, u16, u16)]| {
+            fill(client, server, major, picture, color, rects)
+        };
+
+        // Half-covered destination: `As=0x4000`, `Ad=0x8000` leaves
+        // `(1-Ad)/As` at one, so the masked source adds directly.
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0, 0, 0x4000, 0x4000),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0x4000, 0, 0, 0x4000),
+            &[(0, 0, 1, 1)],
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            0,
+            destination_picture,
+            1,
+            1,
+        );
+        let added = pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            render::argb(added) == (64, 0, 64, 128),
+            "{order:?} Saturate with scale one wrote {:?}",
+            render::argb(added)
+        );
+
+        // A destination covering more than the source leaves room for the
+        // full source: `Ad=0xC000` against a full source at mask 0x80 halves
+        // it to `(1-Ad)/As`.
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0, 0, 0xC000, 0xC000),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0xFFFF, 0, 0, 0xFFFF),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            mask_picture,
+            destination_color(0, 0, 0, 0x8080),
+            &[(0, 0, 1, 1)],
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            mask_picture,
+            destination_picture,
+            1,
+            1,
+        );
+        let scaled = pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            render::argb(scaled) == (64, 0, 191, 255),
+            "{order:?} Saturate with a clipped scale wrote {:?}",
+            render::argb(scaled)
+        );
+
+        // An opaque destination stays untouched by the source.
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0x1234, 0x5678, 0x9ABC, 0xFFFF),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0x4000, 0, 0, 0x4000),
+            &[(0, 0, 1, 1)],
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            0,
+            destination_picture,
+            1,
+            1,
+        );
+        let opaque = pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            render::argb(opaque) == (0x12, 0x56, 0x9A, 0xFF),
+            "{order:?} Saturate changed an opaque destination to {:?}",
+            render::argb(opaque)
+        );
+
+        // A transparent source sample makes `As` zero even under a full
+        // mask, which keeps the destination instead of adding anything.
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0, 0, 0x4000, 0x4000),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0x4000, 0, 0, 0),
+            &[(0, 0, 1, 1)],
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            0,
+            destination_picture,
+            1,
+            1,
+        );
+        let kept = pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            render::argb(kept) == (0, 0, 64, 64),
+            "{order:?} Saturate with zero source alpha wrote {:?}",
+            render::argb(kept)
+        );
+
+        // A partial mask scales the source channels even when the destination
+        // leaves room for all of it: `As=0x8080` halves a full source.
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0, 0, 0, 0),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0xFFFF, 0, 0, 0xFFFF),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            mask_picture,
+            destination_color(0, 0, 0, 0x8080),
+            &[(0, 0, 1, 1)],
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            mask_picture,
+            destination_picture,
+            1,
+            1,
+        );
+        let masked_source = pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            render::argb(masked_source) == (128, 0, 0, 128),
+            "{order:?} Saturate ignored the mask on the source: {:?}",
+            render::argb(masked_source)
+        );
+
+        // `(1 - Ad) / As` is exactly one half here, so the red code lands on
+        // `.5` and the single rounding must take the tie up (C-67).
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0, 0, 0, 0xFEFE),
+            &[(0, 0, 1, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0x0101, 0, 0, 0x0202),
+            &[(0, 0, 1, 1)],
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            0,
+            destination_picture,
+            1,
+            1,
+        );
+        let tie = pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            render::argb(tie) == (1, 0, 0, 255),
+            "{order:?} Saturate did not round the half-way code up: {:?}",
+            render::argb(tie)
+        );
+
+        // The picture clip still limits the write, and the skipped pixel
+        // keeps its pre-request value.
+        paint(
+            &mut client,
+            &mut server,
+            source_picture,
+            destination_color(0x4000, 0, 0, 0x4000),
+            &[(0, 0, 2, 1)],
+        );
+        paint(
+            &mut client,
+            &mut server,
+            destination_picture,
+            destination_color(0, 0, 0x4000, 0x4000),
+            &[(0, 0, 2, 1)],
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(
+                order,
+                major,
+                destination_picture,
+                0,
+                0,
+                &[(0, 0, 1, 1)],
+            ),
+        );
+        saturate(
+            &mut client,
+            &mut server,
+            source_picture,
+            0,
+            destination_picture,
+            2,
+            1,
+        );
+        let clipped = image(&mut client, &mut server, destination, 0, 0, 2, 1, u32::MAX);
+        ensure!(
+            render::zpixmap_pixel(&clipped, 2, 0, 0) == 0x8040_0040,
+            "{order:?} clipped Saturate pixel is {:#010x}",
+            render::zpixmap_pixel(&clipped, 2, 0, 0)
+        );
+        ensure!(
+            render::zpixmap_pixel(&clipped, 2, 1, 0) == 0x4000_0040,
+            "{order:?} Saturate wrote past the clip: {:#010x}",
+            render::zpixmap_pixel(&clipped, 2, 1, 0)
+        );
+    }
+    Ok(())
+}
+
+/// TC-279: `Saturate` stays `BadImplementation` in `FillRectangles`, while
+/// `Composite` still rejects other unsupported operators (AC-172, C-70).
+pub fn saturate_stays_out_of_fill_rectangles() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = render_server();
+        let (mut client, major, _) = attach(&mut server, order);
+        let pixmap = client.xid(1);
+        let picture = client.xid(2);
+        create_pixmap(&mut client, &mut server, 24, pixmap, 1, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            pixmap,
+            picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render::fill_rectangles(
+                order,
+                major,
+                render::OP_SATURATE,
+                picture,
+                Color::default(),
+                &[(0, 0, 1, 1)],
+            ),
+        );
+        ensure!(
+            error.code == ERROR_BAD_IMPLEMENTATION,
+            "{order:?} FillRectangles Saturate error {}",
+            error.code
+        );
+        ensure!(
+            error.bad_value == u32::from(render::OP_SATURATE),
+            "{order:?} FillRectangles Saturate bad value {}",
+            error.bad_value
+        );
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render::trapezoids(
+                order,
+                major,
+                render::OP_SATURATE,
+                picture,
+                picture,
+                0,
+                0,
+                0,
+                &[],
+            ),
+        );
+        ensure!(
+            error.code == ERROR_BAD_IMPLEMENTATION,
+            "{order:?} Trapezoids Saturate error {}",
+            error.code
+        );
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render::composite(
+                order,
+                major,
+                render::OP_ADD,
+                picture,
+                0,
+                picture,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                1,
+            ),
+        );
+        ensure!(
+            error.code == ERROR_BAD_IMPLEMENTATION,
+            "{order:?} Composite Add error {}",
+            error.code
+        );
+    }
+    Ok(())
+}

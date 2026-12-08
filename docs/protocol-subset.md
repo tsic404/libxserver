@@ -304,11 +304,15 @@ ordinary events. The subset covers
 - Pictures are owner-scoped XIDs over a live drawable or a solid color and
   share drawable pixels while keeping separate attributes. `FreePixmap` keeps
   the pixels charged until the last picture of that pixmap is gone; destroying
-  a window retires all its pictures. `Clear`, `Src` and `Over` are supported;
-  `Clear` zeroes every stored channel including alpha and ignores source and
-  fill colors, while `Src`/`Over` use premultiplied 16-bit channels masked by
-  the mask picture's alpha with one rounding to the destination code. Source
-  and mask reads snapshot before the destination changes.
+  a window retires all its pictures. `Clear`, `Src`, `Over` and, for
+  `Composite` only, `Saturate` are supported; `Clear` zeroes every stored
+  channel including alpha and ignores source and fill colors, while
+  `Src`/`Over` use premultiplied 16-bit channels masked by the mask picture's
+  alpha with one rounding to the destination code. `Saturate` adds the masked
+  source scaled by `min(1, (1 - Ad) / As)` to the destination, keeps the
+  destination when the masked source alpha is zero, and leaves an opaque
+  destination unchanged. Source and mask reads snapshot before the destination
+  changes.
 - Picture clips are the rectangle union at their origin; `ChangePicture` can
   move the origin or remove the clip with `ClipMask=None`. `Repeat=None` and
   `Normal` are accepted on drawable pictures: window pictures sample `Normal`
