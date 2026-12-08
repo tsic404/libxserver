@@ -23,6 +23,7 @@ pub mod randr;
 pub mod region;
 pub mod registry;
 pub mod render;
+pub mod selection;
 pub mod server;
 pub mod setup;
 pub mod shape;

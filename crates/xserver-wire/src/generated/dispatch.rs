@@ -27,6 +27,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "GetProperty", major_opcode: Some(20), minor_opcode: None, codec_only: true },
     RequestCodec { name: "SetSelectionOwner", major_opcode: Some(22), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GetSelectionOwner", major_opcode: Some(23), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "ConvertSelection", major_opcode: Some(24), minor_opcode: None, codec_only: true },
     RequestCodec { name: "SendEvent", major_opcode: Some(25), minor_opcode: None, codec_only: true },
     RequestCodec { name: "GrabPointer", major_opcode: Some(26), minor_opcode: None, codec_only: true },
     RequestCodec { name: "UngrabPointer", major_opcode: Some(27), minor_opcode: None, codec_only: true },
