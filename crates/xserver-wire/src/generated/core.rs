@@ -267,6 +267,30 @@ pub fn encode_rgb(w: &mut Writer, value: &RGB) -> WireResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SEGMENT {
+    pub x1: i16,
+    pub y1: i16,
+    pub x2: i16,
+    pub y2: i16,
+}
+
+pub fn decode_segment(c: &mut Cursor<'_>) -> WireResult<SEGMENT> {
+    let x1 = c.read_i16()?;
+    let y1 = c.read_i16()?;
+    let x2 = c.read_i16()?;
+    let y2 = c.read_i16()?;
+    Ok(SEGMENT { x1, y1, x2, y2 })
+}
+
+pub fn encode_segment(w: &mut Writer, value: &SEGMENT) -> WireResult<()> {
+    w.write_i16(value.x1)?;
+    w.write_i16(value.y1)?;
+    w.write_i16(value.x2)?;
+    w.write_i16(value.y2)?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeGCRequest {
     pub gc: u32,
@@ -1881,6 +1905,60 @@ pub fn decode_poly_fill_rectangle_request(order: ByteOrder, frame: &[u8]) -> Wir
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolyLineRequest {
+    pub coordinate_mode: u8,
+    pub drawable: u32,
+    pub gc: u32,
+    pub points: Vec<POINT>,
+}
+
+pub fn decode_poly_line_request(order: ByteOrder, frame: &[u8]) -> WireResult<PolyLineRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(65, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let coordinate_mode = header.data;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("points", c.remaining() as u32));
+    }
+    let count = c.remaining() / 4;
+    let mut points = Vec::with_capacity(count);
+    for _ in 0..count {
+        points.push(decode_point(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(PolyLineRequest { coordinate_mode, drawable, gc, points })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PolySegmentRequest {
+    pub drawable: u32,
+    pub gc: u32,
+    pub segments: Vec<SEGMENT>,
+}
+
+pub fn decode_poly_segment_request(order: ByteOrder, frame: &[u8]) -> WireResult<PolySegmentRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(66, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let drawable = c.read_u32()?;
+    let gc = c.read_u32()?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("segments", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut segments = Vec::with_capacity(count);
+    for _ in 0..count {
+        segments.push(decode_segment(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(PolySegmentRequest { drawable, gc, segments })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolyText8Request {
     pub drawable: u32,
     pub gc: u32,
@@ -2371,6 +2449,36 @@ pub fn decode_send_event_request(order: ByteOrder, frame: &[u8]) -> WireResult<S
     }
     c.expect_end()?;
     Ok(SendEventRequest { propagate, destination, event_mask, event })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetClipRectanglesRequest {
+    pub ordering: u8,
+    pub gc: u32,
+    pub clip_x_origin: i16,
+    pub clip_y_origin: i16,
+    pub rectangles: Vec<RECTANGLE>,
+}
+
+pub fn decode_set_clip_rectangles_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetClipRectanglesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(59, false)?;
+    c.require_frame_matches_header(header.units)?;
+    let ordering = header.data;
+    let gc = c.read_u32()?;
+    let clip_x_origin = c.read_i16()?;
+    let clip_y_origin = c.read_i16()?;
+    if !c.remaining().is_multiple_of(8) {
+        return Err(WireError::bad_length("rectangles", c.remaining() as u32));
+    }
+    let count = c.remaining() / 8;
+    let mut rectangles = Vec::with_capacity(count);
+    for _ in 0..count {
+        rectangles.push(decode_rectangle(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(SetClipRectanglesRequest { ordering, gc, clip_x_origin, clip_y_origin, rectangles })
 }
 
 

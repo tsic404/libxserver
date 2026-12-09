@@ -1168,8 +1168,8 @@ fn core_packed_put_image__validates_payload_and_format() {
         );
         assert_eq!(error.code, 16, "{order:?} short payload is BadLength");
 
-        // Depth-1 `ZPixmap` on a real depth-1 drawable is outside the packed
-        // set and answers `BadImplementation` (C-126).
+        // Depth-1 `ZPixmap` is the one packed form C-202 admits; its padded
+        // row payload is still required.
         let bitmap = client.xid(0x422);
         let bitmap_gc = client.xid(0x423);
         create_pixmap(&mut client, &mut server, order, 1, bitmap, 8, 8);
@@ -1180,8 +1180,16 @@ fn core_packed_put_image__validates_payload_and_format() {
             &core_wire::put_image(order, 2, bitmap, bitmap_gc, 8, 8, 0, 0, 0, 1, &[0u8; 8]),
         );
         assert_eq!(
-            error.code, 17,
-            "{order:?} depth-1 ZPixmap is BadImplementation"
+            error.code, 16,
+            "{order:?} a short depth-1 payload is BadLength"
+        );
+        client.send_and_pump(
+            &mut server,
+            &core_wire::put_image(order, 2, bitmap, bitmap_gc, 8, 8, 0, 0, 0, 1, &[0u8; 32]),
+        );
+        assert!(
+            !client.has_pending(),
+            "{order:?} the admitted depth-1 upload answered with output"
         );
 
         // A planar upload at a packed depth reaches the C-51 exclusion, not

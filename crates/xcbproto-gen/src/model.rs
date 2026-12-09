@@ -1135,14 +1135,10 @@ impl Schema {
                     fixed_body += size;
                 }
                 Node::Pad(bytes) => fixed_body += bytes,
-                Node::AlignPad { line, .. } => {
-                    return Err(GenError::new(
-                        file,
-                        *line,
-                        "pad",
-                        format!("aligned pad in {context} is unsupported"),
-                    ))
-                }
+                // Upstream aligns a variable-length prefix (the RENDER
+                // filter name) to a four-byte boundary; the emitted decoder
+                // computes that padding from its current cursor position.
+                Node::AlignPad { .. } => variable = true,
                 Node::List {
                     ty,
                     name,

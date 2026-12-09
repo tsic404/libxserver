@@ -29,10 +29,14 @@ core FreePixmap
 core CreateGC
 core ChangeGC
 core FreeGC
-# G13 solid polygon fill for real Xt clients (C-159).
+# G13 solid polygon fill for real Xt clients (C-159) and thin lines (C-198,
+# C-199).
 core FillPoly
 core PolyFillRectangle
 core PolyFillArc
+core PolyLine
+core PolySegment
+core SetClipRectangles
 core GetImage
 core ClearArea
 core PutImage
@@ -90,8 +94,10 @@ extension TranslateRegion
 extension RegionExtents
 extension FetchRegion
 extension SetGCClipRegion
-# XFIXES selection-input notifications (vendor/xcb-proto-1.17.0/src/xfixes.xml).
+# XFIXES selection-input notifications and the cursor name
+# (vendor/xcb-proto-1.17.0/src/xfixes.xml).
 extension XFIXES:SelectSelectionInput
+extension XFIXES:SetCursorName
 
 # DAMAGE 1.1 (vendor/xcb-proto-1.17.0/src/damage.xml).
 extension DAMAGE:QueryVersion
@@ -122,6 +128,9 @@ extension Composite
 extension Trapezoids
 extension FillRectangles
 extension CreateSolidFill
+# Cursor creation and nearest-filter selection (C-204, C-205).
+extension RENDER:CreateCursor
+extension SetPictureFilter
 
 # XKEYBOARD 1.0 read subset (vendor/xcb-proto-1.17.0/src/xkb.xml).  The flat
 # generator emits the requests whose body and reply are fixed records.  The

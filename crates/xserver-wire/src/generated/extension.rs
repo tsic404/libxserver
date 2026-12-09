@@ -59,6 +59,8 @@ pub fn encode_color(w: &mut Writer, value: &COLOR) -> WireResult<()> {
     Ok(())
 }
 
+pub type CURSOR = u32;
+
 pub type DRAWABLE = u32;
 
 pub type FIXED = i32;
@@ -223,8 +225,6 @@ pub type TIMESTAMP = u32;
 pub type SEG = u32;
 
 pub type VISUALID = u32;
-
-pub type CURSOR = u32;
 
 pub type DeviceId = u16;
 
@@ -2545,6 +2545,27 @@ pub fn decode_rand_rselect_input_request(order: ByteOrder, frame: &[u8]) -> Wire
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateCursorRequest {
+    pub cid: u32,
+    pub source: u32,
+    pub x: u16,
+    pub y: u16,
+}
+
+pub fn decode_create_cursor_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateCursorRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(27, true)?;
+    c.require_units(4)?;
+    let cid = c.read_u32()?;
+    let source = c.read_u32()?;
+    let x = c.read_u16()?;
+    let y = c.read_u16()?;
+    c.expect_end()?;
+    Ok(CreateCursorRequest { cid, source, x, y })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RenderQueryVersionRequest {
     pub client_major_version: u32,
     pub client_minor_version: u32,
@@ -2748,6 +2769,38 @@ pub fn decode_set_picture_clip_rectangles_request(order: ByteOrder, frame: &[u8]
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetPictureFilterRequest {
+    pub picture: u32,
+    pub filter: Vec<u8>,
+    pub values: Vec<i32>,
+}
+
+pub fn decode_set_picture_filter_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetPictureFilterRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(30, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let picture = c.read_u32()?;
+    let filter_len = c.read_u16()? as usize;
+    c.skip(2)?;
+    let mut filter = vec![0u8; filter_len];
+    c.read_exact(&mut filter)?;
+    c.align4()?;
+    let pad = (4 - (c.position() % 4)) % 4;
+    c.skip(pad)?;
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("values", c.remaining() as u32));
+    }
+    let count = c.remaining() / 4;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(c.read_i32()?);
+    }
+    c.expect_end()?;
+    Ok(SetPictureFilterRequest { picture, filter, values })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubtractRequest {
     pub damage: u32,
     pub repair: u32,
@@ -2919,6 +2972,27 @@ pub fn decode_select_selection_input_request(order: ByteOrder, frame: &[u8]) -> 
     let event_mask = c.read_u32()?;
     c.expect_end()?;
     Ok(SelectSelectionInputRequest { window, selection, event_mask })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetCursorNameRequest {
+    pub cursor: u32,
+    pub name: Vec<u8>,
+}
+
+pub fn decode_set_cursor_name_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetCursorNameRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(23, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let cursor = c.read_u32()?;
+    let nbytes = c.read_u16()? as usize;
+    c.skip(2)?;
+    let mut name = vec![0u8; nbytes];
+    c.read_exact(&mut name)?;
+    c.align4()?;
+    c.expect_end()?;
+    Ok(SetCursorNameRequest { cursor, name })
 }
 
 
