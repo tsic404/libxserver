@@ -1,0 +1,107 @@
+//! G13 gate: thin lines, GC clips, depth-1 packed uploads, bit gravity and
+//! the RENDER/XFIXES cursor requests.
+//!
+//! Each test owns one design TC; the TC number stays in the comment so the
+//! test name describes the observable result.
+
+#[test]
+fn thin_lines__join_and_cross_write_each_pixel_once() -> Result<(), String> {
+    // TC-315 / AC-203.
+    acceptance::g13_requests::thin_lines__join_and_cross_write_each_pixel_once()
+}
+
+#[test]
+fn thin_lines__operand_and_mode_errors_are_classified() -> Result<(), String> {
+    // TC-316 / AC-203.
+    acceptance::g13_requests::thin_lines__operand_and_mode_errors_are_classified()
+}
+
+#[test]
+fn thin_lines__axis_aligned_damage_covers_written_pixels() -> Result<(), String> {
+    // TC-315 / AC-203 damage extent.
+    acceptance::g13_requests::thin_lines__axis_aligned_damage_covers_written_pixels()
+}
+
+#[test]
+fn thin_lines__full_span_damage_reaches_the_last_pixel() -> Result<(), String> {
+    // TC-315 / AC-203 full-span damage extent.
+    acceptance::g13_requests::thin_lines__full_span_damage_reaches_the_last_pixel()
+}
+
+#[test]
+fn thin_lines__tiled_gc_is_rejected_without_writes() -> Result<(), String> {
+    // TC-315 / AC-203 solid-only line GCs.
+    acceptance::g13_requests::thin_lines__tiled_gc_is_rejected_without_writes()
+}
+
+#[test]
+fn rectangle_clips__bound_uploads_and_copy_destinations() -> Result<(), String> {
+    // TC-317 / AC-204.
+    acceptance::g13_requests::rectangle_clips__bound_uploads_and_copy_destinations()
+}
+
+#[test]
+fn region_clips__are_replaced_by_rectangles_and_cleared() -> Result<(), String> {
+    // TC-317 / AC-204 with XFIXES selected.
+    acceptance::g13_requests::region_clips__are_replaced_by_rectangles_and_cleared()
+}
+
+#[test]
+fn rectangle_clips__accepts_legal_lists_for_each_ordering() -> Result<(), String> {
+    // TC-318 / AC-204 ordering acceptance.
+    acceptance::g13_requests::rectangle_clips__accepts_legal_lists_for_each_ordering()
+}
+
+#[test]
+fn rectangle_clips__rejections_keep_the_last_clip() -> Result<(), String> {
+    // TC-318 / AC-204.
+    acceptance::g13_requests::rectangle_clips__rejections_keep_the_last_clip()
+}
+
+#[test]
+fn bitmap_upload__writes_padded_bits_without_color_mapping() -> Result<(), String> {
+    // TC-319 / AC-205.
+    acceptance::g13_requests::bitmap_upload__writes_padded_bits_without_color_mapping()
+}
+
+#[test]
+fn bit_gravity__northwest_keeps_and_forget_discards() -> Result<(), String> {
+    // TC-320 / AC-206.
+    acceptance::g13_requests::bit_gravity__northwest_keeps_and_forget_discards()
+}
+
+#[test]
+fn bit_gravity__resize_exposes_newly_uncovered_pixels() -> Result<(), String> {
+    // TC-320 / AC-206 exposure extent.
+    acceptance::g13_requests::bit_gravity__resize_exposes_newly_uncovered_pixels()
+}
+
+#[test]
+fn bit_gravity__rejections_keep_committed_attributes() -> Result<(), String> {
+    // TC-321 / AC-206.
+    acceptance::g13_requests::bit_gravity__rejections_keep_committed_attributes()
+}
+
+#[test]
+fn nearest_filter__keeps_the_default_sampler() -> Result<(), String> {
+    // TC-322 / AC-207.
+    acceptance::g13_requests::nearest_filter__keeps_the_default_sampler()
+}
+
+#[test]
+fn render_cursor__outlives_source_and_retires_its_id() -> Result<(), String> {
+    // TC-323 / AC-208.
+    acceptance::g13_requests::render_cursor__outlives_source_and_retires_its_id()
+}
+
+#[test]
+fn cursor_name__interns_exact_bytes_for_a_live_cursor() -> Result<(), String> {
+    // TC-324 / AC-209.
+    acceptance::g13_requests::cursor_name__interns_exact_bytes_for_a_live_cursor()
+}
+
+#[test]
+fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
+    // TC-325 / AC-210.
+    acceptance::g13_requests::new_minors__follow_selection_and_negotiation()
+}

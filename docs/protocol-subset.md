@@ -43,7 +43,11 @@ TC-277, TC-278), including the core font addendum at the same commit
 (C-157; AC-161; TC-265–TC-266), and the ADR-007
 same-depth `CopyArea` landing at
 `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
-(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293).
+(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293), and the ADR-010 fixed
+application request coverage at
+`tsic/libxserver-design@6dd3de4ef78e6fb6898ad548e002f993ae485abe`
+(C-13, C-51, C-53, C-62, C-72, C-76, C-126–C-127, C-138, C-147, C-157, C-178;
+C-198–C-207; AC-203–AC-210, TC-315–TC-325).
 
 The solid polygon fill contract is declared separately, on the same G13
 design commit:
@@ -75,7 +79,7 @@ design-contract change, not an implementation detail.
 | Request | Opcode | Supported behavior |
 |---|---|---|
 | `CreateWindow` | 1 | Root or existing window parent; `InputOutput` depth 24 or `CopyFromParent`, with `CopyFromParent` class inheriting the parent's class and an undefined class a `BadValue` with the supplied value and no window; `InputOnly` depth 0, border 0, no render backing; `BackgroundPixmap=None` or a solid `BackgroundPixel`, `Colormap` naming the setup default, a live matching client map, or `CopyFromParent` inheriting the parent's live map (`BadMatch` when that map is gone or the window is `InputOnly`), `BitGravity=NorthWest`, borders, event masks, a `SaveUnder` hint accepting either X11 boolean, and a live glyph cursor or `None` (C-53, C-151, C-154, C-157, C-161, C-162) |
-| `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` or a live glyph cursor (an unknown ID is `BadCursor`); a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation` without changing any attribute (C-151, C-148, C-157) |
+| `ChangeWindowAttributes` | 2 | `BackPixmap=None`, `BackPixel`, `BorderPixel`, `OverrideRedirect`, `EventMask`, `Cursor=None` or a live cursor, and `BitGravity=NorthWest` or `Forget` on a live depth-24 `InputOutput` window (C-203): on resize `NorthWest` keeps the upper-left overlap and `Forget` discards the old interior, with newly uncovered pixels taking the window background; an unknown ID is `BadCursor`, a nonzero bitmap background and a well-framed `CWColormap` slot report `BadImplementation`, `InputOnly` is `BadMatch`, the root and other defined gravities are `BadImplementation`, and an undefined gravity is `BadValue`, all without changing any attribute (C-151, C-148, C-157, C-203) |
 | `GetWindowAttributes` | 3 | 44-byte reply with the committed class, setup visual `0x21`, `BitGravity` (omitted is `Forget`), `WinGravity=NorthWest`, the bound colormap and installed status (a client map is bound but never installed), the save-under hint (omitted is `False`), backing defaults, map state, the event-mask union and the caller's mask; `None` or a non-window XID is `BadWindow` (C-138, C-151, C-161) |
 | `DestroyWindow` | 4 | Recursive child destruction with `DestroyNotify` |
 | `MapWindow` | 8 | Idempotent map state and `MapNotify`; a window that becomes viewable, and its newly viewable children, receive `Expose` after the map notifications (C-56); `BadAlloc` when pixel storage or surface identities are exhausted |
@@ -112,14 +116,17 @@ design-contract change, not an implementation detail.
 | `CreatePixmap` | 53 | Depths 1, 4, 8, 24 and 32, storage initialized to zero, `BadAlloc` over the configured budget; another depth with valid operands is `BadValue` (C-36, C-61) |
 | `FreePixmap` | 54 | Release the resource; a second free of a retired XID is `BadPixmap` |
 | `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`, `GraphicsExposures`, `FillStyle=Solid`/`Tiled`, `Font` naming a live font or `None`, and `SubwindowMode=ClipByChildren`; explicit tiles, other fill styles and `IncludeInferiors` are `BadImplementation`, and a missing font is `BadFont`; the GC binds the drawable's depth and may outlive that drawable (C-147, C-157) |
-| `ChangeGC` | 56 | Same values with the same validation |
+| `ChangeGC` | 56 | Same values with the same validation, plus `GCClipMask=None`: it clears either a rectangle or a region clip without altering the clip origin unless a supported field changes it, and commits the full mask atomically (C-147, C-201). A nonzero mask naming a missing or wrong-type pixmap is `BadPixmap`, a pixmap of another depth is `BadMatch`, a live mask is `BadImplementation`, and undefined mask bits are `BadValue` |
+| `SetClipRectangles` | 59 | Replaces the GC clip with the rectangle union at a signed drawable-relative origin; an empty list suppresses all output and overlaps add no extra writes (C-200). Accepts `Unsorted`, `YSorted`, `YXSorted` and `YXBanded`; an undefined ordering is `BadValue`, a list in the wrong order is `BadMatch`, and a missing, foreign or wrong-type GC is `BadGC` |
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
 | `CopyArea` | 62 | Equal-depth drawables at depths 4, 8, 24 and 32 with a matching GC, including a depth-24 `InputOutput` window source; a depth-1 bitmap operand is `BadImplementation`, while `InputOnly`, unequal depths and a GC of another depth are `BadMatch`; a window source supplies only its visible pixels, so obscured, out-of-bounds and nonviewable regions are holes; only bits inside the drawable depth participate; the copy applies the GC function and plane mask, clips to both drawables, child stacking, shape and the GC region clip, and reads pre-copy pixels; holes take a solid window background or stay unchanged with `BackgroundPixmap=None`; exposures report the holes and DAMAGE covers only written pixels (C-146–C-148, C-160) |
+| `PolyLine` | 65 | Thin lines on depth-24 `InputOutput` windows and pixmaps with a matching GC: `Origin` coordinates, solid lines, `Butt` caps, zero width, `GX` functions, plane mask and every effective clip; successive segments join at a shared vertex once, and a closed path keeps the closing vertex once; fewer than two points writes nothing (C-198). Missing or wrong-type drawables, unavailable or foreign GCs, `InputOnly` and GC depth mismatch give `BadDrawable`, `BadGC` and `BadMatch`; `Previous`, other matching depths and `BadLength` frames give `BadImplementation` or `BadLength`, and an undefined coordinate mode is `BadValue` (C-199) |
+| `PolySegment` | 66 | The same thin-line coverage for independent segments drawn in list order, repeating writes where segments intersect; an empty list writes nothing (C-198, C-199) |
 | `FillPoly` | 69 | Solid polygon fills on depth-24 `InputOutput` windows: `Origin` coordinates, all 16 GX functions, plane mask, foreground, child stacking, effective window clip and the GC region clip; `Complex`, `Nonconvex` and `Convex` are hints only and use the same scanline coverage; a pixmap of any depth and `Previous` coordinates answer `BadImplementation`, an out-of-range shape or coordinate mode is `BadValue`, and a rejected request changes no pixel, DAMAGE or frame (C-13, C-159) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
-| `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127); the depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51), and other planar or depth-1 packed uploads are `BadImplementation` |
+| `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile and depth-1 `ZPixmap` on a depth-1 pixmap, with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127, C-202); the depth-1 form writes the supplied bits through the GC function and low plane-mask bit without GC color mapping. The depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51); other planar and depth-1 packed forms are `BadImplementation`, and a depth mismatch or nonzero `left-pad` is `BadMatch` |
 | `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` at depth 24 and at depths 4, 8 and 32 (one byte per pixel for 4/8, four for 32, zero-padded 32-bit rows, visual `None`, high bits zero), and `BadImplementation` at depth 1; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at every depth; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
 | `PolyText8` | 74 | Draws glyph ink from the GC or font-shift font under the GC function, plane mask, drawable depth, child/shape clip and GC region clip; each item advances by its glyph widths plus its signed delta, and a truncated item list is `BadLength` before any pixel changes (C-157) |
 | `ImageText8` | 76 | Fills the font cell (`ascent + descent` high, overall advance wide) with the GC background, then paints the glyph ink with the GC foreground under the same clip and damage rules; an invalid or fontless GC is `BadFont` (C-157) |
@@ -127,7 +134,7 @@ design-contract change, not an implementation detail.
 | `FreeColormap` | 79 | Frees a live client map, clearing every surviving window with one `ColormapNotify` per `ColormapChange` subscriber; the setup default free is a no-op; missing or wrong-type maps are `BadColor` (C-152, C-153) |
 | `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts its advertised pixels, a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
 | `CreateGlyphCursor` | 94 | Builds a cursor from the source glyph and optional mask glyph with `BadFont` for a missing font and `BadValue` for an undefined glyph; the rejected create claims no XID (C-157) |
-| `FreeCursor` | 95 | Retires the cursor and clears every window reference; a missing cursor is `BadCursor` |
+| `FreeCursor` | 95 | Retires the cursor ID while images bound to it stay live, and an ID reuse does not retarget an older binding (C-206); a missing cursor is `BadCursor` |
 | `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
@@ -291,9 +298,26 @@ names in bytewise name order. RENDER reserves error offsets 0–4 and no
 ordinary events. The subset covers
 `QueryVersion` (0), `QueryPictFormats` (1), `CreatePicture` (4),
 `ChangePicture` (5), `SetPictureClipRectangles` (6), `FreePicture` (7),
-`Composite` (8), `Trapezoids` (10), `FillRectangles` (26), and
-`CreateSolidFill` (33); other well-framed minors are `BadRequest`.
+`Composite` (8), `Trapezoids` (10), `FillRectangles` (26),
+`CreateCursor` (27), `SetPictureFilter` (30) and `CreateSolidFill` (33); other
+well-framed minors are `BadRequest`.
 
+`CreateCursor` (27) requires negotiating at least 0.5 and `SetPictureFilter`
+(30) requires at least 0.6; without the required version they answer
+`BadRequest`, as they do on a connection that never negotiated.
+
+- `SetPictureFilter` (30) accepts the exact name `nearest` with no parameters
+  on a drawable Picture and explicitly selects the default sampler; a different
+  name, extra parameters or a solid Picture is `BadMatch`, and a missing,
+  foreign or wrong-type Picture uses the RENDER `Picture` error offset (C-204).
+- `CreateCursor` (27) claims a core `CURSOR` ID from a caller-owned ARGB32
+  pixmap Picture, capturing its premultiplied pixels and an in-bounds hotspot;
+  the captured image survives `FreePixmap` and repainting, a solid source or an
+  out-of-bounds hotspot is `BadMatch`, other live drawable Pictures are
+  `BadImplementation`, and an unavailable Picture uses the RENDER `Picture`
+  offset and an invalid new ID `BadIDChoice` (C-205). Bound through `CWCursor`
+  or `XIChangeCursor`, a freed cursor ID is `BadCursor` and `None` clears the
+  window or device binding (C-206).
 - `QueryVersion` caps the reply at 0.11, comparing major then minor. Setup in a
   RENDER profile adds depth-8 and depth-32 pixmap formats without visuals;
   depth-8 read-back uses one byte per pixel with 32-bit row padding.
@@ -490,6 +514,11 @@ error 0.
   origin, with drawable bounds, child visibility, and the effective SHAPE
   clip. An empty snapshot suppresses drawing; moving or destroying the source
   region never changes an installed clip.
+- `SetCursorName` (23) interns the exact name bytes and associates the atom
+  with the caller's live cursor, without replacing the image, routing input or
+  emitting an event (C-207). An absent, foreign or wrong-type cursor is
+  `BadCursor` before any name is interned; name and image queries stay
+  `BadRequest`.
 - Region operands must be live and owned by the requesting connection; absent,
   foreign, wrong-type, or forbidden `None` operands yield `BadRegion`. Only a
   GC's owner may install its clip; a missing or foreign GC yields `BadGC`.

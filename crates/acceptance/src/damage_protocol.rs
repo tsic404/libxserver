@@ -18,7 +18,7 @@ use crate::xfixes_region::{
 
 const INPUT_MOTION: u32 = 1;
 
-fn damage_events(
+pub(crate) fn damage_events(
     server: &mut Server,
     client: &mut crate::session::Client,
 ) -> Vec<wire::DamageEvent> {

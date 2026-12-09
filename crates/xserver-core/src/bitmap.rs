@@ -93,6 +93,18 @@ impl Bitmap {
         self.set(x, y, result != 0);
     }
 
+    /// Commit one supplied source bit under the GC function and plane-mask
+    /// bit 0; no GC color mapping applies (C-202).
+    pub fn write_bit(&mut self, gc: &Gc, x: i32, y: i32, source: u32) {
+        if gc.plane_mask & 1 == 0 {
+            return;
+        }
+        let destination = u32::from(self.get(x, y));
+        let result = gx(gc.function, source & 1, destination) & 1;
+        let value = (result & (gc.plane_mask & 1)) | (destination & !gc.plane_mask & 1);
+        self.set(x, y, value != 0);
+    }
+
     pub fn fill_rectangles<F>(&mut self, gc: &Gc, rectangles: &[Rect], covered: F)
     where
         F: Fn(i32, i32) -> bool,

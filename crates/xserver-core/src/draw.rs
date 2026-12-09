@@ -7,6 +7,10 @@ pub struct Gc {
     pub plane_mask: u32,
     pub foreground: u32,
     pub background: u32,
+    /// `FillStyle` committed by `CreateGC`/`ChangeGC`; 0 is the only
+    /// style thin lines admit, while fills keep C-147's `Tiled` form
+    /// (C-147, C-199).
+    pub fill_style: u8,
     /// Whether `CopyArea` emits `GraphicsExposure`/`NoExposure` (C-147).
     pub graphics_exposures: bool,
 }
@@ -18,6 +22,7 @@ impl Default for Gc {
             plane_mask: 0xFFFF_FFFF,
             foreground: 0,
             background: 0,
+            fill_style: 0,
             graphics_exposures: true,
         }
     }
@@ -287,4 +292,76 @@ pub fn fill_polygon<P, F>(
             }
         }
     }
+}
+
+/// Visit every pixel of one X11 thin line, both endpoints included.
+///
+/// The integer error walk keeps a pixel count of `max(|dx|, |dy|) + 1` and
+/// never writes a coordinate twice (C-198).
+pub fn for_each_line_pixel(
+    mut x: i32,
+    mut y: i32,
+    end_x: i32,
+    end_y: i32,
+    mut visit: impl FnMut(i32, i32),
+) {
+    let dx = (end_x - x).abs();
+    let dy = (end_y - y).abs();
+    let step_x = if x < end_x { 1 } else { -1 };
+    let step_y = if y < end_y { 1 } else { -1 };
+    let mut error = dx - dy;
+    loop {
+        visit(x, y);
+        if x == end_x && y == end_y {
+            return;
+        }
+        let doubled = error * 2;
+        if doubled > -dy {
+            error -= dy;
+            x += step_x;
+        }
+        if doubled < dx {
+            error += dx;
+            y += step_y;
+        }
+    }
+}
+
+/// Stroke one thin line under the GC function, plane mask and clip.
+///
+/// `include_start` and `include_end` let a polyline suppress the pixel a
+/// neighbouring segment already wrote at a join (C-198).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_thin_line<P, F>(
+    pixels: &mut P,
+    drawable_width: u16,
+    drawable_height: u16,
+    gc: &Gc,
+    covered: F,
+    mask: u32,
+    start: (i32, i32),
+    end: (i32, i32),
+    include_start: bool,
+    include_end: bool,
+) where
+    P: PixelStore + ?Sized,
+    F: Fn(i32, i32) -> bool,
+{
+    let plane = gc.plane_mask & mask;
+    let source = gc.foreground & plane;
+    for_each_line_pixel(start.0, start.1, end.0, end.1, |x, y| {
+        if !(include_start || (x, y) != start) || !(include_end || (x, y) != end) {
+            return;
+        }
+        if x < 0 || y < 0 || x >= drawable_width as i32 || y >= drawable_height as i32 {
+            return;
+        }
+        if covered(x, y) {
+            return;
+        }
+        let index = y as usize * drawable_width as usize + x as usize;
+        let destination = pixels.pixel(index) & mask;
+        let result = gx(gc.function, source, destination) & mask;
+        pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+    });
 }

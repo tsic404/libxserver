@@ -12,21 +12,25 @@ use xserver_wire::generated::core::{
     ERROR_VALUE,
 };
 use xserver_wire::generated::extension::{
-    decode_change_picture_request, decode_composite_request, decode_create_picture_request,
-    decode_create_solid_fill_request, decode_fill_rectangles_request, decode_free_picture_request,
+    decode_change_picture_request, decode_composite_request, decode_create_cursor_request,
+    decode_create_picture_request, decode_create_solid_fill_request,
+    decode_fill_rectangles_request, decode_free_picture_request,
     decode_render_query_version_request, decode_set_picture_clip_rectangles_request,
-    decode_trapezoids_request, encode_render_query_version_reply, ChangePictureRequest,
-    ChangePictureValueList, CompositeRequest, CreatePictureRequest, CreatePictureValueList,
-    FillRectanglesRequest, RenderQueryVersionReply, SetPictureClipRectanglesRequest,
-    TrapezoidsRequest, COLOR, CP_ALPHA_MAP, CP_ALPHA_XORIGIN, CP_ALPHA_YORIGIN, CP_CLIP_MASK,
-    CP_CLIP_XORIGIN, CP_CLIP_YORIGIN, CP_COMPONENT_ALPHA, CP_DITHER, CP_GRAPHICS_EXPOSURE,
-    CP_MASK_DEFINED, CP_POLY_EDGE, CP_POLY_MODE, CP_REPEAT, CP_SUBWINDOW_MODE, TRAPEZOID,
+    decode_set_picture_filter_request, decode_trapezoids_request,
+    encode_render_query_version_reply, ChangePictureRequest, ChangePictureValueList,
+    CompositeRequest, CreatePictureRequest, CreatePictureValueList, FillRectanglesRequest,
+    RenderQueryVersionReply, SetPictureClipRectanglesRequest, TrapezoidsRequest, COLOR,
+    CP_ALPHA_MAP, CP_ALPHA_XORIGIN, CP_ALPHA_YORIGIN, CP_CLIP_MASK, CP_CLIP_XORIGIN,
+    CP_CLIP_YORIGIN, CP_COMPONENT_ALPHA, CP_DITHER, CP_GRAPHICS_EXPOSURE, CP_MASK_DEFINED,
+    CP_POLY_EDGE, CP_POLY_MODE, CP_REPEAT, CP_SUBWINDOW_MODE, TRAPEZOID,
 };
 use xserver_wire::ByteOrder;
 
+use std::rc::Rc;
+
 use crate::draw::{Rect, PIXEL_MASK};
 use crate::region::{Region, RegionRect};
-use crate::server::{ClientId, Pixmap, Server};
+use crate::server::{ClientId, CursorImage, CursorResource, Pixmap, Server};
 
 /// Error-base offsets (C-70).
 const PICT_FORMAT_OFFSET: u8 = 0;
@@ -788,8 +792,174 @@ impl Server {
             8 => self.render_composite(id, order, sequence, opcode, frame),
             10 => self.render_trapezoids(id, order, sequence, opcode, frame),
             26 => self.render_fill_rectangles(id, order, sequence, opcode, frame),
+            27 => {
+                if !self.render_minor_ready(id, 5) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.render_create_cursor(id, order, sequence, opcode, frame);
+            }
+            30 => {
+                if !self.render_minor_ready(id, 6) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.render_set_filter(id, order, sequence, opcode, frame);
+            }
             33 => self.render_create_solid_fill(id, order, sequence, opcode, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
+        }
+    }
+
+    /// Whether this connection negotiated at least `minor` of RENDER 0.x
+    /// (C-62, AC-210).
+    fn render_minor_ready(&self, id: ClientId, minor: u16) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|client| client.render_version)
+            .map(|(major, negotiated)| major == 0 && negotiated >= minor)
+            .unwrap_or(false)
+    }
+
+    /// RENDER `CreateCursor` (27): claim a core `CURSOR` ID from a
+    /// caller-owned ARGB32 pixmap Picture and copy its pixels (C-205).
+    pub(crate) fn render_create_cursor(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_create_cursor_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 27, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !crate::server::owns_xid(client, request.cid) || self.resource_used(request.cid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, opcode, 27);
+            return;
+        }
+        let Some(picture) = self.pictures.get(&request.source).cloned() else {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.source, opcode, 27);
+            return;
+        };
+        if picture.owner != id {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.source, opcode, 27);
+            return;
+        }
+        match picture.source {
+            PictureSource::Solid(_) => {
+                self.send_error(id, ERROR_MATCH, sequence, request.source, opcode, 27);
+                return;
+            }
+            PictureSource::Window(_) => {
+                self.send_error(
+                    id,
+                    ERROR_IMPLEMENTATION,
+                    sequence,
+                    request.source,
+                    opcode,
+                    27,
+                );
+                return;
+            }
+            PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_) => {}
+        }
+        if picture.format != RenderFormat::Argb32 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.source,
+                opcode,
+                27,
+            );
+            return;
+        }
+        let Some((width, height)) = self
+            .picture_pixmap(picture.source)
+            .map(|pixmap| (pixmap.width, pixmap.height))
+        else {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.source, opcode, 27);
+            return;
+        };
+        if request.x >= width || request.y >= height {
+            self.send_error(id, ERROR_MATCH, sequence, request.source, opcode, 27);
+            return;
+        }
+        let count = width as usize * height as usize;
+        // The snapshot is retained until its last ID or binding goes; preflight
+        // the cumulative pixel budget before copying or claiming the XID
+        // (C-25, C-205).
+        let cursor_bytes = count.saturating_mul(4);
+        if self.retained_bytes_used.saturating_add(cursor_bytes) > self.host.limits.max_pixmap_bytes
+        {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 27);
+            return;
+        }
+        // The pixels are a snapshot: repainting or freeing the source Picture
+        // afterwards leaves the cursor unchanged (C-205).
+        let pixels: Vec<u32> = match self.picture_pixmap(picture.source) {
+            Some(pixmap) => (0..count).map(|index| pixmap.read_pixel(index)).collect(),
+            None => {
+                self.render_error(id, sequence, PICTURE_OFFSET, request.source, opcode, 27);
+                return;
+            }
+        };
+        self.cursors.insert(
+            request.cid,
+            CursorResource {
+                image: Rc::new(CursorImage {
+                    owner: id,
+                    width,
+                    height,
+                    x_hot: request.x as i16,
+                    y_hot: request.y as i16,
+                    source: Vec::new(),
+                    mask: Vec::new(),
+                    argb: Some(pixels),
+                }),
+                name: None,
+            },
+        );
+        self.retained_bytes_used += cursor_bytes;
+        self.consume_grant(id, request.cid);
+    }
+
+    /// RENDER `SetPictureFilter` (30): the only admitted form explicitly
+    /// selects the default nearest sampler (C-204).
+    fn render_set_filter(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_set_picture_filter_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 30, error);
+                return;
+            }
+        };
+        let Some(picture) = self.pictures.get(&request.picture) else {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 30);
+            return;
+        };
+        if picture.owner != id {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 30);
+            return;
+        }
+        if matches!(picture.source, PictureSource::Solid(_))
+            || request.filter != b"nearest"
+            || !request.values.is_empty()
+        {
+            self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 30);
         }
     }
 
@@ -819,6 +989,11 @@ impl Server {
             major_version: major,
             minor_version: u32::from(minor),
         };
+        // Minors 27 and 30 read this connection's negotiated version
+        // (C-62, AC-210).
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.render_version = Some((major as u16, minor as u16));
+        }
         match encode_render_query_version_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, opcode, 0, error),
@@ -1236,7 +1411,7 @@ impl Server {
         }
     }
 
-    fn render_free_picture(
+    pub(crate) fn render_free_picture(
         &mut self,
         id: ClientId,
         order: ByteOrder,
@@ -2003,4 +2178,448 @@ fn pict_formats_reply(order: ByteOrder, sequence: u16) -> Vec<u8> {
     reply.extend_from_slice(&screens);
     reply.extend_from_slice(&order.put_u32(0)); // SubPixel Unknown
     reply
+}
+
+#[cfg(test)]
+mod cursor_module_tests {
+    use super::*;
+    use crate::server::ServerConfig;
+    use std::cell::RefCell;
+    use std::os::unix::net::UnixStream;
+
+    /// One extension request frame: opcode byte, minor byte, unit length, payload.
+    fn extension_request(minor: u8, payload: &[u8]) -> Vec<u8> {
+        let units = 1 + payload.len() / 4;
+        let mut frame = vec![0u8, minor];
+        frame.extend_from_slice(&(units as u16).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn create_cursor_request(cid: u32, source: u32, x: u16, y: u16) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(12);
+        payload.extend_from_slice(&cid.to_le_bytes());
+        payload.extend_from_slice(&source.to_le_bytes());
+        payload.extend_from_slice(&x.to_le_bytes());
+        payload.extend_from_slice(&y.to_le_bytes());
+        extension_request(27, &payload)
+    }
+
+    fn free_picture_request(picture: u32) -> Vec<u8> {
+        extension_request(7, &picture.to_le_bytes())
+    }
+
+    fn free_cursor_request(cursor: u32) -> Vec<u8> {
+        let mut frame = vec![95u8, 0];
+        frame.extend_from_slice(&2u16.to_le_bytes());
+        frame.extend_from_slice(&cursor.to_le_bytes());
+        frame
+    }
+
+    fn pixmap(owner: ClientId, identity: u64, pixels: Vec<u32>) -> Pixmap {
+        Pixmap {
+            identity,
+            owner,
+            width: 2,
+            height: 2,
+            depth: 32,
+            pixels: Rc::new(RefCell::new(pixels)),
+            bitmap: None,
+            bytes: 16,
+            shared: None,
+        }
+    }
+
+    fn argb_picture(owner: ClientId, source: u32) -> Picture {
+        Picture {
+            owner,
+            format: RenderFormat::Argb32,
+            source: PictureSource::LivePixmap(source),
+            repeat_normal: false,
+            clip: None,
+            poly_smooth: false,
+        }
+    }
+
+    fn cursor_server() -> (Server, ClientId, u32, u32, u32) {
+        let mut server =
+            Server::new(ServerConfig::new(b"cursor module".to_vec())).expect("core profile starts");
+        let (_peer, stream) = UnixStream::pair().expect("local stream pair");
+        let client = server.adopt(stream).expect("adopt a local client");
+        server.clients.get_mut(&client).unwrap().order = Some(ByteOrder::Little);
+        let base = server.clients[&client].base;
+        let source = base | 0x11;
+        let picture = base | 0x12;
+        let first_pixels = vec![0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        server
+            .pixmaps
+            .insert(source, pixmap(client, 1, first_pixels));
+        server
+            .pictures
+            .insert(picture, argb_picture(client, source));
+        let root = server.root;
+        (server, client, source, picture, root)
+    }
+
+    #[test]
+    fn render_cursor_image__keeps_pixels_and_hotspot_across_source_release_repaint_and_id_reuse() {
+        let (mut server, client, source, picture, root) = cursor_server();
+        let cursor = server.clients[&client].base | 0x13;
+        let second_source = server.clients[&client].base | 0x14;
+        let second_picture = server.clients[&client].base | 0x15;
+        let first_pixels = vec![0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            0x80,
+            &create_cursor_request(cursor, picture, 1, 1),
+        );
+        {
+            let image = server.cursors[&cursor].image.as_ref();
+            assert_eq!(image.argb.as_deref(), Some(first_pixels.as_slice()));
+            assert_eq!((image.x_hot, image.y_hot), (1, 1));
+            // Bind through the CWCursor lifecycle; the expression owns no
+            // extra strong reference afterwards.
+            let bound = Rc::clone(&server.cursors[&cursor].image);
+            server.bind_window_cursor(root, Some(bound));
+        }
+
+        // Repainting the source pixmap after CreateCursor leaves the snapshot alone.
+        server
+            .pixmaps
+            .get_mut(&source)
+            .expect("source")
+            .pixels
+            .borrow_mut()[0] = 0xDEAD_BEEF;
+        assert_eq!(
+            server.windows[&root]
+                .cursor
+                .as_ref()
+                .expect("bound cursor")
+                .argb
+                .as_deref(),
+            Some(first_pixels.as_slice())
+        );
+
+        // Freeing the source Picture and pixmap still leaves the cursor image live.
+        server.render_free_picture(
+            client,
+            ByteOrder::Little,
+            2,
+            0x80,
+            &free_picture_request(picture),
+        );
+        server.pixmaps.remove(&source);
+        assert_eq!(
+            server.windows[&root]
+                .cursor
+                .as_ref()
+                .expect("bound cursor")
+                .argb
+                .as_deref(),
+            Some(first_pixels.as_slice())
+        );
+
+        // FreeCursor retires the ID but a bound window keeps the same image.
+        server.free_cursor(client, ByteOrder::Little, 3, &free_cursor_request(cursor));
+        assert!(server.cursors.get(&cursor).is_none());
+        assert_eq!(
+            server.windows[&root]
+                .cursor
+                .as_ref()
+                .expect("bound cursor")
+                .argb
+                .as_deref(),
+            Some(first_pixels.as_slice())
+        );
+        assert_eq!(
+            (
+                server.windows[&root].cursor.as_ref().unwrap().x_hot,
+                server.windows[&root].cursor.as_ref().unwrap().y_hot
+            ),
+            (1, 1)
+        );
+
+        // Reusing the ID installs a distinct image without retargeting the binding.
+        let second_pixels = vec![0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC, 0xDDDD_DDDD];
+        server
+            .pixmaps
+            .insert(second_source, pixmap(client, 2, second_pixels.clone()));
+        server
+            .pictures
+            .insert(second_picture, argb_picture(client, second_source));
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            4,
+            0x80,
+            &create_cursor_request(cursor, second_picture, 0, 1),
+        );
+        assert!(!Rc::ptr_eq(
+            server.windows[&root].cursor.as_ref().expect("bound cursor"),
+            &server.cursors[&cursor].image
+        ));
+        assert_eq!(
+            server.windows[&root]
+                .cursor
+                .as_ref()
+                .expect("bound cursor")
+                .argb
+                .as_deref(),
+            Some(first_pixels.as_slice())
+        );
+        assert_eq!(
+            (
+                server.cursors[&cursor].image.x_hot,
+                server.cursors[&cursor].image.y_hot
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn cursor_image__releases_the_last_binding_and_reclaims_its_pixels() {
+        let (mut server, client, _source, picture, root) = cursor_server();
+        let base = server.clients[&client].base;
+        let first = base | 0x13;
+        let second = base | 0x14;
+        let before = server.retained_bytes_used;
+        let pixels = vec![0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            0x80,
+            &create_cursor_request(first, picture, 1, 1),
+        );
+        assert_eq!(server.retained_bytes_used, before + 16);
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            2,
+            0x80,
+            &create_cursor_request(second, picture, 0, 0),
+        );
+        assert_eq!(server.retained_bytes_used, before + 32);
+        let image = Rc::clone(&server.cursors[&first].image);
+        server.bind_window_cursor(root, Some(image));
+
+        // Retiring the ID leaves the image charged through its binding (C-206).
+        server.free_cursor(client, ByteOrder::Little, 3, &free_cursor_request(first));
+        assert_eq!(server.retained_bytes_used, before + 32);
+        assert_eq!(
+            server.windows[&root]
+                .cursor
+                .as_ref()
+                .expect("bound cursor")
+                .argb
+                .as_deref(),
+            Some(pixels.as_slice())
+        );
+
+        // The last binding releases the image and its pixel charge.
+        server.bind_window_cursor(root, None);
+        assert!(server.windows[&root].cursor.is_none());
+        assert_eq!(server.retained_bytes_used, before + 16);
+        server.free_cursor(client, ByteOrder::Little, 4, &free_cursor_request(second));
+        assert_eq!(server.retained_bytes_used, before);
+    }
+
+    #[test]
+    fn cursor_creation__rejects_beyond_retained_budget_and_reuses_the_xid() {
+        let (mut server, client, _source, picture, _root) = cursor_server();
+        let base = server.clients[&client].base;
+        let first = base | 0x13;
+        let second = base | 0x14;
+        let before = server.retained_bytes_used;
+
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            0x80,
+            &create_cursor_request(first, picture, 1, 1),
+        );
+        assert_eq!(server.retained_bytes_used, before + 16);
+        server.host.limits.max_pixmap_bytes = server.retained_bytes_used;
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            2,
+            0x80,
+            &create_cursor_request(second, picture, 0, 0),
+        );
+        assert_eq!(
+            server.clients[&client].output.get(1).copied(),
+            Some(ERROR_ALLOC),
+            "a full retained budget must answer BadAlloc"
+        );
+        assert!(server.cursors.get(&second).is_none());
+        assert!(!server.resource_used(second));
+        assert_eq!(server.retained_bytes_used, before + 16);
+        server.clients.get_mut(&client).unwrap().output.clear();
+
+        // Releasing the first image restores capacity and the rejected XID.
+        server.free_cursor(client, ByteOrder::Little, 3, &free_cursor_request(first));
+        assert_eq!(server.retained_bytes_used, before);
+        server.host.limits.max_pixmap_bytes = before + 16;
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            4,
+            0x80,
+            &create_cursor_request(second, picture, 0, 0),
+        );
+        assert!(server.cursors.contains_key(&second));
+        assert_eq!(server.retained_bytes_used, before + 16);
+    }
+    fn set_cursor_name_request(cursor: u32, name: &[u8]) -> Vec<u8> {
+        let pad = (4 - name.len() % 4) % 4;
+        let units = 3 + (name.len() + pad) as u16 / 4;
+        let mut frame = vec![0u8, 23];
+        frame.extend_from_slice(&units.to_le_bytes());
+        frame.extend_from_slice(&cursor.to_le_bytes());
+        frame.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(name);
+        frame.resize(frame.len() + pad, 0);
+        frame
+    }
+
+    #[test]
+    fn cursor_name__records_the_atom_without_changing_the_image() {
+        let (mut server, client, _source, picture, root) = cursor_server();
+        let cursor = server.clients[&client].base | 0x13;
+        server.render_create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            0x80,
+            &create_cursor_request(cursor, picture, 1, 1),
+        );
+        let image = Rc::clone(&server.cursors[&cursor].image);
+        server.bind_window_cursor(root, Some(image));
+        let bound = server.windows[&root].cursor.as_ref().expect("bound cursor");
+        let bound_ptr = Rc::as_ptr(bound);
+        let pixels = bound.argb.clone().expect("cursor pixels");
+        let hotspot = (bound.x_hot, bound.y_hot);
+        let name = b"g13-core-name";
+        assert!(server.atoms.id(name).is_none());
+        let before = server.retained_bytes_used;
+        server.xfixes_set_cursor_name(
+            client,
+            ByteOrder::Little,
+            1,
+            0x80,
+            &set_cursor_name_request(cursor, name),
+        );
+        let atom = server.atoms.id(name).expect("naming interned the atom");
+        assert_eq!(server.cursors[&cursor].name, Some(atom));
+        let bound = server.windows[&root]
+            .cursor
+            .as_ref()
+            .expect("naming kept the window binding");
+        assert_eq!(Rc::as_ptr(bound), bound_ptr);
+        assert_eq!(bound.argb.as_deref(), Some(pixels.as_slice()));
+        assert_eq!((bound.x_hot, bound.y_hot), hotspot);
+        assert_eq!(server.retained_bytes_used, before + name.len());
+    }
+    fn client_window(owner: ClientId, id: u32, parent: u32) -> crate::server::Window {
+        crate::server::Window {
+            identity: u64::from(id),
+            parent,
+            owner: Some(owner),
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            border_width: 0,
+            depth: 24,
+            input_only: false,
+            mapped: true,
+            override_redirect: false,
+            save_under: false,
+            bit_gravity: 0,
+            background_pixel: 0,
+            border_pixel: 0,
+            background_none: false,
+            properties: std::collections::BTreeMap::new(),
+            selections: std::collections::BTreeMap::new(),
+            children: Vec::new(),
+            pixels: vec![0; 16],
+            surface: None,
+            shape: crate::shape::ShapeState::default(),
+            colormap: 0,
+            cursor: None,
+        }
+    }
+
+    #[test]
+    fn cursor_binding__survives_image_owner_disconnect_until_unbound() {
+        let mut server =
+            Server::new(ServerConfig::new(b"cursor disconnect".to_vec())).expect("core profile");
+        let (peer_a, stream_a) = UnixStream::pair().expect("local stream pair");
+        let owner = server.adopt(stream_a).expect("adopt the owner");
+        server.clients.get_mut(&owner).unwrap().order = Some(ByteOrder::Little);
+        let (_peer_b, stream_b) = UnixStream::pair().expect("local stream pair");
+        let binder = server.adopt(stream_b).expect("adopt the binder");
+        server.clients.get_mut(&binder).unwrap().order = Some(ByteOrder::Little);
+        let root = server.root;
+        let window = server.clients[&binder].base | 0x31;
+        server
+            .windows
+            .insert(window, client_window(binder, window, root));
+        server
+            .windows
+            .get_mut(&root)
+            .expect("root")
+            .children
+            .push(window);
+
+        let source = server.clients[&owner].base | 0x11;
+        let picture = server.clients[&owner].base | 0x12;
+        let cursor = server.clients[&owner].base | 0x13;
+        let pixels = vec![0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444];
+        server
+            .pixmaps
+            .insert(source, pixmap(binder, 1, pixels.clone()));
+        server.pictures.insert(picture, argb_picture(owner, source));
+        server.retained_bytes_used += 16; // source pixmap retained by the binder
+        let base = server.retained_bytes_used;
+        server.render_create_cursor(
+            owner,
+            ByteOrder::Little,
+            1,
+            0x80,
+            &create_cursor_request(cursor, picture, 1, 1),
+        );
+        let image = Rc::clone(&server.cursors[&cursor].image);
+        let image_ptr = Rc::as_ptr(&image);
+        server.bind_window_cursor(window, Some(image));
+        assert_eq!(server.retained_bytes_used, base + 16);
+        // The creator retires the ID; the binder's window keeps the image.
+        server.free_cursor(owner, ByteOrder::Little, 2, &free_cursor_request(cursor));
+        drop(peer_a);
+        server.run_until_idle();
+        assert!(
+            !server.clients.contains_key(&owner),
+            "owner stayed connected"
+        );
+        assert!(server.clients.contains_key(&binder), "binder disconnected");
+        let bound = server.windows[&window]
+            .cursor
+            .as_ref()
+            .expect("binder kept the cursor after the owner left");
+        assert_eq!(Rc::as_ptr(bound), image_ptr);
+        assert_eq!(bound.argb.as_deref(), Some(pixels.as_slice()));
+        assert_eq!((bound.x_hot, bound.y_hot), (1, 1));
+        assert_eq!(server.retained_bytes_used, base + 16);
+
+        // The binder's own unbind releases the image and its charge.
+        server.bind_window_cursor(window, None);
+        assert_eq!(server.retained_bytes_used, base);
+    }
 }

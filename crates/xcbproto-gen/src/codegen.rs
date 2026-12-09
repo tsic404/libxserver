@@ -878,13 +878,14 @@ fn emit_decode_node(
         Node::Pad(bytes) => {
             let _ = writeln!(out, "    c.skip({bytes})?;");
         }
-        Node::AlignPad { line, .. } => {
-            return Err(GenError::new(
-                &schema.file,
-                *line,
-                "pad",
-                "aligned pad in a selected request is unsupported",
-            ));
+        Node::AlignPad { align, .. } => {
+            // Padding depends on how many bytes the preceding variable-length
+            // list consumed, so it is computed at decode time.
+            let _ = writeln!(
+                out,
+                "    let pad = ({align} - (c.position() % {align})) % {align};"
+            );
+            let _ = writeln!(out, "    c.skip(pad)?;");
         }
         Node::Field(field) => {
             let read = read_expr(schema, &field.ty)

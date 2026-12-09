@@ -25,13 +25,14 @@ use xserver_wire::generated::core::{
     decode_grab_server_request, decode_image_text8_request, decode_intern_atom_request,
     decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
     decode_open_font_request, decode_poly_fill_arc_request, decode_poly_fill_rectangle_request,
-    decode_poly_text8_request, decode_put_image_request, decode_query_best_size_request,
-    decode_query_colors_request, decode_query_extension_request, decode_query_font_request,
-    decode_query_tree_request, decode_send_event_request, decode_set_selection_owner_request,
-    decode_translate_coordinates_request, decode_ungrab_server_request,
-    decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
-    encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
-    encode_get_window_attributes_reply, encode_intern_atom_reply,
+    decode_poly_line_request, decode_poly_segment_request, decode_poly_text8_request,
+    decode_put_image_request, decode_query_best_size_request, decode_query_colors_request,
+    decode_query_extension_request, decode_query_font_request, decode_query_tree_request,
+    decode_send_event_request, decode_set_clip_rectangles_request,
+    decode_set_selection_owner_request, decode_translate_coordinates_request,
+    decode_ungrab_server_request, decode_unmap_window_request, encode_get_atom_name_reply,
+    encode_get_geometry_reply, encode_get_image_reply, encode_get_property_reply,
+    encode_get_selection_owner_reply, encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
     encode_query_extension_reply, encode_query_font_reply, encode_query_tree_reply,
     encode_translate_coordinates_reply, GetAtomNameReply, GetGeometryReply, GetImageReply,
@@ -44,8 +45,8 @@ use xserver_wire::generated::core::{
     ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_NAME,
     ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE,
     EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND,
-    GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES, GC_MASK_DEFINED,
-    GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
+    GC_CLIP_MASK, GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES,
+    GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -60,8 +61,8 @@ use xserver_wire::{
 
 use crate::bitmap::Bitmap;
 use crate::draw::{
-    depth_mask, fill_arcs, fill_polygon, fill_rectangles, gx, polygon_bounds, Arc, Gc, Rect,
-    PIXEL_MASK,
+    depth_mask, draw_thin_line, fill_arcs, fill_polygon, fill_rectangles, gx, polygon_bounds, Arc,
+    Gc, Rect, PIXEL_MASK,
 };
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
@@ -88,11 +89,12 @@ pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_COLORMAP
     | CW_CURSOR;
 /// `ChangeWindowAttributes` keeps the G2 attribute set, the core
-/// `BackgroundPixmap=None` form GTK3 sends before mapping and the live
-/// glyph-cursor references C-157 admits.
+/// `BackgroundPixmap=None` form GTK3 sends before mapping, the live
+/// glyph-cursor references C-157 admits and the two bit gravities of C-203.
 pub(crate) const SUPPORTED_CW_CHANGE: u32 = CW_BACK_PIXMAP
     | CW_BACK_PIXEL
     | CW_BORDER_PIXEL
+    | CW_BIT_GRAVITY
     | CW_OVERRIDE_REDIRECT
     | CW_EVENT_MASK
     | CW_CURSOR;
@@ -143,6 +145,8 @@ pub(crate) struct Client {
     /// IDs reserved by XC-MISC replies that no successful create consumed.
     /// Dropping the client drops them with its allocation (C-35).
     pub(crate) grants: BTreeSet<u32>,
+    /// Last `RENDER` version this connection negotiated (C-62, C-204, C-205).
+    pub(crate) render_version: Option<(u16, u16)>,
     /// Last `XFIXES` version this connection negotiated (C-72).
     pub(crate) xfixes_version: Option<(u16, u16)>,
     /// Last `DAMAGE` version this connection negotiated (C-77).
@@ -195,9 +199,10 @@ pub(crate) struct Window {
     pub(crate) shape: ShapeState,
     /// Colormap bound to this window; `None` after retirement (C-151, C-153).
     pub(crate) colormap: u32,
-    /// Live glyph cursor, or `None`; a freed cursor clears every reference
-    /// (C-157).
-    pub(crate) cursor: u32,
+    /// Bound cursor image; `None` inherits the parent (C-157, C-206). The
+    /// image is shared, so `FreeCursor` retires the ID without clearing a
+    /// binding and an ID reuse never retargets an older binding.
+    pub(crate) cursor: Option<Rc<CursorImage>>,
 }
 
 /// Current owner of one selection atom (C-140, C-163).  `None` keeps the
@@ -295,16 +300,37 @@ pub(crate) struct FontResource {
     pub(crate) font: &'static crate::font::CatalogFont,
 }
 
-/// One `CreateGlyphCursor` resource built from shipped glyph ink (C-157).
-pub(crate) struct CursorResource {
+/// One cursor image, independent of the ID that names it (C-157, C-205).
+/// The image is retained for the lifetime of the binding; no admitted protocol
+/// request reads it, so the fields are write-only today (C-205, C-206).
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) struct CursorImage {
     pub(crate) owner: ClientId,
     pub(crate) width: u16,
     pub(crate) height: u16,
     pub(crate) x_hot: i16,
     pub(crate) y_hot: i16,
-    /// Source ink and mask rows in cursor space, one bit per column.
+    /// Source ink and mask rows in cursor space, one bit per column; C-205
+    /// cursors leave both empty and carry `argb` instead.
     pub(crate) source: Vec<u32>,
     pub(crate) mask: Vec<u32>,
+    /// Premultiplied ARGB32 rows captured from a RENDER picture (C-205).
+    pub(crate) argb: Option<Vec<u32>>,
+}
+
+impl CursorImage {
+    /// Pixel storage charged to C-25 while an ID or binding retains the image.
+    pub(crate) fn bytes(&self) -> usize {
+        let pixels = self.source.len() + self.mask.len() + self.argb.as_ref().map_or(0, Vec::len);
+        pixels.saturating_mul(4)
+    }
+}
+
+/// One cursor ID: its image and the XFIXES name atom, if any (C-206, C-207).
+pub(crate) struct CursorResource {
+    pub(crate) image: Rc<CursorImage>,
+    pub(crate) name: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +506,9 @@ pub struct Server {
     pub(crate) now: u32,
     /// The one admitted XI2 device grab, if any (C-178).
     pub(crate) xi2_grab: Option<crate::xinput::Xi2Grab>,
+    /// XI2 per-window cursor overrides keyed by `(X window, actual master
+    /// device)`, shared by every connection (C-178, C-206).
+    pub(crate) xi2_cursors: BTreeMap<(u32, u16), Rc<CursorImage>>,
 }
 
 impl Server {
@@ -523,7 +552,7 @@ impl Server {
             background_pixel: 0,
             border_pixel: 0,
             colormap: setup::ROOT_COLORMAP,
-            cursor: 0,
+            cursor: None,
             selections: BTreeMap::new(),
             children: Vec::new(),
             pixels: vec![0; width as usize * height as usize],
@@ -576,6 +605,7 @@ impl Server {
             atoms: crate::atoms::Atoms::new(),
             now: 0,
             xi2_grab: None,
+            xi2_cursors: BTreeMap::new(),
         })
     }
 
@@ -639,6 +669,7 @@ impl Server {
                 wants_write: false,
                 wants_read: true,
                 grants: BTreeSet::new(),
+                render_version: None,
                 xfixes_version: None,
                 damage_version: None,
                 present_version: None,
@@ -963,7 +994,10 @@ impl Server {
             54 => self.free_pixmap(id, order, sequence, frame),
             55 => self.create_gc(id, order, sequence, frame),
             56 => self.change_gc(id, order, sequence, frame),
+            59 => self.set_clip_rectangles(id, order, sequence, frame),
             60 => self.free_gc(id, order, sequence, frame),
+            65 => self.poly_line(id, order, sequence, frame),
+            66 => self.poly_segment(id, order, sequence, frame),
             69 => self.fill_poly(id, order, sequence, frame),
             70 => self.poly_fill_rectangle(id, order, sequence, frame),
             71 => self.poly_fill_arc(id, order, sequence, frame),
@@ -1496,7 +1530,14 @@ impl Server {
             );
         }
         if request.exposures == 1 && self.window_viewable(request.window) {
-            self.expose_window(request.window, x0, y0, (x1 - x0) as u16, (y1 - y0) as u16);
+            self.expose_window(
+                request.window,
+                x0,
+                y0,
+                (x1 - x0) as u16,
+                (y1 - y0) as u16,
+                Some((id, sequence)),
+            );
         }
     }
 
@@ -1618,6 +1659,15 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
             return;
         }
+        if drawable_depth == 1 {
+            // C-202 admits this one packed depth-1 form.
+            if request.left_pad != 0 {
+                self.send_error(id, ERROR_MATCH, sequence, request.left_pad as u32, 72, 0);
+                return;
+            }
+            self.put_image_depth_one(id, sequence, request, &gc, gc_clip.as_ref());
+            return;
+        }
         if !matches!(drawable_depth, 4 | 8 | 24 | 32) {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 72, 0);
             return;
@@ -1664,6 +1714,73 @@ impl Server {
             0,
             &source,
         );
+    }
+
+    /// Core depth-1 `PutImage(ZPixmap)` (C-202). Bits are the source values;
+    /// the GC function and its low plane-mask bit apply without color mapping.
+    fn put_image_depth_one(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        request: &xserver_wire::generated::core::PutImageRequest,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+    ) {
+        let stride = Bitmap::stride_for(request.width);
+        let Some(expected) = stride.checked_mul(request.height as usize) else {
+            self.send_error(id, ERROR_LENGTH, sequence, 0, 72, 0);
+            return;
+        };
+        if request.data.len() != expected {
+            self.send_error(id, ERROR_LENGTH, sequence, request.data.len() as u32, 72, 0);
+            return;
+        }
+        let dst_x = i32::from(request.dst_x);
+        let dst_y = i32::from(request.dst_y);
+        let Some((width, height)) = self
+            .pixmaps
+            .get(&request.drawable)
+            .map(|pixmap| (pixmap.width, pixmap.height))
+        else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
+            return;
+        };
+        let mut written = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            dst_x,
+            dst_y,
+            u32::from(request.width),
+            u32::from(request.height),
+        ))
+        .intersect(&crate::region::Region::from_rect(
+            crate::region::RegionRect::new(0, 0, u32::from(width), u32::from(height)),
+        ));
+        if let Some(clip) = gc_clip {
+            written = written.intersect(&clip.region.clone().translate(clip.x, clip.y));
+        }
+        if written.is_empty() {
+            return;
+        }
+        let Some(pixmap) = self.pixmaps.get_mut(&request.drawable) else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
+            return;
+        };
+        let Some(bitmap) = pixmap.bitmap.as_mut() else {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+            return;
+        };
+        for y in 0..i32::from(request.height) {
+            for x in 0..i32::from(request.width) {
+                let px = dst_x + x;
+                let py = dst_y + y;
+                if !written.contains(px, py) {
+                    continue;
+                }
+                let row = y as usize * stride;
+                let bit = (request.data[row + x as usize / 8] >> (x as usize % 8)) & 1;
+                bitmap.write_bit(gc, px, py, u32::from(bit));
+            }
+        }
+        self.damage_drawable(request.drawable, &written, Some((id, sequence)));
     }
 
     /// Apply one packed image rectangle under the GC function, plane mask and
@@ -2555,7 +2672,15 @@ impl Server {
 
     /// Ordinary `Expose` batch for one window; a single rectangle ends the
     /// batch with `count = 0` (C-56).
-    fn expose_window(&mut self, window: u32, x: i32, y: i32, width: u16, height: u16) {
+    fn expose_window(
+        &mut self,
+        window: u32,
+        x: i32,
+        y: i32,
+        width: u16,
+        height: u16,
+        sequence: Option<(ClientId, u16)>,
+    ) {
         let targets: Vec<ClientId> = self
             .windows
             .get(&window)
@@ -2569,9 +2694,49 @@ impl Server {
             })
             .unwrap_or_default();
         for target in targets {
-            self.send_event(target, None, |order, seq| {
+            self.send_event(target, sequence, |order, seq| {
                 expose(order, seq, window, x as i16, y as i16, width, height, 0)
             });
+        }
+    }
+
+    /// One ordinary `Expose` batch for several rectangles of the same window:
+    /// every event except the last carries the remaining count and only the
+    /// final one identifies the batch end (C-56, C-203).
+    fn expose_window_batch(
+        &mut self,
+        window: u32,
+        rectangles: &[crate::region::RegionRect],
+        sequence: Option<(ClientId, u16)>,
+    ) {
+        let targets: Vec<ClientId> = self
+            .windows
+            .get(&window)
+            .map(|state| {
+                state
+                    .selections
+                    .iter()
+                    .filter(|(_, mask)| (*mask & EVENT_MASK_EXPOSURE) != 0)
+                    .map(|(client, _)| *client)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for target in targets {
+            for (index, rectangle) in rectangles.iter().enumerate() {
+                let count = (rectangles.len() - 1 - index) as u16;
+                self.send_event(target, sequence, |order, seq| {
+                    expose(
+                        order,
+                        seq,
+                        window,
+                        rectangle.x as i16,
+                        rectangle.y as i16,
+                        rectangle.width as u16,
+                        rectangle.height as u16,
+                        count,
+                    )
+                });
+            }
         }
     }
 
@@ -2702,14 +2867,14 @@ impl Server {
             }
         };
         let cursor = match request.value_list.cursor {
-            None | Some(0) => 0,
-            Some(value) => {
-                if !self.cursors.contains_key(&value) {
+            None | Some(0) => None,
+            Some(value) => match self.cursors.get(&value) {
+                Some(resource) => Some(resource.image.clone()),
+                None => {
                     self.send_error(id, ERROR_CURSOR, sequence, value, 1, 0);
                     return;
                 }
-                value
-            }
+            },
         };
         // A solid `BackgroundPixel` is the window background; a bitmap
         // background stays outside the subset (C-53, C-148).
@@ -2867,12 +3032,42 @@ impl Server {
                 return;
             }
         }
-        if let Some(cursor) = request.value_list.cursor {
-            if cursor != 0 && !self.cursors.contains_key(&cursor) {
-                self.send_error(id, ERROR_CURSOR, sequence, cursor, 2, 0);
-                return;
+        let cursor = match request.value_list.cursor {
+            None => None,
+            Some(0) => Some(None),
+            Some(cursor) => match self.cursors.get(&cursor) {
+                Some(resource) => Some(Some(resource.image.clone())),
+                None => {
+                    self.send_error(id, ERROR_CURSOR, sequence, cursor, 2, 0);
+                    return;
+                }
+            },
+        };
+        // C-203 slots are validated before any attribute is touched so an
+        // invalid mixed request changes nothing.
+        let gravity = match request.value_list.bit_gravity {
+            None => None,
+            Some(gravity) => {
+                let window = self.windows.get(&request.window).expect("window exists");
+                if window.input_only {
+                    self.send_error(id, ERROR_MATCH, sequence, request.window, 2, 0);
+                    return;
+                }
+                if gravity > 10 {
+                    self.send_error(id, ERROR_VALUE, sequence, gravity, 2, 0);
+                    return;
+                }
+                if gravity != 0 && gravity != 1 {
+                    self.send_error(id, ERROR_IMPLEMENTATION, sequence, gravity, 2, 0);
+                    return;
+                }
+                if request.window == self.root {
+                    self.send_error(id, ERROR_IMPLEMENTATION, sequence, gravity, 2, 0);
+                    return;
+                }
+                Some(gravity as u8)
             }
-        }
+        };
         let window = self
             .windows
             .get_mut(&request.window)
@@ -2890,11 +3085,14 @@ impl Server {
         if let Some(value) = request.value_list.override_redirect {
             window.override_redirect = value != 0;
         }
+        if let Some(gravity) = gravity {
+            window.bit_gravity = gravity;
+        }
         if let Some(mask) = request.value_list.event_mask {
             window.selections.insert(id, mask);
         }
-        if let Some(value) = request.value_list.cursor {
-            window.cursor = value;
+        if let Some(cursor) = cursor {
+            self.bind_window_cursor(request.window, cursor);
         }
     }
 
@@ -3198,15 +3396,14 @@ impl Server {
         let geometry_changed = new != old;
         let mut resized_pixels = None;
         if geometry_changed {
-            // Resizing reallocates the interior backing; the new pixels start
-            // zeroed and the old overlap is preserved (C-13, C-25).
+            // Resizing reallocates the interior backing (C-13, C-25).
+            // `NorthWest` keeps the upper-left overlap; `Forget` discards the
+            // old interior; newly uncovered pixels take the window background
+            // (C-203).
             let resized = (old.2, old.3) != (new.2, new.3);
             if resized {
-                let input_only = self
-                    .windows
-                    .get(&request.window)
-                    .map(|window| window.input_only)
-                    .unwrap_or(false);
+                let state = self.windows.get(&request.window);
+                let input_only = state.map(|window| window.input_only).unwrap_or(false);
                 if !input_only {
                     let old_bytes = old.2 as usize * old.3 as usize * 4;
                     let new_bytes = new.2 as usize * new.3 as usize * 4;
@@ -3221,15 +3418,22 @@ impl Server {
                         self.send_error(id, ERROR_ALLOC, sequence, 0, 12, 0);
                         return;
                     }
-                    let mut pixels = vec![0u32; new.2 as usize * new.3 as usize];
-                    if let Some(window) = self.windows.get(&request.window) {
-                        let copy_width = old.2.min(new.2) as usize;
-                        let copy_height = old.3.min(new.3) as usize;
-                        for y in 0..copy_height {
-                            let source = y * old.2 as usize;
-                            let target = y * new.2 as usize;
-                            pixels[target..target + copy_width]
-                                .copy_from_slice(&window.pixels[source..source + copy_width]);
+                    let background = state
+                        .filter(|window| !window.background_none)
+                        .map(|window| window.background_pixel & PIXEL_MASK)
+                        .unwrap_or(0);
+                    let keep_overlap = state.map(|window| window.bit_gravity == 1).unwrap_or(false);
+                    let mut pixels = vec![background; new.2 as usize * new.3 as usize];
+                    if keep_overlap {
+                        if let Some(window) = state {
+                            let copy_width = old.2.min(new.2) as usize;
+                            let copy_height = old.3.min(new.3) as usize;
+                            for y in 0..copy_height {
+                                let source = y * old.2 as usize;
+                                let target = y * new.2 as usize;
+                                pixels[target..target + copy_width]
+                                    .copy_from_slice(&window.pixels[source..source + copy_width]);
+                            }
                         }
                     }
                     self.retained_bytes_used = self.retained_bytes_used + new_bytes - old_bytes;
@@ -3273,6 +3477,31 @@ impl Server {
             self.send_event(target, Some((id, sequence)), |order, seq| {
                 configure_notify(order, seq, event_window, request.window, new, above)
             });
+        }
+        if (old.2, old.3) != (new.2, new.3) && self.window_viewable(request.window) {
+            let new_region = crate::region::Region::from_rect(crate::region::RegionRect::new(
+                0,
+                0,
+                u32::from(new.2),
+                u32::from(new.3),
+            ));
+            // `Forget` discarded the old interior, so every new pixel needs a
+            // repaint. `NorthWest` kept the upper-left overlap and exposes only
+            // the newly uncovered strips (C-203).
+            let forgotten = self
+                .windows
+                .get(&request.window)
+                .map(|window| window.bit_gravity != 1)
+                .unwrap_or(true);
+            let fresh = if forgotten {
+                new_region
+            } else {
+                new_region.subtract(&crate::region::Region::from_rect(
+                    crate::region::RegionRect::new(0, 0, u32::from(old.2), u32::from(old.3)),
+                ))
+            };
+            let visible = fresh.intersect(&self.effective_clip_region(request.window));
+            self.expose_window_batch(request.window, visible.rects(), Some((id, sequence)));
         }
         if position_or_size_changed {
             self.present_window_configured(request.window);
@@ -4156,22 +4385,42 @@ impl Server {
             Some(glyph) => cursor_rows(glyph, width, height, x_hot, y_hot),
             None => vec![u32::MAX; height as usize],
         };
+        let cursor_bytes = source_rows
+            .len()
+            .saturating_add(mask_rows.len())
+            .saturating_mul(4);
+        if self.retained_bytes_used.saturating_add(cursor_bytes) > self.host.limits.max_pixmap_bytes
+        {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 94, 0);
+            return;
+        }
         self.cursors.insert(
             request.cid,
             CursorResource {
-                owner: id,
-                width,
-                height,
-                x_hot: saturating_i16(x_hot),
-                y_hot: saturating_i16(y_hot),
-                source: source_rows,
-                mask: mask_rows,
+                image: Rc::new(CursorImage {
+                    owner: id,
+                    width,
+                    height,
+                    x_hot: saturating_i16(x_hot),
+                    y_hot: saturating_i16(y_hot),
+                    source: source_rows,
+                    mask: mask_rows,
+                    argb: None,
+                }),
+                name: None,
             },
         );
+        self.retained_bytes_used += cursor_bytes;
         self.consume_grant(id, request.cid);
     }
 
-    fn free_cursor(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+    pub(crate) fn free_cursor(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
         let request = match decode_free_cursor_request(order, frame) {
             Ok(request) => request,
             Err(error) => {
@@ -4179,14 +4428,33 @@ impl Server {
                 return;
             }
         };
-        if self.cursors.remove(&request.cursor).is_none() {
+        // Retiring the ID leaves images a window already binds live (C-206);
+        // a later create with the same ID gets a distinct image. Its pixels
+        // stay charged until the last binding goes (C-25).
+        let Some(resource) = self.cursors.remove(&request.cursor) else {
             self.send_error(id, ERROR_CURSOR, sequence, request.cursor, 95, 0);
             return;
+        };
+        self.release_cursor_image(resource.image);
+    }
+
+    /// Drop one retained reference to a cursor image. Only the last holder
+    /// releases its pixel charge; ID retirement alone keeps it live (C-25,
+    /// C-206).
+    pub(crate) fn release_cursor_image(&mut self, image: Rc<CursorImage>) {
+        if Rc::strong_count(&image) == 1 {
+            self.retained_bytes_used = self.retained_bytes_used.saturating_sub(image.bytes());
         }
-        for window in self.windows.values_mut() {
-            if window.cursor == request.cursor {
-                window.cursor = 0;
-            }
+    }
+
+    /// Bind or clear one window's cursor through the CWCursor lifecycle.
+    pub(crate) fn bind_window_cursor(&mut self, window: u32, cursor: Option<Rc<CursorImage>>) {
+        let replaced = self
+            .windows
+            .get_mut(&window)
+            .and_then(|record| std::mem::replace(&mut record.cursor, cursor));
+        if let Some(image) = replaced {
+            self.release_cursor_image(image);
         }
     }
 
@@ -4513,20 +4781,42 @@ impl Server {
                 return;
             }
         };
-        if !self.gcs.contains_key(&request.gc) {
+        if self.gcs.get(&request.gc).is_none() {
             self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 56, 0);
             return;
         }
         if let Err((code, bad)) = validate_value_mask(
             request.value_mask,
             GC_MASK_DEFINED,
-            SUPPORTED_GC,
+            SUPPORTED_GC | GC_CLIP_MASK,
             frame.len(),
             12,
         ) {
             self.send_error(id, code, sequence, bad, 56, 0);
             return;
         }
+        // C-201 admits only the reset form. A nonzero mask is still
+        // classified by its operand before it is refused: the only legal
+        // clip-mask depth is 1, so another depth is a match failure while a
+        // depth-1 mask is a syntactically valid form outside the subset.
+        let clear_clip = match request.value_list.clip_mask {
+            None => false,
+            Some(0) => true,
+            Some(mask_pixmap) => match self.pixmaps.get(&mask_pixmap) {
+                None => {
+                    self.send_error(id, ERROR_PIXMAP, sequence, mask_pixmap, 56, 0);
+                    return;
+                }
+                Some(pixmap) if pixmap.depth != 1 => {
+                    self.send_error(id, ERROR_MATCH, sequence, mask_pixmap, 56, 0);
+                    return;
+                }
+                Some(_) => {
+                    self.send_error(id, ERROR_IMPLEMENTATION, sequence, mask_pixmap, 56, 0);
+                    return;
+                }
+            },
+        };
         let values = GcValues {
             function: request.value_list.function,
             plane_mask: request.value_list.plane_mask,
@@ -4561,6 +4851,9 @@ impl Server {
         if let Some(font) = font {
             resource.font = font;
         }
+        if clear_clip {
+            resource.region_clip = None;
+        }
     }
 
     fn free_gc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -4574,6 +4867,306 @@ impl Server {
         if self.gcs.remove(&request.gc).is_none() {
             self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 60, 0);
         }
+    }
+
+    /// `SetClipRectangles` (59) replaces the GC clip with the rectangle
+    /// union at the signed drawable-relative origin (C-200).
+    fn set_clip_rectangles(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_set_clip_rectangles_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 59, 0, error);
+                return;
+            }
+        };
+        let owner = self.gcs.get(&request.gc).map(|resource| resource.owner);
+        if owner != Some(id) {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 59, 0);
+            return;
+        }
+        if request.ordering > 3 {
+            self.send_error(id, ERROR_VALUE, sequence, request.ordering as u32, 59, 0);
+            return;
+        }
+        if !clip_ordering_valid(request.ordering, &request.rectangles) {
+            self.send_error(id, ERROR_MATCH, sequence, request.ordering as u32, 59, 0);
+            return;
+        }
+        // The union drops overlaps so an overlapping list still writes each
+        // pixel once (C-200).
+        let region =
+            crate::region::Region::from_rects(request.rectangles.iter().map(|rectangle| {
+                crate::region::RegionRect::new(
+                    i32::from(rectangle.x),
+                    i32::from(rectangle.y),
+                    u32::from(rectangle.width),
+                    u32::from(rectangle.height),
+                )
+            }));
+        if let Some(resource) = self.gcs.get_mut(&request.gc) {
+            resource.region_clip = Some(GcRegionClip {
+                region,
+                x: i32::from(request.clip_x_origin),
+                y: i32::from(request.clip_y_origin),
+            });
+        }
+    }
+
+    fn poly_line(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_poly_line_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 65, 0, error);
+                return;
+            }
+        };
+        let Some((gc, gc_clip)) = self.line_gc(id, sequence, request.drawable, request.gc, 65)
+        else {
+            return;
+        };
+        match request.coordinate_mode {
+            0 => {}
+            1 => {
+                // `Previous` is well framed but outside the admitted form.
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, 1, 65, 0);
+                return;
+            }
+            other => {
+                self.send_error(id, ERROR_VALUE, sequence, other as u32, 65, 0);
+                return;
+            }
+        }
+        // Adjacent duplicate coordinates add no segment. Collapsing them keeps
+        // the join at one vertex and lets a trailing duplicate close the real
+        // closing segment instead of being treated as that segment itself
+        // (C-198). A list that collapses to one point still writes it once.
+        let mut points: Vec<(i32, i32)> = Vec::with_capacity(request.points.len());
+        for point in &request.points {
+            let next = (i32::from(point.x), i32::from(point.y));
+            if points.last() != Some(&next) {
+                points.push(next);
+            }
+        }
+        if points.len() == 1 && request.points.len() > 1 {
+            points.push(points[0]);
+        }
+        if points.len() < 2 {
+            return;
+        }
+        // Successive segments join: the shared vertex of the previous segment
+        // is already written, and a closed path also keeps the first vertex
+        // from being written a second time (C-198).
+        let closed = points.len() > 2 && points[0] == points[points.len() - 1];
+        let last_segment = points.len() - 2;
+        let mut strokes = Vec::with_capacity(last_segment + 1);
+        for index in 0..=last_segment {
+            let start = points[index];
+            let end = points[index + 1];
+            let include_start = index == 0;
+            let include_end = !(index == last_segment && closed);
+            if start == end {
+                if include_start {
+                    strokes.push(LineStroke {
+                        start,
+                        end,
+                        include_start: true,
+                        // A zero-length first segment still owns its join
+                        // vertex; the next segment suppresses the shared
+                        // start, so this is the only write at that pixel.
+                        include_end: true,
+                    });
+                }
+                continue;
+            }
+            strokes.push(LineStroke {
+                start,
+                end,
+                include_start,
+                include_end,
+            });
+        }
+        self.draw_line_strokes(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            65,
+            &strokes,
+        );
+    }
+
+    fn poly_segment(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_poly_segment_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 66, 0, error);
+                return;
+            }
+        };
+        let Some((gc, gc_clip)) = self.line_gc(id, sequence, request.drawable, request.gc, 66)
+        else {
+            return;
+        };
+        // Independent segments repeat a shared pixel in list order (C-198).
+        let strokes: Vec<LineStroke> = request
+            .segments
+            .iter()
+            .map(|segment| LineStroke {
+                start: (i32::from(segment.x1), i32::from(segment.y1)),
+                end: (i32::from(segment.x2), i32::from(segment.y2)),
+                include_start: true,
+                include_end: true,
+            })
+            .collect();
+        self.draw_line_strokes(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            66,
+            &strokes,
+        );
+    }
+
+    /// Resolve a line request's GC and enforce the depth-24 form (C-198,
+    /// C-199).
+    fn line_gc(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc: u32,
+        major: u8,
+    ) -> Option<(Gc, Option<GcRegionClip>)> {
+        let resolved = self.fill_gc(id, sequence, drawable, gc, major)?;
+        let depth = if let Some(window) = self.windows.get(&drawable) {
+            window.depth
+        } else {
+            self.pixmaps
+                .get(&drawable)
+                .map(|pixmap| pixmap.depth)
+                .unwrap_or(0)
+        };
+        if resolved.0.fill_style != 0 {
+            // Only solid thin lines are in the frozen subset; a Tiled GC is a
+            // valid C-147 setting for other callers but not for these requests.
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, gc, major, 0);
+            return None;
+        }
+        if depth != 24 {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, drawable, major, 0);
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /// Stroke thin lines under the GC, stacking and every GC clip (C-198).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_line_strokes(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        major: u8,
+        strokes: &[LineStroke],
+    ) {
+        let clips = self.child_clip_rects(drawable);
+        let clip_region = self
+            .windows
+            .contains_key(&drawable)
+            .then(|| self.effective_clip_region(drawable));
+        let (drawable_width, drawable_height) = if let Some(window) = self.windows.get(&drawable) {
+            (window.width, window.height)
+        } else if let Some(pixmap) = self.pixmaps.get(&drawable) {
+            (pixmap.width, pixmap.height)
+        } else {
+            (0, 0)
+        };
+        let rectangles: Vec<Rect> = strokes
+            .iter()
+            .filter_map(|stroke| stroke.bounds(drawable_width, drawable_height))
+            .collect();
+        let damage_region = self.fill_damage_region(
+            drawable,
+            gc_clip,
+            &FillShape::Rectangles(&rectangles),
+            &clips,
+            clip_region.as_ref(),
+        );
+        let covered = |x: i32, y: i32| {
+            clips.iter().any(|clip| clip.contains(x, y))
+                || clip_region
+                    .as_ref()
+                    .map(|region| !region.contains(x, y))
+                    .unwrap_or(false)
+                || gc_clip
+                    .map(|clip| !clip.region.contains(x - clip.x, y - clip.y))
+                    .unwrap_or(false)
+        };
+        if let Some(window) = self.windows.get_mut(&drawable) {
+            for stroke in strokes {
+                draw_thin_line(
+                    &mut window.pixels,
+                    window.width,
+                    window.height,
+                    gc,
+                    &covered,
+                    PIXEL_MASK,
+                    stroke.start,
+                    stroke.end,
+                    stroke.include_start,
+                    stroke.include_end,
+                );
+            }
+            self.host_draw_window(drawable, &rectangles);
+            self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
+            return;
+        }
+        let Some(pixmap) = self.pixmaps.get_mut(&drawable) else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, drawable, major, 0);
+            return;
+        };
+        if let Some(shared) = pixmap.shared.as_mut() {
+            let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
+            let mask = depth_mask(depth);
+            for stroke in strokes {
+                draw_thin_line(
+                    shared,
+                    width,
+                    height,
+                    gc,
+                    covered,
+                    mask,
+                    stroke.start,
+                    stroke.end,
+                    stroke.include_start,
+                    stroke.include_end,
+                );
+            }
+        } else {
+            let mask = depth_mask(pixmap.depth);
+            let (width, height) = (pixmap.width, pixmap.height);
+            let mut pixels = pixmap.pixels.borrow_mut();
+            for stroke in strokes {
+                draw_thin_line(
+                    &mut *pixels,
+                    width,
+                    height,
+                    gc,
+                    covered,
+                    mask,
+                    stroke.start,
+                    stroke.end,
+                    stroke.include_start,
+                    stroke.include_end,
+                );
+            }
+        }
+        self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
     }
 
     fn poly_fill_rectangle(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -5445,7 +6038,7 @@ impl Server {
             self.destroy_window_tree(child, current);
         }
         self.host_will_destroy_window(window_id);
-        let Some(window) = self.windows.remove(&window_id) else {
+        let Some(mut window) = self.windows.remove(&window_id) else {
             return;
         };
         for client in self.clients.values_mut() {
@@ -5464,6 +6057,9 @@ impl Server {
         self.retained_bytes_used = self
             .retained_bytes_used
             .saturating_sub(window_bytes + property_bytes);
+        if let Some(image) = window.cursor.take() {
+            self.release_cursor_image(image);
+        }
         let mut targets = Vec::new();
         for (client, mask) in &window.selections {
             if mask & STRUCTURE_NOTIFY != 0 {
@@ -5552,16 +6148,20 @@ impl Server {
         let retired_cursors: Vec<u32> = self
             .cursors
             .iter()
-            .filter(|(_, cursor)| cursor.owner == id)
+            .filter(|(_, cursor)| cursor.image.owner == id)
             .map(|(cursor, _)| *cursor)
             .collect();
+        let mut retired_images = Vec::new();
         for cursor_id in retired_cursors {
-            self.cursors.remove(&cursor_id);
-            for window in self.windows.values_mut() {
-                if window.cursor == cursor_id {
-                    window.cursor = 0;
-                }
+            if let Some(resource) = self.cursors.remove(&cursor_id) {
+                retired_images.push(resource.image);
             }
+        }
+        // A window binding belongs to the window, not to the image's creator;
+        // surviving windows keep their cursor until they are rebound or
+        // destroyed (C-11, C-206).
+        for image in retired_images {
+            self.release_cursor_image(image);
         }
         self.regions.retain(|_, region| region.owner != id);
         self.drop_client_damage(id);
@@ -5603,6 +6203,68 @@ impl<'a> FillShape<'a> {
             FillShape::Polygon(_) => None,
         }
     }
+}
+
+/// One thin-line span with the join pixels it may write (C-198).
+#[derive(Clone, Copy, Debug)]
+struct LineStroke {
+    start: (i32, i32),
+    end: (i32, i32),
+    include_start: bool,
+    include_end: bool,
+}
+
+impl LineStroke {
+    /// Damage and host extents of every pixel the stroke may write, already
+    /// clipped to the drawable so a full protocol span stays representable.
+    /// Endpoints are pixels: an axis-aligned stroke still covers one column or
+    /// row and a diagonal covers both ends (C-198).
+    fn bounds(&self, width: u16, height: u16) -> Option<Rect> {
+        let left = i64::from(self.start.0.min(self.end.0)).max(0);
+        let top = i64::from(self.start.1.min(self.end.1)).max(0);
+        let right = (i64::from(self.start.0.max(self.end.0)) + 1).min(i64::from(width));
+        let bottom = (i64::from(self.start.1.max(self.end.1)) + 1).min(i64::from(height));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(Rect {
+            x: left as i16,
+            y: top as i16,
+            width: (right - left) as u16,
+            height: (bottom - top) as u16,
+        })
+    }
+}
+
+/// `SetClipRectangles` ordering constraints (C-200). Each accepted value
+/// states a stronger order than the one before it.
+fn clip_ordering_valid(
+    ordering: u8,
+    rectangles: &[xserver_wire::generated::core::RECTANGLE],
+) -> bool {
+    rectangles.windows(2).all(|pair| {
+        let (previous, rectangle) = (&pair[0], &pair[1]);
+        let y_sorted = rectangle.y >= previous.y;
+        match ordering {
+            0 => true,
+            1 => y_sorted,
+            2 => y_sorted && (rectangle.y > previous.y || rectangle.x >= previous.x),
+            3 => {
+                if rectangle.y == previous.y {
+                    // One band covers the same scanlines: equal height and
+                    // increasing x, with gaps allowed (X.Org VerifyRectOrder).
+                    rectangle.height == previous.height
+                        && i64::from(rectangle.x)
+                            >= i64::from(previous.x) + i64::from(previous.width)
+                } else {
+                    // A later band starts at or after the previous band's end,
+                    // so rectangles never share a scanline vertically.
+                    i64::from(rectangle.y) >= i64::from(previous.y) + i64::from(previous.height)
+                }
+            }
+            _ => false,
+        }
+    })
 }
 
 /// One `PolyText8` item: a font shift or a byte string with its signed
@@ -5783,13 +6445,15 @@ fn apply_gc_values(gc: &mut Gc, values: &GcValues) -> Result<(), (u8, u32)> {
     }
     if let Some(value) = values.fill_style {
         // 0=Solid and 1=Tiled are the admitted styles; the other defined
-        // styles need stipple or tile resources (C-147).
+        // styles need stipple or tile resources (C-147). Thin lines reject
+        // Tiled at their own entry (C-198/C-199).
         if value > 3 {
             return Err((ERROR_VALUE, value));
         }
         if value > 1 {
             return Err((ERROR_IMPLEMENTATION, value));
         }
+        next.fill_style = value as u8;
     }
     if let Some(value) = values.tile {
         return Err((ERROR_IMPLEMENTATION, value));

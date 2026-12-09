@@ -7,13 +7,15 @@
 //! before clipping to the pixman 16-bit domain `[-32768, 32767)`.
 
 use xserver_wire::generated::core::{
-    ERROR_ATOM, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+    ERROR_ALLOC, ERROR_ATOM, ERROR_CURSOR, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_REQUEST,
+    ERROR_VALUE, ERROR_WINDOW,
 };
 use xserver_wire::generated::extension::{
     decode_copy_region_request, decode_create_region_request, decode_destroy_region_request,
     decode_fetch_region_request, decode_intersect_region_request, decode_region_extents_request,
-    decode_select_selection_input_request, decode_set_gcclip_region_request,
-    decode_subtract_region_request, decode_translate_region_request, decode_union_region_request,
+    decode_select_selection_input_request, decode_set_cursor_name_request,
+    decode_set_gcclip_region_request, decode_subtract_region_request,
+    decode_translate_region_request, decode_union_region_request,
     decode_xfixes_query_version_request, encode_fetch_region_reply,
     encode_xfixes_query_version_reply, FetchRegionReply, XFixesQueryVersionReply, RECTANGLE,
     SELECTION_EVENT_MASK_MASK_DEFINED,
@@ -141,9 +143,10 @@ impl Server {
                 }
                 self.xfixes_select_selection_input(id, order, sequence, opcode, frame);
             }
-            5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 => {
+            5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 23 => {
                 if !self.xfixes_region_ready(id) {
-                    // Region requests are part of the 2.0 declaration (C-72).
+                    // The region set and the cursor name are the 2.0
+                    // declaration (C-72, C-207).
                     self.send_error(id, ERROR_REQUEST, sequence, 0, opcode, minor);
                     return;
                 }
@@ -157,7 +160,8 @@ impl Server {
                     17 => self.xfixes_translate_region(id, order, sequence, opcode, frame),
                     18 => self.xfixes_region_extents(id, order, sequence, opcode, frame),
                     19 => self.xfixes_fetch_region(id, order, sequence, opcode, frame),
-                    _ => self.xfixes_set_gc_clip_region(id, order, sequence, opcode, frame),
+                    20 => self.xfixes_set_gc_clip_region(id, order, sequence, opcode, frame),
+                    _ => self.xfixes_set_cursor_name(id, order, sequence, opcode, frame),
                 }
             }
             _ => self.send_error(id, ERROR_REQUEST, sequence, 0, opcode, minor),
@@ -534,6 +538,55 @@ impl Server {
                 x: request.x_origin as i32,
                 y: request.y_origin as i32,
             });
+        }
+    }
+
+    /// `SetCursorName` (23): intern the exact name bytes and associate the
+    /// atom with the caller's live cursor (C-207).
+    pub(crate) fn xfixes_set_cursor_name(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_set_cursor_name_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 23, error);
+                return;
+            }
+        };
+        // A missing, foreign or wrong-type cursor is rejected before the
+        // name can create an atom (C-207).
+        match self.cursors.get(&request.cursor) {
+            Some(resource) if resource.image.owner == id => {}
+            _ => {
+                self.send_error(id, ERROR_CURSOR, sequence, request.cursor, opcode, 23);
+                return;
+            }
+        }
+        let existing = self.atoms.id(&request.name);
+        if existing.is_none() {
+            let next_used = self.retained_bytes_used.saturating_add(request.name.len());
+            if next_used > self.host.limits.max_pixmap_bytes {
+                self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 23);
+                return;
+            }
+        }
+        let atom = match self.atoms.intern(&request.name, false) {
+            Ok(atom) => atom,
+            Err(()) => {
+                self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 23);
+                return;
+            }
+        };
+        if existing.is_none() {
+            self.retained_bytes_used += request.name.len();
+        }
+        if let Some(resource) = self.cursors.get_mut(&request.cursor) {
+            resource.name = Some(atom);
         }
     }
 

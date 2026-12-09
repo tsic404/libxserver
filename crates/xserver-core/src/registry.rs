@@ -37,15 +37,18 @@ impl ExtensionKind {
             Self::TestEcho32 => minors.iter().all(|minor| *minor == 1),
             Self::XcMisc => minors.iter().all(|minor| *minor <= 2),
             Self::Shape => minors.iter().all(|minor| *minor <= 8),
-            Self::Render => minors
-                .iter()
-                .all(|minor| matches!(minor, 0 | 1 | 4 | 5 | 6 | 7 | 8 | 10 | 26 | 33)),
-            Self::XFixes => minors.iter().all(|minor| {
-                matches!(
-                    minor,
-                    0 | 2 | 5 | 10 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20
-                )
-            }),
+            // The declared RENDER set is all-or-nothing: a handler missing
+            // one minor cannot serve the selection (C-9, C-33, AC-210).
+            Self::Render => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 1, 4, 5, 6, 7, 8, 10, 26, 27, 30, 33]
+            }
+            Self::XFixes => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 2, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20, 23]
+            }
             Self::Damage => minors.iter().all(|minor| *minor <= 4),
             Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
             Self::Present => minors.iter().all(|minor| *minor <= 4),
@@ -138,14 +141,15 @@ pub fn shape_extension() -> ExtensionDescriptor {
     descriptor
 }
 
-/// The standard RENDER 0.11 subset (C-62).  `QueryVersion`,
-/// `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
-/// `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
-/// `FillRectangles` and `CreateSolidFill` are minors 0, 1, 4-8, 10, 26 and 33.
+/// The standard RENDER 0.11 subset (C-62). `QueryVersion`, `QueryPictFormats`,
+/// `CreatePicture`, `ChangePicture`, `SetPictureClipRectangles`, `FreePicture`,
+/// `Composite`, `Trapezoids`, `FillRectangles`, `CreateCursor`,
+/// `SetPictureFilter` and `CreateSolidFill` are minors 0, 1, 4-8, 10, 26, 27,
+/// 30 and 33.
 pub fn render_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "RENDER",
-        &[0, 1, 4, 5, 6, 7, 8, 10, 26, 33],
+        &[0, 1, 4, 5, 6, 7, 8, 10, 26, 27, 30, 33],
         ExtensionKind::Render,
     );
     descriptor.major_version = 0;
@@ -156,13 +160,13 @@ pub fn render_extension() -> ExtensionDescriptor {
     descriptor
 }
 
-/// The XFIXES 2.0 subset: `SelectSelectionInput` (C-165) plus the region
-/// minor set and `SetGCClipRegion` (C-72).  `SelectionNotify` is relative
-/// event 0 and `BadRegion` is relative error 0.
+/// The XFIXES 2.0 subset: `SelectSelectionInput` (C-165), the region minor
+/// set, `SetGCClipRegion` and `SetCursorName` (C-72, C-207).
+/// `SelectionNotify` is relative event 0 and `BadRegion` is relative error 0.
 pub fn xfixes_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "XFIXES",
-        &[0, 2, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20],
+        &[0, 2, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20, 23],
         ExtensionKind::XFixes,
     );
     descriptor.major_version = 2;
