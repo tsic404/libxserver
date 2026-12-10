@@ -28,12 +28,14 @@ fn unsupported_operations__fail_without_ending_the_session() -> Result<(), Strin
 }
 
 #[test]
+#[ignore = "integration: independent pixman oracle process"]
 fn region_operations__match_the_pixman_oracle() -> Result<(), String> {
     // TC-126 / AC-76.
     acceptance::xfixes_region::region_operations__match_the_pixman_oracle()
 }
 
 #[test]
+#[ignore = "integration: independent pixman oracle process"]
 fn region_edges__clip_without_wrapping() -> Result<(), String> {
     // TC-127 / AC-76.
     acceptance::xfixes_region::region_edges__clip_without_wrapping()

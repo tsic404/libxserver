@@ -363,12 +363,20 @@ pub fn opens_shipped_fonts_and_reports_catalog_metrics() -> Result<(), String> {
             font.char_infos[0x41]
         );
 
-        // The Xt clients ask for this pattern before naming a font.
+        // The Xt clients ask for this pattern before naming a font; the
+        // pattern must resolve to the same pinned face as the full name.
         client.send_and_pump(&mut server, &open_font(order, pattern, XT_PATTERN));
         let reply = client.roundtrip(&mut server, &query_font(order, pattern));
+        let pattern_face = parse_query_font(order, &reply);
+        let named = client.roundtrip(&mut server, &query_font(order, fixed));
+        let named_face = parse_query_font(order, &named);
         ensure!(
-            parse_query_font(order, &reply).ascent == 11,
-            "{order:?} the Xt XLFD pattern did not resolve to the shipped fixed font"
+            pattern_face.ascent == named_face.ascent
+                && pattern_face.descent == named_face.descent
+                && pattern_face.min_bounds == named_face.min_bounds
+                && pattern_face.max_bounds == named_face.max_bounds
+                && pattern_face.char_infos == named_face.char_infos,
+            "{order:?} the Xt XLFD pattern did not resolve to the shipped fixed face"
         );
 
         let reply = client.roundtrip(&mut server, &list_fonts(order, 1, XT_PATTERN));
@@ -884,6 +892,106 @@ pub fn poly_text8__ignores_trailing_alignment_padding() -> Result<(), String> {
         ensure!(
             (0..13).any(|y| (12..18).any(|x| bitmap_bit(&data, 32, x, y))),
             "{order:?} the last character of the padded item list was dropped"
+        );
+    }
+    Ok(())
+}
+
+/// `fixed` alias regression only: a four-byte label drawn as two items with two
+/// deltas lands at the `fixed` face's offsets, and the surviving GC redraws the
+/// same label after the font ID is closed. TC-314 itself stays a `gap`: it
+/// requires the Symbol face, Symbol bytes and a depth-24 window, and the head
+/// has neither that face nor an apply-delta-before-draw order.
+pub fn fixed_alias_items__keep_ink_and_deltas_through_the_live_gc() -> Result<(), String> {
+    const WIDTH: u16 = 40;
+    const HEIGHT: u16 = 13;
+    for order in [Order::Le, Order::Be] {
+        let mut server = core_wire_server();
+        let mut client = Client::connect(&mut server, order);
+        let font = client.xid(1);
+        open_fixed(&mut client, &mut server, order, font);
+
+        let drawn = client.xid(3);
+        let trailing = client.xid(4);
+        let after_close = client.xid(5);
+        for pixmap in [drawn, trailing, after_close] {
+            client.send_and_pump(
+                &mut server,
+                &core_wire::create_pixmap(order, 1, pixmap, client.root, WIDTH, HEIGHT),
+            );
+        }
+        // Paint every pixel first: the depth-1 bitmap is otherwise undefined,
+        // and ink must be readable against a known background.
+        let fill = client.xid(6);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_gc(order, fill, drawn, core_wire::GC_FOREGROUND, &[1]),
+        );
+        for pixmap in [drawn, trailing, after_close] {
+            client.send_and_pump(
+                &mut server,
+                &core_wire::poly_fill_rectangles(order, pixmap, fill, &[(0, 0, WIDTH, HEIGHT)]),
+            );
+        }
+        let gc = client.xid(7);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                gc,
+                drawn,
+                GC_FONT | core_wire::GC_FOREGROUND,
+                &[0, font],
+            ),
+        );
+
+        // Four label bytes in two items, each with its own delta. The 6-pixel
+        // advance puts "LU" at columns 0 and 6; the first delta moves "WE" to
+        // 16 and 22 instead of 12 and 18.
+        let mut label = text_item(b"LU", 4);
+        label.extend(text_item(b"WE", 3));
+        client.send_and_pump(&mut server, &poly_text8(order, drawn, gc, 0, 11, &label));
+        let bitmap = read_bitmap(&mut client, &mut server, order, drawn, WIDTH, HEIGHT);
+
+        for (index, cell) in [0u16, 6, 16, 22].into_iter().enumerate() {
+            ensure!(
+                (0..HEIGHT).any(|y| (cell..cell + 6).any(|x| !bitmap_bit(&bitmap, WIDTH, x, y))),
+                "{order:?} label cell {index} at column {cell} carries no ink"
+            );
+        }
+        ensure!(
+            (0..HEIGHT).all(|y| (12..16).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))),
+            "{order:?} the first item delta did not move the second item four columns"
+        );
+        ensure!(
+            (0..HEIGHT).all(|y| (28..WIDTH).all(|x| bitmap_bit(&bitmap, WIDTH, x, y))),
+            "{order:?} the label wrote past its four cells"
+        );
+
+        // The second item's delta only moves what would follow it, so the same
+        // four bytes with a different trailing delta draw the same ink.
+        let mut zero_trailing = text_item(b"LU", 4);
+        zero_trailing.extend(text_item(b"WE", 0));
+        client.send_and_pump(
+            &mut server,
+            &poly_text8(order, trailing, gc, 0, 11, &zero_trailing),
+        );
+        let same = read_bitmap(&mut client, &mut server, order, trailing, WIDTH, HEIGHT);
+        ensure!(
+            same == bitmap,
+            "{order:?} the trailing item delta moved the label's own ink"
+        );
+
+        // Close the font ID and repeat the same label through its live GC.
+        client.send_and_pump(&mut server, &close_font(order, font));
+        client.send_and_pump(
+            &mut server,
+            &poly_text8(order, after_close, gc, 0, 11, &label),
+        );
+        let redrawn = read_bitmap(&mut client, &mut server, order, after_close, WIDTH, HEIGHT);
+        ensure!(
+            redrawn == bitmap,
+            "{order:?} the live GC no longer draws the label after CloseFont"
         );
     }
     Ok(())

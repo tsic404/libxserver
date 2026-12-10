@@ -305,6 +305,14 @@ impl Segment {
     }
 
     pub fn create_with_mode(size: usize, mode: i32) -> Self {
+        // The coverage gate measures in-process unit tests; a real segment in
+        // that run would count integration hits toward production coverage.
+        // `scripts/coverage.sh` sets this marker for the instrumented run.
+        assert!(
+            std::env::var_os("XSV_UNIT_COVERAGE").is_none(),
+            "a unit-coverage run must not create a real SysV segment; \
+             mark the carrier `integration: real SysV shared memory`"
+        );
         // SAFETY: plain syscall with owned, fixed arguments.
         let shmid = unsafe { shmget(IPC_PRIVATE, size, IPC_CREAT | mode) };
         assert!(shmid >= 0, "shmget failed for {size} bytes mode {mode:o}");
