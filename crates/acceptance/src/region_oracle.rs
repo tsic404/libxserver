@@ -5,7 +5,9 @@
 //! the acceptance crate's runtime.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::ensure;
 use crate::harness::repo_root;
@@ -18,29 +20,51 @@ pub struct Oracle {
     next_id: u32,
 }
 
+const ORACLE_BINARY: &str = "pixman_region_oracle";
+
+static NEXT_BUILD: AtomicU32 = AtomicU32::new(0);
+
+/// Compile to a unique staging path and publish with one atomic rename.
+/// Parallel tests otherwise execute a file another thread is still writing and
+/// fail with `Text file busy` (ETXTBSY).
+fn build_oracle(root: &Path, dir: &Path, binary: &Path) -> Result<(), String> {
+    let cflags = pkg_config("--cflags")?;
+    let libs = pkg_config("--libs")?;
+    let staging = dir.join(format!(
+        "{ORACLE_BINARY}.{}.{}",
+        std::process::id(),
+        NEXT_BUILD.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut command = Command::new("cc");
+    command.args(["-std=c11", "-Wall", "-Wextra"]);
+    command.args(cflags.split_whitespace());
+    command.arg(root.join("tests/c/pixman_region_oracle.c"));
+    command.args(libs.split_whitespace());
+    command.arg("-o").arg(&staging);
+    let output = command
+        .output()
+        .map_err(|error| format!("compile pixman oracle: {error}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!(
+            "pixman oracle failed to build: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    std::fs::rename(&staging, binary).map_err(|error| {
+        let _ = std::fs::remove_file(&staging);
+        format!("publish pixman oracle: {error}")
+    })
+}
+
 impl Oracle {
     pub fn new() -> Result<Self, String> {
         let root = repo_root();
         let dir = root.join("target/acceptance/pixman-oracle");
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        let binary = dir.join("pixman_region_oracle");
+        let binary = dir.join(ORACLE_BINARY);
         if !binary.is_file() {
-            let cflags = pkg_config("--cflags")?;
-            let libs = pkg_config("--libs")?;
-            let mut command = Command::new("cc");
-            command.args(["-std=c11", "-Wall", "-Wextra"]);
-            command.args(cflags.split_whitespace());
-            command.arg(root.join("tests/c/pixman_region_oracle.c"));
-            command.args(libs.split_whitespace());
-            command.arg("-o").arg(&binary);
-            let output = command
-                .output()
-                .map_err(|error| format!("compile pixman oracle: {error}"))?;
-            ensure!(
-                output.status.success(),
-                "pixman oracle failed to build: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            build_oracle(&root, &dir, &binary)?;
         }
         let mut child = Command::new(&binary)
             .stdin(Stdio::piped())

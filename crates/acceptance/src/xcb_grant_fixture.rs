@@ -18,7 +18,7 @@ use crate::session::xc_misc_server;
 /// path. XCB is a client fixture only, not evidence of application reliance.
 pub fn run() -> Result<(), String> {
     let root = repo_root();
-    let work = root.join("target/acceptance/TC-47");
+    let work = root.join("target/acceptance/xcb-grant-fixture");
     reset_dir(&work);
     let source = root.join("tests/c/xcb_xcmisc.c");
     let binary = work.join("xcb_xcmisc");

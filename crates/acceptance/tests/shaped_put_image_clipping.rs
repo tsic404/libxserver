@@ -266,137 +266,174 @@ fn packed(pixels: &[Vec<u32>], width: u16, height: u16) -> Vec<u8> {
     data
 }
 
-#[test]
-fn clipped_put_image_on_shaped_window__reports_clip_and_fully_clipped_repeat_changes_nothing(
-) -> Result<(), String> {
+/// Everything the carriers below share: the shaped, mapped window, its GC
+/// with the clipping region, and the DAMAGE monitor on the opposite-order
+/// connection. `bits` selects the extensions enabled after the DAMAGE pair.
+struct Scene {
+    server: Server,
+    writer: Client,
+    watcher: Client,
+    window: u32,
+    gc: u32,
+    xfixes_major: u8,
+    damage_base: u8,
+    expected: BTreeSet<(i32, i32)>,
+}
+
+fn scene(order: Order, bits: u32) -> Scene {
     // The clipped write can change only these destination pixels: the GC clip
     // keeps rows 2..4 and the SHAPE bounding keeps columns 1..8.
     let expected: BTreeSet<(i32, i32)> = (2..4).flat_map(|y| (1..6).map(move |x| (x, y))).collect();
 
-    for order in [Order::Le, Order::Be] {
-        let mut server = server_with(ENABLED_SHAPE | ENABLED_SHM);
-        let mut writer = Client::connect(&mut server, order);
-        let mut watcher = Client::connect(&mut server, opposite(order));
-        let watcher_order = watcher.order;
+    let mut server = server_with(bits);
+    let mut writer = Client::connect(&mut server, order);
+    let mut watcher = Client::connect(&mut server, opposite(order));
+    let watcher_order = watcher.order;
 
-        let (xfixes_major, _, _) = extension_identity(&mut writer, &mut server, order, b"XFIXES")
-            .expect("XFIXES is discoverable");
-        let (damage_major, _, _) = extension_identity(&mut writer, &mut server, order, b"DAMAGE")
-            .expect("DAMAGE is discoverable");
-        let (shape_major, _, _) = extension_identity(&mut writer, &mut server, order, b"SHAPE")
-            .expect("SHAPE is discoverable");
-        let (shm_major, _, _) = extension_identity(&mut writer, &mut server, order, b"MIT-SHM")
-            .expect("MIT-SHM is discoverable");
+    let (xfixes_major, _, _) = extension_identity(&mut writer, &mut server, order, b"XFIXES")
+        .expect("XFIXES is discoverable");
+    let (damage_major, _, _) = extension_identity(&mut writer, &mut server, order, b"DAMAGE")
+        .expect("DAMAGE is discoverable");
+    let (shape_major, _, _) = extension_identity(&mut writer, &mut server, order, b"SHAPE")
+        .expect("SHAPE is discoverable");
 
-        // Both extension identities negotiate on each connection before any
-        // region or monitor request is served.
-        let _ = writer.roundtrip(
-            &mut server,
-            &dmg::query_version(order, xfixes_major, 0, 2, 0),
-        );
-        let _ = writer.roundtrip(
-            &mut server,
-            &dmg::damage_query_version(order, damage_major, 1, 1),
-        );
-        let _ = watcher.roundtrip(
-            &mut server,
-            &dmg::query_version(watcher_order, xfixes_major, 0, 2, 0),
-        );
-        let _ = watcher.roundtrip(
-            &mut server,
-            &dmg::damage_query_version(watcher_order, damage_major, 1, 1),
-        );
+    // Both extension identities negotiate on each connection before any
+    // region or monitor request is served.
+    let _ = writer.roundtrip(
+        &mut server,
+        &dmg::query_version(order, xfixes_major, 0, 2, 0),
+    );
+    let _ = writer.roundtrip(
+        &mut server,
+        &dmg::damage_query_version(order, damage_major, 1, 1),
+    );
+    let _ = watcher.roundtrip(
+        &mut server,
+        &dmg::query_version(watcher_order, xfixes_major, 0, 2, 0),
+    );
+    let _ = watcher.roundtrip(
+        &mut server,
+        &dmg::damage_query_version(watcher_order, damage_major, 1, 1),
+    );
 
-        let damage_base = server
-            .registry()
-            .find_name(b"DAMAGE")
-            .and_then(|extension| extension.event_base)
-            .expect("DAMAGE event base");
+    let damage_base = server
+        .registry()
+        .find_name(b"DAMAGE")
+        .and_then(|extension| extension.event_base)
+        .expect("DAMAGE event base");
 
-        let root = writer.root;
-        let window = writer.xid(0x0500);
-        commit(
-            &mut writer,
-            &mut server,
-            &core_wire::create_window(
-                order,
-                window,
-                root,
-                0,
-                0,
-                8,
-                6,
-                0,
-                INPUT_OUTPUT,
-                &WindowAttributes {
-                    background_pixel: Some(0x0000_0000),
-                    ..WindowAttributes::default()
-                },
-            ),
-        );
-        commit(
-            &mut writer,
-            &mut server,
-            &core_wire::map_window(order, window),
-        );
-
-        // The bounding shape leaves column 0 uncovered; a write reaching it is
-        // clipped by SHAPE while the GC clip drops the top rows.
-        set_shape(
-            &mut writer,
-            &mut server,
-            shape_major,
+    let root = writer.root;
+    let window = writer.xid(0x0500);
+    commit(
+        &mut writer,
+        &mut server,
+        &core_wire::create_window(
+            order,
             window,
-            &[(1, 0, 7, 6)],
-        );
+            root,
+            0,
+            0,
+            8,
+            6,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes {
+                background_pixel: Some(0x0000_0000),
+                ..WindowAttributes::default()
+            },
+        ),
+    );
+    commit(
+        &mut writer,
+        &mut server,
+        &core_wire::map_window(order, window),
+    );
 
-        settle_frames(&mut server);
+    // The bounding shape leaves column 0 uncovered; a write reaching it is
+    // clipped by SHAPE while the GC clip drops the top rows.
+    set_shape(
+        &mut writer,
+        &mut server,
+        shape_major,
+        window,
+        &[(1, 0, 7, 6)],
+    );
 
-        settle_frames(&mut server);
-        drain(&mut writer, 0xff);
-        drain(&mut watcher, 0xff);
+    settle_frames(&mut server);
 
-        // The watcher owns so its notifications land on a
-        // connection the writer never round trips.
-        let monitor = watcher.xid(0x0510);
-        commit(
-            &mut watcher,
-            &mut server,
-            &dmg::damage_create(
-                watcher_order,
-                damage_major,
-                monitor,
-                window,
-                dmg::LEVEL_RAW_RECTANGLES,
-            ),
-        );
+    settle_frames(&mut server);
+    drain(&mut writer, 0xff);
+    drain(&mut watcher, 0xff);
 
-        let gc = writer.xid(0x0530);
-        commit(
-            &mut writer,
-            &mut server,
-            &core_wire::create_gc(order, gc, window, 0, &[]),
-        );
+    // The watcher owns so its notifications land on a
+    // connection the writer never round trips.
+    let monitor = watcher.xid(0x0510);
+    commit(
+        &mut watcher,
+        &mut server,
+        &dmg::damage_create(
+            watcher_order,
+            damage_major,
+            monitor,
+            window,
+            dmg::LEVEL_RAW_RECTANGLES,
+        ),
+    );
 
-        let width = 6u16;
-        let height = 4u16;
+    let gc = writer.xid(0x0530);
+    commit(
+        &mut writer,
+        &mut server,
+        &core_wire::create_gc(order, gc, window, 0, &[]),
+    );
+
+    let clip = make_region(
+        &mut writer,
+        &mut server,
+        xfixes_major,
+        0x0520,
+        &[(0, 2, 8, 4)],
+    );
+    commit_ctx(
+        &mut writer,
+        &mut server,
+        &dmg::set_gc_clip_region(order, xfixes_major, gc, clip, 0, 0),
+        "set_gc_clip(clip)",
+    );
+
+    Scene {
+        server,
+        writer,
+        watcher,
+        window,
+        gc,
+        xfixes_major,
+        damage_base,
+        expected,
+    }
+}
+
+#[test]
+fn clipped_put_image_on_shaped_window__reports_clip_and_fully_clipped_repeat_changes_nothing(
+) -> Result<(), String> {
+    let width = 6u16;
+    let height = 4u16;
+
+    for order in [Order::Le, Order::Be] {
+        let Scene {
+            mut server,
+            mut writer,
+            mut watcher,
+            window,
+            gc,
+            xfixes_major,
+            damage_base,
+            expected,
+        } = scene(order, ENABLED_SHAPE);
         let pixels = source_pixels(width, height);
         let data = packed(&pixels, width, height);
 
         // --- 1. partially clipped core PutImage ----------------------------
-        let clip = make_region(
-            &mut writer,
-            &mut server,
-            xfixes_major,
-            0x0520,
-            &[(0, 2, 8, 4)],
-        );
-        commit_ctx(
-            &mut writer,
-            &mut server,
-            &dmg::set_gc_clip_region(order, xfixes_major, gc, clip, 0, 0),
-            "set_gc_clip(clip)",
-        );
         commit(
             &mut writer,
             &mut server,
@@ -464,8 +501,35 @@ fn clipped_put_image_on_shaped_window__reports_clip_and_fully_clipped_repeat_cha
             pixel == want,
             "{order:?} repeat changed the read-back pixel: got {pixel:#x} want {want:#x}"
         );
+    }
+    Ok(())
+}
 
-        // --- 3. the MIT-SHM path clips and reports identically -------------
+#[test]
+#[ignore = "integration: real SysV shared memory"]
+fn clipped_shm_put_image_on_shaped_window__reports_the_same_partial_clip_as_the_core_path(
+) -> Result<(), String> {
+    let width = 6u16;
+    let height = 4u16;
+
+    for order in [Order::Le, Order::Be] {
+        let Scene {
+            mut server,
+            mut writer,
+            mut watcher,
+            window,
+            gc,
+            damage_base,
+            expected,
+            ..
+        } = scene(order, ENABLED_SHAPE | ENABLED_SHM);
+        let (shm_major, _, _) = extension_identity(&mut writer, &mut server, order, b"MIT-SHM")
+            .expect("MIT-SHM is discoverable");
+        let pixels = source_pixels(width, height);
+        let data = packed(&pixels, width, height);
+        let want = pixels[3][3] & 0x00FF_FFFF;
+
+        // --- the MIT-SHM path clips and reports identically ----------------
         let segment = shm_wire::Segment::create(4096);
         segment.write(0, &data);
         let shmseg = writer.xid(0x0540);
@@ -473,12 +537,6 @@ fn clipped_put_image_on_shaped_window__reports_clip_and_fully_clipped_repeat_cha
             &mut writer,
             &mut server,
             &shm_wire::attach(order, shm_major, shmseg, segment.shmid(), 1),
-        );
-        commit_ctx(
-            &mut writer,
-            &mut server,
-            &dmg::set_gc_clip_region(order, xfixes_major, gc, clip, 0, 0),
-            "set_gc_clip(clip)",
         );
         {
             let request = shm_wire::put_image(
@@ -492,8 +550,8 @@ fn clipped_put_image_on_shaped_window__reports_clip_and_fully_clipped_repeat_cha
                     "shm put_image produced type {} code {} bad {:#x} minor {} major {}",
                     packet[0],
                     packet.get(1).copied().unwrap_or(0),
-                    order.u32(&packet[4..8]),
-                    order.u16(&packet[8..10]),
+                    writer.order.u32(&packet[4..8]),
+                    writer.order.u16(&packet[8..10]),
                     packet.get(10).copied().unwrap_or(0),
                 );
             }

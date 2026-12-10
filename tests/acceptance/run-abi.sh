@@ -5,9 +5,25 @@
 set -eu
 cd "$(dirname "$0")/../.."
 cargo build --quiet --offline -p xserver-abi
-for script in tests/acceptance/TC-2[0-9]/run.sh tests/acceptance/TC-3[0-3]/run.sh \
-    tests/acceptance/TC-52/run.sh tests/acceptance/TC-78/run.sh \
-    tests/acceptance/TC-119/run.sh tests/acceptance/xfixes-damage-uat/run.sh \
+for script in \
+    tests/acceptance/core-session/run.sh \
+    tests/acceptance/abi-entry-points/run.sh \
+    tests/acceptance/bounded-dispatch/run.sh \
+    tests/acceptance/event-buffer-limits/run.sh \
+    tests/acceptance/exact-capacity-frame/run.sh \
+    tests/acceptance/stop-keeps-delivered-pixels/run.sh \
+    tests/acceptance/fatal-teardown/run.sh \
+    tests/acceptance/replacement-surface-tokens/run.sh \
+    tests/acceptance/frame-format-and-damage/run.sh \
+    tests/acceptance/stacking-and-grab-routing/run.sh \
+    tests/acceptance/popup-retirement-revert/run.sh \
+    tests/acceptance/full-queue-deactivation/run.sh \
+    tests/acceptance/deactivation-period-isolation/run.sh \
+    tests/acceptance/bounded-resources/run.sh \
+    tests/acceptance/extension-selection/run.sh \
+    tests/acceptance/shape-demo/run.sh \
+    tests/acceptance/render-demo/run.sh \
+    tests/acceptance/xfixes-damage-uat/run.sh \
     tests/acceptance/host-window-operations/run.sh \
     tests/acceptance/xsettings-owner/run.sh; do
     echo "== $script =="
