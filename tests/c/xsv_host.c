@@ -775,7 +775,7 @@ static void expect_pixel(const uint8_t *pixels, uint32_t width, int x, int y,
 /* --------------------------------------------------------------- scenarios */
 
 /* AC-12: link the ABI, release the config storage, run a core session. */
-static void scenario_20(void)
+static void scenario_core_session(void)
 {
     xsv_config config;
     config_default(&config);
@@ -826,11 +826,11 @@ static void scenario_20(void)
     dispatch_all();
 
     finish_instance();
-    printf("PASS TC-20\n");
+    printf("PASS core-session\n");
 }
 
 /* AC-12: every C-27 entry point exists and is callable. */
-static void scenario_21(void)
+static void scenario_abi_entry_points(void)
 {
     xsv_config config;
     config_default(&config);
@@ -855,11 +855,11 @@ static void scenario_21(void)
     captured_release_all();
     close(client.fd);
     finish_instance();
-    printf("PASS TC-21\n");
+    printf("PASS abi-entry-points\n");
 }
 
 /* AC-13: bounded dispatch keeps readiness for remaining work. */
-static void scenario_22(void)
+static void scenario_bounded_dispatch(void)
 {
     xsv_config config;
     config_default(&config);
@@ -908,11 +908,11 @@ static void scenario_22(void)
     free(reply);
     close(client.fd);
     finish_instance();
-    printf("PASS TC-22\n");
+    printf("PASS bounded-dispatch\n");
 }
 
 /* AC-14: capacity/version rejection is inert and a minimum retry succeeds. */
-static void scenario_23(void)
+static void scenario_event_buffer_limits(void)
 {
     xsv_config config;
     config_default(&config);
@@ -963,11 +963,11 @@ static void scenario_23(void)
           "frame return");
     close(client.fd);
     finish_instance();
-    printf("PASS TC-23\n");
+    printf("PASS event-buffer-limits\n");
 }
 
 /* AC-14: one exact-capacity frame read transfers one token, never two. */
-static void scenario_24(void)
+static void scenario_exact_capacity_frame(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1005,11 +1005,11 @@ static void scenario_24(void)
     CHECK(xsv_next_event(g_instance, &buffer.event) == XSV_AGAIN, "frame repeated");
     close(client.fd);
     finish_instance();
-    printf("PASS TC-24\n");
+    printf("PASS exact-capacity-frame\n");
 }
 
 /* AC-15: stop keeps delivered pixels; queued frames are discarded. */
-static void scenario_25(void)
+static void scenario_stop_keeps_delivered_pixels(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1058,11 +1058,11 @@ static void scenario_25(void)
     CHECK(xsv_frame_done(g_instance, held, XSV_PRESENTED) == XSV_NOT_FOUND, "repeat return");
     CHECK(xsv_destroy(g_instance) == XSV_OK, "destroy after return");
     g_instance = NULL;
-    printf("PASS TC-25\n");
+    printf("PASS stop-keeps-delivered-pixels\n");
 }
 
 /* AC-15: FATAL tears down with leases preserved and readable pixels. */
-static void scenario_26(void)
+static void scenario_fatal_teardown(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1116,11 +1116,11 @@ static void scenario_26(void)
     CHECK(xsv_stop(g_instance) == XSV_OK, "stop after fatal");
     CHECK(xsv_destroy(g_instance) == XSV_OK, "destroy");
     g_instance = NULL;
-    printf("PASS TC-26\n");
+    printf("PASS fatal-teardown\n");
 }
 
 /* AC-16: old tokens never affect a replacement surface. */
-static void scenario_27(void)
+static void scenario_replacement_surface_tokens(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1175,11 +1175,11 @@ static void scenario_27(void)
     (void)old_pixels;
     close(client.fd);
     finish_instance();
-    printf("PASS TC-27\n");
+    printf("PASS replacement-surface-tokens\n");
 }
 
 /* AC-16: frame format, stride, size, damage, and B/G/R/X bytes. */
-static void scenario_28(void)
+static void scenario_frame_format_and_damage(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1217,12 +1217,12 @@ static void scenario_28(void)
     CHECK(xsv_frame_done(g_instance, frame->token, XSV_PRESENTED) == XSV_OK, "return");
     close(client.fd);
     finish_instance();
-    printf("PASS TC-28\n");
+    printf("PASS frame-format-and-damage\n");
 }
 
 /* AC-17: stacking affects hits; override_redirect grants neither focus nor
  * grab; an active grab keeps routing outside the popup. */
-static void scenario_29(void)
+static void scenario_stacking_and_grab_routing(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1279,11 +1279,11 @@ static void scenario_29(void)
     dispatch_all();
     close(client.fd);
     finish_instance();
-    printf("PASS TC-29\n");
+    printf("PASS stacking-and-grab-routing\n");
 }
 
 /* AC-17: unmapping a focused/grab popup follows X11 revert and crossing. */
-static void scenario_30(void)
+static void scenario_popup_retirement_revert(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1348,11 +1348,11 @@ static void scenario_30(void)
     dispatch_all();
     close(client.fd);
     finish_instance();
-    printf("PASS TC-30\n");
+    printf("PASS popup-retirement-revert\n");
 }
 
 /* AC-18: full-queue deactivation releases ordered controls and clears state. */
-static void scenario_31(void)
+static void scenario_full_queue_deactivation(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1413,11 +1413,11 @@ static void scenario_31(void)
     free(keymap);
     close(client.fd);
     finish_instance();
-    printf("PASS TC-31\n");
+    printf("PASS full-queue-deactivation\n");
 }
 
 /* AC-18: after deactivation only fresh input in a new period routes. */
-static void scenario_32(void)
+static void scenario_deactivation_period_isolation(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1516,11 +1516,11 @@ static void scenario_32(void)
     }
     close(client.fd);
     finish_instance();
-    printf("PASS TC-32\n");
+    printf("PASS deactivation-period-isolation\n");
 }
 
 /* AC-19: admission, storage, surfaces, and slow consumers stay bounded. */
-static void scenario_33(void)
+static void scenario_bounded_resources(void)
 {
     xsv_config config;
     config_default(&config);
@@ -1776,12 +1776,12 @@ static void scenario_33(void)
 
     close(other.fd);
     finish_instance();
-    printf("PASS TC-33\n");
+    printf("PASS bounded-resources\n");
 }
 
 /* AC-31: the same installed host selects core-only, XC-MISC, then core-only
  * through version 2 of the existing configuration record. */
-static void scenario_52(void)
+static void scenario_extension_selection(void)
 {
     const uint32_t selections[3] = { 0, XSV_EXTENSION_XC_MISC, 0 };
     for (int index = 0; index < 3; index++) {
@@ -1831,47 +1831,55 @@ static void scenario_52(void)
         dispatch_all();
         finish_instance();
     }
-    printf("PASS TC-52\n");
+    printf("PASS extension-selection\n");
 }
 
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s TC-20..TC-33|TC-52\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s <scenario>\n"
+                "  core-session|abi-entry-points|bounded-dispatch|event-buffer-limits|\n"
+                "  exact-capacity-frame|stop-keeps-delivered-pixels|fatal-teardown|\n"
+                "  replacement-surface-tokens|frame-format-and-damage|\n"
+                "  stacking-and-grab-routing|popup-retirement-revert|\n"
+                "  full-queue-deactivation|deactivation-period-isolation|\n"
+                "  bounded-resources|extension-selection\n",
+                argv[0]);
         return 2;
     }
     signal(SIGPIPE, SIG_IGN);
     g_scenario = argv[1];
-    if (strcmp(argv[1], "TC-20") == 0) {
-        scenario_20();
-    } else if (strcmp(argv[1], "TC-21") == 0) {
-        scenario_21();
-    } else if (strcmp(argv[1], "TC-22") == 0) {
-        scenario_22();
-    } else if (strcmp(argv[1], "TC-23") == 0) {
-        scenario_23();
-    } else if (strcmp(argv[1], "TC-24") == 0) {
-        scenario_24();
-    } else if (strcmp(argv[1], "TC-25") == 0) {
-        scenario_25();
-    } else if (strcmp(argv[1], "TC-26") == 0) {
-        scenario_26();
-    } else if (strcmp(argv[1], "TC-27") == 0) {
-        scenario_27();
-    } else if (strcmp(argv[1], "TC-28") == 0) {
-        scenario_28();
-    } else if (strcmp(argv[1], "TC-29") == 0) {
-        scenario_29();
-    } else if (strcmp(argv[1], "TC-30") == 0) {
-        scenario_30();
-    } else if (strcmp(argv[1], "TC-31") == 0) {
-        scenario_31();
-    } else if (strcmp(argv[1], "TC-32") == 0) {
-        scenario_32();
-    } else if (strcmp(argv[1], "TC-33") == 0) {
-        scenario_33();
-    } else if (strcmp(argv[1], "TC-52") == 0) {
-        scenario_52();
+    if (strcmp(argv[1], "core-session") == 0) {
+        scenario_core_session();
+    } else if (strcmp(argv[1], "abi-entry-points") == 0) {
+        scenario_abi_entry_points();
+    } else if (strcmp(argv[1], "bounded-dispatch") == 0) {
+        scenario_bounded_dispatch();
+    } else if (strcmp(argv[1], "event-buffer-limits") == 0) {
+        scenario_event_buffer_limits();
+    } else if (strcmp(argv[1], "exact-capacity-frame") == 0) {
+        scenario_exact_capacity_frame();
+    } else if (strcmp(argv[1], "stop-keeps-delivered-pixels") == 0) {
+        scenario_stop_keeps_delivered_pixels();
+    } else if (strcmp(argv[1], "fatal-teardown") == 0) {
+        scenario_fatal_teardown();
+    } else if (strcmp(argv[1], "replacement-surface-tokens") == 0) {
+        scenario_replacement_surface_tokens();
+    } else if (strcmp(argv[1], "frame-format-and-damage") == 0) {
+        scenario_frame_format_and_damage();
+    } else if (strcmp(argv[1], "stacking-and-grab-routing") == 0) {
+        scenario_stacking_and_grab_routing();
+    } else if (strcmp(argv[1], "popup-retirement-revert") == 0) {
+        scenario_popup_retirement_revert();
+    } else if (strcmp(argv[1], "full-queue-deactivation") == 0) {
+        scenario_full_queue_deactivation();
+    } else if (strcmp(argv[1], "deactivation-period-isolation") == 0) {
+        scenario_deactivation_period_isolation();
+    } else if (strcmp(argv[1], "bounded-resources") == 0) {
+        scenario_bounded_resources();
+    } else if (strcmp(argv[1], "extension-selection") == 0) {
+        scenario_extension_selection();
     } else {
         fprintf(stderr, "unknown scenario %s\n", argv[1]);
         return 2;

@@ -89,26 +89,26 @@ protocol).
 | `uat/clients/present-probe.c` | real Xlib/XFIXES/DAMAGE/Present client, built on demand: presents pixmap damage, reuses the pixmap and issues NotifyMSC |
 
 `x11-app --shape-demo` is a separate mode used by the headless G6 UAT carrier
-(`tests/acceptance/TC-78/run.sh`): two overlapping windows select motion, and
+(`tests/acceptance/shape-demo/run.sh`): two overlapping windows select motion, and
 an `apply` line on stdin draws an inset ellipse into a depth-1 pixmap and sets
 the front window's SHAPE bounding mask.
 
 ## UAT
 
-Each `example/uat/tc*.sh` carrier starts weston 15.0.1 headless as the outer
+Each `example/uat/*.sh` carrier starts weston 15.0.1 headless as the outer
 session, runs this compositor nested inside it, drives real clients and asserts
 the observable evidence:
 
 | Carrier | Cases |
 | --- | --- |
-| `tc34.sh`, `tc35.sh` | G4 scene, popup/grab and delayed present |
-| `tc70.sh` | native xeyes with the default SHAPE outline: mask offsets, Expose order, Bounding read-back, pupils and retirement |
-| `tc185.sh` | Present with pixmap DAMAGE, pixmap reuse and NotifyMSC while the frame is leased |
-| `tc161.sh` | G9 GTK3 probe with only `xkb`: key negotiation, frame, keys, retirement, core-only restart |
-| `tc203.sh` | G11 `xrandr --query` with `randr`, the core-only failure and a dimension change |
-| `tc205.sh` | GTK3 over the RANDR 1.6 read path |
-| `tc225.sh` | GTK3 content with and without MIT-SHM |
-| `tc226.sh` | cairo RENDER/SHM comparison and the packed core fallback |
+| `native-and-x11-scene.sh`, `delayed-presentation-recovery.sh` | G4 scene, popup/grab and delayed present |
+| `xeyes-shape-outline.sh` | native xeyes with the default SHAPE outline: mask offsets, Expose order, Bounding read-back, pupils and retirement |
+| `present-pixmap-damage.sh` | Present with pixmap DAMAGE, pixmap reuse and NotifyMSC while the frame is leased |
+| `gtk3-keys-under-xkb.sh` | G9 GTK3 probe with only `xkb`: key negotiation, frame, keys, retirement, core-only restart |
+| `xrandr-screen-inspection.sh` | G11 `xrandr --query` with `randr`, the core-only failure and a dimension change |
+| `gtk3-randr-read-path.sh` | GTK3 over the RANDR 1.6 read path |
+| `gtk3-content-shm-toggle.sh` | GTK3 content with and without MIT-SHM |
+| `cairo-render-and-core-fallback.sh` | cairo RENDER/SHM comparison and the packed core fallback |
 
 The G9/G11/G12 carriers route the unmodified Xlib clients through
 `uat/xwire.py`, which records both directions of every connection.  The wire
@@ -116,9 +116,9 @@ log is checked by `uat/check-wire.py` against the frozen GTK3 Xvfb traces under
 `docs/probes/`.  They are invoked through the executable acceptance carriers:
 
 ```sh
-tests/acceptance/TC-34/run.sh
-tests/acceptance/TC-161/run.sh
-tests/acceptance/TC-203/run.sh
+tests/acceptance/native-and-x11-scene/run.sh
+tests/acceptance/gtk3-keys-under-xkb/run.sh
+tests/acceptance/xrandr-screen-inspection/run.sh
 tests/acceptance/run-uat.sh
 ```
 

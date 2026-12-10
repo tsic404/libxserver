@@ -38,3 +38,9 @@ fn core_text__accept_poly_text8_alignment_padding() -> Result<(), String> {
     // C-157 / AC-161.
     acceptance::core_fonts::poly_text8__ignores_trailing_alignment_padding()
 }
+
+#[test]
+fn core_text__fixed_alias_items_keep_ink_and_deltas_through_the_live_gc() -> Result<(), String> {
+    // AC-202 `fixed` alias regression only; the frozen Symbol criterion stays a gap.
+    acceptance::core_fonts::fixed_alias_items__keep_ink_and_deltas_through_the_live_gc()
+}

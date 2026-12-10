@@ -9,12 +9,12 @@ set -eu
 cd "$(dirname "$0")/../.."
 cargo build --quiet --offline -p xserver-abi
 make -s -C example check-deps xsv-compositor native-app x11-app input-driver ppm-check
-for script in tests/acceptance/TC-34/run.sh tests/acceptance/TC-35/run.sh \
-    tests/acceptance/TC-70/run.sh tests/acceptance/TC-161/run.sh \
-    tests/acceptance/TC-185/run.sh tests/acceptance/TC-203/run.sh \
-    tests/acceptance/TC-205/run.sh tests/acceptance/TC-225/run.sh \
-    tests/acceptance/TC-226/run.sh tests/acceptance/TC-148/run.sh \
-    tests/acceptance/TC-264/run.sh tests/acceptance/TC-209/run.sh \
+for script in tests/acceptance/native-and-x11-scene/run.sh tests/acceptance/delayed-presentation-recovery/run.sh \
+    tests/acceptance/xeyes-shape-outline/run.sh tests/acceptance/gtk3-keys-under-xkb/run.sh \
+    tests/acceptance/present-pixmap-damage/run.sh tests/acceptance/xrandr-screen-inspection/run.sh \
+    tests/acceptance/gtk3-randr-read-path/run.sh tests/acceptance/gtk3-content-shm-toggle/run.sh \
+    tests/acceptance/cairo-render-and-core-fallback/run.sh tests/acceptance/xkb-discovery-native-client/run.sh \
+    tests/acceptance/xdpyinfo-core-display/run.sh tests/acceptance/shaped-put-image-clipping/run.sh \
     tests/acceptance/host-window-operations-session/run.sh; do
     echo "== $script =="
     "$script"
