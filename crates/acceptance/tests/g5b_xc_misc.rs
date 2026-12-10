@@ -42,6 +42,7 @@ fn reused_allocation_slot__can_reserve_the_previous_unused_grant() -> Result<(),
 }
 
 #[test]
+#[ignore = "integration: real XCB client process"]
 fn xcb_client_fixture__creates_pixmaps_with_granted_ids() -> Result<(), String> {
     // TC-47 / AC-29.
     acceptance::xcb_grant_fixture::run()
