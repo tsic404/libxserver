@@ -44,7 +44,7 @@ jobs:
         # is passed as an environment variable so it can only decide the
         # numeric comparison, never the shell command the runner executes.
         env:
-          COVERAGE_THRESHOLD: ${{ github.event.inputs.coverage_threshold || '80' }}
+          COVERAGE_THRESHOLD: ${{ github.event.inputs.coverage_threshold || '99' }}
         run: scripts/coverage.sh --threshold "$COVERAGE_THRESHOLD"
 
       - name: Coverage gate boundary check
