@@ -325,6 +325,7 @@ fn excluded_minors__answer_bad_request_and_keep_dispatch() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn attach__rejects_invalid_boolean_and_unusable_ids() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -358,6 +359,7 @@ fn attach__rejects_invalid_boolean_and_unusable_ids() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn attach__enforces_owner_permissions() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -408,6 +410,7 @@ fn attach__enforces_owner_permissions() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn detach__retires_only_the_attaching_connection() {
     let mut server = wire::server();
     let mut first = Client::connect(&mut server, Order::Le);
@@ -456,6 +459,7 @@ fn detach__retires_only_the_attaching_connection() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn disconnect__retires_attachments_and_preserves_bytes() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -476,6 +480,7 @@ fn disconnect__retires_attachments_and_preserves_bytes() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_put_image__crops_a_read_only_source_and_reports_completion() {
     for order in [Order::Le, Order::Be] {
         let mut server = wire::server();
@@ -555,6 +560,7 @@ fn shm_put_image__crops_a_read_only_source_and_reports_completion() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_put_image__rejects_bad_geometry_without_touching_pixels() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -731,6 +737,7 @@ fn shm_put_image__rejects_bad_geometry_without_touching_pixels() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_get_image__writes_packed_bytes_without_completion() {
     for order in [Order::Le, Order::Be] {
         let mut server = wire::server();
@@ -799,6 +806,7 @@ fn shm_get_image__writes_packed_bytes_without_completion() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_get_image__rejects_read_only_and_invalid_ranges() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -861,6 +869,7 @@ fn shm_get_image__rejects_read_only_and_invalid_ranges() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shared_pixmap__exposes_client_bytes_and_x_writes() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -930,6 +939,7 @@ fn shared_pixmap__exposes_client_bytes_and_x_writes() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shared_pixmap__keeps_original_backing_after_seg_reuse() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -970,6 +980,7 @@ fn shared_pixmap__keeps_original_backing_after_seg_reuse() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shared_pixmap__rejects_read_only_bad_ranges_and_duplicate_ids() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -1034,6 +1045,7 @@ fn shared_pixmap__rejects_read_only_bad_ranges_and_duplicate_ids() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn attachment_admission__returns_bad_alloc_and_keeps_ids_free() {
     let root = wire::root_bytes(640, 480);
     let segment_size = 4096;
@@ -1211,6 +1223,7 @@ fn core_packed_put_image__validates_payload_and_format() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn core_and_shm_put_image__share_destination_rules() {
     use acceptance::core_wire::{INPUT_ONLY, INPUT_OUTPUT};
 
@@ -1424,6 +1437,7 @@ fn with_format(mut request: Vec<u8>, index: usize, format: u8) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_image_formats__distinguish_undefined_and_unshared() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -1471,6 +1485,7 @@ fn shm_image_formats__distinguish_undefined_and_unshared() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shared_pixmap__overlapping_transfer_reads_source_before_write() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -1531,6 +1546,7 @@ fn shared_pixmap__overlapping_transfer_reads_source_before_write() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shared_pixmap__picture_keeps_pixels_after_free_and_detach() {
     use acceptance::render_wire as render;
 
@@ -1644,6 +1660,7 @@ fn shared_pixmap__picture_keeps_pixels_after_free_and_detach() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn attach__claims_the_seg_xid_until_detach() {
     let mut server = wire::server();
     let mut client = Client::connect(&mut server, Order::Le);
@@ -1688,6 +1705,7 @@ fn attach__claims_the_seg_xid_until_detach() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_put_image__empty_clip_completes_only_when_requested() {
     for order in [Order::Le, Order::Be] {
         let mut server = wire::server();
@@ -1741,6 +1759,7 @@ fn shm_put_image__empty_clip_completes_only_when_requested() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shared_pixmap__only_x_writes_report_damage() {
     use acceptance::xfixes_damage_wire as damage;
 
@@ -1911,6 +1930,7 @@ fn union_profile__lists_exact_name_order_and_keeps_slots_disjoint() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn window_put_image__honors_shape_child_and_gc_clip() {
     use acceptance::core_wire::{WindowAttributes, INPUT_OUTPUT};
     use acceptance::{shape_wire as shape, xfixes_damage_wire as damage};
@@ -2117,6 +2137,7 @@ fn window_put_image__honors_shape_child_and_gc_clip() {
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn shm_put_image__completion_does_not_wait_for_frame_credit() {
     use acceptance::core_wire::{WindowAttributes, INPUT_OUTPUT};
     use xserver_core::{ExtensionRegistry, ServerConfig};

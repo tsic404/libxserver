@@ -28,8 +28,9 @@ fn same_depth_copy__admits_equal_depths_and_keeps_other_refusals() -> Result<(),
 }
 
 #[test]
+#[ignore = "integration: real SysV shared memory"]
 fn same_depth_copy__accepts_a_shared_depth_32_source() -> Result<(), String> {
-    // TC-293 / AC-186.
+    // TC-293 / AC-186: the MIT-SHM depth-32 source needs a real segment.
     acceptance::same_depth_copy::same_depth_copies__accept_shared_depth_32_sources()
 }
 

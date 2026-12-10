@@ -36,7 +36,7 @@ static xsv_instance *g_instance;
 static pid_t g_child = -1;
 static int g_control = -1;
 static const char *g_log_path = "x11-app.log";
-static const char *g_scenario = "TC-78";
+static const char *g_scenario = "shape-demo";
 
 static void fail_line(int line, const char *format, ...)
 {

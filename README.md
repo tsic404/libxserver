@@ -71,7 +71,7 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
 - The G9 core startup requests are served in every profile:
   `GetWindowAttributes`, `DeleteProperty` with `Deleted` notifications, and
   the void `GrabServer`/`UngrabServer` pair; the unit cases live in
-  `tests/g9_core_startup.rs`.
+  `tests/core_startup_requests.rs`.
 - Selection ownership is served in every profile: `SetSelectionOwner` applies
   the timestamp rule, sends `SelectionClear` to a replaced or cleared owner
   and retires ownership with the owner window or its connection;
@@ -108,7 +108,7 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `CopyArea` with window sources, exposure and DAMAGE reporting, and client
   colormaps with `CreateColormap`, `QueryColors`, `CWColormap` window
   binding and `FreeColormap` retirement; the unit cases live in
-  `tests/g9_probe_core.rs`.
+  `tests/probe_core_requests.rs`.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
@@ -238,7 +238,7 @@ the default profile. `run-abi.sh` runs them all; each case is also executable
 on its own:
 
 ```sh
-tests/acceptance/TC-20/run.sh
+tests/acceptance/core-session/run.sh
 ```
 
 The G4 real-compositor UAT runs separately because it needs a nested Wayland
@@ -246,8 +246,8 @@ session:
 
 ```sh
 make -C example check-deps
-tests/acceptance/TC-34/run.sh
-tests/acceptance/TC-35/run.sh
+tests/acceptance/native-and-x11-scene/run.sh
+tests/acceptance/delayed-presentation-recovery/run.sh
 ```
 
 See `example/README.md` for the architecture and the pinned upstream inputs.

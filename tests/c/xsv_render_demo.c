@@ -492,7 +492,7 @@ int main(int argc, char **argv)
     CHECK(log_count("render-demo-default.log", "\"event\":\"error\"") == 0,
           "the default-profile demo saw an X protocol error");
 
-    printf("PASS TC-119 baseline=blue frames=2 readback=agree drawn="
+    printf("PASS render-demo baseline=blue frames=2 readback=agree drawn="
            "(0,4)blue(2,4)120af087(4,4)red surface=retired "
            "default_profile=unavailable/no-errors\n");
     return 0;
