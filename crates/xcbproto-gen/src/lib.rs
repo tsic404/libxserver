@@ -116,3 +116,42 @@ pub fn generate(config: &GenConfig) -> GenResult<GenReport> {
         artifacts,
     })
 }
+
+/// Outcome of parsing the generator's arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arguments {
+    /// All arguments were applied; the caller runs generation.
+    Run,
+    /// `--help` was requested; the caller prints usage and stops.
+    Help,
+}
+
+/// Apply command-line arguments to a workspace-derived configuration.
+///
+/// Pure over the supplied iterator: the binary passes `std::env::args`, and
+/// unit tests pass literal vectors. A rejected argument names itself so the
+/// build script can point at the offending flag.
+pub fn apply_arguments<I>(config: &mut GenConfig, arguments: I) -> Result<Arguments, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut args = arguments;
+    while let Some(argument) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("missing value for `{argument}`"))
+        };
+        match argument.as_str() {
+            "--release" => config.release_dir = PathBuf::from(value()?),
+            "--proto" => config.proto_file = PathBuf::from(value()?),
+            "--extension" => config.extension_files.push(PathBuf::from(value()?)),
+            "--no-extension" => config.extension_files.clear(),
+            "--selection" => config.selection_file = PathBuf::from(value()?),
+            "--lock" => config.lock_file = PathBuf::from(value()?),
+            "--out" => config.output_dir = PathBuf::from(value()?),
+            "--help" | "-h" => return Ok(Arguments::Help),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    Ok(Arguments::Run)
+}
