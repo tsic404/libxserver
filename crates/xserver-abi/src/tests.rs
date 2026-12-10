@@ -582,3 +582,27 @@ fn reserved_zero_dimensions_and_zero_limits__return_invalid_without_instance() {
     cfg.v1.max_clients = 0;
     assert_eq!(create(&cfg).unwrap_err(), status(Status::Invalid));
 }
+
+#[test]
+fn incomplete_glyph_handler__creation_reports_invalid_without_an_instance() {
+    let mut cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+    cfg.enabled_extensions = xserver_core::ENABLED_RENDER;
+    // The complete set creates, so each refusal names the stripped handler.
+    let instance = create(&cfg).expect("the complete RENDER set creates");
+    teardown(instance);
+    for minor in [17u8, 19, 20, 22, 23, 24] {
+        STRIPPED_RENDER_MINOR.with(|cell| cell.set(Some(minor)));
+        let mut out = std::ptr::NonNull::<XsvInstance>::dangling().as_ptr();
+        let code = xsv_create(&cfg, &mut out);
+        STRIPPED_RENDER_MINOR.with(|cell| cell.set(None));
+        assert_eq!(
+            code,
+            status(Status::Invalid),
+            "minor {minor}: the creation entry accepted an incomplete set"
+        );
+        assert!(
+            out.is_null(),
+            "minor {minor}: the creation entry returned an instance"
+        );
+    }
+}

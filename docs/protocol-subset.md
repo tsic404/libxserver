@@ -49,6 +49,11 @@ application request coverage at
 (C-13, C-51, C-53, C-62, C-72, C-76, C-126–C-127, C-138, C-147, C-157, C-178;
 C-198–C-207; AC-203–AC-210, TC-315–TC-325).
 
+The G13 glyph, GTK4 software-presentation and close-accounting landing is
+declared at
+`tsic/lume-design@7ff8c5087000f929881d2f9226ebbb386cb130e3`
+(ADR-012; C-62, C-70, C-208–C-215; AC-210–AC-215, TC-326–TC-333).
+
 The solid polygon fill contract is declared separately, on the same G13
 design commit:
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
@@ -138,7 +143,9 @@ design-contract change, not an implementation detail.
 | `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
 | `QueryExtension` | 98 | Exact name bytes; miss reports zero opcode and bases |
 | `ListExtensions` | 99 | Registered names in bytewise name order |
+| `GetKeyboardMapping` | 101 | Reads `count` keycodes from `first_keycode`; both the first keycode and the span stay in 8-255. One reply with `keysyms_per_keycode` 2 gives the C-90-C-91 symbols in level order and `NoSymbol` for absent slots; the length is twice the count, and a zero count returns no symbols. A wrong size is `BadLength`; a bad first keycode or span is `BadValue` naming that operand. The read changes no state and emits no event, and `ChangeKeyboardMapping` stays out (C-180) |
 | `GetPointerMapping` | 117 | One 40-byte reply naming the single seat's X button map in wire order: `map_len` 5 with buttons 1 through 5 mapped to themselves, padded to one 8-byte list block. The read changes no state and emits no event, and the seat has no remapping request (C-172) |
+| `GetModifierMapping` | 119 | One 48-byte reply with `keycodes_per_modifier` 2 and length 4: the eight C-89 rows follow Shift, Lock, Control and Mod1 through Mod5 with ascending keycodes and zero padding. The read changes no state and emits no event, and `SetModifierMapping` stays out (C-179) |
 
 `ListExtensions` replies are written by the extension registry because the
 upstream schema describes the reply as a list of variable-length `STR`
@@ -298,13 +305,17 @@ names in bytewise name order. RENDER reserves error offsets 0–4 and no
 ordinary events. The subset covers
 `QueryVersion` (0), `QueryPictFormats` (1), `CreatePicture` (4),
 `ChangePicture` (5), `SetPictureClipRectangles` (6), `FreePicture` (7),
-`Composite` (8), `Trapezoids` (10), `FillRectangles` (26),
-`CreateCursor` (27), `SetPictureFilter` (30) and `CreateSolidFill` (33); other
-well-framed minors are `BadRequest`.
+`Composite` (8), `Trapezoids` (10), `CreateGlyphSet` (17), `FreeGlyphSet` (19),
+`AddGlyphs` (20), `FreeGlyphs` (22), `CompositeGlyphs8` (23),
+`CompositeGlyphs16` (24), `FillRectangles` (26), `CreateCursor` (27),
+`SetPictureFilter` (30) and `CreateSolidFill` (33); other well-framed minors are
+`BadRequest`.
 
 `CreateCursor` (27) requires negotiating at least 0.5 and `SetPictureFilter`
 (30) requires at least 0.6; without the required version they answer
-`BadRequest`, as they do on a connection that never negotiated.
+`BadRequest`, as they do on a connection that never negotiated. The glyph
+requests need prior negotiation at any supported version, and `FreeGlyphs`
+(22) needs at least 0.3.
 
 - `SetPictureFilter` (30) accepts the exact name `nearest` with no parameters
   on a drawable Picture and explicitly selects the default sampler; a different
@@ -350,6 +361,35 @@ well-framed minors are `BadRequest`.
   Horizontal or crossed sides are `BadValue` before any write. Missing
   drawables, `InputOnly`, and format mismatches use `BadDrawable`/`BadMatch`;
   unknown formats, pictures, and operators use the RENDER error offsets.
+- `CreateGlyphSet` (17) claims a free XID for an empty Direct A8 set whose
+  `CARD32` glyph IDs are local to it. `AddGlyphs` (20) pairs the ID and metric
+  arrays with the glyph images: each A8 row is padded to four bytes, padding is
+  not coverage, and the payload must match the declared metrics exactly. A
+  metrics-only glyph keeps its advance, and the last entry for an ID in one
+  accepted upload wins. `FreeGlyphs` (22) removes only listed IDs that all
+  exist, `FreeGlyphSet` (19) retires the set, and disconnect retires every set
+  its owner held; a reused set XID starts empty. Entries, padded pixels and
+  sets are charged against the instance storage bound (C-208).
+- `CompositeGlyphs8` and `CompositeGlyphs16` (23, 24) draw the glyph-element
+  stream with `Over` only, from a supported Picture including a solid fill, to
+  a live XRGB24 or ARGB32 Picture. The pen starts at the drawable origin, each
+  element's signed deltas apply before drawing, a glyph is placed at the pen
+  minus its bearings, and its signed advances move the pen without wrapping.
+  `src-x`/`src-y` align to the pen after the first element's deltas and stay
+  aligned through later elements. The source is sampled for every glyph before
+  the first write, so a source that aliases the destination still returns
+  pre-request pixels; each placement is clipped to the drawable before any
+  coordinate is narrowed. With mask format `None` each glyph's coverage
+  composites in list order; with advertised A8 the coverage saturates and
+  composites once. A fully clipped source writes nothing and reports no damage.
+  A glyph-set switch is `BadImplementation` whatever set it names, as are a
+  known non-A8 glyph or mask format and a defined but unsupported operator;
+  unknown formats, pictures, operators or glyphs use the RENDER error offsets,
+  a solid destination or a missing `FreeGlyphs` ID is `BadMatch`, an invalid
+  new set ID is `BadIDChoice`, a malformed frame is `BadLength` and exhausted
+  storage or drawing work is `BadAlloc`. A rejection creates, replaces, removes
+  or draws nothing and reports no damage; a later valid request stays usable
+  (C-209, C-210).
 - Window pictures respect visibility, stacking, and the SHAPE clip. Writes
   commit before read-back and contribute damage to a later host frame.
 

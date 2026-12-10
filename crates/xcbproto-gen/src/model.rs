@@ -895,7 +895,14 @@ fn parse_nodes(element: &Element, file: &str, context: &str) -> GenResult<Vec<No
                                 "empty list length reference",
                             ));
                         }
-                        Some(text.to_owned())
+                        // Upstream uses the implicit reply/request length for a
+                        // trailing list.  The length is not a decoded field;
+                        // the rest-of-frame rule below already validates it.
+                        if text == "length" {
+                            None
+                        } else {
+                            Some(text.to_owned())
+                        }
                     }
                     None => None,
                 };

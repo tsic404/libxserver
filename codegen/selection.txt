@@ -58,6 +58,8 @@ core SetInputFocus
 core GetInputFocus
 core QueryKeymap
 core GetPointerMapping
+core GetKeyboardMapping
+core GetModifierMapping
 core QueryExtension
 
 # Standard extensions qualify each request with the input's extension-xname.
@@ -128,6 +130,9 @@ extension Composite
 extension Trapezoids
 extension FillRectangles
 extension CreateSolidFill
+# Glyph sets and glyph composition carry counted GLYPHINFO lists and a variable
+# glyph-element stream, so `xserver-wire` decodes those four requests by hand
+# from the same XML (C-208, C-209).
 # Cursor creation and nearest-filter selection (C-204, C-205).
 extension RENDER:CreateCursor
 extension SetPictureFilter

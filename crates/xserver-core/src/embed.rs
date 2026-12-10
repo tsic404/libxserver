@@ -6,13 +6,16 @@
 //! instance was created in embedded mode.
 
 use xserver_wire::generated::core::{
-    decode_get_input_focus_request, decode_get_pointer_mapping_request,
+    decode_get_input_focus_request, decode_get_keyboard_mapping_request,
+    decode_get_modifier_mapping_request, decode_get_pointer_mapping_request,
     decode_grab_keyboard_request, decode_grab_pointer_request, decode_query_keymap_request,
     decode_query_pointer_request, decode_set_input_focus_request, decode_ungrab_keyboard_request,
-    decode_ungrab_pointer_request, encode_get_input_focus_reply, encode_get_pointer_mapping_reply,
-    encode_grab_pointer_reply, encode_query_keymap_reply, encode_query_pointer_reply,
-    GetInputFocusReply, GetPointerMappingReply, GrabPointerReply, QueryKeymapReply,
-    QueryPointerReply, ERROR_ACCESS, ERROR_IMPLEMENTATION, ERROR_MATCH, ERROR_VALUE, ERROR_WINDOW,
+    decode_ungrab_pointer_request, encode_get_input_focus_reply, encode_get_keyboard_mapping_reply,
+    encode_get_modifier_mapping_reply, encode_get_pointer_mapping_reply, encode_grab_pointer_reply,
+    encode_query_keymap_reply, encode_query_pointer_reply, GetInputFocusReply,
+    GetKeyboardMappingReply, GetModifierMappingReply, GetPointerMappingReply, GrabPointerReply,
+    QueryKeymapReply, QueryPointerReply, ERROR_ACCESS, ERROR_IMPLEMENTATION, ERROR_MATCH,
+    ERROR_VALUE, ERROR_WINDOW,
 };
 use xserver_wire::ByteOrder;
 
@@ -1405,6 +1408,88 @@ impl Server {
         match encode_get_pointer_mapping_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 117, 0, error),
+        }
+    }
+
+    /// `GetKeyboardMapping` (101): the fixed core keysyms for the requested
+    /// keycode span (C-180).  Both the first keycode and the span must fit the
+    /// setup range 8-255; the reply carries two levels per keycode.  The read
+    /// changes no state and emits no event.
+    pub(crate) fn get_keyboard_mapping(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        const KEYSYMS_PER_KEYCODE: u8 = 2;
+        let request = match decode_get_keyboard_mapping_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 101, 0, error);
+                return;
+            }
+        };
+        if request.first_keycode < crate::xkb::MIN_KEYCODE {
+            self.send_error(
+                id,
+                ERROR_VALUE,
+                sequence,
+                request.first_keycode as u32,
+                101,
+                0,
+            );
+            return;
+        }
+        // An empty read names no span; otherwise the last keycode must stay in
+        // the setup range (C-180).
+        if request.count > 0
+            && request.first_keycode as u16 + request.count as u16 - 1
+                > crate::xkb::MAX_KEYCODE as u16
+        {
+            self.send_error(id, ERROR_VALUE, sequence, request.count as u32, 101, 0);
+            return;
+        }
+        let mut keysyms = Vec::with_capacity(request.count as usize * KEYSYMS_PER_KEYCODE as usize);
+        for offset in 0..request.count {
+            keysyms.extend_from_slice(&crate::xkb::core_keysyms(request.first_keycode + offset));
+        }
+        let reply = GetKeyboardMappingReply {
+            keysyms_per_keycode: KEYSYMS_PER_KEYCODE,
+            keysyms,
+        };
+        match encode_get_keyboard_mapping_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 101, 0, error),
+        }
+    }
+
+    /// `GetModifierMapping` (119): the fixed C-89 modifier rows, two keycodes
+    /// per modifier and zero padding (C-179).  The read changes no state and
+    /// emits no event.
+    pub(crate) fn get_modifier_mapping(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
+        const KEYCODES_PER_MODIFIER: u8 = 2;
+        if let Err(error) = decode_get_modifier_mapping_request(order, frame) {
+            self.send_wire_error(id, order, sequence, 119, 0, error);
+            return;
+        }
+        let keycodes = crate::input::modifier_keycodes()
+            .into_iter()
+            .flatten()
+            .collect();
+        let reply = GetModifierMappingReply {
+            keycodes_per_modifier: KEYCODES_PER_MODIFIER,
+            keycodes,
+        };
+        match encode_get_modifier_mapping_reply(order, sequence, &reply) {
+            Ok(bytes) => self.queue(id, bytes),
+            Err(error) => self.send_wire_error(id, order, sequence, 119, 0, error),
         }
     }
 

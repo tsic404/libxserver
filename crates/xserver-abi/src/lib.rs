@@ -287,6 +287,14 @@ pub extern "C" fn xsv_abi_version() -> u32 {
     ABI_VERSION
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The glyph minor this thread's next `xsv_create` drops from the RENDER
+    /// set, so the ABI suite can observe the creation entry refusing an
+    /// incomplete selection.
+    static STRIPPED_RENDER_MINOR: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
 /// Create one embedded instance; the configuration is copied (C-26).
 #[no_mangle]
 pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstance) -> u32 {
@@ -298,9 +306,21 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
     let Ok((cookie, width, height, limits, enabled_extensions)) = read_config(config) else {
         return status(Status::Invalid);
     };
-    let Ok(selected) = xserver_core::profile::select(enabled_extensions) else {
+    let Ok(mut selected) = xserver_core::profile::select(enabled_extensions) else {
         return status(Status::Invalid);
     };
+    // Test-only: the ABI suite proves an incomplete selection maps to
+    // `Invalid` with no instance.  Shipped builds compile no such hook.
+    #[cfg(test)]
+    if let Some(minor) = STRIPPED_RENDER_MINOR.with(|cell| cell.get()) {
+        for descriptor in selected.iter_mut() {
+            if descriptor.name == "RENDER" {
+                descriptor
+                    .request_minors
+                    .retain(|declared| *declared != minor);
+            }
+        }
+    }
     // Preflight the root allocation before creating the instance (C-24, C-25).
     let root_bytes = u64::from(width) * u64::from(height) * 4;
     if root_bytes > limits.max_pixmap_bytes as u64 {

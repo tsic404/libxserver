@@ -437,17 +437,26 @@ pub fn excluded_minors__answer_bad_request_without_side_effects() -> Result<(), 
             last_sequence = error.sequence;
         }
 
-        // Core keyboard mapping stays unsupported.
-        let core_error = session::expect_error(
-            &mut client,
-            &mut server,
-            &Raw::new().u8(119).u8(0).u16(order, 1).done(),
-        );
-        ensure!(
-            core_error.code == BAD_REQUEST,
-            "{order:?} core GetModifierMapping gave {}",
-            core_error.code
-        );
+        // Core keyboard and modifier mapping reads are served in every
+        // profile and leave the XKB map untouched (C-179, C-180).
+        for request in [
+            Raw::new()
+                .u8(101)
+                .u8(0)
+                .u16(order, 2)
+                .u8(8)
+                .u8(1)
+                .pad(2)
+                .done(),
+            Raw::new().u8(119).u8(0).u16(order, 1).done(),
+        ] {
+            let reply = client.roundtrip(&mut server, &request);
+            ensure!(
+                reply[0] == 1,
+                "{order:?}: core mapping read failed with type {}",
+                reply[0]
+            );
+        }
 
         let after = map(&mut client, &mut server, order, major, full_map());
         ensure!(

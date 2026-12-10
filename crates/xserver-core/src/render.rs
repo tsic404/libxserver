@@ -33,13 +33,13 @@ use crate::region::{Region, RegionRect};
 use crate::server::{ClientId, CursorImage, CursorResource, Pixmap, Server};
 
 /// Error-base offsets (C-70).
-const PICT_FORMAT_OFFSET: u8 = 0;
+pub(crate) const PICT_FORMAT_OFFSET: u8 = 0;
 const PICTURE_OFFSET: u8 = 1;
-const PICT_OP_OFFSET: u8 = 2;
+pub(crate) const PICT_OP_OFFSET: u8 = 2;
 
 const OP_CLEAR: u8 = 0;
 const OP_SRC: u8 = 1;
-const OP_OVER: u8 = 3;
+pub(crate) const OP_OVER: u8 = 3;
 const OP_SATURATE: u8 = 13;
 
 const REPEAT_NONE: u32 = 0;
@@ -303,7 +303,7 @@ fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
 /// Whether a `PictOp` value is defined by the locked enum.  Defined but
 /// unsupported operators are `BadImplementation`; undefined ones are
 /// `BadPictOp` (C-70).
-fn operator_defined(op: u8) -> bool {
+pub(crate) fn operator_defined(op: u8) -> bool {
     op <= 13 || (16..=27).contains(&op) || (32..=43).contains(&op) || (48..=62).contains(&op)
 }
 
@@ -364,7 +364,7 @@ impl Server {
             .unwrap_or(128)
     }
 
-    fn render_error(
+    pub(crate) fn render_error(
         &mut self,
         id: ClientId,
         sequence: u16,
@@ -479,7 +479,7 @@ impl Server {
 
     /// One sample from a source picture.  `None` repeat makes missing pixels
     /// transparent; `Normal` tiles a pixmap (C-67).
-    fn sample_picture(&self, picture: &Picture, x: i32, y: i32) -> Sample {
+    pub(crate) fn sample_picture(&self, picture: &Picture, x: i32, y: i32) -> Sample {
         if let Some(clip) = &picture.clip {
             if !clip.region().contains(x, y) {
                 return Sample::TRANSPARENT;
@@ -566,7 +566,7 @@ impl Server {
 
     /// Compose sampled pixels into a drawable picture and report damage.
     #[allow(clippy::too_many_arguments)]
-    fn composite_into<F>(
+    pub(crate) fn composite_into<F>(
         &mut self,
         destination: &Picture,
         destination_format: RenderFormat,
@@ -696,7 +696,7 @@ impl Server {
 
     /// Report committed RENDER writes to the destination drawable's DAMAGE
     /// monitors in drawable-local coordinates (C-79, C-82).
-    fn report_render_damage(
+    pub(crate) fn report_render_damage(
         &mut self,
         id: ClientId,
         sequence: u16,
@@ -707,7 +707,14 @@ impl Server {
             return;
         }
         let drawable = match destination.source {
-            PictureSource::Window(window) => window,
+            PictureSource::Window(window) => {
+                // A write to an invisible window composites nothing, so it
+                // reports nothing either (C-71, C-79).
+                if !self.window_viewable(window) {
+                    return;
+                }
+                window
+            }
             PictureSource::LivePixmap(pixmap) => pixmap,
             _ => return,
         };
@@ -719,7 +726,7 @@ impl Server {
     /// the destination clip, whether or not the composited values differ from
     /// the pixels already stored.  A repeated identical fill still writes
     /// (C-79), and `RawRectangles` reports each nonempty input region (C-80).
-    fn render_write_spans<F>(
+    pub(crate) fn render_write_spans<F>(
         &self,
         destination: &Picture,
         destination_rect: (i32, i32, u16, u16),
@@ -791,6 +798,41 @@ impl Server {
             7 => self.render_free_picture(id, order, sequence, opcode, frame),
             8 => self.render_composite(id, order, sequence, opcode, frame),
             10 => self.render_trapezoids(id, order, sequence, opcode, frame),
+            17 => {
+                if !self.render_negotiated(id) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.glyph_create_set(id, order, sequence, opcode, frame);
+            }
+            19 => {
+                if !self.render_negotiated(id) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.glyph_free_set(id, order, sequence, opcode, frame);
+            }
+            20 => {
+                if !self.render_negotiated(id) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.glyph_add(id, order, sequence, opcode, frame);
+            }
+            22 => {
+                if !self.render_minor_ready(id, 3) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.glyph_free(id, order, sequence, opcode, frame);
+            }
+            23 | 24 => {
+                if !self.render_negotiated(id) {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.glyph_composite(id, order, sequence, opcode, minor, frame);
+            }
             26 => self.render_fill_rectangles(id, order, sequence, opcode, frame),
             27 => {
                 if !self.render_minor_ready(id, 5) {
@@ -809,6 +851,15 @@ impl Server {
             33 => self.render_create_solid_fill(id, order, sequence, opcode, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
         }
+    }
+
+    /// Whether this connection negotiated any supported RENDER 0.x version
+    /// before the request (C-62, C-210).
+    fn render_negotiated(&self, id: ClientId) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|client| client.render_version)
+            .is_some()
     }
 
     /// Whether this connection negotiated at least `minor` of RENDER 0.x
@@ -1821,7 +1872,7 @@ impl Server {
         }
     }
 
-    fn owned_picture(
+    pub(crate) fn owned_picture(
         &mut self,
         id: ClientId,
         sequence: u16,
@@ -1840,7 +1891,7 @@ impl Server {
 
     /// Destination bounds, picture clip, stacking and SHAPE visibility
     /// (C-66, C-71).
-    fn destination_clip(&self, picture: &Picture) -> impl Fn(i32, i32) -> bool {
+    pub(crate) fn destination_clip(&self, picture: &Picture) -> impl Fn(i32, i32) -> bool {
         let picture_clip = picture.clip.as_ref().map(PictureClip::region);
         let window_clip = match picture.source {
             PictureSource::Window(window) => Some((
@@ -1867,7 +1918,7 @@ impl Server {
         }
     }
 
-    fn drawable_bounds(&self, picture: &Picture) -> Option<(i32, i32)> {
+    pub(crate) fn drawable_bounds(&self, picture: &Picture) -> Option<(i32, i32)> {
         match picture.source {
             PictureSource::Window(window) => self
                 .windows
@@ -1884,7 +1935,7 @@ impl Server {
         self.raster_bytes_allowed(u64::from(width) * u64::from(height))
     }
 
-    fn raster_bytes_allowed(&self, pixels: u64) -> bool {
+    pub(crate) fn raster_bytes_allowed(&self, pixels: u64) -> bool {
         pixels.saturating_mul(4) <= self.host.limits.max_pixmap_bytes as u64
     }
 }

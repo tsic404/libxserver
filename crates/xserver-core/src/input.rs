@@ -205,6 +205,25 @@ pub fn modifier_mask(keycode: u8) -> u16 {
     }
 }
 
+/// The eight core modifier rows (C-179) as ascending keycodes from the fixed
+/// C-89 map, zero padded.  Shift, Control and Mod4 each name two keys.
+pub fn modifier_keycodes() -> [[u8; 2]; 8] {
+    let mut rows = [[0u8; 2]; 8];
+    for keycode in 8..=255u8 {
+        let mask = modifier_mask(keycode);
+        if mask == 0 {
+            continue;
+        }
+        let row = &mut rows[mask.trailing_zeros() as usize];
+        if row[0] == 0 {
+            row[0] = keycode;
+        } else if row[1] == 0 {
+            row[1] = keycode;
+        }
+    }
+    rows
+}
+
 pub fn button_mask(button: u8) -> u16 {
     match button {
         1 => BUTTON1_MASK,

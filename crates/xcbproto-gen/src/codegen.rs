@@ -776,19 +776,19 @@ fn emit_request(out: &mut String, item: &Selected<'_>) -> GenResult<()> {
         definition.opcode,
         item.extension
     );
+    let first = if item.extension {
+        0
+    } else {
+        definition
+            .fields
+            .first()
+            .map(|node| node_size(schema, node))
+            .unwrap_or(0)
+    };
+    let units = 1 + (item.shape.fixed_body.saturating_sub(first) + 3) / 4;
     if item.shape.variable {
         out.push_str("    c.require_frame_matches_header(header.units)?;\n");
     } else {
-        let first = if item.extension {
-            0
-        } else {
-            definition
-                .fields
-                .first()
-                .map(|node| node_size(schema, node))
-                .unwrap_or(0)
-        };
-        let units = 1 + (item.shape.fixed_body.saturating_sub(first)) / 4;
         let _ = writeln!(out, "    c.require_units({units})?;");
     }
     if let Some(field) = leading_data {
@@ -809,6 +809,17 @@ fn emit_request(out: &mut String, item: &Selected<'_>) -> GenResult<()> {
     let start = if skip_first { 1 } else { 0 };
     for node in &definition.fields[start..] {
         emit_decode_node(out, schema, &item.shape, node, &base)?;
+    }
+    // A fixed body may end mid-unit; upstream omits the trailing pad from the
+    // declaration, so consume it before the exact-end check.  Variable
+    // requests are framed by their header and end with their lists.
+    let padding = if item.shape.variable {
+        0
+    } else {
+        (units * 4).saturating_sub(4 + item.shape.fixed_body.saturating_sub(first))
+    };
+    if padding > 0 {
+        let _ = writeln!(out, "    c.skip({padding})?;");
     }
     out.push_str("    c.expect_end()?;\n");
     let names = request_field_names(&definition.fields, &item.shape);

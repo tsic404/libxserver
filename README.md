@@ -93,6 +93,17 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetWindowAttributes` reports it, defaulting to `False`; the hint saves no
   pixels, and an invalid boolean is `BadValue` and creates no window; the unit
   cases live in `tests/save_under.rs`.
+- The G13 glyph requests draw A8 glyph sets uploaded with padded rows and
+  metrics-only advances; an empty set, `FreeGlyphSet` and owner disconnect
+  retire the storage charge. The isolated codec and placement rules are unit
+  tests beside `crates/xserver-wire/src/glyph.rs` and
+  `crates/xserver-core/src/glyph.rs`; the headless technical cases live in
+  `tests/glyph_requests.rs`.
+- The G13 GTK4 software presentation and close-time seat and window errors
+  hold on the `render` profile: packed depth-24 uploads reach a live host
+  frame, an inactive seat refuses `SetInputFocus` with `BadImplementation`,
+  and a retired window answers `ChangeWindowAttributes` with `BadWindow`; the
+  headless technical cases live in `tests/cairo_seat.rs`.
 - The G13 core font requests are served in every profile: `OpenFont`,
   `CloseFont` and `QueryFont` over a shipped public-domain bitmap catalog
   (`fixed`, `8x13`, `7x13bold`, `cursor` and XLFD `*`/`?` patterns),
@@ -103,6 +114,12 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   single seat's identity button map, buttons 1 through 5 to themselves;
   the read changes no state and emits no event; the unit cases live in
   `tests/pointer_mapping.rs`.
+- `GetKeyboardMapping` (101) and `GetModifierMapping` (119) are served in
+  every profile: the keyboard read reports two core levels per keycode over
+  the fixed 8-255 range with `NoSymbol` for absent slots, and the modifier
+  read reports the eight fixed rows with two keycodes per modifier; both
+  reads change no state and emit no event, and the corresponding writes stay
+  out; the unit cases live in `tests/keyboard_mapping.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
   `CopyArea` with window sources, exposure and DAMAGE reporting, and client
@@ -112,8 +129,10 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
-  `FillRectangles`, and `CreateSolidFill`, with A1/A8/XRGB24/ARGB32 formats,
-  depth-8/32 pixmaps, and `Src`/`Over` compositing.
+  `CreateGlyphSet`, `FreeGlyphSet`, `AddGlyphs`, `FreeGlyphs`,
+  `CompositeGlyphs8`, `CompositeGlyphs16`, `FillRectangles`, and
+  `CreateSolidFill`, with A1/A8/XRGB24/ARGB32 formats, depth-8/32 pixmaps,
+  `Src`/`Over` compositing, and owner-scoped A8 glyph sets drawn with `Over`.
 - The `shape` profile registers the standard `SHAPE` 1.1 extension: client
   bounding/clip/input regions, effective clipping of frames and pointer hits,
   per-connection `ShapeNotify`, and protocol-ordered rejection of invalid
@@ -218,6 +237,15 @@ cargo build --workspace
 cargo test --workspace      # G1/G2 framework tests
 tests/acceptance/run-all.sh # build + framework tests + G3/G5b/G6 C-host carriers
 ```
+
+Two kinds of checks cover the same contracts and are reported separately.
+Isolated unit tests live in `#[cfg(test)]` modules beside the code — request
+codecs in `crates/xserver-wire` and pure placement, coverage and clipping rules
+in `crates/xserver-core` — and need no server, socket or host. The acceptance
+cases under `crates/acceptance/tests/` are headless technical tests: each opens
+a real `UnixStream`, completes setup and drives the dispatch loop (some also
+drive the embedded host) to observe wire results. Passing one does not stand in
+for the other, and both run in `cargo test --workspace`.
 
 G1 and G2 assertions are framework tests under `crates/acceptance/tests/`.
 Each test is named for its observable result and keeps the design TC in a

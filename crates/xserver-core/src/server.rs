@@ -64,6 +64,7 @@ use crate::draw::{
     depth_mask, draw_thin_line, fill_arcs, fill_polygon, fill_rectangles, gx, polygon_bounds, Arc,
     Gc, Rect, PIXEL_MASK,
 };
+use crate::glyph::GlyphSet;
 use crate::host::{HostState, Limits};
 use crate::poll::PollSet;
 use crate::present::{PresentContext, PresentWork, RetainedSource};
@@ -465,6 +466,8 @@ pub struct Server {
     pub(crate) cursors: BTreeMap<u32, CursorResource>,
     /// RENDER pictures by owner XID (C-64).
     pub(crate) pictures: BTreeMap<u32, Picture>,
+    /// RENDER glyph sets by owner XID (C-208).
+    pub(crate) glyph_sets: BTreeMap<u32, GlyphSet>,
     /// Pixmaps freed while a picture still names their pixels (C-64).
     pub(crate) retired_pixmaps: BTreeMap<u64, RetiredPixmap>,
     pub(crate) next_retired_pixmap: u64,
@@ -584,6 +587,7 @@ impl Server {
             fonts: BTreeMap::new(),
             cursors: BTreeMap::new(),
             pictures: BTreeMap::new(),
+            glyph_sets: BTreeMap::new(),
             retired_pixmaps: BTreeMap::new(),
             next_retired_pixmap: 1,
             next_window_identity: 2,
@@ -1015,7 +1019,9 @@ impl Server {
             99 => self.list_extensions(id, order, sequence, frame),
             94 => self.create_glyph_cursor(id, order, sequence, frame),
             95 => self.free_cursor(id, order, sequence, frame),
+            101 => self.get_keyboard_mapping(id, order, sequence, frame),
             117 => self.get_pointer_mapping(id, order, sequence, frame),
+            119 => self.get_modifier_mapping(id, order, sequence, frame),
             other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
         }
     }
@@ -5892,6 +5898,7 @@ impl Server {
             || self.fonts.contains_key(&xid)
             || self.cursors.contains_key(&xid)
             || self.pictures.contains_key(&xid)
+            || self.glyph_sets.contains_key(&xid)
             || self.regions.contains_key(&xid)
             || self.damage_monitors.contains_key(&xid)
             || self.present_contexts.contains_key(&xid)
@@ -6127,6 +6134,7 @@ impl Server {
             self.retire_colormap(colormap, None);
         }
         self.release_client_pictures(id);
+        self.release_client_glyph_sets(id);
         let owned_pixmaps: Vec<u32> = self
             .pixmaps
             .iter()
