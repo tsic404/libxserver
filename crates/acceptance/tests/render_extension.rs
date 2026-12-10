@@ -119,6 +119,7 @@ fn render_writes__appear_in_frames_respecting_shape() -> Result<(), String> {
 }
 
 #[test]
+#[ignore = "integration: independent C host over the installed library"]
 fn render_demo__shows_a_smooth_edge_on_the_headless_host() -> Result<(), String> {
     // TC-119 / AC-71 (UAT).
     acceptance::chost::run_render_demo()
