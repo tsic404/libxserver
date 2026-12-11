@@ -126,11 +126,11 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   reads change no state and emit no event, and the corresponding writes stay
   out; the unit cases live in `tests/keyboard_mapping.rs`.
 - The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
-  `SendEvent` for `ClientMessage` formats 8/16/32, `TranslateCoordinates`,
-  `CopyArea` with window sources, exposure and DAMAGE reporting, and client
-  colormaps with `CreateColormap`, `QueryColors`, `CWColormap` window
-  binding and `FreeColormap` retirement; the unit cases live in
-  `tests/probe_core_requests.rs`.
+  `SendEvent` for `ClientMessage` formats 8/16/32 and the ICCCM withdrawal
+  notice, `TranslateCoordinates`, `CopyArea` with window sources, exposure
+  and DAMAGE reporting, and client colormaps with `CreateColormap`,
+  `QueryColors`, `CWColormap` window binding and `FreeColormap` retirement;
+  the unit cases live in `tests/probe_core_requests.rs`.
 - The `render` profile registers the standard `RENDER` 0.11 subset:
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,

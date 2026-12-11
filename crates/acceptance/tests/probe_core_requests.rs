@@ -22,6 +22,30 @@ fn synthetic_events__preserve_payload_across_formats_and_orders() -> Result<(), 
 }
 
 #[test]
+fn withdrawal_notice__delivers_only_to_root_subscribers_in_recipient_order() -> Result<(), String> {
+    // TC-241 / AC-145, ADR-015.
+    acceptance::probe_core_requests::withdrawal_notice_reaches_only_root_subscribers()
+}
+
+#[test]
+fn withdrawal_notice__crosses_byte_orders_in_core_and_xkb_profiles() -> Result<(), String> {
+    // TC-241 / AC-145, ADR-015.
+    acceptance::probe_core_requests::withdrawal_notice_crosses_byte_orders()
+}
+
+#[test]
+fn withdrawal_notice__delivers_once_and_runs_no_action() -> Result<(), String> {
+    // TC-241 / AC-145, ADR-015.
+    acceptance::probe_core_requests::withdrawal_notice_delivers_once_and_runs_no_action()
+}
+
+#[test]
+fn withdrawal_notice__request_errors_precede_the_layout_rule_and_recover() -> Result<(), String> {
+    // TC-241 / AC-145, ADR-015.
+    acceptance::probe_core_requests::withdrawal_notice_request_errors_precede_the_layout_rule()
+}
+
+#[test]
 fn translations__use_committed_geometry_and_report_the_topmost_child() -> Result<(), String> {
     // TC-243, TC-244 / AC-146.
     acceptance::probe_core_requests::translations_follow_committed_geometry()
