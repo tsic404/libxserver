@@ -75,7 +75,7 @@ static const char *g_case = "";
 
 /* ------------------------------------------------------------- host loop */
 
-static void pump_host(void *context) {
+static bool pump_host(void *context) {
     (void)context;
     for (int index = 0; index < 8; index++) {
         xsv_status status = xsv_dispatch(g_instance, DISPATCH_UNITS);
@@ -88,10 +88,12 @@ static void pump_host(void *context) {
         event.header.abi_version = xsv_abi_version();
         xsv_status status = xsv_next_event(g_instance, &event);
         if (status == XSV_AGAIN) {
-            return;
+            break;
         }
         CHECK(status == XSV_OK, "next_event returned %d", (int)status);
     }
+    struct pollfd ready = {.fd = xsv_poll_fd(g_instance), .events = POLLIN};
+    return poll(&ready, 1, 0) > 0;
 }
 
 static void pump_wait(void) {

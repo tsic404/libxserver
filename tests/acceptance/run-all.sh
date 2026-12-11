@@ -9,6 +9,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 cargo build --quiet --offline --workspace
 cargo test --offline --workspace
+tests/unit/run.sh
 cargo test --offline --workspace -- --ignored
 tests/acceptance/run-abi.sh
 echo "all headless cases passed"

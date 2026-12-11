@@ -16,12 +16,13 @@ pub const SCENARIO: &str = "host-window-operations";
 
 /// Every case the carrier runs, in order.  Each name is the observable result
 /// the case's assertions prove; a missing line means that case never ran.
-const CASES: [&str; 7] = [
+const CASES: [&str; 8] = [
     "visible_windows__reach_the_host_with_their_declared_geometry",
     "root_child_resolution__names_the_visible_window_not_the_transient",
     "nested_seat__delivers_one_event_per_injected_transition",
     "occlusion__resolves_the_owned_window_when_another_window_covers_it",
     "host_resize__delivers_configure_notify_to_the_visible_client",
+    "bounded_backlog__keeps_host_operations_and_the_loop_alive",
     "host_close__routes_wm_delete_window_to_the_declaring_client",
     "retirement__leaves_a_stable_root_and_no_retained_grab",
 ];

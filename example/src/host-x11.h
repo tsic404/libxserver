@@ -20,8 +20,10 @@
 struct host_x11;
 
 /* The host drives the library loop itself; a blocking request/reply needs a
- * positive-budget dispatch between poll attempts. */
-typedef void (*host_x11_pump_fn)(void *context);
+ * positive-budget dispatch between poll attempts.  The callback reports
+ * whether the library still had runnable work after that dispatch, so the
+ * round trip can tell progress from a stalled peer. */
+typedef bool (*host_x11_pump_fn)(void *context);
 
 /* Speak X11 on `fd`, an already connected stream of the instance's own
  * listener (the caller adopted the peer end with xsv_adopt_client).  The
@@ -58,6 +60,7 @@ uint8_t host_x11_take_error(struct host_x11 *x11);
 
 /* Run one host loop iteration without waiting for a reply. */
 void host_x11_pump(struct host_x11 *x11);
+bool host_x11_pump_progress(struct host_x11 *x11);
 
 static inline void host_x11_put16(uint8_t *out, uint16_t value) {
     out[0] = (uint8_t)(value & 0xffu);

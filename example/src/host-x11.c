@@ -7,6 +7,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 
+#include "host-wait.h"
 #include "host-x11.h"
 
 #include <errno.h>
@@ -22,10 +23,11 @@
 
 #define AUTH_NAME "MIT-MAGIC-COOKIE-1"
 
-/* A pathological server would stall the host forever; the pump keeps running
- * the library loop while this budget drains. */
-#define PUMP_ATTEMPTS 300
-#define PUMP_POLL_MS 25
+/* The reply wait has its own policy in host-wait.h.  Sending is simpler: a
+ * write that cannot proceed within this budget means the peer stopped
+ * reading. */
+#define WRITE_ATTEMPTS 300
+#define WRITE_POLL_MS 25
 
 /* Largest non-setup message this connection accepts. */
 #define MESSAGE_LIMIT 4096u
@@ -47,44 +49,96 @@ struct host_x11 {
 /* ------------------------------------------------------------ I/O plumbing */
 
 void host_x11_pump(struct host_x11 *x11) {
-    if (x11 != NULL && x11->pump != NULL) {
-        x11->pump(x11->pump_context);
-    }
+    (void)host_x11_pump_progress(x11);
 }
 
-/* Read exactly `want` bytes, running the library loop between poll attempts:
- * the server only produces our reply while the host dispatches on its behalf. */
-static bool read_full(struct host_x11 *x11, uint8_t *buffer, size_t want) {
+bool host_x11_pump_progress(struct host_x11 *x11) {
+    if (x11 != NULL && x11->pump != NULL) {
+        return x11->pump(x11->pump_context);
+    }
+    return false;
+}
+/* One round's poll and pump, replaceable so the isolated unit test can supply
+ * interrupted or spuriously readable rounds without a peer. */
+struct host_x11_wait_io {
+    void *context;
+    /* >0 readable, 0 timed out, <0 failed with errno set. */
+    int (*poll_round)(void *context, int timeout_ms);
+    bool (*pump)(void *context);
+};
+
+/* Wait for `want` reply bytes, running the library between rounds.  Every
+ * round that ran the library counts against the absolute bound, whatever poll
+ * reported — an interrupted or always-ready peer must not keep the
+ * synchronous caller inside the host loop forever.  Only a real empty wait
+ * consumes the stall allowance. */
+static bool wait_for_bytes(struct host_x11 *x11, uint8_t *buffer, size_t want,
+                           const struct host_x11_wait_io *io) {
+    struct host_wait_state wait =
+        host_wait_state_new(HOST_WAIT_ATTEMPTS, HOST_WAIT_ROUNDS);
     size_t have = 0;
-    int stalls = 0;
     while (have < want) {
         ssize_t got = read(x11->fd, buffer + have, want - have);
         if (got > 0) {
             have += (size_t)got;
-            stalls = 0;
+            wait.stalls = 0;
             continue;
         }
         if (got == 0) {
-            x11->broken = true;
             return false;
         }
         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-            x11->broken = true;
             return false;
         }
-        host_x11_pump(x11);
-        struct pollfd poller = {.fd = x11->fd, .events = POLLIN};
-        int ready = poll(&poller, 1, PUMP_POLL_MS);
-        if (ready < 0 && errno != EINTR) {
-            x11->broken = true;
-            return false;
+        bool runnable = io->pump(io->context);
+        int ready = io->poll_round(io->context, runnable ? 0 : HOST_WAIT_POLL_MS);
+        enum host_wait_outcome outcome;
+        if (ready < 0) {
+            if (errno != EINTR) {
+                return false;
+            }
+            outcome = HOST_WAIT_OUTCOME_INTERRUPTED;
+        } else if (ready > 0) {
+            outcome = HOST_WAIT_OUTCOME_READY;
+        } else {
+            outcome = HOST_WAIT_OUTCOME_TIMEOUT;
         }
-        if (ready == 0 && ++stalls > PUMP_ATTEMPTS) {
-            x11->broken = true;
+        if (host_wait_step(&wait, outcome, runnable) == HOST_WAIT_ABANDON) {
             return false;
         }
     }
     return true;
+}
+
+static int poll_round(void *context, int timeout_ms) {
+    struct host_x11 *x11 = context;
+    struct pollfd poller = {.fd = x11->fd, .events = POLLIN};
+    return poll(&poller, 1, timeout_ms);
+}
+
+static bool pump_round(void *context) {
+    return host_x11_pump_progress(context);
+}
+
+/* Read exactly `want` bytes, running the library loop between poll attempts:
+ * the server only produces our reply while the host dispatches on its behalf.
+ * A stream that exceeds either budget is marked broken and the call returns. */
+static bool read_full_io(struct host_x11 *x11, uint8_t *buffer, size_t want,
+                         const struct host_x11_wait_io *io) {
+    if (!wait_for_bytes(x11, buffer, want, io)) {
+        x11->broken = true;
+        return false;
+    }
+    return true;
+}
+
+static bool read_full(struct host_x11 *x11, uint8_t *buffer, size_t want) {
+    const struct host_x11_wait_io io = {
+        .context = x11,
+        .poll_round = poll_round,
+        .pump = pump_round,
+    };
+    return read_full_io(x11, buffer, want, &io);
 }
 
 static bool write_full(struct host_x11 *x11, const uint8_t *bytes, size_t length) {
@@ -102,12 +156,12 @@ static bool write_full(struct host_x11 *x11, const uint8_t *bytes, size_t length
             return false;
         }
         struct pollfd poller = {.fd = x11->fd, .events = POLLOUT};
-        int ready = poll(&poller, 1, PUMP_POLL_MS);
+        int ready = poll(&poller, 1, WRITE_POLL_MS);
         if (ready < 0 && errno != EINTR) {
             x11->broken = true;
             return false;
         }
-        if (ready == 0 && ++stalls > PUMP_ATTEMPTS) {
+        if (ready == 0 && ++stalls > WRITE_ATTEMPTS) {
             x11->broken = true;
             return false;
         }

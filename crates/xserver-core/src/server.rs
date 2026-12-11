@@ -66,7 +66,7 @@ use crate::draw::{
     polygon_bounds, Arc, Gc, Rect, WideRect, PIXEL_MASK,
 };
 use crate::glyph::GlyphSet;
-use crate::host::{HostState, Limits};
+use crate::host::{Damage, HostState, Limits};
 use crate::poll::PollSet;
 use crate::present::{PresentContext, PresentWork, RetainedSource};
 use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
@@ -1563,11 +1563,11 @@ impl Server {
             }
             self.host_draw_window(
                 request.window,
-                &[Rect {
-                    x: x0 as i16,
-                    y: y0 as i16,
-                    width: (x1 - x0) as u16,
-                    height: (y1 - y0) as u16,
+                &[Damage {
+                    x: x0,
+                    y: y0,
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
                 }],
             );
         }
@@ -2087,14 +2087,14 @@ impl Server {
                     }
                 }
             }
-            let rects: Vec<Rect> = written
+            let rects: Vec<Damage> = written
                 .rects()
                 .iter()
-                .map(|rect| Rect {
-                    x: rect.x as i16,
-                    y: rect.y as i16,
-                    width: rect.width as u16,
-                    height: rect.height as u16,
+                .map(|rect| Damage {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
                 })
                 .collect();
             self.host_draw_window(drawable, &rects);
@@ -2303,7 +2303,6 @@ impl Server {
             self.send_error(id, error, sequence, u32::from(code), 25, 0);
             return;
         }
-        let payload = request.event;
         if Some(code) == shm_completion && code != 33 {
             // Ordinary Completion at the registered MIT-SHM event code: keep
             // the layout, set the synthetic bit and never touch SHM state
@@ -2315,12 +2314,12 @@ impl Server {
             );
             for target in targets {
                 self.send_event(target, Some((id, sequence)), |recipient, seq| {
-                    synthetic_completion_event(recipient, order, seq, &payload)
+                    synthetic_completion_event(recipient, order, seq, &request.event)
                 });
             }
             return;
         }
-        let format = payload[1];
+        let format = request.event[1];
         if !matches!(format, 8 | 16 | 32) {
             self.send_error(id, ERROR_VALUE, sequence, u32::from(format), 25, 0);
             return;
@@ -2332,7 +2331,7 @@ impl Server {
         );
         for target in targets {
             self.send_event(target, Some((id, sequence)), |recipient, seq| {
-                client_message_event(recipient, order, seq, &payload)
+                client_message_event(recipient, order, seq, &request.event)
             });
         }
     }
@@ -2728,14 +2727,14 @@ impl Server {
 
         self.damage_drawable(request.dst_drawable, &written, Some((id, sequence)));
         if dst_is_window && !written.is_empty() {
-            let rects: Vec<Rect> = written
+            let rects: Vec<Damage> = written
                 .rects()
                 .iter()
-                .map(|rect| Rect {
-                    x: rect.x as i16,
-                    y: rect.y as i16,
-                    width: rect.width as u16,
-                    height: rect.height as u16,
+                .map(|rect| Damage {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width,
+                    height: rect.height,
                 })
                 .collect();
             self.host_draw_window(request.dst_drawable, &rects);
@@ -3275,6 +3274,7 @@ impl Server {
                 Some(gravity as u8)
             }
         };
+        let mut border_changed = false;
         let window = self
             .windows
             .get_mut(&request.window)
@@ -3287,7 +3287,9 @@ impl Server {
             window.background_none = false;
         }
         if let Some(value) = request.value_list.border_pixel {
-            window.border_pixel = value & PIXEL_MASK;
+            let pixel = value & PIXEL_MASK;
+            border_changed = window.border_pixel != pixel;
+            window.border_pixel = pixel;
         }
         if let Some(value) = request.value_list.override_redirect {
             window.override_redirect = value != 0;
@@ -3300,6 +3302,12 @@ impl Server {
         }
         if let Some(cursor) = cursor {
             self.bind_window_cursor(request.window, cursor);
+        }
+        if border_changed {
+            // Composition reads the border pixel (C-42) instead of drawing it,
+            // so no request's damage covers this change.  Repaint the owning
+            // surface, or the cached frame keeps the previous border colour.
+            self.damage_ancestor_surface(request.window);
         }
     }
 
@@ -4731,7 +4739,8 @@ impl Server {
                 &covered,
                 PIXEL_MASK,
             );
-            self.host_draw_window(drawable, &rects);
+            let damage: Vec<Damage> = rects.iter().map(damage_rect).collect();
+            self.host_draw_window(drawable, &damage);
             self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
             return;
         }
@@ -5377,7 +5386,8 @@ impl Server {
                     stroke.include_end,
                 );
             }
-            self.host_draw_window(drawable, &rectangles);
+            let damage: Vec<Damage> = rectangles.iter().map(damage_rect).collect();
+            self.host_draw_window(drawable, &damage);
             self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
             return;
         }
@@ -5785,7 +5795,6 @@ impl Server {
                         covered,
                         PIXEL_MASK,
                     );
-                    self.host_draw_window_wide(drawable, rectangles);
                 }
                 FillShape::Rectangles(rectangles) => {
                     fill_rectangles(
@@ -5797,7 +5806,6 @@ impl Server {
                         covered,
                         PIXEL_MASK,
                     );
-                    self.host_draw_window(drawable, rectangles);
                 }
                 FillShape::Arcs(arcs) => {
                     fill_arcs(
@@ -5808,8 +5816,6 @@ impl Server {
                         arcs,
                         covered,
                     );
-                    let damage: Vec<Rect> = arcs.iter().map(arc_bounding_rect).collect();
-                    self.host_draw_window(drawable, &damage);
                 }
                 FillShape::Polygon(points) => {
                     fill_polygon(
@@ -5821,11 +5827,26 @@ impl Server {
                         covered,
                         PIXEL_MASK,
                     );
-                    if let Some(rect) = polygon_bounds(points) {
-                        self.host_draw_window(drawable, &[rect]);
-                    }
                 }
             }
+            // One damage pass per request: each shape contributes its own
+            // rectangles, widened to the surface's 32-bit damage space before
+            // they reach the host.
+            let damage: Vec<Damage> = match shape {
+                FillShape::WideRectangles(rectangles) => {
+                    rectangles.iter().map(damage_wide_rect).collect()
+                }
+                FillShape::Rectangles(rectangles) => rectangles.iter().map(damage_rect).collect(),
+                FillShape::Arcs(arcs) => arcs
+                    .iter()
+                    .map(|arc| damage_rect(&arc_bounding_rect(arc)))
+                    .collect(),
+                FillShape::Polygon(points) => polygon_bounds(points)
+                    .into_iter()
+                    .map(|rect| damage_rect(&rect))
+                    .collect(),
+            };
+            self.host_draw_window(drawable, &damage);
             self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
             return;
         }
@@ -7239,6 +7260,29 @@ fn true_color_rgb(pixel: u32) -> RGB {
         red: channel(16),
         green: channel(8),
         blue: channel(0),
+    }
+}
+
+/// Widen a draw-request rectangle into surface damage.  The request rectangle
+/// is already clipped to the drawable, so only the protocol's narrower field
+/// width is relaxed here.
+fn damage_rect(rect: &Rect) -> Damage {
+    Damage {
+        x: i32::from(rect.x),
+        y: i32::from(rect.y),
+        width: u32::from(rect.width),
+        height: u32::from(rect.height),
+    }
+}
+
+/// Widen a `PolyRectangle` rectangle into surface damage.  This path keeps the
+/// request's own 32-bit origin (C-195), so nothing is narrowed here.
+fn damage_wide_rect(rect: &WideRect) -> Damage {
+    Damage {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
     }
 }
 
