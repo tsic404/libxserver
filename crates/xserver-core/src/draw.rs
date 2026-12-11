@@ -12,12 +12,18 @@ pub struct Gc {
     /// C-192). Painting under `Tiled` is refused, so tile pixels never reach
     /// a draw.
     pub fill_style: u8,
-    /// Whether `CopyArea` emits `GraphicsExposure`/`NoExposure` (C-147).
-    pub graphics_exposures: bool,
+    /// `SubwindowMode` read from the low byte of its slot: 0 clips children
+    /// out, 1 includes their visible pixels (C-147, C-214).
+    pub subwindow_mode: u8,
+    /// Signed `GCClipOriginX/Y`; inert until a client clip is installed
+    /// (C-147, C-201).
+    pub clip_origin: (i16, i16),
     /// Admitted line width and cap style pair (C-193); `0`/`1` are the
-    /// defaults of a GC created without those fields.
+    /// defaults of a GC created without those fields, so C-198's zero-width
+    /// butt lines stay the thin-line form.
     pub line_width: u16,
     pub cap_style: u8,
+    pub graphics_exposures: bool,
     /// Whether `CreateGC` bound a live tile.  Painting under `Tiled` with a
     /// bound tile is refused (C-194), so the tiles never reach a draw.
     pub has_tile: bool,
@@ -28,12 +34,14 @@ impl Default for Gc {
         Self {
             function: 3,
             plane_mask: 0xFFFF_FFFF,
+            subwindow_mode: 0,
+            clip_origin: (0, 0),
             foreground: 0,
             background: 0,
             fill_style: 0,
-            graphics_exposures: true,
             line_width: 0,
             cap_style: 1,
+            graphics_exposures: true,
             has_tile: false,
         }
     }
@@ -58,6 +66,16 @@ pub struct WideRect {
     pub height: u32,
 }
 
+impl RectGeometry for WideRect {
+    fn origin(&self) -> (i32, i32) {
+        (self.x, self.y)
+    }
+
+    fn extent(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Arc {
     pub x: i16,
@@ -67,6 +85,93 @@ pub struct Arc {
     /// Degrees times 64, counterclockwise from the positive x axis.
     pub angle1: i16,
     pub angle2: i16,
+}
+
+/// One rectangle in drawable-local coordinates. Core fills take wire `Rect`s;
+/// an `IncludeInferiors` visit translates into a child's coordinates, which
+/// may exceed `i16`, so it passes `WideRect` (C-214).
+pub trait RectGeometry {
+    fn origin(&self) -> (i32, i32);
+    fn extent(&self) -> (u32, u32);
+}
+
+impl RectGeometry for Rect {
+    fn origin(&self) -> (i32, i32) {
+        (i32::from(self.x), i32::from(self.y))
+    }
+
+    fn extent(&self) -> (u32, u32) {
+        (u32::from(self.width), u32::from(self.height))
+    }
+}
+
+impl RectGeometry for crate::region::RegionRect {
+    fn origin(&self) -> (i32, i32) {
+        (self.x, self.y)
+    }
+
+    fn extent(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
+
+/// Arc geometry for one fill, in drawable-local coordinates.
+pub trait ArcGeometry {
+    fn geometry(&self) -> (i32, i32, u16, u16, i16, i16);
+}
+
+impl ArcGeometry for Arc {
+    fn geometry(&self) -> (i32, i32, u16, u16, i16, i16) {
+        (
+            i32::from(self.x),
+            i32::from(self.y),
+            self.width,
+            self.height,
+            self.angle1,
+            self.angle2,
+        )
+    }
+}
+
+/// Wide arc for one translated `IncludeInferiors` fill (C-214).
+#[derive(Clone, Copy, Debug)]
+pub struct WideArc {
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+    pub angle1: i16,
+    pub angle2: i16,
+}
+
+impl ArcGeometry for WideArc {
+    fn geometry(&self) -> (i32, i32, u16, u16, i16, i16) {
+        (
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self.angle1,
+            self.angle2,
+        )
+    }
+}
+
+/// One polygon vertex; wide vertices keep a translated path exact (C-214).
+pub trait PointGeometry {
+    fn point(&self) -> (i32, i32);
+}
+
+impl PointGeometry for (i16, i16) {
+    fn point(&self) -> (i32, i32) {
+        (i32::from(self.0), i32::from(self.1))
+    }
+}
+
+impl PointGeometry for (i32, i32) {
+    fn point(&self) -> (i32, i32) {
+        *self
+    }
 }
 
 /// The 24-bit depth-24 pixel mask.
@@ -101,25 +206,30 @@ pub fn depth_mask(depth: u8) -> u32 {
 /// rectangle. Coordinates are clipped to the drawable interior, `covered`
 /// excludes pixels hidden by stacked child windows, and `mask` keeps the
 /// drawable's depth bits (C-13, C-46).
-pub fn fill_rectangles<P, F>(
+pub fn fill_rectangles<P, F, R>(
     pixels: &mut P,
-    drawable_width: u16,
-    drawable_height: u16,
+    drawable_width: u32,
+    drawable_height: u32,
     gc: &Gc,
-    rectangles: &[Rect],
+    rectangles: &[R],
     covered: F,
     mask: u32,
-) where
+) -> usize
+where
     P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
+    R: RectGeometry,
 {
     let plane = gc.plane_mask & mask;
     let source = gc.foreground & plane;
+    let mut written = 0usize;
     for rectangle in rectangles {
-        let x0 = rectangle.x.max(0) as i32;
-        let y0 = rectangle.y.max(0) as i32;
-        let x1 = (rectangle.x as i32 + rectangle.width as i32).min(drawable_width as i32);
-        let y1 = (rectangle.y as i32 + rectangle.height as i32).min(drawable_height as i32);
+        let (rx, ry) = rectangle.origin();
+        let (rw, rh) = rectangle.extent();
+        let x0 = rx.max(0);
+        let y0 = ry.max(0);
+        let x1 = (i64::from(rx) + i64::from(rw)).min(i64::from(drawable_width)) as i32;
+        let y1 = (i64::from(ry) + i64::from(rh)).min(i64::from(drawable_height)) as i32;
         for y in y0..y1 {
             let row = y as usize * drawable_width as usize;
             for x in x0..x1 {
@@ -130,45 +240,11 @@ pub fn fill_rectangles<P, F>(
                 let destination = pixels.pixel(index) & mask;
                 let result = gx(gc.function, source, destination) & mask;
                 pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+                written += 1;
             }
         }
     }
-}
-
-/// Fill each wide rectangle in request order under the same GC, clipping and
-/// overlap rules as [`fill_rectangles`] (C-195).
-pub fn fill_wide_rectangles<P, F>(
-    pixels: &mut P,
-    drawable_width: u16,
-    drawable_height: u16,
-    gc: &Gc,
-    rectangles: &[WideRect],
-    covered: F,
-    mask: u32,
-) where
-    P: PixelStore + ?Sized,
-    F: Fn(i32, i32) -> bool,
-{
-    let plane = gc.plane_mask & mask;
-    let source = gc.foreground & plane;
-    for rectangle in rectangles {
-        let x0 = rectangle.x.max(0);
-        let y0 = rectangle.y.max(0);
-        let x1 = (rectangle.x.saturating_add(rectangle.width as i32)).min(drawable_width as i32);
-        let y1 = (rectangle.y.saturating_add(rectangle.height as i32)).min(drawable_height as i32);
-        for y in y0..y1 {
-            let row = y as usize * drawable_width as usize;
-            for x in x0..x1 {
-                if covered(x, y) {
-                    continue;
-                }
-                let index = row + x as usize;
-                let destination = pixels.pixel(index) & mask;
-                let result = gx(gc.function, source, destination) & mask;
-                pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
-            }
-        }
-    }
+    written
 }
 
 /// X11 GX function applied bitwise over a source and destination pixel.
@@ -197,23 +273,48 @@ pub fn gx(function: u8, source: u32, destination: u32) -> u32 {
 /// Pixels covered by one `ArcPieSlice` arc (C-46).  Angles are in 1/64 degree
 /// units; a sweep of one full turn or more keeps the whole ellipse.
 pub fn arc_pixels(arc: &Arc, drawable_width: u32, drawable_height: u32) -> Vec<(i32, i32)> {
+    arc_pixels_at(
+        i32::from(arc.x),
+        i32::from(arc.y),
+        arc.width,
+        arc.height,
+        arc.angle1,
+        arc.angle2,
+        drawable_width,
+        drawable_height,
+    )
+}
+
+/// `arc_pixels` at a wide origin, so a translated inferior keeps the arc
+/// geometry it had in the named drawable (C-214).
+#[allow(clippy::too_many_arguments)]
+pub fn arc_pixels_at(
+    x: i32,
+    y: i32,
+    width: u16,
+    height: u16,
+    angle1: i16,
+    angle2: i16,
+    drawable_width: u32,
+    drawable_height: u32,
+) -> Vec<(i32, i32)> {
     let mut covered = Vec::new();
-    if arc.width == 0 || arc.height == 0 {
+    if width == 0 || height == 0 {
         return covered;
     }
-    let center_x = arc.x as f64 + arc.width as f64 / 2.0;
-    let center_y = arc.y as f64 + arc.height as f64 / 2.0;
-    let radius_x = arc.width as f64 / 2.0;
-    let radius_y = arc.height as f64 / 2.0;
-    let start = arc.angle1 as f64 / 64.0;
+    let center_x = x as f64 + width as f64 / 2.0;
+    let center_y = y as f64 + height as f64 / 2.0;
+    let radius_x = width as f64 / 2.0;
+    let radius_y = height as f64 / 2.0;
+    let start = angle1 as f64 / 64.0;
     // `angle2` is the signed extent from `angle1`, not an end angle, so a
     // 360° extent fills the whole ellipse whatever its start.
-    let sweep = arc.angle2 as f64 / 64.0;
+    let sweep = angle2 as f64 / 64.0;
     let full = sweep.abs() >= 360.0;
-    let x0 = (arc.x as i32).max(0);
-    let y0 = (arc.y as i32).max(0);
-    let x1 = (arc.x as i32 + arc.width as i32).min(drawable_width as i32);
-    let y1 = (arc.y as i32 + arc.height as i32).min(drawable_height as i32);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (i64::from(x) + i64::from(width)).min(i64::from(drawable_width)) as i32;
+    let y1 = (i64::from(y) + i64::from(height)).min(i64::from(drawable_height)) as i32;
     for y in y0..y1 {
         for x in x0..x1 {
             let dx = (x as f64 + 0.5 - center_x) / radius_x;
@@ -243,33 +344,48 @@ pub fn arc_pixels(arc: &Arc, drawable_width: u32, drawable_height: u32) -> Vec<(
 
 /// Depth-24 solid arc fill under the GC function, plane mask, and foreground
 /// (C-13, C-46).
-pub fn fill_arcs<P, F>(
+pub fn fill_arcs<P, F, A>(
     pixels: &mut P,
-    drawable_width: u16,
-    drawable_height: u16,
+    drawable_width: u32,
+    drawable_height: u32,
     gc: &Gc,
-    arcs: &[Arc],
+    arcs: &[A],
     covered: F,
-) where
+) -> usize
+where
     P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
+    A: ArcGeometry,
 {
     let plane = gc.plane_mask & PIXEL_MASK;
     let source = gc.foreground & plane;
+    let mut written = 0usize;
     for arc in arcs {
-        for (x, y) in arc_pixels(arc, drawable_width as u32, drawable_height as u32) {
-            if covered(x, y) {
+        let (x, y, width, height, angle1, angle2) = arc.geometry();
+        for (px, py) in arc_pixels_at(
+            x,
+            y,
+            width,
+            height,
+            angle1,
+            angle2,
+            drawable_width,
+            drawable_height,
+        ) {
+            if covered(px, py) {
                 continue;
             }
-            let index = y as usize * drawable_width as usize + x as usize;
+            let index = py as usize * drawable_width as usize + px as usize;
             let destination = pixels.pixel(index) & PIXEL_MASK;
             let result = gx(gc.function, source, destination) & PIXEL_MASK;
             pixels.set_pixel(
                 index,
                 (result & plane) | (destination & !plane & PIXEL_MASK),
             );
+            written += 1;
         }
     }
+    written
 }
 
 /// Tight bounding rectangle of a polygon path, or `None` when it has no
@@ -298,35 +414,47 @@ pub fn polygon_bounds(points: &[(i16, i16)]) -> Option<Rect> {
 /// client sends never changes the result. The half-open edge test keeps a
 /// shared vertex and a horizontal edge from being crossed twice, which would
 /// leave a hole or double coverage on the request's own boundary.
-pub fn fill_polygon<P, F>(
+pub fn fill_polygon<P, F, T>(
     pixels: &mut P,
-    drawable_width: u16,
-    drawable_height: u16,
+    drawable_width: u32,
+    drawable_height: u32,
     gc: &Gc,
-    points: &[(i16, i16)],
+    points: &[T],
     covered: F,
     mask: u32,
-) where
+) -> usize
+where
     P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
+    T: PointGeometry,
 {
-    let Some(bounds) = polygon_bounds(points) else {
-        return;
+    let Some(first) = points.first() else {
+        return 0;
     };
     if points.len() < 3 {
-        return;
+        return 0;
+    }
+    let (first_x, first_y) = first.point();
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first_x, first_y, first_x, first_y);
+    for point in &points[1..] {
+        let (x, y) = point.point();
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
     }
     let plane = gc.plane_mask & mask;
     let source = gc.foreground & plane;
-    let top = (bounds.y as i32).max(0);
-    let bottom = (bounds.y as i32 + bounds.height as i32).min(drawable_height as i32);
+    let mut written = 0usize;
+    let top = min_y.max(0);
+    let bottom = (i64::from(max_y) + 1).min(i64::from(drawable_height)) as i32;
     let mut crossings: Vec<f64> = Vec::with_capacity(points.len());
     for y in top..bottom {
         let sample_y = y as f64 + 0.5;
         crossings.clear();
         for index in 0..points.len() {
-            let (ax, ay) = points[index];
-            let (bx, by) = points[(index + 1) % points.len()];
+            let (ax, ay) = points[index].point();
+            let (bx, by) = points[(index + 1) % points.len()].point();
             let (ax, ay, bx, by) = (ax as f64, ay as f64, bx as f64, by as f64);
             if (ay <= sample_y && sample_y < by) || (by <= sample_y && sample_y < ay) {
                 let t = (sample_y - ay) / (by - ay);
@@ -347,9 +475,11 @@ pub fn fill_polygon<P, F>(
                 let destination = pixels.pixel(index) & mask;
                 let result = gx(gc.function, source, destination) & mask;
                 pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+                written += 1;
             }
         }
     }
+    written
 }
 
 /// Visit every pixel of one X11 thin line, both endpoints included.
@@ -392,8 +522,8 @@ pub fn for_each_line_pixel(
 #[allow(clippy::too_many_arguments)]
 pub fn draw_thin_line<P, F>(
     pixels: &mut P,
-    drawable_width: u16,
-    drawable_height: u16,
+    drawable_width: u32,
+    drawable_height: u32,
     gc: &Gc,
     covered: F,
     mask: u32,
@@ -401,12 +531,14 @@ pub fn draw_thin_line<P, F>(
     end: (i32, i32),
     include_start: bool,
     include_end: bool,
-) where
+) -> usize
+where
     P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
 {
     let plane = gc.plane_mask & mask;
     let source = gc.foreground & plane;
+    let mut written = 0usize;
     for_each_line_pixel(start.0, start.1, end.0, end.1, |x, y| {
         if !(include_start || (x, y) != start) || !(include_end || (x, y) != end) {
             return;
@@ -421,5 +553,7 @@ pub fn draw_thin_line<P, F>(
         let destination = pixels.pixel(index) & mask;
         let result = gx(gc.function, source, destination) & mask;
         pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+        written += 1;
     });
+    written
 }

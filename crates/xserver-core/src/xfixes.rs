@@ -587,9 +587,10 @@ impl Server {
         if let Some(resource) = self.gcs.get_mut(&request.gc) {
             resource.region_clip = Some(GcRegionClip {
                 region,
-                x: request.x_origin as i32,
-                y: request.y_origin as i32,
+                x: i32::from(request.x_origin),
+                y: i32::from(request.y_origin),
             });
+            resource.gc.clip_origin = (request.x_origin, request.y_origin);
         }
     }
 
