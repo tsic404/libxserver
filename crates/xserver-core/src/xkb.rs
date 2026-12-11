@@ -30,8 +30,8 @@ pub(crate) const DEVICE_ID: u8 = 3;
 /// The name `GetDeviceInfo` reports for the sole keyboard (C-170).
 const KEYBOARD_NAME: &[u8] = b"libxserver keyboard";
 /// Lowest and highest X keycode the static map describes (C-89).
-const MIN_KEYCODE: u8 = 8;
-const MAX_KEYCODE: u8 = 255;
+pub(crate) const MIN_KEYCODE: u8 = 8;
+pub(crate) const MAX_KEYCODE: u8 = 255;
 
 /// The twelve admitted request minors (C-86).
 const REQUEST_MINORS: [u8; 12] = [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21, 24];
@@ -230,7 +230,7 @@ const KEY_SUPER_R: u32 = 0xFFEC;
 const KEY_KP_HOME: u32 = 0xFF95;
 
 /// Symbols and type for one mapped key (C-90, C-91).
-fn key_symbols(keycode: u8) -> Option<(&'static [u32], u8)> {
+pub(crate) fn key_symbols(keycode: u8) -> Option<(&'static [u32], u8)> {
     const QWERTY: [u32; 10] = [
         b'q' as u32,
         b'w' as u32,
@@ -378,6 +378,19 @@ fn key_symbols(keycode: u8) -> Option<(&'static [u32], u8)> {
         79 => Some((&ONE_LEVEL_KEYS[16][..], ONE_LEVEL)),
         _ => None,
     }
+}
+
+/// The two core levels for `keycode` (C-180): C-90-C-91 symbols in level
+/// order.  A key without symbols, or a type with fewer levels, reports
+/// `NoSymbol` in the absent slots.
+pub(crate) fn core_keysyms(keycode: u8) -> [u32; 2] {
+    let mut levels = [0u32; 2];
+    if let Some((symbols, _)) = key_symbols(keycode) {
+        for (slot, symbol) in levels.iter_mut().zip(symbols) {
+            *slot = *symbol;
+        }
+    }
+    levels
 }
 
 impl Server {

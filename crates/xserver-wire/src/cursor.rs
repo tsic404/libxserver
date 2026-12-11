@@ -54,6 +54,11 @@ impl<'a> Cursor<'a> {
         self.bytes.len().saturating_sub(self.position)
     }
 
+    /// The unconsumed bytes of the frame.
+    pub fn remaining_bytes(&self) -> &'a [u8] {
+        &self.bytes[self.position..]
+    }
+
     fn need(&self, count: usize, detail: &'static str) -> WireResult<()> {
         if self.remaining() < count {
             return Err(WireError::bad_length(detail, self.bytes.len() as u32));

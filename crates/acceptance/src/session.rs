@@ -131,6 +131,8 @@ pub struct Client {
     pending: Vec<u8>,
     /// Events read while waiting for a reply; delivered before new bytes.
     buffered_events: Vec<Vec<u8>>,
+    /// Requests sent after setup; the next one carries this sequence (C-6).
+    pub requests: u32,
 }
 
 impl Client {
@@ -175,6 +177,7 @@ impl Client {
             black_pixel: 0,
             pending: Vec::new(),
             buffered_events: Vec::new(),
+            requests: 0,
         };
         if head[0] == 1 {
             client
@@ -220,7 +223,13 @@ impl Client {
     }
 
     pub fn send(&mut self, bytes: &[u8]) {
+        self.requests = self.requests.wrapping_add(1);
         self.stream.write_all(bytes).expect("write request");
+    }
+
+    /// The sequence number the request just sent carries (C-6).
+    pub fn sequence(&self) -> u16 {
+        (self.requests & 0xFFFF) as u16
     }
 
     pub fn send_and_pump(&mut self, server: &mut Server, bytes: &[u8]) {
@@ -244,6 +253,14 @@ impl Client {
             }
             self.buffer_event(packet);
         }
+    }
+
+    /// The next event: buffered first, then the socket.
+    pub fn next_event(&mut self) -> Vec<u8> {
+        if !self.buffered_events.is_empty() {
+            return self.buffered_events.remove(0);
+        }
+        self.packet()
     }
 
     pub fn packet(&mut self) -> Vec<u8> {
@@ -470,7 +487,14 @@ pub fn server_with_extensions_embedded(enabled: u32, embedded: bool) -> Server {
 pub fn expect_error(client: &mut Client, server: &mut Server, request: &[u8]) -> ErrorPacket {
     client.send_and_pump(server, request);
     let packet = client.packet();
-    parse_error(client.order, &packet)
+    let error = parse_error(client.order, &packet);
+    // The rejection must name the request that caused it (C-6).
+    assert_eq!(
+        error.sequence,
+        client.sequence(),
+        "error sequence does not match the rejected request"
+    );
+    error
 }
 
 /// Discover one extension name and return `(major, first_event, first_error)`.

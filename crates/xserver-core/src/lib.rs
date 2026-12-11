@@ -16,6 +16,7 @@ pub mod draw;
 pub mod embed;
 pub(crate) mod font;
 mod font_data;
+pub(crate) mod glyph;
 pub mod host;
 pub mod input;
 pub mod poll;

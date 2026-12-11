@@ -12,7 +12,7 @@ use crate::wirebytes::{Order, Raw};
 
 const GET_POINTER_MAPPING: u8 = 117;
 const SET_POINTER_MAPPING: u8 = 116;
-const GET_MODIFIER_MAPPING: u8 = 119;
+const SET_MODIFIER_MAPPING: u8 = 118;
 const BAD_REQUEST: u8 = 1;
 const BAD_LENGTH: u8 = 16;
 
@@ -341,8 +341,8 @@ pub fn pointer_mapping__stays_read_only_and_rejects_misframes() -> Result<(), St
         )?;
         expect_identity(&mut client, &mut server, order, "after misframe")?;
 
-        // Neither pointer remapping nor modifier mapping is added (C-172).
-        for opcode in [SET_POINTER_MAPPING, GET_MODIFIER_MAPPING] {
+        // Neither pointer nor modifier remapping is added (C-172, C-179).
+        for opcode in [SET_POINTER_MAPPING, SET_MODIFIER_MAPPING] {
             let request = Raw::new().u8(opcode).u8(0).u16(order, 1).done();
             expect_error(
                 &mut client,

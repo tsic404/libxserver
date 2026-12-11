@@ -119,6 +119,8 @@ pub type DRAWABLE = u32;
 pub type FONT = u32;
 pub type FONTABLE = u32;
 pub type GCONTEXT = u32;
+pub type KEYCODE = u8;
+pub type KEYSYM = u32;
 pub type PIXMAP = u32;
 pub type TIMESTAMP = u32;
 pub type VISUALID = u32;
@@ -1298,6 +1300,97 @@ pub fn decode_get_input_focus_reply(order: ByteOrder, frame: &[u8]) -> WireResul
 pub fn encode_get_input_focus_reply(order: ByteOrder, sequence: u16, value: &GetInputFocusReply) -> WireResult<Vec<u8>> {
     let mut w = Writer::reply(order, value.revert_to, sequence, 32)?;
     w.write_u32(value.focus)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetKeyboardMappingRequest {
+    pub first_keycode: u8,
+    pub count: u8,
+}
+
+pub fn decode_get_keyboard_mapping_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetKeyboardMappingRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(101, false)?;
+    c.require_units(2)?;
+    let first_keycode = c.read_u8()?;
+    let count = c.read_u8()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(GetKeyboardMappingRequest { first_keycode, count })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetKeyboardMappingReply {
+    pub keysyms_per_keycode: u8,
+    pub keysyms: Vec<u32>,
+}
+
+pub const GET_KEYBOARD_MAPPING_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_keyboard_mapping_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetKeyboardMappingReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let keysyms_per_keycode = header.data;
+    c.skip(24)?;
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("keysyms", c.remaining() as u32));
+    }
+    let count = c.remaining() / 4;
+    let mut keysyms = Vec::with_capacity(count);
+    for _ in 0..count {
+        keysyms.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(GetKeyboardMappingReply { keysyms_per_keycode, keysyms })
+}
+
+
+pub fn encode_get_keyboard_mapping_reply(order: ByteOrder, sequence: u16, value: &GetKeyboardMappingReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.keysyms_per_keycode, sequence, (32) + value.keysyms.len() * 4)?;
+    w.pad(24)?;
+    for item in &value.keysyms {
+        w.write_u32(*item)?;
+    }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetModifierMappingRequest {
+}
+
+pub fn decode_get_modifier_mapping_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetModifierMappingRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(119, false)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(GetModifierMappingRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetModifierMappingReply {
+    pub keycodes_per_modifier: u8,
+    pub keycodes: Vec<u8>,
+}
+
+pub const GET_MODIFIER_MAPPING_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_modifier_mapping_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetModifierMappingReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let keycodes_per_modifier = header.data;
+    c.skip(24)?;
+    let mut keycodes = vec![0u8; c.remaining()];
+    c.read_exact(&mut keycodes)?;
+    c.expect_end()?;
+    Ok(GetModifierMappingReply { keycodes_per_modifier, keycodes })
+}
+
+
+pub fn encode_get_modifier_mapping_reply(order: ByteOrder, sequence: u16, value: &GetModifierMappingReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.keycodes_per_modifier, sequence, (32) + value.keycodes.len())?;
+    w.pad(24)?;
+    w.write_bytes(&value.keycodes)?;
     Ok(w.finish())
 }
 

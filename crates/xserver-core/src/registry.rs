@@ -42,7 +42,10 @@ impl ExtensionKind {
             Self::Render => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
-                declared == [0, 1, 4, 5, 6, 7, 8, 10, 26, 27, 30, 33]
+                declared
+                    == [
+                        0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 30, 33,
+                    ]
             }
             Self::XFixes => {
                 let mut declared = minors.to_vec();
@@ -145,17 +148,19 @@ pub fn shape_extension() -> ExtensionDescriptor {
 /// `CreatePicture`, `ChangePicture`, `SetPictureClipRectangles`, `FreePicture`,
 /// `Composite`, `Trapezoids`, `FillRectangles`, `CreateCursor`,
 /// `SetPictureFilter` and `CreateSolidFill` are minors 0, 1, 4-8, 10, 26, 27,
-/// 30 and 33.
+/// 30 and 33; the glyph requests are minors 17, 19, 20, 22, 23 and 24 (C-208).
 pub fn render_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "RENDER",
-        &[0, 1, 4, 5, 6, 7, 8, 10, 26, 27, 30, 33],
+        &[
+            0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 30, 33,
+        ],
         ExtensionKind::Render,
     );
     descriptor.major_version = 0;
     descriptor.minor_version = 11;
-    // PictFormat, Picture, PictOp, GlyphSet and Glyph occupy offsets 0-4; the
-    // subset only emits the first three (C-62, C-70).
+    // PictFormat, Picture, PictOp, GlyphSet and Glyph occupy offsets 0-4
+    // (C-62, C-70).
     descriptor.error_range = 5;
     descriptor
 }
