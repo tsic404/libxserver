@@ -80,7 +80,7 @@ fn poly_segment(
     raw.done()
 }
 
-fn set_clip_rectangles(
+pub(crate) fn set_clip_rectangles(
     order: Order,
     ordering: u8,
     gc: u32,

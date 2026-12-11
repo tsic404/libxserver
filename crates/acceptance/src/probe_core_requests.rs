@@ -1471,7 +1471,9 @@ pub fn copy_area_uses_gc_raster_state() -> Result<(), String> {
             17,
             "CreateGC with an explicit tile",
         )?;
-        expect_error(
+        // C-147 admits `IncludeInferiors`; C-214 gives it the visible
+        // inferior pixels for the admitted drawing forms.
+        commit(
             &mut client,
             &mut server,
             &core_wire::create_gc(
@@ -1481,8 +1483,6 @@ pub fn copy_area_uses_gc_raster_state() -> Result<(), String> {
                 core_wire::GC_SUBWINDOW_MODE,
                 &[1],
             ),
-            17,
-            "CreateGC with IncludeInferiors",
         )?;
 
         let xor_source = client.xid(0x0440);

@@ -48,6 +48,12 @@ fn gc_clip__keeps_its_snapshot_at_the_origin() -> Result<(), String> {
 }
 
 #[test]
+fn gc_clip__bounds_include_inferiors_at_its_origin() -> Result<(), String> {
+    // TC-339 / C-76 and C-147.
+    acceptance::xfixes_region::gc_clip__bounds_include_inferiors_at_its_origin()
+}
+
+#[test]
 fn gc_clip__intersects_shape_and_removes_on_none() -> Result<(), String> {
     // TC-129 and TC-130 / AC-77.
     acceptance::xfixes_region::gc_clip__intersects_shape_and_replacement_removes_it()

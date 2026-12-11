@@ -6,7 +6,7 @@
 //! catalog entry, so `CloseFont` retires the ID while live GC references keep
 //! drawing from the same glyph data.
 
-use crate::draw::{gx, Gc, PixelStore, Rect};
+use crate::draw::{gx, Gc, PixelStore, RectGeometry};
 use crate::font_data::CATALOG;
 
 /// X11 `CHARINFO` fields, shared by `QueryFont` and the glyph records.
@@ -174,21 +174,24 @@ pub(crate) struct TextGlyph<'a> {
 
 /// Paint the image-text background rectangle (when present) and then every
 /// glyph ink pixel under the GC function, plane mask and effective clip.
-pub(crate) fn paint_text<P, F>(
+pub(crate) fn paint_text<P, F, R>(
     pixels: &mut P,
-    drawable_width: u16,
-    drawable_height: u16,
+    drawable_width: u32,
+    drawable_height: u32,
     gc: &Gc,
-    background: Option<Rect>,
+    background: Option<R>,
     glyphs: &[TextGlyph<'_>],
     covered: &F,
     mask: u32,
-) where
+) -> usize
+where
     P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
+    R: RectGeometry,
 {
     let plane = gc.plane_mask & mask;
-    let paint = |pixels: &mut P, x: i32, y: i32, source: u32| {
+    let mut written = 0usize;
+    let mut paint = |pixels: &mut P, x: i32, y: i32, source: u32| {
         if x < 0 || y < 0 || x >= drawable_width as i32 || y >= drawable_height as i32 {
             return;
         }
@@ -199,11 +202,16 @@ pub(crate) fn paint_text<P, F>(
         let destination = pixels.pixel(index) & mask;
         let result = gx(gc.function, source & plane, destination) & mask;
         pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
+        written += 1;
     };
     if let Some(rect) = background {
-        for y in rect.y as i32..rect.y as i32 + rect.height as i32 {
-            for x in rect.x as i32..rect.x as i32 + rect.width as i32 {
-                paint(pixels, x, y, gc.background & mask);
+        let (left, top) = rect.origin();
+        let (width, height) = rect.extent();
+        let right = i64::from(left) + i64::from(width);
+        let bottom = i64::from(top) + i64::from(height);
+        for y in i64::from(top).max(0)..bottom.min(i64::from(drawable_height)) {
+            for x in i64::from(left).max(0)..right.min(i64::from(drawable_width)) {
+                paint(pixels, x as i32, y as i32, gc.background & mask);
             }
         }
     }
@@ -222,6 +230,7 @@ pub(crate) fn paint_text<P, F>(
             }
         }
     }
+    written
 }
 
 /// `QueryFont` glyph bounds for one code: the catalog entry, or zero when the

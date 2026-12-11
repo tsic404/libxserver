@@ -621,7 +621,7 @@ impl Server {
                 ])
             }
         };
-        self.draw_image_rect(
+        if !self.draw_image_rect(
             id,
             sequence,
             request.drawable,
@@ -635,7 +635,12 @@ impl Server {
             request.src_x as usize,
             request.src_y as usize,
             &source,
-        );
+        ) {
+            // A C-214 budget refusal belongs to this extension, and an error
+            // is not a completed upload, so no `Completion` follows (C-133).
+            self.send_error(id, ERROR_ALLOC, sequence, request.drawable, opcode, minor);
+            return;
+        }
         if request.send_event == 1 {
             self.shm_completion(
                 id,
