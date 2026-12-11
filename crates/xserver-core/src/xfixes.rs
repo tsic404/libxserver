@@ -7,8 +7,8 @@
 //! before clipping to the pixman 16-bit domain `[-32768, 32767)`.
 
 use xserver_wire::generated::core::{
-    ERROR_ALLOC, ERROR_ATOM, ERROR_CURSOR, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_REQUEST,
-    ERROR_VALUE, ERROR_WINDOW,
+    ERROR_ALLOC, ERROR_ATOM, ERROR_CURSOR, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
+    ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
 };
 use xserver_wire::generated::extension::{
     decode_copy_region_request, decode_create_region_request, decode_destroy_region_request,
@@ -69,9 +69,56 @@ fn to_wire_rect(rect: RegionRect) -> RECTANGLE {
     RECTANGLE {
         x: rect.x as i16,
         y: rect.y as i16,
-        width: rect.width as u16,
-        height: rect.height as u16,
+        width: rect.width.min(u32::from(u16::MAX)) as u16,
+        height: rect.height.min(u32::from(u16::MAX)) as u16,
     }
+}
+
+/// Map a region into the `FetchRegion` wire view (ADR-011 A).  Exact extents
+/// and rectangles are kept when every origin and span fits.  Otherwise return
+/// one enclosing rectangle with the same extents, moving only a minimum axis
+/// coordinate greater than 32767 back to 32767 and keeping both far edges.
+/// `None` means the enclosing span exceeds CARD16 and the reply is
+/// `BadImplementation` without changing the region.
+fn wire_region(region: &Region) -> Option<(RECTANGLE, Vec<RECTANGLE>)> {
+    let Some(bounds) = region.extents() else {
+        return Some((
+            RECTANGLE {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            Vec::new(),
+        ));
+    };
+    let x0 = bounds.x.min(i32::from(i16::MAX));
+    let y0 = bounds.y.min(i32::from(i16::MAX));
+    let x1 = bounds.x.saturating_add(bounds.width as i32);
+    let y1 = bounds.y.saturating_add(bounds.height as i32);
+    let width = (x1 - x0).clamp(0, i32::from(u16::MAX)) as u32;
+    let height = (y1 - y0).clamp(0, i32::from(u16::MAX)) as u32;
+    let exact = region.rects().iter().all(|rect| {
+        i16::try_from(rect.x).is_ok()
+            && i16::try_from(rect.y).is_ok()
+            && rect.width <= u32::from(u16::MAX)
+            && rect.height <= u32::from(u16::MAX)
+    }) && i16::try_from(bounds.x).is_ok()
+        && i16::try_from(bounds.y).is_ok();
+    if exact
+        && (x1 - bounds.x) <= i32::from(u16::MAX) as i32
+        && (y1 - bounds.y) <= i32::from(u16::MAX) as i32
+    {
+        return Some((
+            to_wire_rect(bounds),
+            region.rects().iter().copied().map(to_wire_rect).collect(),
+        ));
+    }
+    if (x1 - x0) > i32::from(u16::MAX) as i32 || (y1 - y0) > i32::from(u16::MAX) as i32 {
+        return None;
+    }
+    let area = RegionRect::new(x0, y0, width, height);
+    Some((to_wire_rect(area), vec![to_wire_rect(area)]))
 }
 
 impl Server {
@@ -485,15 +532,20 @@ impl Server {
             return;
         }
         let region = self.region_value(request.region).unwrap_or_default();
-        let extents = region.extents().map(to_wire_rect).unwrap_or(RECTANGLE {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        });
+        let Some((extents, rectangles)) = wire_region(&region) else {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.region,
+                opcode,
+                19,
+            );
+            return;
+        };
         let reply = FetchRegionReply {
             extents,
-            rectangles: region.rects().iter().copied().map(to_wire_rect).collect(),
+            rectangles,
         };
         match encode_fetch_region_reply(order, sequence, &reply) {
             Ok(bytes) => self.queue(id, bytes),

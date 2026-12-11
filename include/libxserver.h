@@ -56,6 +56,12 @@ extern "C" {
  * feature.
  */
 #define XSV_EXTENSION_XI2 (1u << 8)
+/*
+ * XTEST 2.1 input tooling for the nested seat, independent of the other
+ * (C-181).  Selecting it together with XSV_EXTENSION_XKB also admits the
+ * fixed-group XKB lock request the tooling needs (C-186).
+ */
+#define XSV_EXTENSION_XTEST (1u << 9)
 
 typedef struct xsv_instance xsv_instance;
 

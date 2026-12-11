@@ -1,0 +1,8 @@
+# Locked upstream input for the shipped Symbol face.
+# release: font-adobe-75dpi 1.0.4 (symb12.bdf)
+# url: https://www.x.org/releases/individual/font/font-adobe-75dpi-1.0.4.tar.xz
+# tarball-sha256: 1281a62dbeded169e495cae1a5b487e1f336f2b4d971d92911c59c103999b911
+#
+# sha256  path (relative to this directory)
+bf6d862672b4fcc86f3f38bc138ad44e52d52207dd8689b8d3701630fc331194  COPYING
+4fed3c6cd28d0ed4a93c83cd2f4c3f22fbbb753a7a3b1913f3432a4c2a21a457  symb12.bdf

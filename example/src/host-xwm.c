@@ -20,6 +20,8 @@
 #define OP_GET_GEOMETRY 14
 #define OP_GET_PROPERTY 20
 #define OP_SEND_EVENT 25
+#define OP_GET_INPUT_FOCUS 43
+#define OP_SET_INPUT_FOCUS 42
 #define OP_TRANSLATE_COORDINATES 40
 
 #define ATOM_ATOM 4u
@@ -204,6 +206,48 @@ bool host_xwm_resize(struct host_xwm *xwm, uint32_t window, uint32_t width,
     return true;
 }
 
+bool host_xwm_set_focus(struct host_xwm *xwm, uint32_t window) {
+    if (!is_usable(xwm) || window == 0 || xwm->in_request) {
+        return false;
+    }
+    /* SetInputFocus(window, revert_to=PointerRoot, time=CurrentTime). */
+    uint8_t request[12];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_SET_INPUT_FOCUS;
+    request[1] = 1;
+    host_x11_put16(request + 2, 3);
+    host_x11_put32(request + 4, window);
+    host_x11_put32(request + 8, 0);
+    if (host_x11_send(xwm->x11, request, sizeof(request)) == 0) {
+        return false;
+    }
+    /* SetInputFocus has no reply; read the committed focus back.  A server
+     * rejection arrives as an error before this reply and ends the wait. */
+    uint8_t query[4] = {OP_GET_INPUT_FOCUS, 0, 1, 0};
+    uint16_t sequence = host_x11_send(xwm->x11, query, sizeof(query));
+    if (sequence == 0) {
+        return false;
+    }
+    uint8_t reply[32];
+    size_t length = 0;
+    if (!host_x11_await_reply(xwm->x11, sequence, reply, sizeof(reply), &length)) {
+        /* Drain the reply that the error left behind, keeping the stream in
+         * step, then report the rejection. */
+        uint8_t drained[32];
+        size_t drained_length = 0;
+        (void)host_x11_await_reply(xwm->x11, sequence, drained, sizeof(drained),
+                                   &drained_length);
+        (void)host_x11_take_error(xwm->x11);
+        return false;
+    }
+    if (host_x11_take_error(xwm->x11) != 0) {
+        return false;
+    }
+    if (length < 12 || reply[0] != 1) {
+        return false;
+    }
+    return host_x11_get32(reply + 8) == window;
+}
 /* Find WM_DELETE_WINDOW in the client's WM_PROTOCOLS list. */
 static bool declares_delete_window(struct host_xwm *xwm, uint32_t window) {
     uint8_t request[24];

@@ -9,6 +9,8 @@ reference server:
 * 8x13-ISO8859-1 ("8x13"): same public-domain misc-misc release.
 * 7x13B-ISO8859-1 (bold): the face the fixed Xt clients ask for.
 * cursor.pcf.gz: "These glyphs are unencumbered" (cursor-misc).
+* symb12.bdf (Symbol): Adobe Systems / Digital Equipment Corporation
+  notices, shipped as symb12.bdf from X.Org font-adobe-75dpi 1.0.4.
 
 Only codes 0..255 (ISO8859-1) are kept.  Per-character metrics come from the
 PCF ink metrics table; font min/max bounds come from the accelerator ink
@@ -22,6 +24,7 @@ input files):
         --wide /usr/share/fonts/misc/8x13-ISO8859-1.pcf.gz \
         --bold /usr/share/fonts/misc/7x13B-ISO8859-1.pcf.gz \
         --cursor /usr/share/fonts/misc/cursor.pcf.gz \
+        --symbol vendor/font-adobe-75dpi-1.0.4/symb12.bdf \
         --out crates/xserver-core/src/font_data.rs
 """
 
@@ -171,11 +174,110 @@ def parse_pcf(path):
     )
 
 
+def parse_bdf(path):
+    """Read one BDF face into the catalog record (C-196).
+
+    Only codes 0..255 are kept because PolyText8 selects Symbol bytes, not
+    Unicode code points.  Ink rows follow the catalog encoding: bit `x` of a
+    row is the leftmost `x` pixel of the glyph ink.
+    """
+    font_name = None
+    font_ascent = None
+    font_descent = None
+    default_char = 0x20
+    glyphs = []
+    with open(path, "r", encoding="latin-1") as handle:
+        lines = [line.rstrip("\r\n") for line in handle]
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("FONT "):
+            font_name = line[5:].strip().lower()
+        elif line.startswith("FONT_ASCENT "):
+            font_ascent = int(line.split()[1])
+        elif line.startswith("FONT_DESCENT "):
+            font_descent = int(line.split()[1])
+        elif line.startswith("DEFAULT_CHAR "):
+            default_char = int(line.split()[1])
+        elif line.startswith("STARTCHAR"):
+            code = None
+            advance = 0
+            box = (0, 0, 0, 0)
+            rows = []
+            index += 1
+            while index < len(lines) and not lines[index].startswith("ENDCHAR"):
+                item = lines[index]
+                if item.startswith("ENCODING "):
+                    code = int(item.split()[1])
+                elif item.startswith("DWIDTH "):
+                    advance = int(item.split()[1])
+                elif item.startswith("BBX "):
+                    box = tuple(int(value) for value in item.split()[1:5])
+                elif item.startswith("BITMAP"):
+                    index += 1
+                    while index < len(lines) and lines[index] != "ENDCHAR":
+                        bits = 0
+                        width = box[0]
+                        for column, nibble in enumerate(lines[index].strip()):
+                            value = int(nibble, 16)
+                            for offset in range(4):
+                                if value & (0x8 >> offset) and column * 4 + offset < width:
+                                    bits |= 1 << (column * 4 + offset)
+                        rows.append(bits)
+                        index += 1
+                    break
+                index += 1
+            if code is not None and 0 <= code <= 0xFF:
+                width, height, xoff, yoff = box
+                glyphs.append(
+                    dict(
+                        code=code,
+                        left=xoff,
+                        right=xoff + width,
+                        advance=advance,
+                        ascent=height + yoff,
+                        descent=-yoff,
+                        attributes=0,
+                        rows=rows,
+                    )
+                )
+        index += 1
+    if font_name is None or not glyphs:
+        raise SystemExit("no usable BDF face in %s" % path)
+    glyphs.sort(key=lambda glyph: glyph["code"])
+    # Per-field extremes over the ink boxes, like the PCF accelerator table
+    # the other faces use; FONT_ASCENT/FONT_DESCENT give the font metrics.
+    def extreme(select):
+        return [
+            select(glyph["left"] for glyph in glyphs),
+            select(glyph["right"] for glyph in glyphs),
+            select(glyph["advance"] for glyph in glyphs),
+            select(glyph["ascent"] for glyph in glyphs),
+            select(glyph["descent"] for glyph in glyphs),
+            0,
+        ]
+
+    first_char = min(glyph["code"] for glyph in glyphs)
+    last_char = max(glyph["code"] for glyph in glyphs)
+    return dict(
+        ascent=font_ascent if font_ascent is not None else max(glyph["ascent"] for glyph in glyphs),
+        descent=font_descent if font_descent is not None else max(glyph["descent"] for glyph in glyphs),
+        min_bounds=extreme(min),
+        max_bounds=extreme(max),
+        default_char=default_char,
+        first_char=first_char,
+        last_char=last_char,
+        all_chars_exist=len(glyphs) == last_char - first_char + 1,
+        glyphs=glyphs,
+        name=font_name,
+    )
+
 FONTS = [
     ("fixed", ["fixed", "6x13"]),
     ("wide", ["8x13"]),
     ("bold", ["7x13bold"]),
     ("cursor", ["cursor"]),
+    ("symbol", []),
 ]
 
 NAMES = {
@@ -183,6 +285,7 @@ NAMES = {
     "wide": "-misc-fixed-medium-r-normal--13-120-75-75-c-80-iso8859-1",
     "bold": "-misc-fixed-bold-r-normal--13-120-75-75-c-70-iso8859-1",
     "cursor": "cursor",
+    "symbol": "-adobe-symbol-medium-r-normal--12-120-75-75-p-74-adobe-fontspecific",
 }
 
 
@@ -242,9 +345,11 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("fixed", "wide", "bold", "cursor"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--symbol", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     fonts = {name: parse_pcf(getattr(args, name)) for name in ("fixed", "wide", "bold", "cursor")}
+    fonts["symbol"] = parse_bdf(args.symbol)
     emit(fonts, args.out)
 
 

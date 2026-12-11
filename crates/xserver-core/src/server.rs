@@ -25,10 +25,10 @@ use xserver_wire::generated::core::{
     decode_grab_server_request, decode_image_text8_request, decode_intern_atom_request,
     decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
     decode_open_font_request, decode_poly_fill_arc_request, decode_poly_fill_rectangle_request,
-    decode_poly_line_request, decode_poly_segment_request, decode_poly_text8_request,
-    decode_put_image_request, decode_query_best_size_request, decode_query_colors_request,
-    decode_query_extension_request, decode_query_font_request, decode_query_tree_request,
-    decode_send_event_request, decode_set_clip_rectangles_request,
+    decode_poly_line_request, decode_poly_rectangle_request, decode_poly_segment_request,
+    decode_poly_text8_request, decode_put_image_request, decode_query_best_size_request,
+    decode_query_colors_request, decode_query_extension_request, decode_query_font_request,
+    decode_query_tree_request, decode_send_event_request, decode_set_clip_rectangles_request,
     decode_set_selection_owner_request, decode_translate_coordinates_request,
     decode_ungrab_server_request, decode_unmap_window_request, encode_get_atom_name_reply,
     encode_get_geometry_reply, encode_get_image_reply, encode_get_property_reply,
@@ -45,8 +45,9 @@ use xserver_wire::generated::core::{
     ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_NAME,
     ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE,
     EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND,
-    GC_CLIP_MASK, GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES,
-    GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
+    GC_CAP_STYLE, GC_CLIP_MASK, GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION,
+    GC_GRAPHICS_EXPOSURES, GC_LINE_WIDTH, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE,
+    GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -56,13 +57,13 @@ use xserver_wire::generated::extension::{
 };
 use xserver_wire::semantics::encode_error;
 use xserver_wire::{
-    ByteOrder, FrameDecoder, FramePoll, SetupPoll, WireErrorKind, ADVERTISED_REQUEST_UNITS,
+    ByteOrder, FrameDecoder, FramePoll, SetupPoll, WireErrorKind, Writer, ADVERTISED_REQUEST_UNITS,
 };
 
-use crate::bitmap::Bitmap;
+use crate::bitmap::{Bitmap, BITMAP_SCANLINE_PAD};
 use crate::draw::{
-    depth_mask, draw_thin_line, fill_arcs, fill_polygon, fill_rectangles, gx, polygon_bounds, Arc,
-    Gc, Rect, PIXEL_MASK,
+    depth_mask, draw_thin_line, fill_arcs, fill_polygon, fill_rectangles, fill_wide_rectangles, gx,
+    polygon_bounds, Arc, Gc, Rect, WideRect, PIXEL_MASK,
 };
 use crate::glyph::GlyphSet;
 use crate::host::{HostState, Limits};
@@ -99,8 +100,9 @@ pub(crate) const SUPPORTED_CW_CHANGE: u32 = CW_BACK_PIXMAP
     | CW_OVERRIDE_REDIRECT
     | CW_EVENT_MASK
     | CW_CURSOR;
-/// GC values core drawing reads; C-147 admits the copy-related extras on
-/// depth-24 GCs while rejecting explicit tiles and `IncludeInferiors`.
+/// GC values core drawing reads.  `ChangeGC` keeps this set (C-147); the
+/// calculator's explicit 2x2 tile and line pair are admitted only while
+/// creating a GC (C-192, C-193), so `ChangeGC` still refuses them.
 pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION
     | GC_PLANE_MASK
     | GC_FOREGROUND
@@ -110,6 +112,9 @@ pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION
     | GC_FONT
     | GC_SUBWINDOW_MODE
     | GC_GRAPHICS_EXPOSURES;
+/// `CreateGC` additionally admits the bounded tile rectangle and the
+/// admitted line pair.
+pub(crate) const SUPPORTED_GC_CREATE: u32 = SUPPORTED_GC | GC_TILE | GC_LINE_WIDTH | GC_CAP_STYLE;
 
 const XID_MASK: u32 = 0x0003_FFFF;
 const XID_BASE_START: u32 = 0x0100_0000;
@@ -533,6 +538,33 @@ impl Server {
                     name: incomplete.descriptor.name.clone(),
                 },
             ));
+        }
+        // C-186: when both profiles are selected the one XKEYBOARD descriptor
+        // must also declare `LatchLockState`; otherwise the selection is
+        // incomplete and no instance may serve it.
+        if registry.find_name(b"XTEST").is_some() {
+            if let Some(xkb) = registry.find_name(b"XKEYBOARD") {
+                if !xkb.descriptor.request_minors.contains(&5) {
+                    return Err(ServerError::Registry(
+                        RegistryError::IncompleteImplementation {
+                            name: "XKEYBOARD".to_owned(),
+                        },
+                    ));
+                }
+            }
+        }
+        // The rule is symmetric: a hand-built registry must not expose
+        // `LatchLockState` without the XTEST control that admits it.
+        if registry.find_name(b"XTEST").is_none() {
+            if let Some(xkb) = registry.find_name(b"XKEYBOARD") {
+                if xkb.descriptor.request_minors.contains(&5) {
+                    return Err(ServerError::Registry(
+                        RegistryError::IncompleteImplementation {
+                            name: "XKEYBOARD".to_owned(),
+                        },
+                    ));
+                }
+            }
         }
         let root = setup::ROOT_WINDOW;
         let width = config.root_width;
@@ -1005,6 +1037,7 @@ impl Server {
             69 => self.fill_poly(id, order, sequence, frame),
             70 => self.poly_fill_rectangle(id, order, sequence, frame),
             71 => self.poly_fill_arc(id, order, sequence, frame),
+            67 => self.poly_rectangle(id, order, sequence, frame),
             74 => self.poly_text8(id, order, sequence, frame),
             76 => self.image_text8(id, order, sequence, frame),
             73 => self.get_image(id, order, sequence, frame),
@@ -1012,6 +1045,8 @@ impl Server {
             72 => self.put_image(id, order, sequence, frame),
             62 => self.copy_area(id, order, sequence, frame),
             91 => self.query_colors(id, order, sequence, frame),
+            84 => self.alloc_color(id, order, sequence, frame),
+            85 => self.alloc_named_color(id, order, sequence, frame),
             97 => self.query_best_size(id, order, sequence, frame),
             98 => self.query_extension(id, order, sequence, frame),
             78 => self.create_colormap(id, order, sequence, frame),
@@ -1070,6 +1105,7 @@ impl Server {
             ExtensionKind::Randr => self.handle_randr(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Shm => self.handle_shm(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XInput => self.handle_xinput(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::XTest => self.handle_xtest(id, order, sequence, opcode, minor, frame),
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }
@@ -1560,6 +1596,12 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.format as u32, 72, 0);
             return;
         }
+        // `XYBitmap` expands one bit plane into the GC colors on a depth-1 or
+        // depth-24 pixmap (C-190, C-191).
+        if request.format == 0 {
+            self.put_image_xybitmap(id, sequence, &request);
+            return;
+        }
         // `ZPixmap` is the packed upload in every profile (C-126); depth-1
         // `XYPixmap` follows C-158's in-bounds planar form.
         if request.format == 2 {
@@ -1634,6 +1676,158 @@ impl Server {
                 bitmap.set(i32::from(request.dst_x) + x, dst_y, bit);
             }
         }
+    }
+
+    /// Core `PutImage` `XYBitmap` upload (C-190, C-191): one depth-1 plane
+    /// written into a depth-1 or depth-24 pixmap under the GC function,
+    /// plane mask, destination bounds and GC clip.
+    fn put_image_xybitmap(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        request: &xserver_wire::generated::core::PutImageRequest,
+    ) {
+        let (drawable_depth, input_only) = if let Some(window) = self.windows.get(&request.drawable)
+        {
+            (window.depth, window.input_only)
+        } else if let Some(pixmap) = self.pixmaps.get(&request.drawable) {
+            (pixmap.depth, false)
+        } else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
+            return;
+        };
+        let Some(resource) = self.gcs.get(&request.gc) else {
+            self.send_error(id, ERROR_GCONTEXT, sequence, request.gc, 72, 0);
+            return;
+        };
+        let gc = resource.gc;
+        let gc_depth = resource.depth;
+        let gc_clip = resource.region_clip.clone();
+        if request.depth != 1
+            || request.left_pad as usize >= BITMAP_SCANLINE_PAD
+            || input_only
+            || gc_depth != drawable_depth
+        {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+            return;
+        }
+        // Only a depth-1 or depth-24 pixmap is admitted; a window or another
+        // pixmap depth is a well-formed upload outside the subset, as is a
+        // smaller nonzero left pad (C-191).
+        if self.windows.contains_key(&request.drawable) || !matches!(drawable_depth, 1 | 24) {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 72, 0);
+            return;
+        }
+        if request.left_pad != 0 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.left_pad as u32,
+                72,
+                0,
+            );
+            return;
+        }
+        let stride = Bitmap::stride_for(request.width);
+        let Some(expected) = stride.checked_mul(request.height as usize) else {
+            self.send_error(id, ERROR_LENGTH, sequence, 0, 72, 0);
+            return;
+        };
+        if request.data.len() != expected {
+            self.send_error(id, ERROR_LENGTH, sequence, request.data.len() as u32, 72, 0);
+            return;
+        }
+        let bit = |x: u16, y: u16| -> bool {
+            let byte = request.data[y as usize * stride + x as usize / 8];
+            byte & (1 << (x as usize % 8)) != 0
+        };
+        if drawable_depth == 24 {
+            let source = |x: usize, y: usize| -> u32 {
+                if x < usize::from(request.width)
+                    && y < usize::from(request.height)
+                    && bit(x as u16, y as u16)
+                {
+                    gc.foreground & PIXEL_MASK
+                } else {
+                    gc.background & PIXEL_MASK
+                }
+            };
+            self.draw_image_rect(
+                id,
+                sequence,
+                request.drawable,
+                &gc,
+                gc_clip.as_ref(),
+                i32::from(request.dst_x),
+                i32::from(request.dst_y),
+                request.width,
+                request.height,
+                24,
+                0,
+                0,
+                &source,
+            );
+            return;
+        }
+        let plane = gc.plane_mask & 1;
+        let Some(pixmap) = self.pixmaps.get_mut(&request.drawable) else {
+            self.send_error(id, ERROR_DRAWABLE, sequence, request.drawable, 72, 0);
+            return;
+        };
+        let Some(bitmap) = pixmap.bitmap.as_mut() else {
+            self.send_error(id, ERROR_MATCH, sequence, request.drawable, 72, 0);
+            return;
+        };
+        let (width, height) = (i32::from(bitmap.width), i32::from(bitmap.height));
+        let mut runs: Vec<Rect> = Vec::new();
+        for y in 0..i32::from(request.height) {
+            let py = i32::from(request.dst_y) + y;
+            if py < 0 || py >= height {
+                continue;
+            }
+            let mut run: Option<i32> = None;
+            for x in 0..=i32::from(request.width) {
+                let px = i32::from(request.dst_x) + x;
+                let inside = x < i32::from(request.width)
+                    && px >= 0
+                    && px < width
+                    && gc_clip
+                        .as_ref()
+                        .map(|clip| clip.region.contains(px - clip.x, py - clip.y))
+                        .unwrap_or(true);
+                if inside {
+                    let source = if bit(x as u16, y as u16) {
+                        gc.foreground & 1
+                    } else {
+                        gc.background & 1
+                    };
+                    let destination = u32::from(bitmap.get(px, py));
+                    let result = gx(gc.function, source, destination) & 1;
+                    let value = (result & plane) | (destination & !plane & 1);
+                    bitmap.set(px, py, value != 0);
+                    if run.is_none() {
+                        run = Some(x);
+                    }
+                } else if let Some(start) = run.take() {
+                    runs.push(Rect {
+                        x: saturating_i16(i32::from(request.dst_x) + start),
+                        y: saturating_i16(py),
+                        width: (x - start).min(i32::from(u16::MAX)) as u16,
+                        height: 1,
+                    });
+                }
+            }
+        }
+        let region = crate::region::Region::from_rects(runs.iter().map(|rect| {
+            crate::region::RegionRect::new(
+                i32::from(rect.x),
+                i32::from(rect.y),
+                u32::from(rect.width),
+                u32::from(rect.height),
+            )
+        }));
+        self.damage_drawable(request.drawable, &region, Some((id, sequence)));
     }
 
     /// Core packed `PutImage` at depths 4, 8, 24 and 32 (C-126, C-127).
@@ -1938,9 +2132,16 @@ impl Server {
             self.send_error(id, ERROR_COLORMAP, sequence, request.cmap, 91, 0);
             return;
         }
+        let default_map = request.cmap == setup::ROOT_COLORMAP;
         let mut colors = Vec::with_capacity(request.pixels.len());
         for pixel in &request.pixels {
             if *pixel > PIXEL_MASK {
+                self.send_error(id, ERROR_VALUE, sequence, *pixel, 91, 0);
+                return;
+            }
+            // The default map advertises only setup black and white (C-52);
+            // an allocated pixel does not become readable there.
+            if default_map && crate::color::default_map_rejects_pixel(*pixel) {
                 self.send_error(id, ERROR_VALUE, sequence, *pixel, 91, 0);
                 return;
             }
@@ -4240,6 +4441,8 @@ impl Server {
             match item {
                 TextItem::Font(shifted) => font = shifted,
                 TextItem::Text { chars, delta } => {
+                    // C-197: the delta moves the pen before this item's text.
+                    pen_x += delta;
                     for code in chars {
                         let Some(glyph) = font.text_glyph(u16::from(*code)) else {
                             continue;
@@ -4251,7 +4454,6 @@ impl Server {
                         });
                         pen_x += i32::from(glyph.advance);
                     }
-                    pen_x += delta;
                 }
             }
         }
@@ -4728,12 +4930,55 @@ impl Server {
         if let Err((code, bad)) = validate_value_mask(
             request.value_mask,
             GC_MASK_DEFINED,
-            SUPPORTED_GC,
+            SUPPORTED_GC_CREATE,
             frame.len(),
             16,
         ) {
             self.send_error(id, code, sequence, bad, 55, 0);
             return;
+        }
+        // C-192: the calculator's tile is a live 2x2 depth-24 pixmap supplied
+        // with `FillStyle=Tiled` on a depth-24 drawable.
+        if let Some(tile) = request.value_list.tile {
+            let admitted = request.value_list.fill_style == Some(1) && drawable_depth == 24;
+            if !admitted {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, tile, 55, 0);
+                return;
+            }
+            let Some(pixmap) = self.pixmaps.get(&tile) else {
+                self.send_error(id, ERROR_PIXMAP, sequence, tile, 55, 0);
+                return;
+            };
+            if pixmap.depth != 24 {
+                self.send_error(id, ERROR_MATCH, sequence, tile, 55, 0);
+                return;
+            }
+            if pixmap.width != 2 || pixmap.height != 2 {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, tile, 55, 0);
+                return;
+            }
+        }
+        // C-193: on a depth-24 drawable with `Solid` fill, admit exactly
+        // `LineWidth=2` with `CapStyle=Projecting` in the same create.
+        if request.value_mask & (GC_LINE_WIDTH | GC_CAP_STYLE) != 0 {
+            let (Some(width), Some(cap)) =
+                (request.value_list.line_width, request.value_list.cap_style)
+            else {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 55, 0);
+                return;
+            };
+            if cap > 3 || width > u32::from(u16::MAX) {
+                self.send_error(id, ERROR_VALUE, sequence, cap.max(width), 55, 0);
+                return;
+            }
+            if drawable_depth != 24
+                || width != 2
+                || cap != 3
+                || request.value_list.fill_style == Some(1)
+            {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, width, 55, 0);
+                return;
+            }
         }
         let font = match request.value_list.font {
             None | Some(0) => None,
@@ -4754,9 +4999,11 @@ impl Server {
             tile: request.value_list.tile,
             subwindow_mode: request.value_list.subwindow_mode,
             graphics_exposures: request.value_list.graphics_exposures,
+            line_width: request.value_list.line_width,
+            cap_style: request.value_list.cap_style,
         };
         let mut gc = Gc::default();
-        if let Err((code, bad)) = apply_gc_values(&mut gc, &values) {
+        if let Err((code, bad)) = apply_gc_values(&mut gc, &values, true) {
             self.send_error(id, code, sequence, bad, 55, 0);
             return;
         }
@@ -4832,6 +5079,8 @@ impl Server {
             tile: request.value_list.tile,
             subwindow_mode: request.value_list.subwindow_mode,
             graphics_exposures: request.value_list.graphics_exposures,
+            line_width: request.value_list.line_width,
+            cap_style: request.value_list.cap_style,
         };
         // A mask without GCFont leaves the GC's font alone; only a named
         // value replaces it, so an unrelated attribute change cannot turn a
@@ -4850,7 +5099,7 @@ impl Server {
         let Some(resource) = self.gcs.get_mut(&request.gc) else {
             return;
         };
-        if let Err((code, bad)) = apply_gc_values(&mut resource.gc, &values) {
+        if let Err((code, bad)) = apply_gc_values(&mut resource.gc, &values, false) {
             self.send_error(id, code, sequence, bad, 56, 0);
             return;
         }
@@ -5208,6 +5457,88 @@ impl Server {
         );
     }
 
+    /// `PolyRectangle` (67): the calculator's two-pixel button outline under
+    /// the C-193 line pair (C-195).
+    fn poly_rectangle(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_poly_rectangle_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 67, 0, error);
+                return;
+            }
+        };
+        let Some((gc, gc_clip)) = self.fill_gc(id, sequence, request.drawable, request.gc, 67)
+        else {
+            return;
+        };
+        // C-195 admits a depth-24 `InputOutput` window and the solid C-193
+        // line pair only.
+        let Some((depth, input_only, drawable_width, drawable_height)) = self
+            .windows
+            .get(&request.drawable)
+            .map(|window| (window.depth, window.input_only, window.width, window.height))
+        else {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 67, 0);
+            return;
+        };
+        if depth != 24
+            || input_only
+            || gc.fill_style != 0
+            || gc.line_width != 2
+            || gc.cap_style != 3
+        {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 67, 0);
+            return;
+        }
+        // Clamp the row expansion to the drawable and the GC clip's bounding
+        // box first.  A legal rectangle far outside the target would otherwise
+        // expand one run per row before the fill clips it away.
+        let drawable_width = i32::from(drawable_width);
+        let drawable_height = i32::from(drawable_height);
+        let mut limit_left = 0;
+        let mut limit_top = 0;
+        let mut limit_right = drawable_width;
+        let mut limit_bottom = drawable_height;
+        if let Some(clip) = gc_clip.as_ref() {
+            match clip.region.extents() {
+                Some(ext) => {
+                    limit_left = limit_left.max(ext.x.saturating_add(clip.x));
+                    limit_top = limit_top.max(ext.y.saturating_add(clip.y));
+                    limit_right = limit_right.min(
+                        (ext.right() + i64::from(clip.x)).clamp(0, i64::from(drawable_width))
+                            as i32,
+                    );
+                    limit_bottom = limit_bottom.min(
+                        (ext.bottom() + i64::from(clip.y)).clamp(0, i64::from(drawable_height))
+                            as i32,
+                    );
+                }
+                None => limit_right = 0,
+            }
+        }
+        // Each outline is the rectangle grown by one pixel on every side
+        // minus its interior inset by one.  For an interior at least one pixel
+        // wide and tall that is four disjoint blocks (two full rows top and
+        // bottom, two side strips), so the request materialises at most four
+        // rectangles instead of one run per source row.
+        let Some(runs) = ring_blocks(
+            &request.rectangles,
+            (limit_left, limit_top, limit_right, limit_bottom),
+        ) else {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.drawable, 67, 0);
+            return;
+        };
+        self.fill_drawable(
+            id,
+            sequence,
+            request.drawable,
+            &gc,
+            gc_clip.as_ref(),
+            67,
+            FillShape::WideRectangles(&runs),
+        );
+    }
+
     fn poly_fill_arc(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
         let request = match decode_poly_fill_arc_request(order, frame) {
             Ok(request) => request,
@@ -5330,6 +5661,13 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, gc_id, major, 0);
             return None;
         }
+        // C-194: a GC that bound the calculator's explicit tile never paints
+        // it; the refusal is not substituted with the foreground.  A Tiled
+        // GC without a tile stays the C-147 form (TC-247).
+        if gc.fill_style == 1 && gc.has_tile {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, gc_id, major, 0);
+            return None;
+        }
         Some((gc, region_clip))
     }
 
@@ -5347,6 +5685,10 @@ impl Server {
             return crate::region::Region::empty();
         };
         let geometry: Vec<crate::region::RegionRect> = match shape {
+            FillShape::WideRectangles(rectangles) => rectangles
+                .iter()
+                .map(|rect| crate::region::RegionRect::new(rect.x, rect.y, rect.width, rect.height))
+                .collect(),
             FillShape::Rectangles(rectangles) => rectangles
                 .iter()
                 .map(|rect| {
@@ -5433,39 +5775,57 @@ impl Server {
         };
         if let Some(window) = self.windows.get_mut(&drawable) {
             match shape {
-                FillShape::Rectangles(rectangles) => fill_rectangles(
-                    &mut window.pixels,
-                    window.width,
-                    window.height,
-                    gc,
-                    rectangles,
-                    covered,
-                    PIXEL_MASK,
-                ),
-                FillShape::Arcs(arcs) => fill_arcs(
-                    &mut window.pixels,
-                    window.width,
-                    window.height,
-                    gc,
-                    arcs,
-                    covered,
-                ),
-                FillShape::Polygon(points) => fill_polygon(
-                    &mut window.pixels,
-                    window.width,
-                    window.height,
-                    gc,
-                    points,
-                    covered,
-                    PIXEL_MASK,
-                ),
+                FillShape::WideRectangles(rectangles) => {
+                    fill_wide_rectangles(
+                        &mut window.pixels,
+                        window.width,
+                        window.height,
+                        gc,
+                        rectangles,
+                        covered,
+                        PIXEL_MASK,
+                    );
+                    self.host_draw_window_wide(drawable, rectangles);
+                }
+                FillShape::Rectangles(rectangles) => {
+                    fill_rectangles(
+                        &mut window.pixels,
+                        window.width,
+                        window.height,
+                        gc,
+                        rectangles,
+                        covered,
+                        PIXEL_MASK,
+                    );
+                    self.host_draw_window(drawable, rectangles);
+                }
+                FillShape::Arcs(arcs) => {
+                    fill_arcs(
+                        &mut window.pixels,
+                        window.width,
+                        window.height,
+                        gc,
+                        arcs,
+                        covered,
+                    );
+                    let damage: Vec<Rect> = arcs.iter().map(arc_bounding_rect).collect();
+                    self.host_draw_window(drawable, &damage);
+                }
+                FillShape::Polygon(points) => {
+                    fill_polygon(
+                        &mut window.pixels,
+                        window.width,
+                        window.height,
+                        gc,
+                        points,
+                        covered,
+                        PIXEL_MASK,
+                    );
+                    if let Some(rect) = polygon_bounds(points) {
+                        self.host_draw_window(drawable, &[rect]);
+                    }
+                }
             }
-            let damage: Vec<Rect> = match shape {
-                FillShape::Rectangles(rectangles) => rectangles.to_vec(),
-                FillShape::Arcs(arcs) => arcs.iter().map(arc_bounding_rect).collect(),
-                FillShape::Polygon(points) => polygon_bounds(points).into_iter().collect(),
-            };
-            self.host_draw_window(drawable, &damage);
             self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
             return;
         }
@@ -6189,7 +6549,59 @@ pub(crate) enum ImageReadError {
     Implementation,
 }
 
+/// Clipped block outline of each `PolyRectangle` rectangle.  A ring becomes at
+/// most four blocks (top, bottom, left, right), and coordinates above the
+/// signed 16-bit wire range stay intact until fill and damage computation
+/// (C-195).  `None` reports a zero-extent rectangle, which the request rejects.
+fn ring_blocks(
+    rectangles: &[xserver_wire::generated::core::RECTANGLE],
+    limits: (i32, i32, i32, i32),
+) -> Option<Vec<WideRect>> {
+    let (limit_left, limit_top, limit_right, limit_bottom) = limits;
+    let mut runs = Vec::new();
+    let mut push_block = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        let start_x = x0.max(limit_left);
+        let end_x = x1.min(limit_right);
+        let start_y = y0.max(limit_top);
+        let end_y = y1.min(limit_bottom);
+        if end_x > start_x && end_y > start_y {
+            runs.push(WideRect {
+                x: start_x,
+                y: start_y,
+                width: (end_x - start_x) as u32,
+                height: (end_y - start_y) as u32,
+            });
+        }
+    };
+    for rectangle in rectangles {
+        if rectangle.width == 0 || rectangle.height == 0 {
+            return None;
+        }
+        let left = i32::from(rectangle.x) - 1;
+        let top = i32::from(rectangle.y) - 1;
+        let right = i32::from(rectangle.x) + i32::from(rectangle.width) + 1;
+        let bottom = i32::from(rectangle.y) + i32::from(rectangle.height) + 1;
+        let inner_left = i32::from(rectangle.x) + 1;
+        let inner_top = i32::from(rectangle.y) + 1;
+        let inner_right = i32::from(rectangle.x) + i32::from(rectangle.width) - 1;
+        let inner_bottom = i32::from(rectangle.y) + i32::from(rectangle.height) - 1;
+        if rectangle.width <= 2 || rectangle.height <= 2 {
+            // The interior inset vanishes; the grown rectangle is solid.
+            push_block(left, top, right, bottom);
+        } else {
+            push_block(left, top, right, inner_top);
+            push_block(left, inner_bottom, right, bottom);
+            push_block(left, inner_top, inner_left, inner_bottom);
+            push_block(inner_right, inner_top, inner_right + 2, inner_bottom);
+        }
+    }
+    Some(runs)
+}
+
 enum FillShape<'a> {
+    /// `PolyRectangle` runs keep their unclipped coordinates until fill and
+    /// damage computation (C-195).
+    WideRectangles(&'a [WideRect]),
     Rectangles(&'a [Rect]),
     Arcs(&'a [Arc]),
     /// One closed path in drawable coordinates (C-159).
@@ -6208,7 +6620,7 @@ impl<'a> FillShape<'a> {
         match self {
             FillShape::Rectangles(rectangles) => Some(PixmapShape::Rectangles(rectangles)),
             FillShape::Arcs(arcs) => Some(PixmapShape::Arcs(arcs)),
-            FillShape::Polygon(_) => None,
+            FillShape::WideRectangles(_) | FillShape::Polygon(_) => None,
         }
     }
 }
@@ -6429,12 +6841,14 @@ struct GcValues {
     tile: Option<u32>,
     subwindow_mode: Option<u32>,
     graphics_exposures: Option<u32>,
+    line_width: Option<u32>,
+    cap_style: Option<u32>,
 }
 
 /// Validate and apply one GC value list atomically (C-147): invalid booleans
 /// and enums are `BadValue`, defined-but-unsupported values are
 /// `BadImplementation`.
-fn apply_gc_values(gc: &mut Gc, values: &GcValues) -> Result<(), (u8, u32)> {
+fn apply_gc_values(gc: &mut Gc, values: &GcValues, allow_tile: bool) -> Result<(), (u8, u32)> {
     let mut next = *gc;
     if let Some(value) = values.function {
         if value > 15 {
@@ -6464,7 +6878,23 @@ fn apply_gc_values(gc: &mut Gc, values: &GcValues) -> Result<(), (u8, u32)> {
         next.fill_style = value as u8;
     }
     if let Some(value) = values.tile {
-        return Err((ERROR_IMPLEMENTATION, value));
+        // Only `CreateGC` admits a tile, and only after resolving it (C-192).
+        if !allow_tile {
+            return Err((ERROR_IMPLEMENTATION, value));
+        }
+        next.has_tile = true;
+    }
+    if let Some(value) = values.line_width {
+        if value > u32::from(u16::MAX) {
+            return Err((ERROR_VALUE, value));
+        }
+        next.line_width = value as u16;
+    }
+    if let Some(value) = values.cap_style {
+        if value > 3 {
+            return Err((ERROR_VALUE, value));
+        }
+        next.cap_style = value as u8;
     }
     if let Some(value) = values.subwindow_mode {
         if value > 1 {
@@ -6809,5 +7239,50 @@ fn true_color_rgb(pixel: u32) -> RGB {
         red: channel(16),
         green: channel(8),
         blue: channel(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xserver_wire::generated::core::RECTANGLE;
+
+    #[test]
+    fn ring_blocks__bounds_an_intersecting_batch_to_block_rows() {
+        let rectangles = vec![
+            RECTANGLE {
+                x: 10,
+                y: -30000,
+                width: 20,
+                height: 65000,
+            };
+            512
+        ];
+        let blocks = ring_blocks(&rectangles, (0, 0, 60, 40)).expect("non-zero extents");
+        assert_eq!(blocks.len(), 2 * 512);
+        for block in blocks {
+            assert!(block.x >= 0 && block.y >= 0);
+            assert!(block.x + block.width as i32 <= 60);
+            assert!(block.y + block.height as i32 <= 40);
+        }
+    }
+
+    #[test]
+    fn ring_blocks__keeps_a_wide_start_coordinate() {
+        let rectangles = vec![RECTANGLE {
+            x: 4,
+            y: 32760,
+            width: 10,
+            height: 20,
+        }];
+        let blocks = ring_blocks(&rectangles, (0, 0, 24, 40000)).expect("non-zero extents");
+        assert_eq!(blocks.len(), 4);
+        assert!(
+            blocks.iter().any(|block| block.x == 3
+                && block.y == 32779
+                && block.width == 12
+                && block.height == 2),
+            "bottom block kept its wide origin: {blocks:?}"
+        );
     }
 }

@@ -152,6 +152,31 @@ pub fn levels_report_the_contracted_area() -> Result<(), String> {
                 && raw_events[1].area == shape::rect(5, 8, 1, 1),
             "{order:?} RawRectangles report {raw_events:?}"
         );
+
+        // Different Y bands keep ascending YX order, never overlap and set
+        // `more` on every event except the last (C-80).
+        fill(
+            &mut client,
+            &mut server,
+            pixmap,
+            gc,
+            &[(2, 4, 2, 2), (2, 12, 2, 2)],
+        )?;
+        let events = damage_events(&mut server, &mut client);
+        let raw_events: Vec<&wire::DamageEvent> = events
+            .iter()
+            .filter(|event| event.damage == monitors[&0])
+            .collect();
+        ensure!(
+            raw_events.len() == 2
+                && raw_events[0].area == shape::rect(2, 4, 2, 2)
+                && raw_events[1].area == shape::rect(2, 12, 2, 2)
+                && raw_events[0].more
+                && !raw_events[1].more
+                && i32::from(raw_events[0].area.y) + i32::from(raw_events[0].area.height)
+                    <= i32::from(raw_events[1].area.y),
+            "{order:?} multi-band RawRectangles {raw_events:?}"
+        );
     }
     Ok(())
 }

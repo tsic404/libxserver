@@ -54,6 +54,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "CopyArea", major_opcode: Some(62), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyLine", major_opcode: Some(65), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolySegment", major_opcode: Some(66), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "PolyRectangle", major_opcode: Some(67), minor_opcode: None, codec_only: true },
     RequestCodec { name: "FillPoly", major_opcode: Some(69), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyFillRectangle", major_opcode: Some(70), minor_opcode: None, codec_only: true },
     RequestCodec { name: "PolyFillArc", major_opcode: Some(71), minor_opcode: None, codec_only: true },
@@ -257,6 +258,15 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
             RequestCodec { name: "GetIndicatorState", major_opcode: None, minor_opcode: Some(12), codec_only: true },
             RequestCodec { name: "GetNamedIndicator", major_opcode: None, minor_opcode: Some(15), codec_only: true },
             RequestCodec { name: "PerClientFlags", major_opcode: None, minor_opcode: Some(21), codec_only: true },
+        ],
+    },
+    ExtensionCodec {
+        xname: "XTEST",
+        name: "Test",
+        major_version: 2,
+        minor_version: 2,
+        requests: &[
+            RequestCodec { name: "FakeInput", major_opcode: None, minor_opcode: Some(2), codec_only: true },
         ],
     },
 ];

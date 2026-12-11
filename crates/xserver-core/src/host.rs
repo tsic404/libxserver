@@ -278,7 +278,17 @@ impl HostState {
     }
 
     pub fn push_upsert(&mut self, surface: SurfaceId, upsert: Upsert) {
+        // A queued HIDE means this surface was unmapped before the new
+        // mapping.  Keep that notification ahead of the UPSERT so the host
+        // can invalidate per-mapping state (focus, generation) instead of
+        // mistaking a remap for the previous mapping.
+        let pending_hide = self.events.iter().any(
+            |event| matches!(event, HostEvent::Hide { surface: queued } if *queued == surface),
+        );
         self.drop_surface_events(surface, true);
+        if pending_hide {
+            self.events.push_back(HostEvent::Hide { surface });
+        }
         self.events.push_back(HostEvent::Upsert { surface, upsert });
         if let Some(surface) = self.surfaces.get_mut(&surface) {
             surface.damage.clear();
@@ -503,4 +513,51 @@ fn union_damage(left: Damage, right: Damage) -> Option<Damage> {
         width,
         height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_upsert__keeps_a_queued_hide_ahead_of_the_remap() {
+        let mut host = HostState::new(Limits::default(), true);
+        let id = host
+            .register_surface(
+                7,
+                SurfaceRect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 10,
+                },
+                0,
+                false,
+                None,
+            )
+            .expect("surface registered");
+        let upsert = Upsert {
+            rect: SurfaceRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            },
+            stacking: 0,
+            is_override_redirect: false,
+            transient: None,
+        };
+        host.push_upsert(id, upsert);
+        let _ = host.events.pop_front();
+        host.push_hide(id);
+        host.push_upsert(id, upsert);
+        assert!(
+            matches!(host.events[0], HostEvent::Hide { surface } if surface == id),
+            "queued hide must precede the remap"
+        );
+        assert!(
+            matches!(host.events[1], HostEvent::Upsert { surface, .. } if surface == id),
+            "remap must follow the consumed hide"
+        );
+    }
 }

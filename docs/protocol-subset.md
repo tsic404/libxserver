@@ -43,11 +43,25 @@ TC-277, TC-278), including the core font addendum at the same commit
 (C-157; AC-161; TC-265–TC-266), and the ADR-007
 same-depth `CopyArea` landing at
 `tsic/libxserver-design@5134bd419acd1f7413d17807fca24a83d514cc9a`
-(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293), and the ADR-010 fixed
+(C-13, C-146–C-148; AC-147, AC-186; TC-246, TC-293), the ADR-010 fixed
 application request coverage at
 `tsic/libxserver-design@6dd3de4ef78e6fb6898ad548e002f993ae485abe`
 (C-13, C-51, C-53, C-62, C-72, C-76, C-126–C-127, C-138, C-147, C-157, C-178;
-C-198–C-207; AC-203–AC-210, TC-315–TC-325).
+C-198–C-207; AC-203–AC-210, TC-315–TC-325), and the input tooling addendum at
+`tsic/libxserver-design@0407d9ffd73e874a681c9a8425161d6811108366`
+(C-179–C-186; AC-187–AC-193; TC-294–TC-304) for the fixed core keyboard
+reads, the opt-in XTEST 2.1 subset and the combined group lock, the
+default-map color addendum at
+`tsic/libxserver-design@91236c74769d21b317abb4e2830a84175a6d06c2`
+(C-93, C-187–C-189; AC-194–AC-196; TC-305–TC-307), and the calculator core
+addendum at
+`tsic/libxserver-design@55d1b24d1ceaf770a5d3807b1eb017051391eb55`
+(C-190–C-197; AC-197–AC-202; TC-308–TC-314) for the `XYBitmap` upload, the
+bounded tile and line-pair GC forms, `PolyRectangle` and the shipped Symbol
+face, and ADR-011 wide DAMAGE (accepted) at
+`tsic/libxserver-design@5bf9e3da8452df2fb8db383c9249f46805728a32`
+(C-73, C-74, C-76, C-79–C-83, C-195; AC-76, AC-78–AC-79, AC-201; TC-313,
+TC-326–TC-328).
 
 The G13 glyph, GTK4 software-presentation and close-accounting landing is
 declared at
@@ -113,15 +127,15 @@ design-contract change, not an implementation detail.
 | `SetInputFocus` | 42 | `None`, `PointerRoot`, or a viewable window with revert `None`/`PointerRoot`/`Parent`; `BadImplementation` while the seat is inactive |
 | `GetInputFocus` | 43 | Current focus and revert policy; `None`/`None` while the seat is inactive |
 | `QueryKeymap` | 44 | 32 bytes of pressed keycodes; all zero while the seat is inactive |
-| `OpenFont` | 45 | Resolves the alias `fixed`/`8x13`/`7x13bold`/`cursor`, the canonical XLFD name, or a `*`/`?` pattern against the shipped bitmap catalog; a name with no match gives `BadName` and claims no XID (C-157) |
+| `OpenFont` | 45 | Resolves the alias `fixed`/`8x13`/`7x13bold`/`cursor`, the canonical XLFD name, or a `*`/`?` pattern against the shipped bitmap catalog, including the Symbol face by pattern or full name with ASCII case folding; a name with no match gives `BadName` and claims no XID (C-157, C-196) |
 | `CloseFont` | 46 | Retires the font ID; a live GC keeps drawing the catalog glyphs it already references, and an unknown ID is `BadFont` (C-157) |
-| `QueryFont` | 47 | Reports the catalog `CHARINFO` bounds, metrics, default character and glyph list for a live font ID or a GC whose font is set; a non-fontable operand is `BadFont` (C-157) |
+| `QueryFont` | 47 | Reports the catalog `CHARINFO` bounds, metrics, default character and glyph list for a live font ID or a GC whose font is set, including the pinned `symb12.bdf` Symbol face (ascent 11, descent 3, default byte 0x20); a non-fontable operand is `BadFont` (C-157, C-196) |
 | `ListFonts` | 49 | Names the shipped catalog entries whose canonical name or alias matches the pattern, capped by `max_names`; the reply is a bounded `STR` list and adds no runtime font listing service (C-8, C-157) |
 | `ListFontsWithInfo` | 50 | No fonts: exactly one 60-byte terminator with `name_len = 0` |
 | `CreatePixmap` | 53 | Depths 1, 4, 8, 24 and 32, storage initialized to zero, `BadAlloc` over the configured budget; another depth with valid operands is `BadValue` (C-36, C-61) |
 | `FreePixmap` | 54 | Release the resource; a second free of a retired XID is `BadPixmap` |
-| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`, `GraphicsExposures`, `FillStyle=Solid`/`Tiled`, `Font` naming a live font or `None`, and `SubwindowMode=ClipByChildren`; explicit tiles, other fill styles and `IncludeInferiors` are `BadImplementation`, and a missing font is `BadFont`; the GC binds the drawable's depth and may outlive that drawable (C-147, C-157) |
-| `ChangeGC` | 56 | Same values with the same validation, plus `GCClipMask=None`: it clears either a rectangle or a region clip without altering the clip origin unless a supported field changes it, and commits the full mask atomically (C-147, C-201). A nonzero mask naming a missing or wrong-type pixmap is `BadPixmap`, a pixmap of another depth is `BadMatch`, a live mask is `BadImplementation`, and undefined mask bits are `BadValue` |
+| `CreateGC` | 55 | `Function`, `PlaneMask`, `Foreground`, `Background`, `GraphicsExposures`, `FillStyle=Solid`/`Tiled`, `Font` naming a live font or `None`, and `SubwindowMode=ClipByChildren`; a depth-24 drawable may also bind one live same-screen 2×2 depth-24 pixmap with `FillStyle=Tiled`, and admit `LineWidth=2` with `CapStyle=Projecting` under `Solid` fill, while other tile sizes, depth-24-external draws, other defined line forms and undefined enum or mask values are `BadImplementation`, `BadMatch` or `BadValue` as C-147 requires; a missing font is `BadFont`; the GC binds the drawable's depth and may outlive that drawable (C-147, C-157, C-192–C-194) |
+| `ChangeGC` | 56 | Same values with the same validation, plus `GCClipMask=None`: it clears either a rectangle or a region clip without altering the clip origin unless a supported field changes it, and commits the full mask atomically (C-147, C-201). The depth-24 tile and line pair remain CreateGC-only, so `ChangeGC` refuses both. A nonzero mask naming a missing or wrong-type pixmap is `BadPixmap`, a pixmap of another depth is `BadMatch`, a live mask is `BadImplementation`, and undefined mask bits are `BadValue` |
 | `SetClipRectangles` | 59 | Replaces the GC clip with the rectangle union at a signed drawable-relative origin; an empty list suppresses all output and overlaps add no extra writes (C-200). Accepts `Unsorted`, `YSorted`, `YXSorted` and `YXBanded`; an undefined ordering is `BadValue`, a list in the wrong order is `BadMatch`, and a missing, foreign or wrong-type GC is `BadGC` |
 | `FreeGC` | 60 | Release the resource |
 | `ClearArea` | 61 | Zero width or height denotes the full interior; a `BackgroundPixmap=None` window changes no pixels and `exposures=false` sends no event; `exposures=true` generates the ordinary `Expose` batch (C-54) |
@@ -129,15 +143,18 @@ design-contract change, not an implementation detail.
 | `PolyLine` | 65 | Thin lines on depth-24 `InputOutput` windows and pixmaps with a matching GC: `Origin` coordinates, solid lines, `Butt` caps, zero width, `GX` functions, plane mask and every effective clip; successive segments join at a shared vertex once, and a closed path keeps the closing vertex once; fewer than two points writes nothing (C-198). Missing or wrong-type drawables, unavailable or foreign GCs, `InputOnly` and GC depth mismatch give `BadDrawable`, `BadGC` and `BadMatch`; `Previous`, other matching depths and `BadLength` frames give `BadImplementation` or `BadLength`, and an undefined coordinate mode is `BadValue` (C-199) |
 | `PolySegment` | 66 | The same thin-line coverage for independent segments drawn in list order, repeating writes where segments intersect; an empty list writes nothing (C-198, C-199) |
 | `FillPoly` | 69 | Solid polygon fills on depth-24 `InputOutput` windows: `Origin` coordinates, all 16 GX functions, plane mask, foreground, child stacking, effective window clip and the GC region clip; `Complex`, `Nonconvex` and `Convex` are hints only and use the same scanline coverage; a pixmap of any depth and `Previous` coordinates answer `BadImplementation`, an out-of-range shape or coordinate mode is `BadValue`, and a rejected request changes no pixel, DAMAGE or frame (C-13, C-159) |
+| `PolyRectangle` | 67 | Two-pixel solid outlines on depth-24 `InputOutput` windows for the `LineWidth=2` + `CapStyle=Projecting` solid GC: each rectangle grown by one pixel per side minus its interior inset by one, visited in list order once per rectangle under the GC function, plane mask, clipping and damage; a partial record is `BadLength`, a wrong-depth GC or `InputOnly` is `BadMatch`, and a pixmap destination, another line form or a zero extent is `BadImplementation` (C-195) |
 | `PolyFillRectangle` | 70 | Clipped fills in request order, all 16 GX functions, plane mask, mapped `InputOutput` children clip the parent; depth-1 fills use plane-mask bit 0 and the foreground bit (C-46); at depths 4, 8 and 32 the low depth bits of foreground and plane mask apply (C-13) |
 | `PolyFillArc` | 71 | `ArcPieSlice` solid fills under the same GC and clipping rules, including depth-1 bitmaps; `angle2` is the signed extent, so `angle1=5760` with `angle2=23040` fills the whole depth-24 ellipse (C-57); depths 4, 8 and 32 do not gain support and answer `BadImplementation` |
-| `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile and depth-1 `ZPixmap` on a depth-1 pixmap, with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127, C-202); the depth-1 form writes the supplied bits through the GC function and low plane-mask bit without GC color mapping. The depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51); other planar and depth-1 packed forms are `BadImplementation`, and a depth mismatch or nonzero `left-pad` is `BadMatch` |
+| `PutImage` | 72 | `ZPixmap` at depths 4, 8, 24 and 32 in every profile and depth-1 `ZPixmap` on a depth-1 pixmap, with `left-pad=0` and a payload of padded row size times height, translated under the GC and destination clipping (C-126, C-127, C-202), the depth-1 form writing through the GC function and low plane-mask bit without GC color mapping; `XYBitmap` with one depth-1 plane into a depth-1 or depth-24 pixmap maps 1 to the GC foreground and 0 to the background under the function, plane mask, bounds and GC clip, with a nonzero left pad below the scanline pad, a window or another depth answering `BadImplementation` and a full pad, source depth or GC depth `BadMatch` (C-190, C-191); the depth-1 `XYPixmap` 48×32 startup upload at (0, 0) is unchanged (C-51), and other planar or depth-1 packed uploads are `BadImplementation` |
 | `GetImage` | 73 | Viewable windows and pixmaps; `ZPixmap` at depth 24 and at depths 4, 8 and 32 (one byte per pixel for 4/8, four for 32, zero-padded 32-bit rows, visual `None`, high bits zero), and `BadImplementation` at depth 1; `XYBitmap` only at depth 1, returning depth 1 with visual `None` and zero-padded 32-bit scanlines; `XYPixmap` is `BadImplementation` at every depth; rectangle fully on screen for windows, `plane_mask` applied (bit 0 gates depth-1 reads), child subtree and border bands composed, data always LSBFirst |
-| `PolyText8` | 74 | Draws glyph ink from the GC or font-shift font under the GC function, plane mask, drawable depth, child/shape clip and GC region clip; each item advances by its glyph widths plus its signed delta, and a truncated item list is `BadLength` before any pixel changes (C-157) |
+| `PolyText8` | 74 | Draws glyph ink from the GC or font-shift font under the GC function, plane mask, drawable depth, child/shape clip and GC region clip; each item's signed delta moves the pen before its text and each glyph advances by its width, a missing Symbol byte uses the default glyph, and a truncated item list is `BadLength` before any pixel changes (C-157, C-197) |
 | `ImageText8` | 76 | Fills the font cell (`ascent + descent` high, overall advance wide) with the GC background, then paints the glyph ink with the GC foreground under the same clip and damage rules; an invalid or fontless GC is `BadFont` (C-157) |
 | `CreateColormap` | 78 | `AllocNone` on the advertised TrueColor visual for a live window; the map is never installed and emits no event; illegal allocation or an unadvertised visual is `BadValue`/`BadMatch`, an invalid or used ID is `BadIDChoice` (C-149) |
 | `FreeColormap` | 79 | Frees a live client map, clearing every surviving window with one `ColormapNotify` per `ColormapChange` subscriber; the setup default free is a no-op; missing or wrong-type maps are `BadColor` (C-152, C-153) |
-| `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts its advertised pixels, a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
+| `AllocColor` | 84 | Rounds each `CARD16` component to the nearest eight-bit channel, packs the C-60 masks with a zero high byte, and replies with red@8, green@10, blue@12, a two-byte pad and the pixel@16; only the setup default map is accepted, a wrong-type XID is `BadColor`, a live `CreateColormap` map is `BadImplementation`, a complete frame of the wrong size is `BadLength`, and the request assigns no cell or XID and emits no event (C-187, C-189) |
+| `AllocNamedColor` | 85 | Matches the name bytes exactly against the locked X.Org rgb 1.1.0 table with ASCII case folding and preserved spaces, then returns the pixel with exact and visual RGB; an empty or unlisted name is `BadName`, a `name_len` inconsistent with the padded frame is `BadLength`, the default map is the only accepted map, and the request assigns nothing and emits no event (C-188, C-189) |
+| `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts only setup black and white (an allocated pixel is still `BadValue`), a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
 | `CreateGlyphCursor` | 94 | Builds a cursor from the source glyph and optional mask glyph with `BadFont` for a missing font and `BadValue` for an undefined glyph; the rejected create claims no XID (C-157) |
 | `FreeCursor` | 95 | Retires the cursor ID while images bound to it stay live, and an ID reuse does not retarget an older binding (C-206); a missing cursor is `BadCursor` |
 | `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
@@ -145,12 +162,31 @@ design-contract change, not an implementation detail.
 | `ListExtensions` | 99 | Registered names in bytewise name order |
 | `GetKeyboardMapping` | 101 | Reads `count` keycodes from `first_keycode`; both the first keycode and the span stay in 8-255. One reply with `keysyms_per_keycode` 2 gives the C-90-C-91 symbols in level order and `NoSymbol` for absent slots; the length is twice the count, and a zero count returns no symbols. A wrong size is `BadLength`; a bad first keycode or span is `BadValue` naming that operand. The read changes no state and emits no event, and `ChangeKeyboardMapping` stays out (C-180) |
 | `GetPointerMapping` | 117 | One 40-byte reply naming the single seat's X button map in wire order: `map_len` 5 with buttons 1 through 5 mapped to themselves, padded to one 8-byte list block. The read changes no state and emits no event, and the seat has no remapping request (C-172) |
-| `GetModifierMapping` | 119 | One 48-byte reply with `keycodes_per_modifier` 2 and length 4: the eight C-89 rows follow Shift, Lock, Control and Mod1 through Mod5 with ascending keycodes and zero padding. The read changes no state and emits no event, and `SetModifierMapping` stays out (C-179) |
+| `GetModifierMapping` | 119 | One 48-byte reply with `keycodes_per_modifier` 2 and length 4: the eight C-89 rows follow Shift, Lock, Control and Mod1 through Mod5 with ascending keycodes and zero padding. The read works in every profile, before or during seat input, changes no state and emits no event, and `SetModifierMapping` stays out (C-179) |
 
 `ListExtensions` replies are written by the extension registry because the
 upstream schema describes the reply as a list of variable-length `STR`
 records; `ListFonts` writes the same shape from the shipped catalog. All
 other selected replies are generated.
+
+### Core keyboard reads
+
+`GetModifierMapping` and `GetKeyboardMapping` describe one fixed keyboard in
+every profile. Keycodes span the inclusive 8–255 range from setup; the two
+reads share the C-89–C-91 symbols and modifier bits the XKB map reports, so a
+client that never negotiates XKB still finds the same keyboard. Neither read
+is gated on the seat being active, and neither accepts a write.
+
+### Default-map color allocation
+
+`AllocColor` and `AllocNamedColor` answer on the setup default map in every
+profile. Numeric components round to the nearest eight-bit channel of the
+C-60 visual and are packed under its masks with a zero high byte; named
+colors come from the locked X.Org rgb 1.1.0 `rgb.txt` table, matched by exact
+bytes with ASCII case folding and preserved spaces, and scale by 257. Both
+replies carry 32 bytes with zero extra length. Neither request reserves a
+cell or XID, changes a map, window or drawable, or emits an event, and the
+default map's `QueryColors` still answers `BadValue` for an allocated pixel.
 
 ## Events
 
@@ -265,11 +301,12 @@ state. Unmatched releases are ignored.
   `GetImage`, `XYPixmap`, and `ZPixmap` at depth 1 -> `BadMatch` or
   `BadImplementation` as applicable; `XYBitmap` on depths other than 1 and a
   `CreatePixmap` depth outside 1/4/8/24/32 -> `BadValue`.
-- Reparent/other visuals, colormap installation and color
-  allocation (`InstallColormap`, `AllocColor`, `AllocColorCells`), bitmap
-  backgrounds, `Prepend`/`Append` property modes, font loading, keyboard
-  mapping requests, pointer warping, passive grabs, and cursor objects are
-  outside the subset.
+- Reparent/other visuals, colormap installation, cell allocation and color
+  writes (`InstallColormap`, `AllocColorCells`, `StoreColors`), any color
+  allocation on a client-created map, bitmap backgrounds,
+  `Prepend`/`Append` property modes, font loading,
+  `SetModifierMapping`, `ChangeKeyboardMapping`, pointer remapping, pointer
+  warping, passive grabs, and cursor objects are outside the subset.
 - No host callbacks, re-entry, threads, GPU sharing, or stable release ABI.
 
 ## Extensions
@@ -280,8 +317,8 @@ state. Unmatched releases are ignored.
 - `xsv_config` version 2 appends `enabled_extensions`. `0` selects core-only;
   bits `0x1` (XC-MISC), `0x2` (SHAPE), `0x4` (RENDER), `0x8` (XFIXES plus
   DAMAGE as a pair), `0x10` (Present with Generic Events), `0x20`
-  (XKEYBOARD), `0x40` (RANDR), `0x80` (MIT-SHM) and `0x100` (XInput 2.0) are
-  selectable; unknown
+  (XKEYBOARD), `0x40` (RANDR), `0x80` (MIT-SHM), `0x100` (XInput 2.0) and
+  `0x200` (XTEST 2.1) are selectable; unknown
   bits or selections this artifact does not link return `XSV_INVALID` without
   creating an instance. Version 1 records keep their v0 behavior and ignore
   trailing bytes. The profile is fixed per instance.
@@ -548,7 +585,13 @@ error 0.
   `RegionExtents` (18) writes the tight bounding rectangle or an empty region.
 - `FetchRegion` (19) returns tight extents and nonoverlapping YX-banded
   rectangles, with two four-byte reply units per rectangle and no separate
-  count. An empty region has zero extents and no rectangles.
+  count. An empty region has zero extents and no rectangles. Exact extents and
+  rectangles are kept when every origin and span fits. Otherwise one
+  enclosing rectangle carries the same extents, moving only a minimum axis
+  coordinate above 32767 back to 32767 and keeping both far edges; the region
+  resource itself keeps the exact logical set. If either enclosing span
+  exceeds 65535, the request is `BadImplementation` and the region is
+  unchanged.
 - `SetGCClipRegion` (20) stores a snapshot of the region with a signed origin,
   or `None` to remove it. Core fills intersect that clip, translated by the
   origin, with drawable bounds, child visibility, and the effective SHAPE
@@ -592,7 +635,12 @@ The pair selection also registers `DAMAGE` (major 1, minor 1) with
   wait for frame presentation. Events carry the recipient's byte order and
   sequence, the watched and monitor XIDs, level and more bit, drawable-local
   `area`, screen-relative interior `geometry` for windows, `(0, 0)` origin for
-  pixmaps, and one timestamp per report.
+  pixmaps, and one timestamp per report. If every logical report rectangle has
+  an expressible origin and extent, those exact YX-banded rectangles and their
+  `more` bits are kept. Otherwise one enclosing rectangle carries the tight
+  bounds, moving only a minimum axis coordinate above 32767 back to 32767 and
+  keeping both far edges; it may include pixels outside the effective draw
+  clip, and that single event clears `more`.
 - Absent, foreign, or wrong-type monitor IDs yield `BadDamage`; missing or
   wrong-type drawables yield `BadDrawable`; `InputOnly` drawables yield
   `BadMatch`; undefined levels yield `BadValue`.
@@ -634,11 +682,14 @@ offset 0 (`StateNotify`, subtype 2 in the event data byte) and error offset 0
   `GetMap` returns the requested full or sliced components with matching
   counts and zero payloads for actions, behaviors, explicit components and
   virtual modifiers.
-- `GetNames` reports `KeyTypeNames`, `GroupNames` (Group 1 is
-  `English (US)`) and `KeyNames` (8–255; mapped keys use `K` plus three
+- `GetNames` reports `KeyTypeNames`, `KTLevelNames`, `GroupNames` (Group 1
+  is `English (US)`) and `KeyNames` (8–255; mapped keys use `K` plus three
   decimal digits, unmapped keys four zero bytes) from the shared atom table.
-  Other defined bits are cleared in the reply, and undefined request bits
-  yield `BadValue`.
+  Requested level names keep `nTypes=4` and `nKTLevels=7` with `CARD8` counts
+  `1, 2, 2, 2` matching the `GetMap` type widths and atoms `Any`, `Base`/
+  `Shift`, `Base`/`Caps`, `Base`/`Number`; without the level bit
+  `nKTLevels=0` and no level data returns. Other defined bits are cleared in
+  the reply, and undefined request bits yield `BadValue`.
 - `GetControls` reports one group, wrap-into-range, no enabled controls or
   repeating keys, and `mouseKeysDfltBtn=1`. `GetCompatMap` returns no
   interpretations and one zero modifier record per selected group when
@@ -664,6 +715,43 @@ offset 0 (`StateNotify`, subtype 2 in the event data byte) and error offset 0
   `KeyRelease` with the keycode, `ButtonPress`/`ButtonRelease` with the button
   number). A seat cancellation reports a zero cause. The fixed keyboard never
   emits `NewKeyboardNotify` or `MapNotify`, and selection never replays state.
+
+## XTEST 2.1 input tooling
+
+`xsv_config` version 2 with `XSV_EXTENSION_XTEST` (`0x200`) registers standard
+`XTEST` at 2.1, independently of every other bit. Version 1 records and a
+clear bit advertise no XTEST. It reserves no ordinary event or error code and
+adds no Generic Event dependency. A selection whose two handlers are not both
+present returns `XSV_INVALID` without creating an instance.
+
+- `GetVersion` (0) takes the fixed eight-byte frame and reports 2.1 for every
+  well-framed offer; no exchange is required before `FakeInput`.
+- `FakeInput` (2) is void and takes exactly one 36-byte core event
+  description. `CompareCursor` (1), `GrabControl` (3) and unknown minors are
+  `BadRequest`; a complete frame of any other size, including a two-event
+  request, is `BadLength`.
+- `KeyPress`/`KeyRelease` accept keycodes 8–255, and
+  `ButtonPress`/`ButtonRelease` accept buttons 1–5. Keys and buttons ignore
+  the root and coordinate operands.
+- `MotionNotify` detail 0 is absolute and detail 1 is a signed offset from the
+  committed pointer; both clamp to the screen. Motion accepts the setup root
+  or `None`, a missing root is `BadWindow` and a live non-root is `BadValue`.
+- A nonzero `time` is a delay and is `BadValue`, as is any unsupported type,
+  button, keycode, motion detail or operand, with that operand as the bad
+  value.
+- Only an active, non-cancelling seat accepts input; otherwise the request is
+  `BadAccess` and leaves the seat unchanged. A host that admits no queued
+  input refuses with `BadAlloc` before any state change.
+- Accepted input commits immediately in request order on the shared X seat:
+  core events carry no synthetic bit, host and XTEST input see the same
+  pointer and pressed state, repeated presses and unmatched releases emit
+  nothing, and closing the sender does not release a held control. Seat
+  cancellation releases held controls; activation never restores them.
+- With `XKEYBOARD` also selected, `LatchLockState` (5) joins the XKB request
+  set. After the normal 1.0 exchange it accepts exactly `lockGroup=True` with
+  `groupLock=0`, `latchGroup=False` and zero `affectModLocks`/`affectModLatches`
+  as a void no-op; any other operand is `BadValue`. Without the XTEST bit the
+  minor stays outside the set and answers `BadRequest`.
 
 ## RANDR 1.6
 

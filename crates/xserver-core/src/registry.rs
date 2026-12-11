@@ -26,6 +26,7 @@ pub enum ExtensionKind {
     Randr,
     Shm,
     XInput,
+    XTest,
 }
 
 impl ExtensionKind {
@@ -56,11 +57,13 @@ impl ExtensionKind {
             Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
             Self::Present => minors.iter().all(|minor| *minor <= 4),
             // The selection is all-or-nothing: a gap in the admitted requests
-            // refuses the profile (C-85, C-86, C-114, C-115).
+            // refuses the profile (C-85, C-86, C-186, C-114, C-115).  Minor 5
+            // joins it only when XTEST is selected too.
             Self::Xkb => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [0, 1, 4, 6, 8, 10, 12, 13, 15, 17, 21, 24]
+                    || declared == [0, 1, 4, 5, 6, 8, 10, 12, 13, 15, 17, 21, 24]
             }
             Self::Randr => {
                 let mut declared = minors.to_vec();
@@ -78,6 +81,12 @@ impl ExtensionKind {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [1, 40, 42, 45, 46, 47, 48, 51, 52, 59]
+            }
+            // XTEST declares exactly its two admitted requests (C-181, C-182).
+            Self::XTest => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 2]
             }
         }
     }
@@ -217,6 +226,24 @@ pub fn xkb_extension() -> ExtensionDescriptor {
     descriptor.minor_version = 0;
     descriptor.event_range = 1;
     descriptor.error_range = 1;
+    descriptor
+}
+
+/// The same read subset plus `LatchLockState` (minor 5), which only the
+/// combined `xkb` + `xtest` selection admits (C-186).
+pub fn xkb_extension_with_latch_lock_state() -> ExtensionDescriptor {
+    let mut descriptor = xkb_extension();
+    descriptor.request_minors.push(5);
+    descriptor
+}
+
+/// The XTEST 2.1 subset (C-181, C-182): `GetVersion` (0) and `FakeInput` (2).
+/// It adds no ordinary event or error codes and reports 2.1 even though the
+/// locked XML declares 2.2, because only the 2.1 core-event layout is served.
+pub fn xtest_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new("XTEST", &[0, 2], ExtensionKind::XTest);
+    descriptor.major_version = 2;
+    descriptor.minor_version = 1;
     descriptor
 }
 

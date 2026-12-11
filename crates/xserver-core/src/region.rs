@@ -6,6 +6,24 @@
 //! operation has one representation.  Coordinates are window-interior
 //! relative and may be negative.
 
+/// Project a rectangle into the signed 16-bit origin and unsigned extent a
+/// wire RECTANGLE can express.  A representable origin keeps its full extent;
+/// an origin outside the signed range is moved to the nearest representable
+/// origin and widened to cover the same far edge.  Callers union the result and
+/// report its YX-banded rectangles so shifted projections never overlap.
+pub(crate) fn wire_rect(rect: RegionRect) -> Option<RegionRect> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let x0 = rect.x.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    let y0 = rect.y.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    let x1 = rect.x.saturating_add(rect.width as i32);
+    let y1 = rect.y.saturating_add(rect.height as i32);
+    let width = (x1 - x0).clamp(0, i32::from(u16::MAX)) as u32;
+    let height = (y1 - y0).clamp(0, i32::from(u16::MAX)) as u32;
+    Some(RegionRect::new(x0, y0, width, height))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionRect {
     pub x: i32,

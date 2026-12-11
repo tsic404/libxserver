@@ -8,7 +8,7 @@
 //! `BadRequest` without touching the session.
 
 use xserver_wire::generated::core::{
-    ERROR_ACCESS, ERROR_ATOM, ERROR_MATCH, ERROR_REQUEST, ERROR_VALUE,
+    ERROR_ACCESS, ERROR_ATOM, ERROR_LENGTH, ERROR_MATCH, ERROR_REQUEST, ERROR_VALUE,
 };
 use xserver_wire::generated::extension::{
     decode_get_controls_request, decode_get_indicator_state_request,
@@ -84,10 +84,21 @@ const AFFECT_EVENT_TYPES: u16 = 0x0FFF;
 
 /// `NameDetail` bits (C-93).
 const NAME_KEY_TYPE_NAMES: u32 = 1 << 6;
-const NAME_GROUP_NAMES: u32 = 1 << 12;
+const NAME_KT_LEVEL_NAMES: u32 = 1 << 7;
 const NAME_KEY_NAMES: u32 = 1 << 9;
+const NAME_GROUP_NAMES: u32 = 1 << 12;
 const NAME_DETAILS: u32 = 0x3FFF;
-const AVAILABLE_NAMES: u32 = NAME_KEY_TYPE_NAMES | NAME_GROUP_NAMES | NAME_KEY_NAMES;
+const AVAILABLE_NAMES: u32 =
+    NAME_KEY_TYPE_NAMES | NAME_KT_LEVEL_NAMES | NAME_GROUP_NAMES | NAME_KEY_NAMES;
+
+/// Level names per fixed type in C-92 order; each row matches that type's
+/// `numLevels` (C-93).
+const LEVEL_NAMES: [&[&[u8]]; 4] = [
+    &[b"Any"],
+    &[b"Base", b"Shift"],
+    &[b"Base", b"Caps"],
+    &[b"Base", b"Number"],
+];
 
 /// `PerClientFlag` bits (C-97).
 const PCF_DETECTABLE_AUTOREPEAT: u32 = 1 << 0;
@@ -489,9 +500,13 @@ impl Server {
         minor: u16,
         frame: &[u8],
     ) {
-        if !REQUEST_MINORS
-            .iter()
-            .any(|value| u16::from(*value) == minor)
+        // Minor 5 exists only while the combined `xkb` + `xtest` profile is
+        // selected and its descriptor declares it (C-186).
+        let latch_lock_state = minor == 5 && self.xkb_offers_latch_lock_state();
+        if !latch_lock_state
+            && !REQUEST_MINORS
+                .iter()
+                .any(|value| u16::from(*value) == minor)
         {
             self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
             return;
@@ -517,7 +532,68 @@ impl Server {
             15 => self.xkb_get_named_indicator(id, order, sequence, opcode, minor, frame),
             17 => self.xkb_get_names(id, order, sequence, opcode, minor, frame),
             24 => self.xkb_get_device_info(id, order, sequence, opcode, minor, frame),
+            5 => self.xkb_latch_lock_state(id, order, sequence, opcode, minor, frame),
             _ => self.xkb_per_client_flags(id, order, sequence, opcode, minor, frame),
+        }
+    }
+
+    /// Only the combined `xkb` + `xtest` selection declares minor 5 (C-186).
+    fn xkb_offers_latch_lock_state(&self) -> bool {
+        self.registry
+            .find_name(b"XKEYBOARD")
+            .map(|extension| extension.descriptor.request_minors.contains(&5))
+            .unwrap_or(false)
+    }
+
+    /// `LatchLockState` (C-186): a void no-op for the fixed group 0.  The
+    /// profile admits it so XTEST tooling can satisfy its group lock; any
+    /// operand outside that one form is rejected without touching the map.
+    fn xkb_latch_lock_state(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        if frame.len() != 16 {
+            self.send_error(
+                id,
+                ERROR_LENGTH,
+                sequence,
+                order.u16([frame[2], frame[3]]) as u32,
+                opcode,
+                minor,
+            );
+            return;
+        }
+        let device = order.u16([frame[4], frame[5]]);
+        if !self.accept_xkb_device(id, sequence, device, opcode, minor) {
+            return;
+        }
+        // `modLocks` and `groupLatch` name disabled changes, so their bytes
+        // are ignored.
+        let affect_mod_locks = frame[6];
+        let lock_group = frame[8];
+        let group_lock = frame[9];
+        let affect_mod_latches = frame[10];
+        let latch_group = frame[13];
+        let offending = if lock_group != 1 {
+            Some(u32::from(lock_group))
+        } else if group_lock != 0 {
+            Some(u32::from(group_lock))
+        } else if affect_mod_locks != 0 {
+            Some(u32::from(affect_mod_locks))
+        } else if affect_mod_latches != 0 {
+            Some(u32::from(affect_mod_latches))
+        } else if latch_group != 0 {
+            Some(u32::from(latch_group))
+        } else {
+            None
+        };
+        if let Some(value) = offending {
+            self.send_error(id, ERROR_VALUE, sequence, value, opcode, minor);
         }
     }
 
@@ -1354,6 +1430,8 @@ fn encode_get_map_reply(order: ByteOrder, sequence: u16, plan: &MapPlan) -> Vec<
     let mut out = reply_prefix(order, DEVICE_ID, sequence, 40);
     out[10] = MIN_KEYCODE;
     out[11] = MAX_KEYCODE;
+    // The XKB reply keeps two unused bytes at 8..10 before the keycode
+    // bounds; `present` follows them at 12..14 (locked xkb.xml layout).
     push_u16_at(&mut out, 12, order, plan.present);
     out[14] = type_slice.0;
     out[15] = type_slice.1;
@@ -1661,6 +1739,7 @@ impl Server {
         }
         let present = which & AVAILABLE_NAMES;
         let type_names = present & NAME_KEY_TYPE_NAMES != 0;
+        let level_names = present & NAME_KT_LEVEL_NAMES != 0;
         let group_names = present & NAME_GROUP_NAMES != 0;
         let key_names = present & NAME_KEY_NAMES != 0;
         let key_count = if key_names {
@@ -1680,6 +1759,27 @@ impl Server {
                 push_u32(&mut payload, order, atom);
             }
         }
+        let mut level_total = 0u16;
+        if level_names {
+            // Counts come first, then one atom per type and level in C-92
+            // order; the count block is already four-byte aligned.
+            let mut counts = Vec::with_capacity(LEVEL_NAMES.len());
+            for names in LEVEL_NAMES {
+                debug_assert_eq!(names.len(), KEY_TYPES[counts.len()].num_levels as usize);
+                counts.push(names.len() as u8);
+            }
+            payload.extend_from_slice(&counts);
+            while !payload.len().is_multiple_of(4) {
+                payload.push(0);
+            }
+            for names in LEVEL_NAMES {
+                for name in names {
+                    let atom = self.atoms.intern(name, false).unwrap_or(0);
+                    push_u32(&mut payload, order, atom);
+                    level_total += 1;
+                }
+            }
+        }
         if group_names {
             let atom = self.atoms.intern(b"English (US)", false).unwrap_or(0);
             push_u32(&mut payload, order, atom);
@@ -1697,13 +1797,18 @@ impl Server {
         push_u32_at(&mut out, 8, order, present);
         out[12] = MIN_KEYCODE;
         out[13] = MAX_KEYCODE;
-        out[14] = if type_names { KEY_TYPES.len() as u8 } else { 0 };
+        out[14] = if type_names || level_names {
+            KEY_TYPES.len() as u8
+        } else {
+            0
+        };
         out[15] = if group_names { 1 } else { 0 };
         // virtualMods (16-17) stays zero.
         out[18] = if key_names { MIN_KEYCODE } else { 0 };
         out[19] = key_count as u8;
-        // indicators (20-23), nRadioGroups (24), nKeyAliases (25) and
-        // nKTLevels (26-27) stay zero, as do the four trailing pad bytes.
+        push_u16_at(&mut out, 26, order, level_total);
+        // indicators (20-23), nRadioGroups (24) and nKeyAliases (25) stay
+        // zero, as do the four trailing pad bytes.
         out.extend_from_slice(&payload);
         finish_reply(&mut out, order);
         self.queue(id, out);
