@@ -28,7 +28,7 @@ use xserver_wire::ByteOrder;
 
 use std::rc::Rc;
 
-use crate::draw::{Rect, PIXEL_MASK};
+use crate::draw::PIXEL_MASK;
 use crate::region::{Region, RegionRect};
 use crate::server::{ClientId, CursorImage, CursorResource, Pixmap, Server};
 
@@ -575,7 +575,7 @@ impl Server {
         samples: &[Sample],
         mask_alphas: &[u16],
         clip: &F,
-    ) -> Vec<Rect>
+    ) -> Vec<crate::host::Damage>
     where
         F: Fn(i32, i32) -> bool,
     {
@@ -627,9 +627,7 @@ impl Server {
                     }
                 }
                 push_row_damage(&mut damage, &changed);
-                if !damage.is_empty() {
-                    self.host_draw_window(window, &damage);
-                }
+                self.host_draw_window(window, &damage);
             }
             source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
                 let Some(pixmap) = self.picture_pixmap(source) else {
@@ -1965,7 +1963,7 @@ fn color_sample(color: &COLOR) -> Sample {
     }
 }
 
-fn push_row_damage(damage: &mut Vec<Rect>, changed: &[(i32, i32)]) {
+fn push_row_damage(damage: &mut Vec<crate::host::Damage>, changed: &[(i32, i32)]) {
     if changed.is_empty() {
         return;
     }
@@ -1979,11 +1977,11 @@ fn push_row_damage(damage: &mut Vec<Rect>, changed: &[(i32, i32)]) {
         min_y = min_y.min(*y);
         max_y = max_y.max(*y);
     }
-    damage.push(Rect {
-        x: min_x as i16,
-        y: min_y as i16,
-        width: (max_x - min_x + 1) as u16,
-        height: (max_y - min_y + 1) as u16,
+    damage.push(crate::host::Damage {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x + 1) as u32,
+        height: (max_y - min_y + 1) as u32,
     });
 }
 

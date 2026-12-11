@@ -22,7 +22,7 @@ struct host_xwm;
 
 /* The host drives the library loop itself; a blocking request/reply needs a
  * positive-budget dispatch between poll attempts. */
-typedef void (*host_xwm_pump_fn)(void *context);
+typedef bool (*host_xwm_pump_fn)(void *context);
 
 /* Outcome of one ICCCM normal-close request (C-167). */
 enum host_xwm_close {

@@ -103,9 +103,21 @@ pub struct Surface {
     pub mapped: bool,
     /// Pending surface-local damage not yet captured in a queued frame.
     pub damage: Vec<Damage>,
+    /// Last composed frame for this surface, with the geometry it was
+    /// composed at.  Every later change is listed in `damage`, so a refresh
+    /// only recomposes the damaged rects.  `HIDE` drops it, and the next map
+    /// recomposes the whole surface.
+    pub frame: Option<FrameCache>,
     /// Frames queued for this surface and not yet delivered.  Delivered
     /// leases are bounded globally by `max_leases`.
     pub queued_frames: usize,
+}
+
+#[derive(Debug)]
+pub struct FrameCache {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -245,6 +257,7 @@ impl HostState {
                 transient,
                 mapped: false,
                 damage: Vec::new(),
+                frame: None,
                 queued_frames: 0,
             },
         );
@@ -300,6 +313,11 @@ impl HostState {
         self.events.push_back(HostEvent::Hide { surface });
         if let Some(surface) = self.surfaces.get_mut(&surface) {
             surface.damage.clear();
+            // A later map repaints the whole surface, so the composed frame
+            // does not need to survive while the window is hidden.  Replacing
+            // the value drops the allocation; `clear()` would keep the whole
+            // frame resident until the next map.
+            surface.frame = None;
             surface.mapped = false;
         }
     }
@@ -558,6 +576,81 @@ mod tests {
         assert!(
             matches!(host.events[1], HostEvent::Upsert { surface, .. } if surface == id),
             "remap must follow the consumed hide"
+        );
+    }
+
+    fn register(host: &mut HostState, xid: u32, width: u32, height: u32) -> SurfaceId {
+        let surface = host
+            .register_surface(
+                xid,
+                SurfaceRect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                },
+                0,
+                false,
+                None,
+            )
+            .expect("surface identity");
+        host.surfaces.get_mut(&surface).expect("registered").mapped = true;
+        surface
+    }
+
+    /// C-16/C-19: HIDE keeps the surface identity but must drop the composed
+    /// frame allocation; a delivered lease keeps its own copy.
+    #[test]
+    fn hide__drops_the_composed_frame_allocation() {
+        let mut host = HostState::new(Limits::default(), true);
+        let surface = register(&mut host, 0x10, 8, 4);
+        let composed = vec![0x11u8; 8 * 4 * 4];
+        host.surfaces.get_mut(&surface).expect("surface").frame = Some(FrameCache {
+            width: 8,
+            height: 4,
+            pixels: composed.clone(),
+        });
+        host.push_frame(
+            surface,
+            vec![0x22u8; 8 * 4 * 4],
+            vec![Damage {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 4,
+            }],
+        );
+        let HostEvent::Frame { token, .. } = host.pop_event().expect("queued frame") else {
+            panic!("the queued event is not a frame");
+        };
+        let delivered = host
+            .leases
+            .get(&token.0)
+            .expect("delivered lease")
+            .pixels
+            .clone();
+
+        host.push_hide(surface);
+
+        assert!(
+            host.surfaces
+                .get(&surface)
+                .expect("identity survives HIDE")
+                .frame
+                .is_none(),
+            "HIDE kept the whole-frame allocation resident"
+        );
+        assert!(
+            host.surface_of(0x10).is_some(),
+            "HIDE dropped the surface identity"
+        );
+        assert_eq!(
+            host.leases
+                .get(&token.0)
+                .expect("lease survives HIDE")
+                .pixels,
+            delivered,
+            "HIDE changed pixels already delivered to the host"
         );
     }
 }

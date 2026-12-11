@@ -18,6 +18,7 @@
 
 #include "libxserver.h"
 #include "host-xwm.h"
+#include "host-x11.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,6 +37,10 @@
 
 #define SCENARIO "host-window-operations"
 #define DISPATCH_UNITS 4096
+/* The resize performed after a queued request backlog drains. */
+#define BACKLOG_W 336
+#define BACKLOG_H 224
+#define BACKLOG_REQUESTS 4000
 #define ROOT_WIDTH 1024
 #define ROOT_HEIGHT 600
 #define MAIN_X 80
@@ -67,6 +72,10 @@ static int g_listener = -1;
 static pid_t g_child = -1;
 static pid_t g_cover = -1;
 static struct host_xwm *g_xwm;
+static struct host_x11 *g_backlog;
+/* One dispatch step is the shipped main-loop budget; the backlog case lowers
+ * it so the bridge reply waits behind a legal queue. */
+static uint32_t g_dispatch_units = DISPATCH_UNITS;
 static const char *g_log_path;
 static const char *g_cover_log_path;
 static const char *g_case = "";
@@ -74,6 +83,7 @@ static const char *g_socket_path = "";
 static const char *g_cookie_hex = "";
 
 static uint64_t g_destroys;
+static uint64_t g_frames;
 
 /* One host-visible surface, in root coordinates.  The host learns these from
  * the ABI candidates only; they are what the XID resolution has to match. */
@@ -163,6 +173,7 @@ static void record_event(const xsv_event *event)
         break;
     }
     case XSV_EVENT_FRAME: {
+        g_frames++;
         xsv_status status =
             xsv_frame_done(g_instance, event->data.frame.token, XSV_PRESENTED);
         CHECK(status == XSV_OK, "frame_done returned %d", (int)status);
@@ -190,11 +201,11 @@ static void record_event(const xsv_event *event)
 
 /* The host loop: dispatch a budget, then drain every queued candidate.  This
  * is also the callback host_xwm runs while it waits for a reply. */
-static void pump_host(void *context)
+static bool pump_host(void *context)
 {
     (void)context;
     for (int index = 0; index < 8; index++) {
-        xsv_status status = xsv_dispatch(g_instance, DISPATCH_UNITS);
+        xsv_status status = xsv_dispatch(g_instance, g_dispatch_units);
         CHECK(status == XSV_OK, "dispatch returned %d", (int)status);
     }
     for (;;) {
@@ -204,11 +215,13 @@ static void pump_host(void *context)
         event.header.abi_version = xsv_abi_version();
         xsv_status status = xsv_next_event(g_instance, &event);
         if (status == XSV_AGAIN) {
-            return;
+            break;
         }
         CHECK(status == XSV_OK, "next_event returned %d", (int)status);
         record_event(&event);
     }
+    struct pollfd ready = {.fd = xsv_poll_fd(g_instance), .events = POLLIN};
+    return poll(&ready, 1, 0) > 0;
 }
 
 /* Pump once, then block briefly on the borrowed descriptor so the next
@@ -522,6 +535,66 @@ static void case_host_resize__delivers_configure_notify_to_the_visible_client(vo
           "the resize changed the window identity");
 }
 
+static void case_bounded_backlog__keeps_host_operations_and_the_loop_alive(void)
+{
+    CHECK(g_backlog != NULL, "the backlog connection is missing");
+    uint8_t request[12];
+    memset(request, 0, sizeof(request));
+    /* ChangeWindowAttributes on the root with an empty mask: valid requests
+     * that change nothing, so the queue only delays later work. */
+    request[0] = 2;
+    host_x11_put16(request + 2, 3);
+    host_x11_put32(request + 4, host_x11_root(g_backlog));
+    host_x11_put32(request + 8, 0);
+    for (int index = 0; index < BACKLOG_REQUESTS; index++) {
+        CHECK(host_x11_send(g_backlog, request, sizeof(request)) != 0,
+              "backlog write %d failed", index);
+    }
+
+    /* One dispatch unit per pump is the shipped main loop's fairness budget.
+     * Without a progress signal the bridge's reply trails the whole backlog, its
+     * retry allowance drains, and the connection is marked broken. */
+    g_dispatch_units = 1;
+    /* Let the server read the queued bytes into its decoded backlog: the
+     * socket buffer alone would be drained by the read pass, not the queue. */
+    for (int index = 0; index < 8; index++) {
+        pump_host(NULL);
+    }
+    /* QueryTree/TranslateCoordinates need a reply, so the bridge itself has to
+     * finish the round trip while the backlog is still queued. */
+    uint32_t hit = host_xwm_child_at(g_xwm, MAIN_X + 1, MAIN_Y + 1);
+    CHECK(hit == g_main_xid, "the query behind the backlog returned %u", hit);
+    g_dispatch_units = DISPATCH_UNITS;
+
+    /* The bridge answers again.  A size no earlier case used must publish its
+     * own ConfigureNotify, move the same surface, and present a later frame;
+     * reusing an old geometry would let a dropped resize pass. */
+    char configure[192];
+    snprintf(configure, sizeof(configure),
+             "\"event\":\"configure_notify\",\"window\":%u", g_main_xid);
+    int configures_before = count_log(configure);
+    uint64_t frames_before = g_frames;
+    CHECK(host_xwm_resize(g_xwm, g_main_xid, BACKLOG_W, BACKLOG_H),
+          "the host connection stopped answering after the backlog");
+    char pattern[192];
+    snprintf(pattern, sizeof(pattern), "\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
+             MAIN_X, MAIN_Y, BACKLOG_W, BACKLOG_H);
+    wait_for_log(pattern, "the post-backlog configure geometry");
+    CHECK(count_log(configure) > configures_before,
+          "the post-backlog resize published no new ConfigureNotify");
+    struct surface_rect *surface =
+        wait_for_surface(MAIN_X, MAIN_Y, BACKLOG_W, BACKLOG_H);
+    CHECK(surface->id == g_main_surface,
+          "the post-backlog surface is not the main one");
+    CHECK(g_frames > frames_before,
+          "no frame followed the post-backlog resize");
+
+    /* Leave the geometry the retirement case checks. */
+    CHECK(host_xwm_resize(g_xwm, g_main_xid, RESIZED_W, RESIZED_H),
+          "the restore resize failed");
+    wait_for_surface(MAIN_X, MAIN_Y, RESIZED_W, RESIZED_H);
+}
+
 static void case_host_close__routes_wm_delete_window_to_the_declaring_client(void)
 {
     enum host_xwm_close outcome = host_xwm_request_close(g_xwm, g_main_xid);
@@ -656,6 +729,22 @@ static void run_scenario(const char *socket_path, const char *cookie_hex)
     status = xsv_adopt_client(g_instance, client);
     CHECK(status == XSV_OK, "adopt returned %d", (int)status);
 
+    /* A second application stream queues ordinary requests.  It is adopted
+     * before the host bridge so its client id sorts first: one dispatch step
+     * then serves it before the bridge's own round trip. */
+    int backlog[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, backlog) == 0, "socketpair: %s",
+          strerror(errno));
+    int backlog_buffer = 4 * 1024 * 1024;
+    CHECK(setsockopt(backlog[1], SOL_SOCKET, SO_SNDBUF, &backlog_buffer,
+                     sizeof(backlog_buffer)) == 0,
+          "backlog send buffer: %s", strerror(errno));
+    status = xsv_adopt_client(g_instance, backlog[0]);
+    CHECK(status == XSV_OK, "adopt backlog returned %d", (int)status);
+    g_backlog = host_x11_open(backlog[1], (const uint8_t *)cookie, strlen(cookie),
+                              pump_host, NULL);
+    CHECK(g_backlog != NULL, "the backlog connection failed");
+
     /* The host's own authenticated connection: the peer end is adopted by the
      * library, the shipped module speaks X11 on this end. */
     int pair[2];
@@ -677,6 +766,8 @@ static void run_scenario(const char *socket_path, const char *cookie_hex)
              case_occlusion__resolves_the_owned_window_when_another_window_covers_it);
     run_case("host_resize__delivers_configure_notify_to_the_visible_client",
              case_host_resize__delivers_configure_notify_to_the_visible_client);
+    run_case("bounded_backlog__keeps_host_operations_and_the_loop_alive",
+             case_bounded_backlog__keeps_host_operations_and_the_loop_alive);
     run_case("host_close__routes_wm_delete_window_to_the_declaring_client",
              case_host_close__routes_wm_delete_window_to_the_declaring_client);
     run_case("retirement__leaves_a_stable_root_and_no_retained_grab",
@@ -684,6 +775,8 @@ static void run_scenario(const char *socket_path, const char *cookie_hex)
 
     host_xwm_close(g_xwm);
     g_xwm = NULL;
+    host_x11_close(g_backlog);
+    g_backlog = NULL;
     close(g_listener);
     g_listener = -1;
     unlink(socket_path);

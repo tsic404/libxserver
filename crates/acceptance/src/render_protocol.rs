@@ -49,7 +49,7 @@ fn sync(client: &mut Client, server: &mut Server) {
     let _ = client.roundtrip(server, &core_wire::get_geometry(client.order, client.root));
 }
 
-fn pixmap_picture(
+pub(crate) fn pixmap_picture(
     client: &mut Client,
     server: &mut Server,
     major: u8,
@@ -115,7 +115,7 @@ fn pixel(client: &mut Client, server: &mut Server, drawable: u32, x: u16, y: u16
     render::zpixmap_pixel(&image, 1, 0, 0)
 }
 
-fn fill(
+pub(crate) fn fill(
     client: &mut Client,
     server: &mut Server,
     major: u8,

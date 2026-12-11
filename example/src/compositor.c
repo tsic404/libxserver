@@ -69,7 +69,19 @@
 
 #define DEFAULT_WIDTH 1024
 #define DEFAULT_HEIGHT 600
-#define DISPATCH_BUDGET 1024
+/* A dispatch step can compose a whole frame: full-window uploads, moves and
+ * resizes do.  A large step budget therefore lets one X client's request
+ * stream keep the loop here for many seconds while seat, pointer and frame
+ * callbacks wait (SCN-14 GTK4 starved a motion roundtrip for 48 s).  One step
+ * per loop iteration keeps the Wayland side serviced; the library descriptor
+ * reports the remaining X work immediately.
+ *
+ * The host's own synchronous X11 round trips cannot yield to Wayland until the
+ * reply arrives, so they drain a bounded batch per pump instead: one step per
+ * reply poll would leave the reply behind a legal request backlog and let
+ * host-x11's retry allowance expire. */
+#define DISPATCH_BUDGET 1
+#define BRIDGE_DISPATCH_BUDGET 256
 #define SURFACE_KIND_X 1
 #define SURFACE_KIND_NATIVE 2
 /* Host-drawn window chrome: the resize frame and the close control.  It is
@@ -415,6 +427,7 @@ static void focus_toplevel(struct tiny_toplevel *toplevel) {
 /* --------------------------------------------------------------- X11 input */
 
 static void xsv_pump(struct server *server);
+static bool xsv_pump_budget(struct server *server, uint32_t budget);
 static void deactivate_seat(struct server *server);
 
 static void trace_stack_order(struct server *server) {
@@ -1008,15 +1021,23 @@ static void xsv_drain_events(struct server *server) {
     }
 }
 
-static void xsv_pump(struct server *server) {
+static bool xsv_pump_budget(struct server *server, uint32_t budget) {
     if (server->xsv == NULL) {
-        return;
+        return false;
     }
-    xsv_dispatch(server->xsv, DISPATCH_BUDGET);
+    xsv_dispatch(server->xsv, budget);
     xsv_drain_events(server);
     if (server->seat_active && server->x_surface_count == 0) {
         deactivate_seat(server);
     }
+    /* The borrowed descriptor stays readable while the library has runnable
+     * work, so a synchronous bridge can tell progress from a stall. */
+    struct pollfd ready = {.fd = xsv_poll_fd(server->xsv), .events = POLLIN};
+    return poll(&ready, 1, 0) > 0;
+}
+
+static void xsv_pump(struct server *server) {
+    (void)xsv_pump_budget(server, DISPATCH_BUDGET);
 }
 
 static int handle_x_listen(int fd, uint32_t mask, void *data) {
@@ -2089,8 +2110,8 @@ static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t e
 /* Open the host's own X11 connection to the instance it is embedding.  The
  * socketpair peer is adopted by the library, so the host module speaks X11 on
  * this end exactly like any other client (C-166, C-167). */
-static void host_pump(void *context) {
-    xsv_pump(context);
+static bool host_pump(void *context) {
+    return xsv_pump_budget(context, BRIDGE_DISPATCH_BUDGET);
 }
 
 /* Adopt one end of a fresh stream and return the other, or -1 when the host

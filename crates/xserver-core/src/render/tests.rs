@@ -440,3 +440,54 @@ fn cursor_binding__survives_image_owner_disconnect_until_unbound() {
     server.bind_window_cursor(window, None);
     assert_eq!(server.retained_bytes_used, base);
 }
+
+/// Damage rows keep the exact 32-bit bounds of the changed pixels, including
+/// coordinates past `i16::MAX`.  No server, connection or frame queue is
+/// involved: the row bounds are the whole input.
+#[test]
+fn damage_rows__keep_bounds_beyond_i16() {
+    use crate::host::Damage;
+
+    let mut damage: Vec<Damage> = Vec::new();
+    push_row_damage(&mut damage, &[(32_800, 0), (34_999, 3)]);
+    assert_eq!(
+        damage,
+        vec![Damage {
+            x: 32_800,
+            y: 0,
+            width: 2_200,
+            height: 4,
+        }],
+        "changed rows past i16::MAX lost their x bounds"
+    );
+
+    damage.clear();
+    push_row_damage(&mut damage, &[(5, 40_000), (7, 40_002)]);
+    assert_eq!(
+        damage,
+        vec![Damage {
+            x: 5,
+            y: 40_000,
+            width: 3,
+            height: 3,
+        }],
+        "changed rows past i16::MAX lost their y bounds"
+    );
+
+    damage.clear();
+    push_row_damage(&mut damage, &[(0, 0), (0, 0)]);
+    assert_eq!(
+        damage,
+        vec![Damage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        }],
+        "a single changed pixel is not a 1x1 rectangle"
+    );
+
+    damage.clear();
+    push_row_damage(&mut damage, &[]);
+    assert!(damage.is_empty(), "no changed rows produced damage");
+}

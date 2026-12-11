@@ -23,7 +23,9 @@ jobs:
         run: cargo build --workspace --offline --locked
 
       - name: Run unit tests
-        run: cargo test --workspace --offline --locked
+        run: |
+          cargo test --workspace --offline --locked
+          tests/unit/run.sh
 
       - name: Run integration carriers
         # Tests marked `#[ignore = "integration: ..."]`: real SysV shared

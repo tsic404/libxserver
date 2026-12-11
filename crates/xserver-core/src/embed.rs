@@ -238,33 +238,11 @@ impl Server {
         }
     }
 
-    pub(crate) fn host_draw_window(&mut self, xid: u32, rects: &[crate::draw::Rect]) {
-        self.host_draw_rects(
-            xid,
-            rects.iter().map(|rect| {
-                (
-                    rect.x as i32,
-                    rect.y as i32,
-                    rect.width as u32,
-                    rect.height as u32,
-                )
-            }),
-        );
-    }
-
-    pub(crate) fn host_draw_window_wide(&mut self, xid: u32, rects: &[crate::draw::WideRect]) {
-        self.host_draw_rects(
-            xid,
-            rects
-                .iter()
-                .map(|rect| (rect.x, rect.y, rect.width, rect.height)),
-        );
-    }
-
-    fn host_draw_rects<I>(&mut self, xid: u32, rects: I)
-    where
-        I: Iterator<Item = (i32, i32, u32, u32)>,
-    {
+    /// Damage the nearest owning surface with window-local rectangles, in the
+    /// surface's own coordinates (C-16, C-25).  Coordinates stay 32-bit: a
+    /// clipped span, or a child placed beyond `i16::MAX`, must not be narrowed
+    /// on its way into the damage list.
+    pub(crate) fn host_draw_window(&mut self, xid: u32, rects: &[Damage]) {
         if !self.host.embedded {
             return;
         }
@@ -295,11 +273,12 @@ impl Server {
             return;
         };
         let mut damage: Vec<Damage> = rects
-            .map(|(x, y, rect_width, rect_height)| Damage {
-                x: window_origin.0 - surface_origin.0 + x,
-                y: window_origin.1 - surface_origin.1 + y,
-                width: rect_width,
-                height: rect_height,
+            .iter()
+            .map(|rect| Damage {
+                x: window_origin.0 - surface_origin.0 + rect.x,
+                y: window_origin.1 - surface_origin.1 + rect.y,
+                width: rect.width,
+                height: rect.height,
             })
             .collect();
         coalesce_damage(&mut damage, width, height);
@@ -388,20 +367,74 @@ impl Server {
         if width == 0 || height == 0 {
             return;
         }
-        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
-        for y in 0..height as i32 {
-            for x in 0..width as i32 {
-                let pixel = self.window_pixel(xid, x, y).unwrap_or(0);
-                pixels.extend_from_slice(&pixel.to_le_bytes());
-            }
-        }
         let damage = self
             .host
             .surfaces
             .get_mut(&surface)
             .map(|record| std::mem::take(&mut record.damage))
             .unwrap_or_default();
-        self.host.push_frame(surface, pixels, damage);
+        let expected = width as usize * height as usize * 4;
+        // Damage lists every change since the last composed frame, so only
+        // those pixels need recomposition.  Rebuilding the whole surface on
+        // each request makes incremental uploads quadratic: GTK4 without SHM
+        // streams a repaint as ~3-row `PutImage` bands.
+        //
+        // The cache is taken out first so the damaged pixels can still be
+        // sampled from `&self`; a geometry change or a dropped cache (HIDE)
+        // falls back to a full recomposition.
+        let cached = self
+            .host
+            .surfaces
+            .get_mut(&surface)
+            .and_then(|record| record.frame.take())
+            .filter(|cache| {
+                cache.width == width && cache.height == height && cache.pixels.len() == expected
+            });
+        let mut pixels = match cached {
+            Some(cache) => cache.pixels,
+            None => {
+                let mut composed = Vec::with_capacity(expected);
+                for y in 0..height as i32 {
+                    for x in 0..width as i32 {
+                        let pixel = self.window_pixel(xid, x, y).unwrap_or(0);
+                        composed.extend_from_slice(&pixel.to_le_bytes());
+                    }
+                }
+                composed
+            }
+        };
+        for rect in &damage {
+            let x0 = rect.x.max(0).min(width as i32);
+            let y0 = rect.y.max(0).min(height as i32);
+            let x1 = rect
+                .x
+                .saturating_add(rect.width as i32)
+                .max(x0)
+                .min(width as i32);
+            let y1 = rect
+                .y
+                .saturating_add(rect.height as i32)
+                .max(y0)
+                .min(height as i32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let pixel = self.window_pixel(xid, x, y).unwrap_or(0);
+                    let offset = (y as usize * width as usize + x as usize) * 4;
+                    pixels[offset..offset + 4].copy_from_slice(&pixel.to_le_bytes());
+                }
+            }
+        }
+        // One buffer stays the surface cache, the other becomes the queued
+        // frame; the lease handed to the host owns its own copy.
+        let frame = pixels.clone();
+        if let Some(record) = self.host.surfaces.get_mut(&surface) {
+            record.frame = Some(crate::host::FrameCache {
+                width,
+                height,
+                pixels,
+            });
+        }
+        self.host.push_frame(surface, frame, damage);
     }
 
     // ------------------------------------------------------------ host event reads

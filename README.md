@@ -284,11 +284,15 @@ tests/acceptance/run-all.sh # build + framework tests + G3/G5b/G6 C-host carrier
 Two kinds of checks cover the same contracts and are reported separately.
 Isolated unit tests live in `#[cfg(test)]` modules beside the code — request
 codecs in `crates/xserver-wire` and pure placement, coverage and clipping rules
-in `crates/xserver-core` — and need no server, socket or host. The acceptance
-cases under `crates/acceptance/tests/` are headless technical tests: each opens
-a real `UnixStream`, completes setup and drives the dispatch loop (some also
-drive the embedded host) to observe wire results. Passing one does not stand in
-for the other, and both run in `cargo test --workspace`.
+in `crates/xserver-core` — and need no server, socket or host. Shipped C host
+modules keep the synchronous reply wait's policy in `example/src/host-wait.h`;
+`tests/unit/run.sh` checks that policy and runs the shipped wait loop with
+supplied poll and pump rounds, again without a library, host loop or
+application.
+The acceptance cases under `crates/acceptance/tests/` are headless technical
+tests: each opens a real `UnixStream`, completes setup and drives the dispatch
+loop (some also drive the embedded host) to observe wire results. Passing one
+does not stand in for the other, and both run in `cargo test --workspace`.
 
 G1 and G2 assertions are framework tests under `crates/acceptance/tests/`.
 Each test is named for its observable result and keeps the design TC in a

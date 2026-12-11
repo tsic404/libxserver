@@ -620,14 +620,14 @@ impl Server {
                 }
                 let copied = self.present_copy(&work, source);
                 if !copied.is_empty() {
-                    let rects: Vec<crate::draw::Rect> = copied
+                    let rects: Vec<crate::host::Damage> = copied
                         .rects()
                         .iter()
-                        .map(|rect| crate::draw::Rect {
-                            x: rect.x as i16,
-                            y: rect.y as i16,
-                            width: rect.width as u16,
-                            height: rect.height as u16,
+                        .map(|rect| crate::host::Damage {
+                            x: rect.x,
+                            y: rect.y,
+                            width: rect.width,
+                            height: rect.height,
                         })
                         .collect();
                     self.host_draw_window(work.window, &rects);
