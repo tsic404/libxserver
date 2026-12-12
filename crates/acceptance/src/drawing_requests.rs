@@ -5,7 +5,10 @@
 //! design, read back through `GetImage`, `GetWindowAttributes` and the
 //! extension error bases; none is derived from libxserver's codecs.
 
-use xserver_core::profile::{ENABLED_RENDER, ENABLED_XFIXES_DAMAGE, ENABLED_XI2};
+use xserver_core::profile::{
+    ENABLED_PRESENT, ENABLED_RANDR, ENABLED_RENDER, ENABLED_SHAPE, ENABLED_SHM, ENABLED_XC_MISC,
+    ENABLED_XFIXES_DAMAGE, ENABLED_XI2, ENABLED_XKB, ENABLED_XTEST,
+};
 use xserver_core::{ExtensionRegistry, RegistryError, Server, ServerConfig, ServerError};
 
 use crate::core_wire::{self, Image};
@@ -19,6 +22,7 @@ use crate::xi2_wire;
 
 const ERROR_BAD_REQUEST: u8 = 1;
 const ERROR_BAD_VALUE: u8 = 2;
+const ERROR_ALLOC: u8 = 11;
 const ERROR_BAD_WINDOW: u8 = 3;
 const ERROR_BAD_PIXMAP: u8 = 4;
 const ERROR_BAD_CURSOR: u8 = 6;
@@ -2733,15 +2737,17 @@ pub fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
                 error.code
             );
         }
-        let core_cursor = expect_error(
-            &mut client,
+        // Core bitmap cursors are admitted in every profile (C-215, AC-220).
+        let bitmap = client.xid(1);
+        depth_one_pixmap(&mut client, &mut server, bitmap, 1, 1)?;
+        let cursor = client.xid(2);
+        client.send_and_pump(
             &mut server,
-            &Raw::new().u8(93).u8(0).u16(order, 2).u32(order, 0).done(),
+            &create_bitmap_cursor(order, cursor, bitmap, 0, (0, 0, 0), (0, 0, 0), 1, 1),
         );
         ensure!(
-            core_cursor.code == ERROR_BAD_REQUEST,
-            "{order:?} core CreateCursor answered {}",
-            core_cursor.code
+            !client.has_pending(),
+            "{order:?} the admitted core CreateCursor answered with an error"
         );
     }
     // A selected set missing one new handler never starts.
@@ -2811,6 +2817,287 @@ pub fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+// -------------------------------------------------- core bitmap cursors (C-215)
+
+/// Core `CreateCursor` (93); `mask` 0 names `None` and colors are CARD16.
+#[allow(clippy::too_many_arguments)]
+fn create_bitmap_cursor(
+    order: Order,
+    cid: u32,
+    source: u32,
+    mask: u32,
+    fore: (u16, u16, u16),
+    back: (u16, u16, u16),
+    x: u16,
+    y: u16,
+) -> Vec<u8> {
+    Raw::new()
+        .u8(93)
+        .u8(0)
+        .u16(order, 8)
+        .u32(order, cid)
+        .u32(order, source)
+        .u32(order, mask)
+        .u16(order, fore.0)
+        .u16(order, fore.1)
+        .u16(order, fore.2)
+        .u16(order, back.0)
+        .u16(order, back.1)
+        .u16(order, back.2)
+        .u16(order, x)
+        .u16(order, y)
+        .done()
+}
+
+/// One 1x1 depth-1 bitmap plus one 1x1 cursor image (two C-25 retained rows).
+const BITMAP_CURSOR_OVERHEAD: usize = 4 + 8;
+
+/// A core-only server whose retained budget leaves room for exactly one
+/// admitted 1x1 bitmap cursor beside the root (C-25, C-215).
+fn bitmap_cursor_budget_server(root: u16) -> Server {
+    let mut registry = ExtensionRegistry::new();
+    for descriptor in xserver_core::profile::select(0).expect("core profile is linked") {
+        registry
+            .register(descriptor)
+            .expect("core descriptor is complete");
+    }
+    let mut config = ServerConfig::new(COOKIE);
+    config.registry = registry;
+    config.root_width = root;
+    config.root_height = root;
+    // The root is charged one 32-bit pixel per position (C-25).
+    config.limits.max_pixmap_bytes =
+        usize::from(root) * usize::from(root) * 4 + BITMAP_CURSOR_OVERHEAD;
+    Server::new(config).expect("core profile starts")
+}
+
+/// TC-340: core CreateCursor accepts a depth-1 source with an explicit or an
+/// omitted mask in the core-only and selected profiles.
+pub fn bitmap_cursor__accepts_depth_one_sources_with_either_mask_form() -> Result<(), String> {
+    // Every supported selection serves core requests (C-215, AC-220).
+    let profiles = [
+        0,
+        ENABLED_XC_MISC,
+        ENABLED_SHAPE,
+        ENABLED_RENDER,
+        ENABLED_XFIXES_DAMAGE,
+        ENABLED_XKB,
+        ENABLED_RANDR,
+        ENABLED_SHM,
+        ENABLED_XI2,
+        ENABLED_XTEST,
+        ENABLED_RENDER | ENABLED_XFIXES_DAMAGE,
+        ENABLED_PRESENT | ENABLED_XFIXES_DAMAGE,
+    ];
+    for profile in profiles {
+        for order in [Order::Le, Order::Be] {
+            let mut server = server_with_extensions(profile);
+            let mut client = Client::connect(&mut server, order);
+            let window = client.xid(1);
+            child_window(
+                &mut client,
+                &mut server,
+                window,
+                4,
+                4,
+                core_wire::INPUT_OUTPUT,
+                &plain_attributes(),
+            )?;
+            let bitmap = client.xid(2);
+            depth_one_pixmap(&mut client, &mut server, bitmap, 1, 1)?;
+            // The source may also be its own mask, with the hotspot on the far
+            // edge of the extent.
+            let explicit = client.xid(3);
+            client.send_and_pump(
+                &mut server,
+                &create_bitmap_cursor(order, explicit, bitmap, bitmap, (0, 0, 0), (0, 0, 0), 1, 1),
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} profile {profile} rejected an explicit-mask cursor"
+            );
+            // A different color pair changes nothing the server stores.
+            let omitted = client.xid(4);
+            client.send_and_pump(
+                &mut server,
+                &create_bitmap_cursor(
+                    order,
+                    omitted,
+                    bitmap,
+                    0,
+                    (0xFFFF, 0, 0),
+                    (0, 0xFFFF, 0xFFFF),
+                    1,
+                    1,
+                ),
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} profile {profile} rejected an omitted-mask cursor"
+            );
+            for cursor in [explicit, omitted] {
+                let mut attributes = plain_attributes();
+                attributes.cursor = Some(cursor);
+                client.send_and_pump(
+                    &mut server,
+                    &core_wire::change_window_attributes(order, window, &attributes),
+                );
+                ensure!(
+                    !client.has_pending(),
+                    "{order:?} profile {profile} rejected a bitmap CWCursor bind"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TC-341: operand errors keep their X11 classes and the connection usable,
+/// and an exhausted retained budget recovers once capacity is released.
+pub fn bitmap_cursor__rejects_bad_operands_and_recovers_the_budget() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = server_with_extensions(0);
+        let mut client = Client::connect(&mut server, order);
+        let window = client.xid(1);
+        child_window(
+            &mut client,
+            &mut server,
+            window,
+            4,
+            4,
+            core_wire::INPUT_OUTPUT,
+            &plain_attributes(),
+        )?;
+        let source = client.xid(2);
+        depth_one_pixmap(&mut client, &mut server, source, 1, 1)?;
+        let wide = client.xid(3);
+        depth_one_pixmap(&mut client, &mut server, wide, 2, 1)?;
+        let deep = client.xid(4);
+        depth_32_pixmap(&mut client, &mut server, deep, 1, 1)?;
+        let retired = client.xid(5);
+        depth_one_pixmap(&mut client, &mut server, retired, 1, 1)?;
+        client.send_and_pump(&mut server, &core_wire::free_pixmap(order, retired));
+        ensure!(!client.has_pending(), "{order:?} FreePixmap answered");
+        let missing = client.xid(60);
+
+        // One past either extent is BadMatch, matched to core 93 and sequence.
+        for (index, (mask, x, y)) in [(0, 2, 0), (source, 0, 2)].into_iter().enumerate() {
+            let cid = client.xid(6 + index as u32);
+            let request =
+                create_bitmap_cursor(order, cid, source, mask, (0, 0, 0), (0, 0, 0), x, y);
+            let error = expect_error(&mut client, &mut server, &request);
+            ensure!(
+                error.code == ERROR_BAD_MATCH && error.major == 93 && error.minor == 0,
+                "{order:?} hotspot ({x},{y}) answered {} at {}/{}",
+                error.code,
+                error.major,
+                error.minor
+            );
+            // A rejected create leaves the candidate ID and the source usable.
+            client.send_and_pump(
+                &mut server,
+                &create_bitmap_cursor(order, cid, source, 0, (0, 0, 0), (0, 0, 0), 1, 1),
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} a corrected hotspot did not reuse its ID"
+            );
+        }
+
+        // Depth and mask size are BadMatch; missing, retired or wrong-type
+        // operands are BadPixmap.
+        let rejected: [(u32, u32, u32, u8); 5] = [
+            (client.xid(8), deep, 0, ERROR_BAD_MATCH),
+            (client.xid(9), source, deep, ERROR_BAD_MATCH),
+            (client.xid(10), source, wide, ERROR_BAD_MATCH),
+            (client.xid(11), missing, 0, ERROR_BAD_PIXMAP),
+            (client.xid(12), retired, 0, ERROR_BAD_PIXMAP),
+        ];
+        for (cid, source_id, mask, expected) in rejected {
+            let request =
+                create_bitmap_cursor(order, cid, source_id, mask, (0, 0, 0), (0, 0, 0), 0, 0);
+            let error = expect_error(&mut client, &mut server, &request);
+            ensure!(
+                error.code == expected && error.major == 93 && error.minor == 0,
+                "{order:?} operand ({source_id}, {mask}) answered {} not {expected}",
+                error.code
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} a rejected create emitted an event or damage"
+            );
+        }
+        let window_source =
+            create_bitmap_cursor(order, client.xid(13), window, 0, (0, 0, 0), (0, 0, 0), 0, 0);
+        let error = expect_error(&mut client, &mut server, &window_source);
+        ensure!(
+            error.code == ERROR_BAD_PIXMAP,
+            "{order:?} a window used as a source answered {}",
+            error.code
+        );
+
+        // An occupied or unowned new ID is BadIDChoice.
+        for cid in [source, client.root] {
+            let request = create_bitmap_cursor(order, cid, source, 0, (0, 0, 0), (0, 0, 0), 0, 0);
+            let error = expect_error(&mut client, &mut server, &request);
+            ensure!(
+                error.code == ERROR_BAD_ID_CHOICE,
+                "{order:?} new ID {cid:#x} answered {}",
+                error.code
+            );
+        }
+
+        // The earlier accepted cursors still bind after every rejection.
+        let mut attributes = plain_attributes();
+        attributes.cursor = Some(client.xid(6));
+        client.send_and_pump(
+            &mut server,
+            &core_wire::change_window_attributes(order, window, &attributes),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} a rejection changed the accepted cursor state"
+        );
+    }
+
+    // Budget pressure: one admitted 1x1 cursor fits; the next is BadAlloc
+    // until the first image is released (C-25, C-215).
+    for order in [Order::Le, Order::Be] {
+        let mut server = bitmap_cursor_budget_server(8);
+        let mut client = Client::connect(&mut server, order);
+        let source = client.xid(1);
+        depth_one_pixmap(&mut client, &mut server, source, 1, 1)?;
+        let first = client.xid(2);
+        client.send_and_pump(
+            &mut server,
+            &create_bitmap_cursor(order, first, source, 0, (0, 0, 0), (0, 0, 0), 1, 1),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the budget-fitting cursor answered"
+        );
+        let second = client.xid(3);
+        let request = create_bitmap_cursor(order, second, source, 0, (0, 0, 0), (0, 0, 0), 1, 1);
+        let error = expect_error(&mut client, &mut server, &request);
+        ensure!(
+            error.code == ERROR_ALLOC && error.major == 93,
+            "{order:?} a full budget answered {}",
+            error.code
+        );
+        client.send_and_pump(&mut server, &crate::core_fonts::free_cursor(order, first));
+        ensure!(!client.has_pending(), "{order:?} FreeCursor answered");
+        client.send_and_pump(
+            &mut server,
+            &create_bitmap_cursor(order, second, source, 0, (0, 0, 0), (0, 0, 0), 1, 1),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the retried cursor answered after capacity returned"
+        );
     }
     Ok(())
 }

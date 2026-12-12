@@ -115,6 +115,13 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `ListFonts`, glyph cursors, and `PolyText8`/`ImageText8` with glyph
   advances and image-text backgrounds; the unit cases live in
   `tests/core_fonts.rs`.
+- Core bitmap `CreateCursor` (93) is served in every profile: a live depth-1
+  source pixmap and an optional same-size depth-1 mask (the source may mask
+  itself) become one retained cursor image, colors are ignored, and hotspots
+  are unsigned inclusive `CARD16` offsets, so a 1×1 source takes `(1,1)`.
+  `BadPixmap`, `BadMatch`, `BadIDChoice` and `BadAlloc` follow C-215 and leave
+  the ID free; the wire cases live in `tests/drawing_requests.rs` and the
+  image, hotspot and budget observations in the module fixtures.
 - `GetPointerMapping` (117) is served in every profile and reports the
   single seat's identity button map, buttons 1 through 5 to themselves;
   the read changes no state and emits no event; the unit cases live in

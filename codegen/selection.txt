@@ -209,4 +209,7 @@ core QueryFont
 core PolyText8
 core ImageText8
 core CreateGlyphCursor
+# G13 core bitmap cursors (C-215): the caller's depth-1 source and optional
+# same-size depth-1 mask become one retained cursor image.
+core CreateCursor
 core FreeCursor

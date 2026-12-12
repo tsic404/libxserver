@@ -155,6 +155,7 @@ design-contract change, not an implementation detail.
 | `AllocColor` | 84 | Rounds each `CARD16` component to the nearest eight-bit channel, packs the C-60 masks with a zero high byte, and replies with red@8, green@10, blue@12, a two-byte pad and the pixel@16; only the setup default map is accepted, a wrong-type XID is `BadColor`, a live `CreateColormap` map is `BadImplementation`, a complete frame of the wrong size is `BadLength`, and the request assigns no cell or XID and emits no event (C-187, C-189) |
 | `AllocNamedColor` | 85 | Matches the name bytes exactly against the locked X.Org rgb 1.1.0 table with ASCII case folding and preserved spaces, then returns the pixel with exact and visual RGB; an empty or unlisted name is `BadName`, a `name_len` inconsistent with the padded frame is `BadLength`, the default map is the only accepted map, and the request assigns nothing and emits no event (C-188, C-189) |
 | `QueryColors` | 91 | TrueColor records in request order for the setup default map (C-52) and live client maps (C-150); the default map accepts only setup black and white (an allocated pixel is still `BadValue`), a client map rejects a set high byte with `BadValue`, and an unknown map is `BadColor` |
+| `CreateCursor` | 93 | Claims a new `CURSOR` ID from a live depth-1 source pixmap and an optional live same-size depth-1 mask (the source may mask itself); snapshots the source and effective mask rows and ignores the six color components; hotspots are unsigned `CARD16` offsets accepted inclusively up to the source extent, so a 1×1 source takes `(1,1)` and rejects `(2,0)`; `BadPixmap` for a missing, retired, foreign or wrong-type operand, `BadMatch` for a non-depth-1 operand, a mismatched mask size or a hotspot above the extent, `BadIDChoice` for an invalid or used ID, and `BadAlloc` before any charge when the C-25 budget is full, with the rejected create claiming no XID (C-215) |
 | `CreateGlyphCursor` | 94 | Builds a cursor from the source glyph and optional mask glyph with `BadFont` for a missing font and `BadValue` for an undefined glyph; the rejected create claims no XID (C-157) |
 | `FreeCursor` | 95 | Retires the cursor ID while images bound to it stay live, and an ID reuse does not retarget an older binding (C-206); a missing cursor is `BadCursor` |
 | `QueryBestSize` | 97 | `LargestCursor` accepts any live drawable, including `InputOnly`, and caps each axis at the setup screen size; `FastestTile` and `FastestStipple` echo the requested dimensions for `InputOutput` windows and pixmaps and answer `BadMatch` for `InputOnly`; an undefined class is `BadValue` before the XID lookup, a missing or non-drawable XID is `BadDrawable`, and a complete frame of the wrong size is `BadLength` (C-155, C-156) |
@@ -306,7 +307,8 @@ state. Unmatched releases are ignored.
   allocation on a client-created map, bitmap backgrounds,
   `Prepend`/`Append` property modes, font loading,
   `SetModifierMapping`, `ChangeKeyboardMapping`, pointer remapping, pointer
-  warping, passive grabs, and cursor objects are outside the subset.
+  warping, passive grabs, and cursor recoloring or image queries are outside
+  the subset.
 - No host callbacks, re-entry, threads, GPU sharing, or stable release ABI.
 
 ## Extensions
@@ -871,8 +873,8 @@ envelope refuses the selection with `XSV_INVALID`.
 - `GetExtensionVersion` (1) reports `present = 1` and 2.0. `XIQueryVersion`
   (47) answers 2.0 for an offer of at least 2.0; a major below 2 is `BadValue`.
 - `XIQueryPointer` (40) reports the committed seat position in FP1616 relative
-  to the requested window. `XIChangeCursor` (42) accepts `None`; a cursor
-  resource is `BadCursor`, because cursor resources stay outside the subset.
+  to the requested window. `XIChangeCursor` (42) accepts `None`; a missing,
+  foreign or wrong-type cursor resource is `BadCursor`.
   `XIGetClientPointer` (45) names the master pointer.
 - `XISelectEvents` (46) replaces this connection's mask per
   `(window, device selector)`; a zero-length mask clears it. The effective mask
