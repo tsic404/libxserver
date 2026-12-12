@@ -45,9 +45,9 @@ use xserver_wire::generated::core::{
     ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_NAME,
     ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE,
     EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND,
-    GC_CAP_STYLE, GC_CLIP_MASK, GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION,
-    GC_GRAPHICS_EXPOSURES, GC_LINE_WIDTH, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE,
-    GC_TILE, RGB,
+    GC_CAP_STYLE, GC_CLIP_MASK, GC_CLIP_ORIGIN_X, GC_CLIP_ORIGIN_Y, GC_FILL_STYLE, GC_FONT,
+    GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES, GC_LINE_WIDTH, GC_MASK_DEFINED,
+    GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -62,8 +62,8 @@ use xserver_wire::{
 
 use crate::bitmap::{Bitmap, BITMAP_SCANLINE_PAD};
 use crate::draw::{
-    depth_mask, draw_thin_line, fill_arcs, fill_polygon, fill_rectangles, fill_wide_rectangles, gx,
-    polygon_bounds, Arc, Gc, Rect, WideRect, PIXEL_MASK,
+    depth_mask, draw_thin_line, fill_arcs, fill_polygon, fill_rectangles, gx, polygon_bounds, Arc,
+    Gc, PixelStore, Rect, WideRect, PIXEL_MASK,
 };
 use crate::glyph::GlyphSet;
 use crate::host::{Damage, HostState, Limits};
@@ -101,21 +101,35 @@ pub(crate) const SUPPORTED_CW_CHANGE: u32 = CW_BACK_PIXMAP
     | CW_OVERRIDE_REDIRECT
     | CW_EVENT_MASK
     | CW_CURSOR;
-/// GC values core drawing reads.  `ChangeGC` keeps this set (C-147); the
-/// calculator's explicit 2x2 tile and line pair are admitted only while
-/// creating a GC (C-192, C-193), so `ChangeGC` still refuses them.
+/// GC values this subset reads (C-147). `CreateGC` additionally admits the
+/// calculator's 2x2 tile and its line pair (C-192, C-193) plus the signed
+/// clip origins (C-201); `ChangeGC` adds the clip mask but none of those
+/// create-only writes.
 pub(crate) const SUPPORTED_GC: u32 = GC_FUNCTION
     | GC_PLANE_MASK
     | GC_FOREGROUND
     | GC_BACKGROUND
+    | GC_LINE_WIDTH
+    | GC_CAP_STYLE
     | GC_FILL_STYLE
     | GC_TILE
     | GC_FONT
     | GC_SUBWINDOW_MODE
-    | GC_GRAPHICS_EXPOSURES;
+    | GC_GRAPHICS_EXPOSURES
+    | GC_CLIP_ORIGIN_X
+    | GC_CLIP_ORIGIN_Y;
 /// `CreateGC` additionally admits the bounded tile rectangle and the
 /// admitted line pair.
 pub(crate) const SUPPORTED_GC_CREATE: u32 = SUPPORTED_GC | GC_TILE | GC_LINE_WIDTH | GC_CAP_STYLE;
+/// `ChangeGC` keeps the shared fields and the clip mask, but C-193 adds no
+/// line width or cap writes to it.
+pub(crate) const SUPPORTED_GC_CHANGE: u32 =
+    SUPPORTED_GC & !(GC_LINE_WIDTH | GC_CAP_STYLE) | GC_CLIP_MASK;
+
+/// C-25 charge for one committed border-band pixel: the key, the value and
+/// tree slack, so `IncludeInferiors` border writes stay inside the pixel
+/// budget (C-214).
+const BORDER_PIXEL_BYTES: usize = 16;
 
 const XID_MASK: u32 = 0x0003_FFFF;
 const XID_BASE_START: u32 = 0x0100_0000;
@@ -189,6 +203,7 @@ pub(crate) struct Window {
     pub(crate) save_under: bool,
     /// Creation-time `BitGravity`; C-53 windows omit it and report Forget.
     pub(crate) bit_gravity: u8,
+    pub(crate) pixels: Vec<u32>,
     pub(crate) background_pixel: u32,
     pub(crate) border_pixel: u32,
     /// `BackgroundPixmap=None`: clearing leaves pixels untouched (C-54).
@@ -199,7 +214,10 @@ pub(crate) struct Window {
     pub(crate) properties: BTreeMap<u32, Property>,
     pub(crate) selections: BTreeMap<ClientId, u32>,
     pub(crate) children: Vec<u32>,
-    pub(crate) pixels: Vec<u32>,
+    /// Committed pixels of the border band when an `IncludeInferiors`
+    /// operation writes a descendant's visible border; an absent entry keeps
+    /// `BorderPixel` (C-147, C-214).
+    pub(crate) border_pixels: BTreeMap<(i32, i32), u32>,
     /// Surface identity for a root-child `InputOutput` window (C-16).
     pub(crate) surface: Option<crate::host::SurfaceId>,
     /// Client shape regions and per-connection notification selections (C-39).
@@ -340,11 +358,26 @@ pub(crate) struct CursorResource {
     pub(crate) name: Option<u32>,
 }
 
+/// The stored shape of a client GC clip together with the effective clip
+/// origin. `SetClipRectangles` and `ChangeGC` both replace that origin, so
+/// the stored pair always equals `Gc::clip_origin` (C-147, C-200).
 #[derive(Clone, Debug)]
 pub(crate) struct GcRegionClip {
     pub(crate) region: crate::region::Region,
     pub(crate) x: i32,
     pub(crate) y: i32,
+}
+
+impl GcRegionClip {
+    /// The clip translated by its effective origin (C-147, C-214).
+    pub(crate) fn translated(&self, _gc: &Gc) -> crate::region::Region {
+        self.region.clone().translate(self.x, self.y)
+    }
+
+    /// Point membership in the translated clip (C-147).
+    pub(crate) fn contains(&self, _gc: &Gc, x: i32, y: i32) -> bool {
+        self.region.contains(x - self.x, y - self.y)
+    }
 }
 /// One stored window property: type atom, element width, and payload.
 #[derive(Clone, Debug)]
@@ -591,6 +624,7 @@ impl Server {
             cursor: None,
             selections: BTreeMap::new(),
             children: Vec::new(),
+            border_pixels: BTreeMap::new(),
             pixels: vec![0; width as usize * height as usize],
             surface: None,
             shape: ShapeState::default(),
@@ -1754,7 +1788,7 @@ impl Server {
                     gc.background & PIXEL_MASK
                 }
             };
-            self.draw_image_rect(
+            if !self.draw_image_rect(
                 id,
                 sequence,
                 request.drawable,
@@ -1768,7 +1802,10 @@ impl Server {
                 0,
                 0,
                 &source,
-            );
+            ) {
+                self.send_error(id, ERROR_ALLOC, sequence, request.drawable, 72, 0);
+                return;
+            }
             return;
         }
         let plane = gc.plane_mask & 1;
@@ -1900,7 +1937,7 @@ impl Server {
                 ])
             }
         };
-        self.draw_image_rect(
+        if !self.draw_image_rect(
             id,
             sequence,
             request.drawable,
@@ -1914,7 +1951,10 @@ impl Server {
             0,
             0,
             &source,
-        );
+        ) {
+            self.send_error(id, ERROR_ALLOC, sequence, request.drawable, 72, 0);
+            return;
+        }
     }
 
     /// Core depth-1 `PutImage(ZPixmap)` (C-202). Bits are the source values;
@@ -1956,7 +1996,7 @@ impl Server {
             crate::region::RegionRect::new(0, 0, u32::from(width), u32::from(height)),
         ));
         if let Some(clip) = gc_clip {
-            written = written.intersect(&clip.region.clone().translate(clip.x, clip.y));
+            written = written.intersect(&clip.translated(gc));
         }
         if written.is_empty() {
             return;
@@ -1986,7 +2026,8 @@ impl Server {
 
     /// Apply one packed image rectangle under the GC function, plane mask and
     /// every destination clip; shared `PutImage` and core `PutImage` both use
-    /// this path (C-127, C-132).
+    /// this path (C-127, C-132). `false` means the request was refused before
+    /// any pixel changed, so the caller owns the error and its opcode.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_image_rect(
         &mut self,
@@ -2003,9 +2044,15 @@ impl Server {
         source_x: usize,
         source_y: usize,
         source: &dyn Fn(usize, usize) -> u32,
-    ) {
+    ) -> bool {
         if width == 0 || height == 0 {
-            return;
+            return true;
+        }
+        if self.paints_inferiors(drawable, gc) {
+            return self.image_visible_inferiors(
+                id, sequence, drawable, gc, gc_clip, dst_x, dst_y, width, height, depth, source_x,
+                source_y, source,
+            );
         }
         let mut clip = self
             .damage_bounds(drawable)
@@ -2027,12 +2074,7 @@ impl Server {
             }
         }
         if let Some(clip_rects) = gc_clip {
-            clip = clip.intersect(
-                &clip_rects
-                    .region
-                    .clone()
-                    .translate(clip_rects.x, clip_rects.y),
-            );
+            clip = clip.intersect(&clip_rects.translated(gc));
         }
         let requested = crate::region::Region::from_rect(crate::region::RegionRect::new(
             dst_x,
@@ -2042,7 +2084,7 @@ impl Server {
         ));
         let written = requested.intersect(&clip);
         if written.is_empty() {
-            return;
+            return true;
         }
         let mask = depth_mask(depth);
         let plane = gc.plane_mask & mask;
@@ -2057,7 +2099,7 @@ impl Server {
         }
         .unwrap_or(0);
         if drawable_width == 0 {
-            return;
+            return true;
         }
         let mut updates: Vec<(usize, u32)> = Vec::new();
         for rect in written.rects() {
@@ -2117,6 +2159,7 @@ impl Server {
             }
         }
         self.damage_drawable(drawable, &written, Some((id, sequence)));
+        true
     }
 
     /// `QueryColors` for the setup default map (C-52) and live client maps
@@ -2636,28 +2679,31 @@ impl Server {
             .map(|window| (window.background_pixel, window.background_none))
             .unwrap_or((0, true));
 
+        let inferiors_src = src_is_window && gc.subwindow_mode == 1;
+        let inferiors_dst = dst_is_window && gc.subwindow_mode == 1;
         let mut destination_clip = self
             .damage_bounds(request.dst_drawable)
             .unwrap_or_else(crate::region::Region::empty);
         if dst_is_window {
             destination_clip =
                 destination_clip.intersect(&self.effective_clip_region(request.dst_drawable));
-            let children = self.child_clip_rects(request.dst_drawable);
-            if !children.is_empty() {
-                let cover = crate::region::Region::from_rects(children.iter().map(|clip| {
-                    crate::region::RegionRect::new(
-                        clip.x0,
-                        clip.y0,
-                        (clip.x1 - clip.x0) as u32,
-                        (clip.y1 - clip.y0) as u32,
-                    )
-                }));
-                destination_clip = destination_clip.subtract(&cover);
+            if !inferiors_dst {
+                let children = self.child_clip_rects(request.dst_drawable);
+                if !children.is_empty() {
+                    let cover = crate::region::Region::from_rects(children.iter().map(|clip| {
+                        crate::region::RegionRect::new(
+                            clip.x0,
+                            clip.y0,
+                            (clip.x1 - clip.x0) as u32,
+                            (clip.y1 - clip.y0) as u32,
+                        )
+                    }));
+                    destination_clip = destination_clip.subtract(&cover);
+                }
             }
         }
         if let Some(clip) = &gc_clip {
-            destination_clip =
-                destination_clip.intersect(&clip.region.clone().translate(clip.x, clip.y));
+            destination_clip = destination_clip.intersect(&clip.translated(&gc));
         }
         let requested = crate::region::Region::from_rect(crate::region::RegionRect::new(
             i32::from(request.dst_x),
@@ -2665,9 +2711,43 @@ impl Server {
             u32::from(request.width),
             u32::from(request.height),
         ));
-        let destination = requested.intersect(&destination_clip);
+        // An inferior write reaches only the pixels the screen shows of the
+        // destination, so an obscured area is neither written nor a source
+        // hole worth a `GraphicsExposure` (C-146, C-214).
+        let destination = if dst_is_window && inferiors_dst {
+            let visible = match self.window_root_origin(request.dst_drawable) {
+                Some((origin_x, origin_y)) => self
+                    .visible_interior_root(request.dst_drawable)
+                    .translate(-origin_x, -origin_y),
+                None => crate::region::Region::empty(),
+            };
+            requested.intersect(&destination_clip).intersect(&visible)
+        } else {
+            requested.intersect(&destination_clip)
+        };
         let source_available = if src_is_window {
-            self.copy_source_region(request.src_drawable)
+            if inferiors_src {
+                // C-214: the source's visible pixels include its inferiors.
+                // Obscured, nonviewable and out-of-bounds regions stay
+                // unavailable (C-146, C-148).
+                let mut region = self.visible_interior_root(request.src_drawable);
+                region = match self.window_root_origin(request.src_drawable) {
+                    Some((origin_x, origin_y)) => region.translate(-origin_x, -origin_y),
+                    None => crate::region::Region::empty(),
+                };
+                region
+                    .intersect(&self.effective_bounding_region(request.src_drawable))
+                    .intersect(&crate::region::Region::from_rect(
+                        crate::region::RegionRect::new(
+                            0,
+                            0,
+                            u32::from(src_width),
+                            u32::from(src_height),
+                        ),
+                    ))
+            } else {
+                self.copy_source_region(request.src_drawable)
+            }
         } else {
             crate::region::Region::from_rect(crate::region::RegionRect::new(
                 0,
@@ -2707,7 +2787,9 @@ impl Server {
         };
         let dest_window = self.windows.get(&request.dst_drawable);
         let dest_pixmap = self.pixmaps.get(&request.dst_drawable);
-        let mut updates: Vec<(usize, u32)> = Vec::new();
+        // Every value reads pre-copy pixels, so an overlapping self-copy sees
+        // the source row it was asked for (C-160).
+        let mut updates: Vec<(i32, i32, u32)> = Vec::new();
         for rect in written.rects() {
             for y in rect.y..rect.bottom() as i32 {
                 for x in rect.x..rect.right() as i32 {
@@ -2715,9 +2797,15 @@ impl Server {
                     let value = if available.contains(x, y) {
                         let sx = source_x + (x - dest_x);
                         let sy = source_y + (y - dest_y);
-                        let source_index = sy as usize * usize::from(src_width) + sx as usize;
-                        let source = source_storage.read(source_index) & mask;
-                        let current = if let Some(window) = dest_window {
+                        let source = if inferiors_src {
+                            self.window_pixel(request.src_drawable, sx, sy).unwrap_or(0) & mask
+                        } else {
+                            let source_index = sy as usize * usize::from(src_width) + sx as usize;
+                            source_storage.read(source_index) & mask
+                        };
+                        let current = if inferiors_dst {
+                            self.window_pixel(request.dst_drawable, x, y).unwrap_or(0) & mask
+                        } else if let Some(window) = dest_window {
                             window.pixels.get(index).copied().unwrap_or(0) & mask
                         } else if let Some(pixmap) = dest_pixmap {
                             pixmap.read_pixel(index) & mask
@@ -2729,23 +2817,72 @@ impl Server {
                     } else {
                         background.0 & mask
                     };
-                    updates.push((index, value));
+                    updates.push((x, y, value));
                 }
             }
         }
-        if dst_is_window {
+        if dst_is_window && inferiors_dst {
+            let owners = self.visible_inferiors(request.dst_drawable);
+            let planned: Vec<(usize, crate::region::Region)> = owners
+                .iter()
+                .enumerate()
+                .filter_map(|(index, owner)| {
+                    let damage = written.intersect(&owner.region);
+                    (!damage.is_empty()).then_some((index, damage))
+                })
+                .collect();
+            if !self.visible_write_budget_fits(&owners, &planned) {
+                self.send_error(id, ERROR_ALLOC, sequence, request.dst_drawable, 62, 0);
+                return;
+            }
+            for (index, damage) in &planned {
+                let owner = &owners[*index];
+                let shift = (owner.shift.0 + owner.border, owner.shift.1 + owner.border);
+                let border_before = self
+                    .windows
+                    .get(&owner.window)
+                    .map(|window| window.border_pixels.len())
+                    .unwrap_or(0);
+                let Some(window) = self.windows.get_mut(&owner.window) else {
+                    continue;
+                };
+                let mut grid = WindowGrid {
+                    window,
+                    width: owner.outer_width,
+                    border: owner.border,
+                };
+                for (x, y, value) in &updates {
+                    if !damage.contains(*x, *y) {
+                        continue;
+                    }
+                    let index = (*y + shift.1) as usize * owner.outer_width as usize
+                        + (*x + shift.0) as usize;
+                    grid.set_pixel(index, *value);
+                }
+                drop(grid);
+                self.charge_border_pixels(owner.window, border_before);
+                self.finish_visible_write(owner, damage, Some((id, sequence)));
+            }
+        } else if dst_is_window {
             let window = self.windows.get_mut(&request.dst_drawable).expect("window");
-            for (index, value) in updates {
+            for (x, y, value) in updates {
+                let index = y as usize * usize::from(dst_width) + x as usize;
                 window.pixels[index] = value;
             }
         } else if let Some(pixmap) = self.pixmaps.get(&request.dst_drawable) {
-            for (index, value) in updates {
+            for (x, y, value) in updates {
+                let index = y as usize * usize::from(dst_width) + x as usize;
                 pixmap.write_pixel(index, value);
             }
         }
 
-        self.damage_drawable(request.dst_drawable, &written, Some((id, sequence)));
-        if dst_is_window && !written.is_empty() {
+        // Each visible owner reported its own damage and host refresh above,
+        // so the named drawable's whole block would repeat every named-owned
+        // rectangle.
+        if !(dst_is_window && inferiors_dst) {
+            self.damage_drawable(request.dst_drawable, &written, Some((id, sequence)));
+        }
+        if dst_is_window && !written.is_empty() && !inferiors_dst {
             let rects: Vec<Damage> = written
                 .rects()
                 .iter()
@@ -2827,9 +2964,9 @@ impl Server {
         region
     }
 
-    /// Root-space interior of a viewable window clipped to every ancestor's
-    /// interior and minus every window stacked above it, so the result is
-    /// what the screen can show of the window's own pixels (C-13, C-160).
+    /// Root-space region of what the screen shows of this window's own
+    /// interior: its effective clip, every ancestor's effective clip and
+    /// minus every window stacked above it (C-13, C-41, C-160, C-214).
     fn visible_interior_root(&self, window_id: u32) -> crate::region::Region {
         let Some(window) = self.windows.get(&window_id) else {
             return crate::region::Region::empty();
@@ -2845,7 +2982,12 @@ impl Server {
             origin_y,
             u32::from(window.width),
             u32::from(window.height),
-        ));
+        ))
+        .intersect(
+            &self
+                .effective_clip_region(window_id)
+                .translate(origin_x, origin_y),
+        );
         let mut current = window_id;
         while current != self.root {
             let Some(node) = self.windows.get(&current) else {
@@ -2882,14 +3024,24 @@ impl Server {
             let Some((parent_x, parent_y)) = self.window_root_origin(parent_id) else {
                 return crate::region::Region::empty();
             };
-            region = region.intersect(&crate::region::Region::from_rect(
-                crate::region::RegionRect::new(
-                    parent_x,
-                    parent_y,
-                    u32::from(parent.width),
-                    u32::from(parent.height),
-                ),
-            ));
+            // A child exists only inside the parent's interior and its
+            // effective clip; the default clip region also spans the parent's
+            // physical border, where `window_pixel` never composes a child
+            // (C-41, C-214).
+            region = region
+                .intersect(&crate::region::Region::from_rect(
+                    crate::region::RegionRect::new(
+                        parent_x,
+                        parent_y,
+                        u32::from(parent.width),
+                        u32::from(parent.height),
+                    ),
+                ))
+                .intersect(
+                    &self
+                        .effective_clip_region(parent_id)
+                        .translate(parent_x, parent_y),
+                );
             current = parent_id;
         }
         region
@@ -3175,6 +3327,7 @@ impl Server {
             selections,
             children: Vec::new(),
             pixels,
+            border_pixels: BTreeMap::new(),
             surface: None,
             shape: ShapeState::default(),
         };
@@ -3323,9 +3476,10 @@ impl Server {
             self.bind_window_cursor(request.window, cursor);
         }
         if border_changed {
-            // Composition reads the border pixel (C-42) instead of drawing it,
-            // so no request's damage covers this change.  Repaint the owning
-            // surface, or the cached frame keeps the previous border colour.
+            // A repainted border starts from the new attribute and returns the
+            // storage it held; composition reads the border pixel (C-42)
+            // instead of drawing it, so no request's damage covers the change.
+            self.release_border_pixels(request.window);
             self.damage_ancestor_surface(request.window);
         }
     }
@@ -3674,16 +3828,32 @@ impl Server {
                     resized_pixels = Some(pixels);
                 }
             }
+            let border_freed = self
+                .windows
+                .get(&request.window)
+                .filter(|window| window.border_width != new.4)
+                .map(|window| {
+                    window
+                        .border_pixels
+                        .len()
+                        .saturating_mul(BORDER_PIXEL_BYTES)
+                })
+                .unwrap_or(0);
             if let Some(window) = self.windows.get_mut(&request.window) {
                 window.x = new.0;
                 window.y = new.1;
                 window.width = new.2;
                 window.height = new.3;
+                if window.border_width != new.4 {
+                    // The band moved; committed C-214 writes no longer apply.
+                    window.border_pixels.clear();
+                }
                 window.border_width = new.4;
                 if let Some(pixels) = resized_pixels {
                     window.pixels = pixels;
                 }
             }
+            self.retained_bytes_used = self.retained_bytes_used.saturating_sub(border_freed);
         }
         let stacking_changed = values
             .stack_mode
@@ -4730,8 +4900,23 @@ impl Server {
                 height: height.min(u16::MAX as i32) as u16,
             });
         }
+        if self.paints_inferiors(drawable, gc) {
+            let geometry = crate::region::Region::from_rects(rects.iter().map(|rect| {
+                crate::region::RegionRect::new(
+                    rect.x as i32,
+                    rect.y as i32,
+                    u32::from(rect.width),
+                    u32::from(rect.height),
+                )
+            }));
+            self.text_visible_inferiors(
+                id, sequence, major, drawable, gc, gc_clip, &geometry, background, glyphs,
+            );
+            return;
+        }
         let damage_region = self.fill_damage_region(
             drawable,
+            gc,
             gc_clip,
             &FillShape::Rectangles(&rects),
             &clips,
@@ -4744,14 +4929,14 @@ impl Server {
                     .map(|region| !region.contains(x, y))
                     .unwrap_or(false)
                 || gc_clip
-                    .map(|clip| !clip.region.contains(x - clip.x, y - clip.y))
+                    .map(|clip| !clip.contains(gc, x, y))
                     .unwrap_or(false)
         };
         if let Some(window) = self.windows.get_mut(&drawable) {
             crate::font::paint_text(
                 &mut window.pixels,
-                window.width,
-                window.height,
+                u32::from(window.width),
+                u32::from(window.height),
                 gc,
                 background,
                 glyphs,
@@ -4770,7 +4955,11 @@ impl Server {
         if let Some(bitmap) = pixmap.bitmap.as_mut() {
             bitmap.paint_text(gc, background, glyphs, &covered);
         } else if let Some(shared) = pixmap.shared.as_mut() {
-            let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
+            let (width, height, depth) = (
+                u32::from(pixmap.width),
+                u32::from(pixmap.height),
+                pixmap.depth,
+            );
             crate::font::paint_text(
                 shared,
                 width,
@@ -4785,8 +4974,8 @@ impl Server {
             let mask = depth_mask(pixmap.depth);
             crate::font::paint_text(
                 &mut *pixmap.pixels.borrow_mut(),
-                pixmap.width,
-                pixmap.height,
+                u32::from(pixmap.width),
+                u32::from(pixmap.height),
                 gc,
                 background,
                 glyphs,
@@ -4989,16 +5178,21 @@ impl Server {
         // C-193: on a depth-24 drawable with `Solid` fill, admit exactly
         // `LineWidth=2` with `CapStyle=Projecting` in the same create.
         if request.value_mask & (GC_LINE_WIDTH | GC_CAP_STYLE) != 0 {
-            let (Some(width), Some(cap)) =
-                (request.value_list.line_width, request.value_list.cap_style)
-            else {
+            // Each value slot is a LISTofVALUE word: the low 16 bits carry
+            // the line width and the low 8 the cap, so unused high bits are
+            // ignored by the classification (C-147).
+            let width = request.value_list.line_width.map(|value| value & 0xFFFF);
+            let cap = request.value_list.cap_style.map(|value| value & 0xFF);
+            if let Some(cap) = cap {
+                if cap > 3 {
+                    self.send_error(id, ERROR_VALUE, sequence, cap, 55, 0);
+                    return;
+                }
+            }
+            let (Some(width), Some(cap)) = (width, cap) else {
                 self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 55, 0);
                 return;
             };
-            if cap > 3 || width > u32::from(u16::MAX) {
-                self.send_error(id, ERROR_VALUE, sequence, cap.max(width), 55, 0);
-                return;
-            }
             if drawable_depth != 24
                 || width != 2
                 || cap != 3
@@ -5023,12 +5217,14 @@ impl Server {
             plane_mask: request.value_list.plane_mask,
             foreground: request.value_list.foreground,
             background: request.value_list.background,
+            line_width: request.value_list.line_width,
+            cap_style: request.value_list.cap_style,
             fill_style: request.value_list.fill_style,
             tile: request.value_list.tile,
             subwindow_mode: request.value_list.subwindow_mode,
             graphics_exposures: request.value_list.graphics_exposures,
-            line_width: request.value_list.line_width,
-            cap_style: request.value_list.cap_style,
+            clip_x_origin: request.value_list.clip_x_origin,
+            clip_y_origin: request.value_list.clip_y_origin,
         };
         let mut gc = Gc::default();
         if let Err((code, bad)) = apply_gc_values(&mut gc, &values, true) {
@@ -5069,7 +5265,7 @@ impl Server {
         if let Err((code, bad)) = validate_value_mask(
             request.value_mask,
             GC_MASK_DEFINED,
-            SUPPORTED_GC | GC_CLIP_MASK,
+            SUPPORTED_GC_CHANGE,
             frame.len(),
             12,
         ) {
@@ -5103,12 +5299,14 @@ impl Server {
             plane_mask: request.value_list.plane_mask,
             foreground: request.value_list.foreground,
             background: request.value_list.background,
+            line_width: request.value_list.line_width,
+            cap_style: request.value_list.cap_style,
             fill_style: request.value_list.fill_style,
             tile: request.value_list.tile,
             subwindow_mode: request.value_list.subwindow_mode,
             graphics_exposures: request.value_list.graphics_exposures,
-            line_width: request.value_list.line_width,
-            cap_style: request.value_list.cap_style,
+            clip_x_origin: request.value_list.clip_x_origin,
+            clip_y_origin: request.value_list.clip_y_origin,
         };
         // A mask without GCFont leaves the GC's font alone; only a named
         // value replaces it, so an unrelated attribute change cannot turn a
@@ -5127,12 +5325,19 @@ impl Server {
         let Some(resource) = self.gcs.get_mut(&request.gc) else {
             return;
         };
+        let previous_origin = resource.gc.clip_origin;
         if let Err((code, bad)) = apply_gc_values(&mut resource.gc, &values, false) {
             self.send_error(id, code, sequence, bad, 56, 0);
             return;
         }
         if let Some(font) = font {
             resource.font = font;
+        }
+        // The clip keeps the GC's effective origin, so a `ChangeGC` origin
+        // moves an installed clip by the same delta (C-201).
+        if let Some(clip) = resource.region_clip.as_mut() {
+            clip.x += i32::from(resource.gc.clip_origin.0) - i32::from(previous_origin.0);
+            clip.y += i32::from(resource.gc.clip_origin.1) - i32::from(previous_origin.1);
         }
         if clear_clip {
             resource.region_clip = None;
@@ -5187,11 +5392,14 @@ impl Server {
                 )
             }));
         if let Some(resource) = self.gcs.get_mut(&request.gc) {
+            // `SetClipRectangles` replaces the clip and its origin together
+            // (C-200): the GC origin is that request's signed origin.
             resource.region_clip = Some(GcRegionClip {
                 region,
                 x: i32::from(request.clip_x_origin),
                 y: i32::from(request.clip_y_origin),
             });
+            resource.gc.clip_origin = (request.clip_x_origin, request.clip_y_origin);
         }
     }
 
@@ -5338,6 +5546,13 @@ impl Server {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, gc, major, 0);
             return None;
         }
+        if resolved.0.line_width != 0 || resolved.0.cap_style != 1 {
+            // C-198 admits only zero-width butt lines (cap 1 is `Butt`; 0 is
+            // `NotLast`); the C-193 wide pair belongs to `PolyRectangle`,
+            // which the thin-line requests do not serve.
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, gc, major, 0);
+            return None;
+        }
         if depth != 24 {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, drawable, major, 0);
             return None;
@@ -5369,12 +5584,27 @@ impl Server {
         } else {
             (0, 0)
         };
+        if self.paints_inferiors(drawable, gc) {
+            self.line_visible_inferiors(
+                id,
+                sequence,
+                major,
+                drawable,
+                gc,
+                gc_clip,
+                drawable_width,
+                drawable_height,
+                strokes,
+            );
+            return;
+        }
         let rectangles: Vec<Rect> = strokes
             .iter()
             .filter_map(|stroke| stroke.bounds(drawable_width, drawable_height))
             .collect();
         let damage_region = self.fill_damage_region(
             drawable,
+            gc,
             gc_clip,
             &FillShape::Rectangles(&rectangles),
             &clips,
@@ -5387,15 +5617,15 @@ impl Server {
                     .map(|region| !region.contains(x, y))
                     .unwrap_or(false)
                 || gc_clip
-                    .map(|clip| !clip.region.contains(x - clip.x, y - clip.y))
+                    .map(|clip| !clip.contains(gc, x, y))
                     .unwrap_or(false)
         };
         if let Some(window) = self.windows.get_mut(&drawable) {
             for stroke in strokes {
                 draw_thin_line(
                     &mut window.pixels,
-                    window.width,
-                    window.height,
+                    u32::from(window.width),
+                    u32::from(window.height),
                     gc,
                     &covered,
                     PIXEL_MASK,
@@ -5415,7 +5645,11 @@ impl Server {
             return;
         };
         if let Some(shared) = pixmap.shared.as_mut() {
-            let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
+            let (width, height, depth) = (
+                u32::from(pixmap.width),
+                u32::from(pixmap.height),
+                pixmap.depth,
+            );
             let mask = depth_mask(depth);
             for stroke in strokes {
                 draw_thin_line(
@@ -5433,7 +5667,7 @@ impl Server {
             }
         } else {
             let mask = depth_mask(pixmap.depth);
-            let (width, height) = (pixmap.width, pixmap.height);
+            let (width, height) = (u32::from(pixmap.width), u32::from(pixmap.height));
             let mut pixels = pixmap.pixels.borrow_mut();
             for stroke in strokes {
                 draw_thin_line(
@@ -5705,6 +5939,7 @@ impl Server {
     fn fill_damage_region(
         &self,
         drawable: u32,
+        gc: &Gc,
         gc_clip: Option<&GcRegionClip>,
         shape: &FillShape<'_>,
         clips: &[ClipRect],
@@ -5757,7 +5992,7 @@ impl Server {
             region = region.intersect(clip_region);
         }
         if let Some(clip) = gc_clip {
-            region = region.intersect(&clip.region.clone().translate(clip.x, clip.y));
+            region = region.intersect(&clip.translated(gc));
         }
         if !clips.is_empty() {
             let cover = crate::region::Region::from_rects(clips.iter().map(|clip| {
@@ -5785,13 +6020,17 @@ impl Server {
         major: u8,
         shape: FillShape<'_>,
     ) {
+        if self.paints_inferiors(drawable, gc) {
+            self.fill_visible_inferiors(id, sequence, major, drawable, gc, gc_clip, &shape);
+            return;
+        }
         let clips = self.child_clip_rects(drawable);
         let clip_region = self
             .windows
             .contains_key(&drawable)
             .then(|| self.effective_clip_region(drawable));
         let damage_region =
-            self.fill_damage_region(drawable, gc_clip, &shape, &clips, clip_region.as_ref());
+            self.fill_damage_region(drawable, gc, gc_clip, &shape, &clips, clip_region.as_ref());
         let covered = |x: i32, y: i32| {
             clips.iter().any(|clip| clip.contains(x, y))
                 || clip_region
@@ -5799,16 +6038,16 @@ impl Server {
                     .map(|region| !region.contains(x, y))
                     .unwrap_or(false)
                 || gc_clip
-                    .map(|clip| !clip.region.contains(x - clip.x, y - clip.y))
+                    .map(|clip| !clip.contains(gc, x, y))
                     .unwrap_or(false)
         };
         if let Some(window) = self.windows.get_mut(&drawable) {
             match shape {
                 FillShape::WideRectangles(rectangles) => {
-                    fill_wide_rectangles(
+                    fill_rectangles(
                         &mut window.pixels,
-                        window.width,
-                        window.height,
+                        u32::from(window.width),
+                        u32::from(window.height),
                         gc,
                         rectangles,
                         covered,
@@ -5818,8 +6057,8 @@ impl Server {
                 FillShape::Rectangles(rectangles) => {
                     fill_rectangles(
                         &mut window.pixels,
-                        window.width,
-                        window.height,
+                        u32::from(window.width),
+                        u32::from(window.height),
                         gc,
                         rectangles,
                         covered,
@@ -5829,8 +6068,8 @@ impl Server {
                 FillShape::Arcs(arcs) => {
                     fill_arcs(
                         &mut window.pixels,
-                        window.width,
-                        window.height,
+                        u32::from(window.width),
+                        u32::from(window.height),
                         gc,
                         arcs,
                         covered,
@@ -5839,8 +6078,8 @@ impl Server {
                 FillShape::Polygon(points) => {
                     fill_polygon(
                         &mut window.pixels,
-                        window.width,
-                        window.height,
+                        u32::from(window.width),
+                        u32::from(window.height),
                         gc,
                         points,
                         covered,
@@ -5897,34 +6136,44 @@ impl Server {
                 PixmapShape::Arcs(arcs) => bitmap.fill_arcs(gc, arcs, covered),
             }
         } else if let Some(shared) = pixmap.shared.as_mut() {
-            let (width, height, depth) = (pixmap.width, pixmap.height, pixmap.depth);
+            let (width, height, depth) = (
+                u32::from(pixmap.width),
+                u32::from(pixmap.height),
+                pixmap.depth,
+            );
             let mask = depth_mask(depth);
             match shape {
                 PixmapShape::Rectangles(rectangles) => {
-                    fill_rectangles(shared, width, height, gc, rectangles, covered, mask)
+                    fill_rectangles(shared, width, height, gc, rectangles, covered, mask);
                 }
-                PixmapShape::Arcs(arcs) => fill_arcs(shared, width, height, gc, arcs, covered),
+                PixmapShape::Arcs(arcs) => {
+                    fill_arcs(shared, width, height, gc, arcs, covered);
+                }
             }
         } else {
             let mask = depth_mask(pixmap.depth);
             match shape {
-                PixmapShape::Rectangles(rectangles) => fill_rectangles(
-                    &mut *pixmap.pixels.borrow_mut(),
-                    pixmap.width,
-                    pixmap.height,
-                    gc,
-                    rectangles,
-                    covered,
-                    mask,
-                ),
-                PixmapShape::Arcs(arcs) => fill_arcs(
-                    &mut *pixmap.pixels.borrow_mut(),
-                    pixmap.width,
-                    pixmap.height,
-                    gc,
-                    arcs,
-                    covered,
-                ),
+                PixmapShape::Rectangles(rectangles) => {
+                    fill_rectangles(
+                        &mut *pixmap.pixels.borrow_mut(),
+                        u32::from(pixmap.width),
+                        u32::from(pixmap.height),
+                        gc,
+                        rectangles,
+                        covered,
+                        mask,
+                    );
+                }
+                PixmapShape::Arcs(arcs) => {
+                    fill_arcs(
+                        &mut *pixmap.pixels.borrow_mut(),
+                        u32::from(pixmap.width),
+                        u32::from(pixmap.height),
+                        gc,
+                        arcs,
+                        covered,
+                    );
+                }
             }
         }
         self.damage_drawable(drawable, &damage_region, Some((id, sequence)));
@@ -6390,7 +6639,7 @@ impl Server {
         }
         match crate::shape::window_shape_verdict(window, x, y) {
             crate::shape::ShapeVerdict::Outside => return None,
-            crate::shape::ShapeVerdict::Border => return Some(window.border_pixel & PIXEL_MASK),
+            crate::shape::ShapeVerdict::Border => return Some(border_pixel_at(window, x, y)),
             crate::shape::ShapeVerdict::Interior => {}
         }
         for child_id in window.children.iter().rev() {
@@ -6414,7 +6663,9 @@ impl Server {
             let local_y = y - inner_y;
             match crate::shape::window_shape_verdict(child, local_x, local_y) {
                 crate::shape::ShapeVerdict::Outside => continue,
-                crate::shape::ShapeVerdict::Border => return Some(child.border_pixel & PIXEL_MASK),
+                crate::shape::ShapeVerdict::Border => {
+                    return Some(border_pixel_at(child, local_x, local_y));
+                }
                 crate::shape::ShapeVerdict::Interior => {
                     if local_x >= 0
                         && local_y >= 0
@@ -6426,12 +6677,637 @@ impl Server {
                         }
                         continue;
                     }
-                    return Some(child.border_pixel & PIXEL_MASK);
+                    return Some(border_pixel_at(child, local_x, local_y));
                 }
             }
         }
         let index = y as usize * window.width as usize + x as usize;
         window.pixels.get(index).copied()
+    }
+
+    /// `true` when a window operand paints each visible inferior's pixels
+    /// instead of clipping its children out (C-147, C-214).
+    fn paints_inferiors(&self, drawable: u32, gc: &Gc) -> bool {
+        gc.subwindow_mode == 1 && self.windows.contains_key(&drawable)
+    }
+
+    /// Every window whose visible pixels an `IncludeInferiors` operation on
+    /// `drawable` may write, in drawable-local coordinates (C-214). The
+    /// named window must be viewable; ancestor SHAPE clips and every window
+    /// stacked above it bound the result.
+    fn visible_inferiors(&self, drawable: u32) -> Vec<VisibleOwner> {
+        let Some(named_origin) = self.window_root_origin(drawable) else {
+            return Vec::new();
+        };
+        if !self.window_viewable(drawable) {
+            return Vec::new();
+        }
+        let available = self
+            .visible_interior_root(drawable)
+            .translate(-named_origin.0, -named_origin.1);
+        let mut owners = Vec::new();
+        self.collect_visible_owners(drawable, named_origin, &available, &mut owners);
+        owners
+    }
+
+    /// Split one window's visible area into its own pixels and each child
+    /// subtree's, topmost sibling first, so overlapping windows claim a pixel
+    /// once (C-214).
+    fn collect_visible_owners(
+        &self,
+        window_id: u32,
+        named_origin: (i32, i32),
+        available: &crate::region::Region,
+        owners: &mut Vec<VisibleOwner>,
+    ) {
+        let Some(window) = self.windows.get(&window_id) else {
+            return;
+        };
+        let Some(origin) = self.window_root_origin(window_id) else {
+            return;
+        };
+        let shift = (named_origin.0 - origin.0, named_origin.1 - origin.1);
+        let local = available.clone().translate(shift.0, shift.1);
+        let bounding = local.intersect(&self.effective_bounding_region(window_id));
+        // Children exist only inside this window's interior and its own clip;
+        // a SHAPE cutout shows this window's border pixel instead, and the
+        // default clip region's physical border band holds no children
+        // (C-41, C-42, C-214).
+        let interior = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            0,
+            0,
+            u32::from(window.width),
+            u32::from(window.height),
+        ));
+        let children_area = local
+            .intersect(&self.effective_clip_region(window_id))
+            .intersect(&interior);
+        let mut claimed = crate::region::Region::empty();
+        for child_id in window.children.iter().rev() {
+            let Some(child) = self.windows.get(child_id) else {
+                continue;
+            };
+            if child.input_only || !child.mapped || !self.window_viewable(*child_id) {
+                continue;
+            }
+            let origin_x = child.x as i32 + child.border_width as i32;
+            let origin_y = child.y as i32 + child.border_width as i32;
+            let extents = crate::region::Region::from_rects(
+                self.effective_bounding_region(*child_id)
+                    .rects()
+                    .iter()
+                    .map(|rect| {
+                        crate::region::RegionRect::new(
+                            rect.x + origin_x,
+                            rect.y + origin_y,
+                            rect.width,
+                            rect.height,
+                        )
+                    }),
+            )
+            .intersect(&children_area);
+            let visible = extents.subtract(&claimed);
+            if visible.is_empty() {
+                continue;
+            }
+            claimed = claimed.union(&extents);
+            let drawable_local = visible.translate(-shift.0, -shift.1);
+            self.collect_visible_owners(*child_id, named_origin, &drawable_local, owners);
+        }
+        let region = bounding.subtract(&claimed).translate(-shift.0, -shift.1);
+        if !region.is_empty() {
+            owners.push(VisibleOwner {
+                window: window_id,
+                shift,
+                border: window.border_width as i32,
+                outer_width: u32::from(window.width) + u32::from(window.border_width) * 2,
+                outer_height: u32::from(window.height) + u32::from(window.border_width) * 2,
+                region,
+            });
+        }
+    }
+
+    /// Surface refresh and C-79 damage for one owner's committed writes, in
+    /// that owner's own interior-local coordinates (C-214).
+    fn finish_visible_write(
+        &mut self,
+        owner: &VisibleOwner,
+        region: &crate::region::Region,
+        current: Option<(ClientId, u16)>,
+    ) {
+        if region.is_empty() {
+            return;
+        }
+        // `owner.shift` maps the named drawable's coordinates onto the
+        // owner's interior, so adding it yields the owner-local region.
+        let local = region.clone().translate(owner.shift.0, owner.shift.1);
+        let rects: Vec<Damage> = local
+            .rects()
+            .iter()
+            .map(|rect| Damage {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+            .collect();
+        self.host_draw_window(owner.window, &rects);
+        self.damage_drawable(owner.window, &local, current);
+    }
+
+    /// Interior extent of a live drawable, used to bound a raster preflight.
+    fn drawable_extent(&self, drawable: u32) -> Option<(u32, u32)> {
+        if let Some(window) = self.windows.get(&drawable) {
+            Some((u32::from(window.width), u32::from(window.height)))
+        } else {
+            self.pixmaps
+                .get(&drawable)
+                .map(|pixmap| (u32::from(pixmap.width), u32::from(pixmap.height)))
+        }
+    }
+
+    /// Pixels of `region` that a write may retain as committed border
+    /// storage: the band outside the interior and the window's own SHAPE
+    /// cutouts (C-25, C-214).
+    fn border_write_region(
+        &self,
+        owner: &VisibleOwner,
+        region: &crate::region::Region,
+    ) -> crate::region::Region {
+        let Some(window) = self.windows.get(&owner.window) else {
+            return crate::region::Region::empty();
+        };
+        let border = window.border_width as i32;
+        let interior = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            0,
+            0,
+            u32::from(window.width),
+            u32::from(window.height),
+        ));
+        let band = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            -border,
+            -border,
+            u32::from(window.width) + u32::from(window.border_width) * 2,
+            u32::from(window.height) + u32::from(window.border_width) * 2,
+        ))
+        .subtract(&interior);
+        let cut = interior
+            .intersect(&self.effective_bounding_region(owner.window))
+            .subtract(&self.effective_clip_region(owner.window));
+        // `region` arrives in the named drawable's coordinates; the band and
+        // the stored border keys are owner-local (C-214, C-25).
+        let local = region.clone().translate(owner.shift.0, owner.shift.1);
+        local.intersect(&band.union(&cut))
+    }
+
+    /// C-25 preflight: every owner's planned write must fit its possible new
+    /// border storage before any pixel changes.
+    fn visible_write_budget_fits(
+        &self,
+        owners: &[VisibleOwner],
+        planned: &[(usize, crate::region::Region)],
+    ) -> bool {
+        let mut needed = 0usize;
+        for (index, region) in planned {
+            let owner = &owners[*index];
+            let retained = self.border_write_region(owner, region);
+            let Some(window) = self.windows.get(&owner.window) else {
+                continue;
+            };
+            let area: u64 = retained
+                .rects()
+                .iter()
+                .map(|rect| u64::from(rect.width) * u64::from(rect.height))
+                .sum();
+            let existing = window
+                .border_pixels
+                .keys()
+                .filter(|(x, y)| retained.contains(*x, *y))
+                .count() as u64;
+            let fresh = area.saturating_sub(existing);
+            needed = needed.saturating_add(
+                usize::try_from(fresh)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(BORDER_PIXEL_BYTES),
+            );
+        }
+        self.host
+            .limits
+            .max_pixmap_bytes
+            .saturating_sub(self.retained_bytes_used)
+            >= needed
+    }
+
+    /// Charge border pixels committed since `before` to the C-25 pixel
+    /// budget.
+    fn charge_border_pixels(&mut self, window_id: u32, before: usize) {
+        let Some(window) = self.windows.get(&window_id) else {
+            return;
+        };
+        let added = window.border_pixels.len().saturating_sub(before);
+        if added > 0 {
+            self.retained_bytes_used = self
+                .retained_bytes_used
+                .saturating_add(added.saturating_mul(BORDER_PIXEL_BYTES));
+        }
+    }
+
+    /// Return the C-25 charge a window holds for committed border pixels and
+    /// drop that storage (C-25, C-214).
+    fn release_border_pixels(&mut self, window_id: u32) {
+        let Some(window) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        let released = window
+            .border_pixels
+            .len()
+            .saturating_mul(BORDER_PIXEL_BYTES);
+        window.border_pixels.clear();
+        self.retained_bytes_used = self.retained_bytes_used.saturating_sub(released);
+    }
+
+    /// Owners that receive part of `geometry`, with each one's damage in the
+    /// named drawable's coordinates (C-79, C-214).
+    fn plan_visible_writes(
+        &self,
+        owners: &[VisibleOwner],
+        geometry: &crate::region::Region,
+        gc_clip: Option<&GcRegionClip>,
+        gc: &Gc,
+    ) -> Vec<(usize, crate::region::Region)> {
+        owners
+            .iter()
+            .enumerate()
+            .filter_map(|(index, owner)| {
+                let mut damage = geometry.intersect(&owner.region);
+                if let Some(clip) = gc_clip {
+                    damage = damage.intersect(&clip.translated(gc));
+                }
+                (!damage.is_empty()).then_some((index, damage))
+            })
+            .collect()
+    }
+
+    /// Paint one fill shape through every visible inferior of a window
+    /// operand (C-214).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_visible_inferiors(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        major: u8,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        shape: &FillShape<'_>,
+    ) {
+        let geometry = fill_shape_region(shape);
+        let owners = self.visible_inferiors(drawable);
+        let mut planned = self.plan_visible_writes(&owners, &geometry, gc_clip, gc);
+        // A shape whose raster pixels all miss an owner commits nothing there,
+        // so it must not report DAMAGE for that owner either (C-46, C-79).
+        match shape {
+            FillShape::Arcs(arcs) if !planned.is_empty() => {
+                if let Some((width, height)) = self.drawable_extent(drawable) {
+                    let painted = arc_paint_pixels(arcs, width, height);
+                    planned
+                        .retain(|(_, region)| painted.iter().any(|(x, y)| region.contains(*x, *y)));
+                }
+            }
+            FillShape::Polygon(points) if points.len() < 3 => planned.clear(),
+            _ => {}
+        }
+        if !self.visible_write_budget_fits(&owners, &planned) {
+            self.send_error(id, ERROR_ALLOC, sequence, drawable, major, 0);
+            return;
+        }
+        for (index, damage) in planned {
+            let owner = &owners[index];
+            let shift = (owner.shift.0 + owner.border, owner.shift.1 + owner.border);
+            let covered = visible_covered(owner, gc, gc_clip);
+            let border_before = self
+                .windows
+                .get(&owner.window)
+                .map(|window| window.border_pixels.len())
+                .unwrap_or(0);
+            let Some(window) = self.windows.get_mut(&owner.window) else {
+                continue;
+            };
+            let mut grid = WindowGrid {
+                window,
+                width: owner.outer_width,
+                border: owner.border,
+            };
+            let written = match shape {
+                FillShape::Rectangles(rectangles) => {
+                    let translated: Vec<crate::draw::WideRect> = rectangles
+                        .iter()
+                        .map(|rect| crate::draw::WideRect {
+                            x: i32::from(rect.x) + shift.0,
+                            y: i32::from(rect.y) + shift.1,
+                            width: u32::from(rect.width),
+                            height: u32::from(rect.height),
+                        })
+                        .collect();
+                    fill_rectangles(
+                        &mut grid,
+                        owner.outer_width,
+                        owner.outer_height,
+                        gc,
+                        &translated,
+                        covered,
+                        PIXEL_MASK,
+                    )
+                }
+                FillShape::WideRectangles(rectangles) => {
+                    let translated: Vec<crate::draw::WideRect> = rectangles
+                        .iter()
+                        .map(|rect| crate::draw::WideRect {
+                            x: rect.x + shift.0,
+                            y: rect.y + shift.1,
+                            width: rect.width,
+                            height: rect.height,
+                        })
+                        .collect();
+                    fill_rectangles(
+                        &mut grid,
+                        owner.outer_width,
+                        owner.outer_height,
+                        gc,
+                        &translated,
+                        covered,
+                        PIXEL_MASK,
+                    )
+                }
+                FillShape::Arcs(arcs) => {
+                    let translated: Vec<crate::draw::WideArc> = arcs
+                        .iter()
+                        .map(|arc| crate::draw::WideArc {
+                            x: i32::from(arc.x) + shift.0,
+                            y: i32::from(arc.y) + shift.1,
+                            width: arc.width,
+                            height: arc.height,
+                            angle1: arc.angle1,
+                            angle2: arc.angle2,
+                        })
+                        .collect();
+                    fill_arcs(
+                        &mut grid,
+                        owner.outer_width,
+                        owner.outer_height,
+                        gc,
+                        &translated,
+                        covered,
+                    )
+                }
+                FillShape::Polygon(points) => {
+                    let translated: Vec<(i32, i32)> = points
+                        .iter()
+                        .map(|(x, y)| (i32::from(*x) + shift.0, i32::from(*y) + shift.1))
+                        .collect();
+                    fill_polygon(
+                        &mut grid,
+                        owner.outer_width,
+                        owner.outer_height,
+                        gc,
+                        &translated,
+                        covered,
+                        PIXEL_MASK,
+                    )
+                }
+            };
+            drop(grid);
+            self.charge_border_pixels(owner.window, border_before);
+            if written > 0 {
+                self.finish_visible_write(owner, &damage, Some((id, sequence)));
+            }
+        }
+    }
+
+    /// Stroke thin lines through every visible inferior of a window operand
+    /// (C-198, C-214).
+    #[allow(clippy::too_many_arguments)]
+    fn line_visible_inferiors(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        major: u8,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        width: u16,
+        height: u16,
+        strokes: &[LineStroke],
+    ) {
+        let geometry = crate::region::Region::from_rects(
+            strokes
+                .iter()
+                .filter_map(|stroke| stroke.bounds(width, height))
+                .map(|rect| {
+                    crate::region::RegionRect::new(
+                        rect.x as i32,
+                        rect.y as i32,
+                        u32::from(rect.width),
+                        u32::from(rect.height),
+                    )
+                }),
+        );
+        let owners = self.visible_inferiors(drawable);
+        let planned = self.plan_visible_writes(&owners, &geometry, gc_clip, gc);
+        if !self.visible_write_budget_fits(&owners, &planned) {
+            self.send_error(id, ERROR_ALLOC, sequence, drawable, major, 0);
+            return;
+        }
+        for (index, damage) in planned {
+            let owner = &owners[index];
+            let shift = (owner.shift.0 + owner.border, owner.shift.1 + owner.border);
+            let covered = visible_covered(owner, gc, gc_clip);
+            let translated: Vec<LineStroke> = strokes
+                .iter()
+                .map(|stroke| LineStroke {
+                    start: (stroke.start.0 + shift.0, stroke.start.1 + shift.1),
+                    end: (stroke.end.0 + shift.0, stroke.end.1 + shift.1),
+                    include_start: stroke.include_start,
+                    include_end: stroke.include_end,
+                })
+                .collect();
+            let border_before = self
+                .windows
+                .get(&owner.window)
+                .map(|window| window.border_pixels.len())
+                .unwrap_or(0);
+            let Some(window) = self.windows.get_mut(&owner.window) else {
+                continue;
+            };
+            let mut grid = WindowGrid {
+                window,
+                width: owner.outer_width,
+                border: owner.border,
+            };
+            let mut written = 0usize;
+            for stroke in &translated {
+                written += draw_thin_line(
+                    &mut grid,
+                    owner.outer_width,
+                    owner.outer_height,
+                    gc,
+                    &covered,
+                    PIXEL_MASK,
+                    stroke.start,
+                    stroke.end,
+                    stroke.include_start,
+                    stroke.include_end,
+                );
+            }
+            drop(grid);
+            self.charge_border_pixels(owner.window, border_before);
+            if written > 0 {
+                self.finish_visible_write(owner, &damage, Some((id, sequence)));
+            }
+        }
+    }
+
+    /// Paint the image-text background and glyph ink through every visible
+    /// inferior of a window operand (C-214).
+    #[allow(clippy::too_many_arguments)]
+    fn text_visible_inferiors(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        major: u8,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        geometry: &crate::region::Region,
+        background: Option<Rect>,
+        glyphs: &[crate::font::TextGlyph<'_>],
+    ) {
+        let owners = self.visible_inferiors(drawable);
+        let planned = self.plan_visible_writes(&owners, geometry, gc_clip, gc);
+        if !self.visible_write_budget_fits(&owners, &planned) {
+            self.send_error(id, ERROR_ALLOC, sequence, drawable, major, 0);
+            return;
+        }
+        for (index, damage) in planned {
+            let owner = &owners[index];
+            let shift = (owner.shift.0 + owner.border, owner.shift.1 + owner.border);
+            let covered = visible_covered(owner, gc, gc_clip);
+            let translated_background = background.map(|rect| crate::draw::WideRect {
+                x: i32::from(rect.x) + shift.0,
+                y: i32::from(rect.y) + shift.1,
+                width: u32::from(rect.width),
+                height: u32::from(rect.height),
+            });
+            let translated_glyphs: Vec<crate::font::TextGlyph<'_>> = glyphs
+                .iter()
+                .map(|text| crate::font::TextGlyph {
+                    x: text.x + shift.0,
+                    top: text.top + shift.1,
+                    glyph: text.glyph,
+                })
+                .collect();
+            let border_before = self
+                .windows
+                .get(&owner.window)
+                .map(|window| window.border_pixels.len())
+                .unwrap_or(0);
+            let Some(window) = self.windows.get_mut(&owner.window) else {
+                continue;
+            };
+            let mut grid = WindowGrid {
+                window,
+                width: owner.outer_width,
+                border: owner.border,
+            };
+            let written = crate::font::paint_text(
+                &mut grid,
+                owner.outer_width,
+                owner.outer_height,
+                gc,
+                translated_background,
+                &translated_glyphs,
+                &covered,
+                PIXEL_MASK,
+            );
+            drop(grid);
+            self.charge_border_pixels(owner.window, border_before);
+            if written > 0 {
+                self.finish_visible_write(owner, &damage, Some((id, sequence)));
+            }
+        }
+    }
+
+    /// Apply one packed image rectangle through every visible inferior of a
+    /// window operand (C-214).
+    #[allow(clippy::too_many_arguments)]
+    fn image_visible_inferiors(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        drawable: u32,
+        gc: &Gc,
+        gc_clip: Option<&GcRegionClip>,
+        dst_x: i32,
+        dst_y: i32,
+        width: u16,
+        height: u16,
+        depth: u8,
+        source_x: usize,
+        source_y: usize,
+        source: &dyn Fn(usize, usize) -> u32,
+    ) -> bool {
+        let requested = crate::region::Region::from_rect(crate::region::RegionRect::new(
+            dst_x,
+            dst_y,
+            u32::from(width),
+            u32::from(height),
+        ));
+        let mask = depth_mask(depth);
+        let plane = gc.plane_mask & mask;
+        let owners = self.visible_inferiors(drawable);
+        let planned = self.plan_visible_writes(&owners, &requested, gc_clip, gc);
+        if !self.visible_write_budget_fits(&owners, &planned) {
+            return false;
+        }
+        for (index, written) in planned {
+            let owner = &owners[index];
+            let shift = (owner.shift.0 + owner.border, owner.shift.1 + owner.border);
+            let mut updates: Vec<(usize, u32)> = Vec::new();
+            for rect in written.rects() {
+                for y in rect.y..rect.bottom() as i32 {
+                    for x in rect.x..rect.right() as i32 {
+                        let sx = source_x as i32 + (x - dst_x);
+                        let sy = source_y as i32 + (y - dst_y);
+                        let value = source(sx as usize, sy as usize) & mask;
+                        let current = self.window_pixel(drawable, x, y).unwrap_or(0) & mask;
+                        let result = gx(gc.function, value, current) & mask;
+                        let index = (y + shift.1) as usize * owner.outer_width as usize
+                            + (x + shift.0) as usize;
+                        updates.push((index, (result & plane) | (current & !plane & mask)));
+                    }
+                }
+            }
+            let border_before = self
+                .windows
+                .get(&owner.window)
+                .map(|window| window.border_pixels.len())
+                .unwrap_or(0);
+            let Some(window) = self.windows.get_mut(&owner.window) else {
+                continue;
+            };
+            let mut grid = WindowGrid {
+                window,
+                width: owner.outer_width,
+                border: owner.border,
+            };
+            for (index, value) in updates {
+                grid.set_pixel(index, value);
+            }
+            drop(grid);
+            self.charge_border_pixels(owner.window, border_before);
+            self.finish_visible_write(owner, &written, Some((id, sequence)));
+        }
+        true
     }
 
     fn destroy_window_tree(&mut self, window_id: u32, current: Option<(ClientId, u16)>) {
@@ -6461,9 +7337,13 @@ impl Server {
             .values()
             .map(|property| property.data.len())
             .sum();
+        let border_bytes = window
+            .border_pixels
+            .len()
+            .saturating_mul(BORDER_PIXEL_BYTES);
         self.retained_bytes_used = self
             .retained_bytes_used
-            .saturating_sub(window_bytes + property_bytes);
+            .saturating_sub(window_bytes + property_bytes + border_bytes);
         if let Some(image) = window.cursor.take() {
             self.release_cursor_image(image);
         }
@@ -6877,12 +7757,14 @@ struct GcValues {
     plane_mask: Option<u32>,
     foreground: Option<u32>,
     background: Option<u32>,
+    line_width: Option<u32>,
+    cap_style: Option<u32>,
     fill_style: Option<u32>,
     tile: Option<u32>,
     subwindow_mode: Option<u32>,
     graphics_exposures: Option<u32>,
-    line_width: Option<u32>,
-    cap_style: Option<u32>,
+    clip_x_origin: Option<i32>,
+    clip_y_origin: Option<i32>,
 }
 
 /// Validate and apply one GC value list atomically (C-147): invalid booleans
@@ -6925,24 +7807,38 @@ fn apply_gc_values(gc: &mut Gc, values: &GcValues, allow_tile: bool) -> Result<(
         next.has_tile = true;
     }
     if let Some(value) = values.line_width {
-        if value > u32::from(u16::MAX) {
-            return Err((ERROR_VALUE, value));
-        }
-        next.line_width = value as u16;
+        // `LineWidth` is the low 16 bits of its slot; high bits are ignored.
+        next.line_width = (value & 0xFFFF) as u16;
     }
     if let Some(value) = values.cap_style {
-        if value > 3 {
-            return Err((ERROR_VALUE, value));
+        // `CapStyle` is the low byte; an undefined low byte is `BadValue`.
+        let cap = value & 0xFF;
+        if cap > 3 {
+            return Err((ERROR_VALUE, cap));
         }
-        next.cap_style = value as u8;
+        next.cap_style = cap as u8;
+    }
+    if let Some(value) = values.line_width {
+        next.line_width = (value & 0xFFFF) as u16;
+    }
+    if let Some(value) = values.cap_style {
+        next.cap_style = (value & 0xFF) as u8;
+    }
+    if let Some(value) = values.clip_x_origin {
+        next.clip_origin.0 = signed_low_16(value);
+    }
+    if let Some(value) = values.clip_y_origin {
+        next.clip_origin.1 = signed_low_16(value);
     }
     if let Some(value) = values.subwindow_mode {
-        if value > 1 {
-            return Err((ERROR_VALUE, value));
+        // The mode is the low byte of its slot; unused upper bits do not
+        // matter and any defined mode other than C-214's two is `BadValue`
+        // (C-147).
+        let mode = value & 0xFF;
+        if mode > 1 {
+            return Err((ERROR_VALUE, mode));
         }
-        if value == 1 {
-            return Err((ERROR_IMPLEMENTATION, value));
-        }
+        next.subwindow_mode = mode as u8;
     }
     if let Some(value) = values.graphics_exposures {
         if value > 1 {
@@ -6952,6 +7848,165 @@ fn apply_gc_values(gc: &mut Gc, values: &GcValues, allow_tile: bool) -> Result<(
     }
     *gc = next;
     Ok(())
+}
+
+/// The low 16 bits of one four-byte GC slot as a signed `INT16` (C-147).
+fn signed_low_16(value: i32) -> i16 {
+    (value & 0xFFFF) as u16 as i16
+}
+
+/// One window an `IncludeInferiors` operation may write, with the pixels it
+/// actually shows inside the named drawable (C-214).
+struct VisibleOwner {
+    window: u32,
+    /// Drawable-local coordinates minus this window's interior-local ones.
+    shift: (i32, i32),
+    border: i32,
+    outer_width: u32,
+    outer_height: u32,
+    /// This window's visible pixels in drawable-local coordinates.
+    region: crate::region::Region,
+}
+
+/// The visible pixel of one border position: a committed C-214 write,
+/// otherwise the window's `BorderPixel` attribute.
+fn border_pixel_at(window: &Window, x: i32, y: i32) -> u32 {
+    window
+        .border_pixels
+        .get(&(x, y))
+        .copied()
+        .unwrap_or(window.border_pixel & PIXEL_MASK)
+}
+
+/// Border-inclusive index view of one window, so `IncludeInferiors` writes
+/// address interior pixels and the visible border through one row-major grid
+/// (C-214).
+struct WindowGrid<'a> {
+    window: &'a mut Window,
+    width: u32,
+    border: i32,
+}
+
+impl WindowGrid<'_> {
+    fn coords(&self, index: usize) -> (i32, i32) {
+        (
+            (index % self.width as usize) as i32 - self.border,
+            (index / self.width as usize) as i32 - self.border,
+        )
+    }
+
+    fn interior_index(&self, x: i32, y: i32) -> Option<usize> {
+        (x >= 0 && y >= 0 && x < self.window.width as i32 && y < self.window.height as i32)
+            .then(|| y as usize * self.window.width as usize + x as usize)
+    }
+}
+
+impl PixelStore for WindowGrid<'_> {
+    fn pixel(&self, index: usize) -> u32 {
+        let (x, y) = self.coords(index);
+        match self.interior_index(x, y) {
+            Some(slot) => match crate::shape::window_shape_verdict(self.window, x, y) {
+                crate::shape::ShapeVerdict::Outside => 0,
+                crate::shape::ShapeVerdict::Border => border_pixel_at(self.window, x, y),
+                crate::shape::ShapeVerdict::Interior => {
+                    self.window.pixels.get(slot).copied().unwrap_or(0)
+                }
+            },
+            None => border_pixel_at(self.window, x, y),
+        }
+    }
+
+    fn set_pixel(&mut self, index: usize, value: u32) {
+        let (x, y) = self.coords(index);
+        let verdict = crate::shape::window_shape_verdict(self.window, x, y);
+        match (self.interior_index(x, y), verdict) {
+            (Some(slot), crate::shape::ShapeVerdict::Interior) => {
+                if let Some(pixel) = self.window.pixels.get_mut(slot) {
+                    *pixel = value;
+                }
+            }
+            (Some(_), crate::shape::ShapeVerdict::Outside) => {}
+            _ => {
+                self.window.border_pixels.insert((x, y), value);
+            }
+        }
+    }
+}
+
+/// Eligibility in one owner's border-inclusive coordinates: its own visible
+/// pixels only, then the destination clip (C-147, C-214).
+fn visible_covered<'a>(
+    owner: &'a VisibleOwner,
+    gc: &'a Gc,
+    gc_clip: Option<&'a GcRegionClip>,
+) -> impl Fn(i32, i32) -> bool + 'a {
+    let shift = (owner.shift.0 + owner.border, owner.shift.1 + owner.border);
+    move |x: i32, y: i32| {
+        let (dx, dy) = (x - shift.0, y - shift.1);
+        !owner.region.contains(dx, dy)
+            || gc_clip
+                .map(|clip| !clip.contains(gc, dx, dy))
+                .unwrap_or(false)
+    }
+}
+
+/// Pixels an arc fill actually paints, in the operand's own coordinates, so a
+/// fully clipped arc reports no DAMAGE (C-46, C-79).
+fn arc_paint_pixels(arcs: &[Arc], width: u32, height: u32) -> Vec<(i32, i32)> {
+    arcs.iter()
+        .flat_map(|arc| {
+            crate::draw::arc_pixels_at(
+                i32::from(arc.x),
+                i32::from(arc.y),
+                arc.width,
+                arc.height,
+                arc.angle1,
+                arc.angle2,
+                width,
+                height,
+            )
+        })
+        .collect()
+}
+
+/// Bounding region of one fill shape, which is also its damage extent
+/// (C-79, C-214).
+fn fill_shape_region(shape: &FillShape<'_>) -> crate::region::Region {
+    match shape {
+        FillShape::Rectangles(rectangles) => {
+            crate::region::Region::from_rects(rectangles.iter().map(|rect| {
+                crate::region::RegionRect::new(
+                    rect.x as i32,
+                    rect.y as i32,
+                    u32::from(rect.width),
+                    u32::from(rect.height),
+                )
+            }))
+        }
+        FillShape::Arcs(arcs) => crate::region::Region::from_rects(arcs.iter().map(|arc| {
+            crate::region::RegionRect::new(
+                arc.x as i32,
+                arc.y as i32,
+                u32::from(arc.width),
+                u32::from(arc.height),
+            )
+        })),
+        FillShape::WideRectangles(rectangles) => {
+            crate::region::Region::from_rects(rectangles.iter().map(|rect| {
+                crate::region::RegionRect::new(rect.x, rect.y, rect.width, rect.height)
+            }))
+        }
+        FillShape::Polygon(points) => {
+            crate::region::Region::from_rects(polygon_bounds(points).map(|rect| {
+                crate::region::RegionRect::new(
+                    rect.x as i32,
+                    rect.y as i32,
+                    u32::from(rect.width),
+                    u32::from(rect.height),
+                )
+            }))
+        }
+    }
 }
 
 fn list_extensions_reply(order: ByteOrder, sequence: u16, names: &[&[u8]]) -> Vec<u8> {

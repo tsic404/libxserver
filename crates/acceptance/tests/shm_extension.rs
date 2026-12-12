@@ -515,6 +515,12 @@ fn shm_put_image__crops_a_read_only_source_and_reports_completion() {
             ),
         );
         let event = client.wait_event(&mut server);
+        eprintln!(
+            "DIAGSHM first={} code={} minor={}",
+            event[0],
+            event[1],
+            order.u16(&event[8..10])
+        );
         let completion = wire::parse_completion(order, &event, first_event);
         assert_eq!(completion.drawable, pixmap);
         assert_eq!(completion.minor_event, 3);
@@ -2134,6 +2140,465 @@ fn window_put_image__honors_shape_child_and_gc_clip() {
             "{order:?} host frame damage escapes the shape and GC clip"
         );
     }
+}
+
+/// TC-336/C-133 and C-214: an `IncludeInferiors` destination reached through
+/// MIT-SHM writes the bordered child's own pixels and answers exactly one
+/// Completion per upload sequence, an installed empty clip answers one and
+/// writes nothing, and the border budget preflight needs no storage because
+/// the planned region never leaves the owner's interior.
+#[test]
+#[ignore = "integration: real SysV shared memory"]
+fn shm_put_image__include_inferiors_routes_and_counts_completions() {
+    use acceptance::core_wire::{WindowAttributes, INPUT_OUTPUT};
+
+    for order in [Order::Le, Order::Be] {
+        let mut server = wire::server();
+        let mut client = Client::connect(&mut server, order);
+        let (major, first_event, _) = wire::identity(&mut client, &mut server, order);
+        let root = client.root;
+        let parent = client.xid(0x800);
+        let child = client.xid(0x801);
+        // The child carries a two-pixel border, so the border-storage branch of
+        // the budget preflight is part of this fixture.
+        for (id, parent_id, x, y, width, height, border) in [
+            (parent, root, 0, 0, 8, 6, 0u16),
+            (child, parent, 0, 0, 4, 2, 2),
+        ] {
+            commit(
+                &mut client,
+                &mut server,
+                &core_wire::create_window(
+                    order,
+                    id,
+                    parent_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    border,
+                    INPUT_OUTPUT,
+                    &WindowAttributes {
+                        background_pixel: Some(0),
+                        border_pixel: Some(0),
+                        ..Default::default()
+                    },
+                ),
+            );
+            commit(&mut client, &mut server, &core_wire::map_window(order, id));
+        }
+        let include = client.xid(0x802);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                include,
+                parent,
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0x00AA_0000, 1],
+            ),
+        );
+        let segment = wire::Segment::create(512);
+        // A non-zero low byte keeps the border readback meaningful: a parent
+        // pixel of zero would satisfy the comparison without the border.
+        let pattern: Vec<Vec<u32>> = pattern_pixels(4, 2, 24)
+            .iter()
+            .map(|row| row.iter().map(|value| value | 0x0000_0101).collect())
+            .collect();
+        assert!(pattern[0][0] != 0, "{order:?} the pattern starts at zero");
+        segment.write(0, &pack_rows(&pattern, 4, 24, 0, 4));
+        let seg = client.xid(0x803);
+        commit(
+            &mut client,
+            &mut server,
+            &wire::attach(order, major, seg, segment.shmid(), 1),
+        );
+
+        // Completion count for one upload sequence, read after a reply that
+        // separates its packets from every earlier event.
+        let completions = |client: &mut Client,
+                           server: &mut Server,
+                           sequence: u16,
+                           label: &str|
+         -> Vec<wire::Completion> {
+            let root = client.root;
+            let _ = client.roundtrip_reply(server, &core_wire::get_geometry(order, root));
+            let mut found = Vec::new();
+            while client.has_pending() {
+                let packet = client.event();
+                if packet[0] == first_event {
+                    let completion = wire::parse_completion(order, &packet, first_event);
+                    if completion.sequence == sequence {
+                        found.push(completion);
+                    }
+                }
+            }
+            let _ = label;
+            found
+        };
+
+        // Normal budget: the child's interior takes the upload.
+        client.send_and_pump(
+            &mut server,
+            &wire::put_image(
+                order, major, parent, include, 4, 2, 0, 0, 4, 2, 2, 2, 24, 1, seg, 0,
+            ),
+        );
+        let upload = client.sequence();
+        let seen = completions(&mut client, &mut server, upload, "normal");
+        assert_eq!(
+            seen.len(),
+            1,
+            "{order:?} one upload answered {} Completions",
+            seen.len()
+        );
+        assert_eq!(seen[0].drawable, parent, "{order:?} completion drawable");
+        assert_eq!(seen[0].shmseg, seg, "{order:?} completion SEG");
+        let rows = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+        for (y, row) in pattern.iter().enumerate() {
+            for (x, value) in row.iter().enumerate() {
+                assert_eq!(
+                    rows[y][x], *value,
+                    "{order:?} child pixel ({x},{y}) missed the SHM upload"
+                );
+            }
+        }
+
+        // Seed the child with a value the pattern never holds, so an upload
+        // that ignores the installed empty clip cannot read back the pattern.
+        let seed = client.xid(0x804);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                seed,
+                child,
+                0x0001 | 0x0002 | 0x0004,
+                &[3, u32::MAX, 0x0055_5555],
+            ),
+        );
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::poly_fill_rectangles(order, child, seed, &[(0, 0, 4, 2)]),
+        );
+        let seeded = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+        for row in &seeded {
+            assert_eq!(
+                row,
+                &vec![0x0055_5555; 4],
+                "{order:?} the seed did not land"
+            );
+        }
+
+        // An installed empty clip is still one Completion, and the child keeps
+        // the seeded pixels.
+        commit(
+            &mut client,
+            &mut server,
+            &Raw::new()
+                .u8(59)
+                .u8(0)
+                .u16(order, 3)
+                .u32(order, include)
+                .i16(order, 0)
+                .i16(order, 0)
+                .done(),
+        );
+        client.send_and_pump(
+            &mut server,
+            &wire::put_image(
+                order, major, parent, include, 4, 2, 0, 0, 4, 2, 2, 2, 24, 1, seg, 0,
+            ),
+        );
+        let upload = client.sequence();
+        let seen = completions(&mut client, &mut server, upload, "empty clip");
+        assert_eq!(
+            seen.len(),
+            1,
+            "{order:?} the empty clip answered {} Completions",
+            seen.len()
+        );
+        let rows = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+        for row in &rows {
+            assert_eq!(
+                row,
+                &vec![0x0055_5555; 4],
+                "{order:?} the empty clip let the upload through"
+            );
+        }
+
+        // The same generous budget also admits an upload whose destination
+        // covers the child's own border ring: one Completion, and the interior
+        // column that the request reaches takes the source column. The empty
+        // clip is replaced by one rectangle covering the whole parent first.
+        commit(
+            &mut client,
+            &mut server,
+            &Raw::new()
+                .u8(59)
+                .u8(0)
+                .u16(order, 5)
+                .u32(order, include)
+                .i16(order, 0)
+                .i16(order, 0)
+                .i16(order, 0)
+                .i16(order, 0)
+                .u16(order, 8)
+                .u16(order, 6)
+                .done(),
+        );
+        client.send_and_pump(
+            &mut server,
+            &wire::put_image(
+                order, major, parent, include, 4, 2, 0, 0, 4, 2, 1, 2, 24, 1, seg, 0,
+            ),
+        );
+        let upload = client.sequence();
+        let seen = completions(&mut client, &mut server, upload, "border ring");
+        assert_eq!(
+            seen.len(),
+            1,
+            "{order:?} the border-ring upload answered {} Completions",
+            seen.len()
+        );
+        let rows = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+        for (y, row) in pattern.iter().enumerate().take(2) {
+            for x in 0..3usize {
+                assert_eq!(
+                    rows[y][x],
+                    row[x + 1],
+                    "{order:?} border-ring pixel ({x},{y}) missed the source column"
+                );
+            }
+        }
+        // The child's left border is visible from the parent: reading the
+        // parent at (1, 2) and (1, 3) returns the border pixels the upload
+        // charged for, source column 0 of each row.
+        for (y, row) in pattern.iter().enumerate().take(2) {
+            let read = core_read(
+                &mut client,
+                &mut server,
+                order,
+                parent,
+                1,
+                2 + y as i16,
+                1,
+                1,
+                !0,
+            );
+            assert_eq!(
+                read[0][0],
+                row[0],
+                "{order:?} parent (1,{}) did not show the child border",
+                2 + y
+            );
+        }
+    }
+
+    // With 12 bytes left after the fixture is built, an upload whose
+    // destination covers the child's still-unwritten border ring must be
+    // refused before any pixel changes: one extension `BadAlloc`, no
+    // `Completion` and no owner `DamageNotify`.
+    let headroom = 748;
+    let descriptors =
+        xserver_core::profile::select(ENABLED_SHM | xserver_core::ENABLED_XFIXES_DAMAGE)
+            .expect("shm and damage selection");
+    let mut registry = xserver_core::ExtensionRegistry::new();
+    for descriptor in descriptors {
+        registry.register(descriptor).expect("complete descriptor");
+    }
+    let mut config = xserver_core::ServerConfig::new(session::COOKIE);
+    config.registry = registry;
+    config.embedded = true;
+    config.limits.max_pixmap_bytes = wire::root_bytes(640, 480) + headroom;
+    let mut server = Server::new(config).expect("shm and damage profile");
+    let order = Order::Le;
+    let mut client = Client::connect(&mut server, order);
+    let (major, first_event, _) = wire::identity(&mut client, &mut server, order);
+    let (damage_major, damage_first_event, _) =
+        session::extension_identity(&mut client, &mut server, order, b"DAMAGE")
+            .expect("DAMAGE is advertised");
+    client.roundtrip(
+        &mut server,
+        &acceptance::xfixes_damage_wire::damage_query_version(order, damage_major, 1, 1),
+    );
+    let root = client.root;
+    let parent = client.xid(0x810);
+    let child = client.xid(0x811);
+    for (id, parent_id, x, y, width, height, border) in [
+        (parent, root, 0, 0, 8, 6, 0u16),
+        (child, parent, 0, 0, 4, 2, 2),
+    ] {
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_window(
+                order,
+                id,
+                parent_id,
+                x,
+                y,
+                width,
+                height,
+                border,
+                INPUT_OUTPUT,
+                &WindowAttributes {
+                    background_pixel: Some(0),
+                    border_pixel: Some(0),
+                    ..Default::default()
+                },
+            ),
+        );
+        commit(&mut client, &mut server, &core_wire::map_window(order, id));
+    }
+    let include = client.xid(0x812);
+    commit(
+        &mut client,
+        &mut server,
+        &core_wire::create_gc(
+            order,
+            include,
+            parent,
+            0x0001 | 0x0002 | 0x0004 | 0x8000,
+            &[3, u32::MAX, 0x00AA_0000, 1],
+        ),
+    );
+    let segment = wire::Segment::create(512);
+    let pattern = pattern_pixels(4, 2, 24);
+    segment.write(0, &pack_rows(&pattern, 4, 24, 0, 4));
+    let seg = client.xid(0x813);
+    commit(
+        &mut client,
+        &mut server,
+        &wire::attach(order, major, seg, segment.shmid(), 1),
+    );
+    let monitor = client.xid(0x814);
+    client.send_and_pump(
+        &mut server,
+        &acceptance::xfixes_damage_wire::damage_create(order, damage_major, monitor, child, 0),
+    );
+    let _ = client.roundtrip_reply(&mut server, &core_wire::get_geometry(order, root));
+    while client.has_pending() {
+        let _ = client.event();
+    }
+    let before = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+    // The child's border is visible from the parent, so its baseline is taken
+    // before the request that must not change it.
+    let border_before = core_read(&mut client, &mut server, order, parent, 1, 2, 1, 2, !0);
+    client.send_and_pump(
+        &mut server,
+        &wire::put_image(
+            order, major, parent, include, 4, 2, 0, 0, 4, 2, 1, 2, 24, 1, seg, 0,
+        ),
+    );
+    let upload = client.sequence();
+    let packet = client.packet();
+    let error = session::parse_error(order, &packet);
+    assert_eq!(
+        error.sequence, upload,
+        "{order:?} the error does not name the refused upload"
+    );
+    assert_eq!(
+        error.code, 11,
+        "{order:?} a border-ring upload beyond the budget is BadAlloc"
+    );
+    assert_eq!(
+        error.major, major,
+        "{order:?} the error major is not MIT-SHM"
+    );
+    assert_eq!(error.minor, 3, "{order:?} the error minor is not PutImage");
+    let _ = client.roundtrip_reply(&mut server, &core_wire::get_geometry(order, root));
+    let mut completions_seen = 0;
+    let mut damage_seen = 0;
+    while client.has_pending() {
+        let packet = client.event();
+        if packet[0] == first_event
+            && wire::parse_completion(order, &packet, first_event).sequence == upload
+        {
+            completions_seen += 1;
+        }
+        if packet[0] == damage_first_event {
+            damage_seen += 1;
+        }
+    }
+    assert_eq!(
+        completions_seen, 0,
+        "{order:?} the refused upload answered {completions_seen} Completions"
+    );
+    assert_eq!(
+        damage_seen, 0,
+        "{order:?} the refused upload reported {damage_seen} owner damage events"
+    );
+    let after = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+    assert_eq!(
+        after, before,
+        "{order:?} the refused upload changed child pixels"
+    );
+    let border_after = core_read(&mut client, &mut server, order, parent, 1, 2, 1, 2, !0);
+    assert_eq!(
+        border_after, border_before,
+        "{order:?} the refused upload changed the child border"
+    );
+    while client.has_pending() {
+        let _ = client.event();
+    }
+
+    // The same budget admits the interior-only upload: the refusal above came
+    // from the border ring that the (1, 2) geometry reaches, not from a lack
+    // of budget in general.
+    client.send_and_pump(
+        &mut server,
+        &wire::put_image(
+            order, major, parent, include, 4, 2, 0, 0, 4, 2, 2, 2, 24, 1, seg, 0,
+        ),
+    );
+    let upload = client.sequence();
+    let _ = client.roundtrip_reply(&mut server, &core_wire::get_geometry(order, root));
+    let mut completions_seen = 0;
+    let mut upload_damage = 0;
+    while client.has_pending() {
+        let packet = client.event();
+        assert_ne!(
+            packet[0], 0,
+            "{order:?} the interior upload was refused with code {}",
+            packet[1]
+        );
+        if packet[0] == first_event
+            && wire::parse_completion(order, &packet, first_event).sequence == upload
+        {
+            completions_seen += 1;
+        }
+        if packet[0] == damage_first_event {
+            let event = acceptance::xfixes_damage_wire::parse_damage_event(order, &packet);
+            // C-82: the report must name this upload's sequence, the drawable
+            // that was written and the monitor that watches it.
+            if event.drawable == child && event.sequence == upload && event.damage == monitor {
+                upload_damage += 1;
+            }
+        }
+    }
+    assert_eq!(
+        completions_seen, 1,
+        "{order:?} the interior upload answered {completions_seen} Completions"
+    );
+    let rows = core_read(&mut client, &mut server, order, child, 0, 0, 4, 2, !0);
+    for (y, row) in pattern.iter().enumerate() {
+        for (x, value) in row.iter().enumerate() {
+            assert_eq!(
+                rows[y][x], *value,
+                "{order:?} interior pixel ({x},{y}) missed the upload"
+            );
+        }
+    }
+    // The same monitor reports the admitted SHM upload itself, so the empty
+    // report after the refusal is a real absence and not a deaf monitor.
+    assert!(
+        upload_damage > 0,
+        "{order:?} the child monitor reported no damage for the admitted SHM upload"
+    );
 }
 
 #[test]

@@ -41,6 +41,7 @@ pub mod granted_ids;
 pub mod harness;
 pub mod host_window_operations;
 pub mod host_xsettings;
+pub mod include_inferiors;
 pub mod input_only_depth;
 pub mod keyboard_mapping;
 pub mod native_startup;

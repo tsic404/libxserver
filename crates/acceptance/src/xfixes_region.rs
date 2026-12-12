@@ -940,6 +940,329 @@ pub fn gc_clip__keeps_its_snapshot_at_the_origin() -> Result<(), String> {
     Ok(())
 }
 
+/// TC-339/C-76: an XFIXES region clip installed on an `IncludeInferiors` GC
+/// bounds which inferior pixels the write reaches, and its origin moves the
+/// clip without reshaping it.
+pub fn gc_clip__bounds_include_inferiors_at_its_origin() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = pair_server();
+        let pair = attach(&mut server, order);
+        let major = pair.xfixes_major;
+        let mut client = pair.client;
+        let root = client.root;
+        client.roundtrip(&mut server, &wire::query_version(order, major, 0, 2, 0));
+
+        let parent = client.xid(0xD00);
+        let child = client.xid(0xD01);
+        for (id, parent_id, x, y, width, height) in
+            [(parent, root, 0, 0, 8, 4), (child, parent, 2, 1, 4, 2)]
+        {
+            commit(
+                &mut client,
+                &mut server,
+                &core_wire::create_window(
+                    order,
+                    id,
+                    parent_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    0,
+                    INPUT_OUTPUT,
+                    &WindowAttributes {
+                        background_pixel: Some(0),
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            commit(&mut client, &mut server, &core_wire::map_window(order, id))?;
+        }
+
+        let include = client.xid(0xD02);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                include,
+                parent,
+                // function, plane mask, foreground, subwindow mode
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0xAA, 1],
+            ),
+        )?;
+        let wipe = client.xid(0xD03);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                wipe,
+                parent,
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0, 1],
+            ),
+        )?;
+
+        // One pixel of the child's interior, installed at the region's own
+        // origin so the clip lands on the child's (0, 0).
+        let clip = client.xid(0xD04);
+        commit(
+            &mut client,
+            &mut server,
+            &wire::create_region(order, major, clip, &[rect(0, 0, 1, 1)]),
+        )?;
+        commit(
+            &mut client,
+            &mut server,
+            &wire::set_gc_clip_region(order, major, include, clip, 2, 1),
+        )?;
+        fill(&mut client, &mut server, parent, include, &[(0, 0, 8, 4)])?;
+        ensure!(
+            read_pixel(&mut client, &mut server, child, 0, 0)? == 0xAA,
+            "{order:?} the XFIXES clip did not bound the inferior write"
+        );
+        for (x, y) in [(1u16, 0u16), (0, 1), (3, 1)] {
+            ensure!(
+                read_pixel(&mut client, &mut server, child, x, y)? == 0,
+                "{order:?} child ({x},{y}) painted outside the XFIXES clip"
+            );
+        }
+        ensure!(
+            read_pixel(&mut client, &mut server, parent, 0, 0)? == 0,
+            "{order:?} the clip let the write reach the parent's own pixel"
+        );
+
+        // `SetGCClipRegion` installs the origin as the GC's own clip origin,
+        // so a later `ChangeGC` sets it absolutely: 2 + 1 moves the clip one
+        // column right and the previous placement is cleared.
+        fill(&mut client, &mut server, parent, wipe, &[(0, 0, 8, 4)])?;
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::change_gc(order, include, 1 << 17, &[3]),
+        )?;
+        fill(&mut client, &mut server, parent, include, &[(0, 0, 8, 4)])?;
+        ensure!(
+            read_pixel(&mut client, &mut server, child, 1, 0)? == 0xAA,
+            "{order:?} the GC origin did not move the XFIXES clip"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, child, 0, 0)? == 0,
+            "{order:?} the moved XFIXES clip kept its old placement"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, child, 2, 0)? == 0,
+            "{order:?} the moved XFIXES clip lost its shape"
+        );
+
+        // TC-339 repeated on the XFIXES path: a 2x2 region clip installed at
+        // (2, 2) moves one axis at a time with high-half noise, and the whole
+        // 2x2 plus the surrounding pixels are checked after every step.
+        let wide = client.xid(0xD10);
+        let wide_child = client.xid(0xD11);
+        for (id, parent_id, x, y, width, height) in
+            [(wide, root, 20, 20, 12, 12), (wide_child, wide, 2, 2, 4, 4)]
+        {
+            commit(
+                &mut client,
+                &mut server,
+                &core_wire::create_window(
+                    order,
+                    id,
+                    parent_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    0,
+                    INPUT_OUTPUT,
+                    &WindowAttributes {
+                        background_pixel: Some(0),
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            commit(&mut client, &mut server, &core_wire::map_window(order, id))?;
+        }
+        let wide_gc = client.xid(0xD12);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                wide_gc,
+                wide,
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0xAA, 1],
+            ),
+        )?;
+        let wide_wipe = client.xid(0xD13);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                wide_wipe,
+                wide,
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0, 1],
+            ),
+        )?;
+        let wide_clip = client.xid(0xD14);
+        commit(
+            &mut client,
+            &mut server,
+            &wire::create_region(order, major, wide_clip, &[rect(0, 0, 2, 2)]),
+        )?;
+        commit(
+            &mut client,
+            &mut server,
+            &wire::set_gc_clip_region(order, major, wide_gc, wide_clip, 2, 2),
+        )?;
+        let expect = |client: &mut Client, server: &mut Server, pixels: &[(u16, u16)]| {
+            for y in 0..4u16 {
+                for x in 0..4u16 {
+                    let want = if pixels.contains(&(x, y)) { 0xAA } else { 0 };
+                    let got = read_pixel(client, server, wide_child, x, y)?;
+                    ensure!(got == want, "child ({x},{y}) is {got:#x}, want {want:#x}");
+                }
+            }
+            Ok(())
+        };
+        fill(&mut client, &mut server, wide, wide_gc, &[(0, 0, 12, 12)])?;
+        expect(&mut client, &mut server, &[(0, 0), (1, 0), (0, 1), (1, 1)])?;
+        // X first: high-half noise that is neither the low half nor its sign
+        // extension, so a whole-slot read lands the clip far away.
+        fill(&mut client, &mut server, wide, wide_wipe, &[(0, 0, 12, 12)])?;
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::change_gc(order, wide_gc, 1 << 17, &[0x0002_0003]),
+        )?;
+        fill(&mut client, &mut server, wide, wide_gc, &[(0, 0, 12, 12)])?;
+        expect(&mut client, &mut server, &[(1, 0), (2, 0), (1, 1), (2, 1)])?;
+        // Then Y, keeping the X move in place.
+        fill(&mut client, &mut server, wide, wide_wipe, &[(0, 0, 12, 12)])?;
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::change_gc(order, wide_gc, 1 << 18, &[0x0005_0003]),
+        )?;
+        fill(&mut client, &mut server, wide, wide_gc, &[(0, 0, 12, 12)])?;
+        expect(&mut client, &mut server, &[(1, 1), (2, 1), (1, 2), (2, 2)])?;
+        // TC-339 on the region path: the region geometry sits at (2, 3) and is
+        // installed at origin (0, 0), so the two negative origin slots -1 and
+        // -2 move the 2x2 clip to (1, 3) and then to (1, 1). Both slots carry
+        // high-half noise, and the whole 2x2 plus the 8x8 surroundings are read
+        // back after each step.
+        let neg = client.xid(0xD20);
+        let neg_child = client.xid(0xD21);
+        for (id, parent_id, x, y, width, height) in
+            [(neg, root, 40, 40, 10, 10), (neg_child, neg, 0, 0, 8, 8)]
+        {
+            commit(
+                &mut client,
+                &mut server,
+                &core_wire::create_window(
+                    order,
+                    id,
+                    parent_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    0,
+                    INPUT_OUTPUT,
+                    &WindowAttributes {
+                        background_pixel: Some(0),
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            commit(&mut client, &mut server, &core_wire::map_window(order, id))?;
+        }
+        let neg_gc = client.xid(0xD22);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                neg_gc,
+                neg,
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0xAA, 1],
+            ),
+        )?;
+        let neg_wipe = client.xid(0xD23);
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::create_gc(
+                order,
+                neg_wipe,
+                neg,
+                0x0001 | 0x0002 | 0x0004 | 0x8000,
+                &[3, u32::MAX, 0, 1],
+            ),
+        )?;
+        let neg_clip = client.xid(0xD24);
+        commit(
+            &mut client,
+            &mut server,
+            &wire::create_region(order, major, neg_clip, &[rect(2, 3, 2, 2)]),
+        )?;
+        commit(
+            &mut client,
+            &mut server,
+            &wire::set_gc_clip_region(order, major, neg_gc, neg_clip, 0, 0),
+        )?;
+        let neg_expect = |client: &mut Client,
+                          server: &mut Server,
+                          origin: (u16, u16),
+                          label: &str|
+         -> Result<(), String> {
+            for y in 0..8u16 {
+                for x in 0..8u16 {
+                    let want = if (origin.0..origin.0 + 2).contains(&x)
+                        && (origin.1..origin.1 + 2).contains(&y)
+                    {
+                        0xAA
+                    } else {
+                        0
+                    };
+                    let got = read_pixel(client, server, neg_child, x, y)?;
+                    ensure!(
+                        got == want,
+                        "{label}: child ({x},{y}) is {got:#x}, want {want:#x}"
+                    );
+                }
+            }
+            Ok(())
+        };
+        fill(&mut client, &mut server, neg, neg_gc, &[(0, 0, 10, 10)])?;
+        neg_expect(&mut client, &mut server, (2, 3), "install at (2,3)")?;
+        fill(&mut client, &mut server, neg, neg_wipe, &[(0, 0, 10, 10)])?;
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::change_gc(order, neg_gc, 1 << 17, &[0x0002_FFFF]),
+        )?;
+        fill(&mut client, &mut server, neg, neg_gc, &[(0, 0, 10, 10)])?;
+        neg_expect(&mut client, &mut server, (1, 3), "X to (1,3)")?;
+        fill(&mut client, &mut server, neg, neg_wipe, &[(0, 0, 10, 10)])?;
+        commit(
+            &mut client,
+            &mut server,
+            &core_wire::change_gc(order, neg_gc, 1 << 18, &[0x0007_FFFE]),
+        )?;
+        fill(&mut client, &mut server, neg, neg_gc, &[(0, 0, 10, 10)])?;
+        neg_expect(&mut client, &mut server, (1, 1), "Y to (1,1)")?;
+    }
+    Ok(())
+}
+
 /// TC-129 and TC-130: an empty clip suppresses writes, `None` restores them,
 /// and a SHAPE window intersects the GC clip with its effective clip.
 pub fn gc_clip__intersects_shape_and_replacement_removes_it() -> Result<(), String> {
