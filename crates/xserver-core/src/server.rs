@@ -78,6 +78,7 @@ pub type ClientId = u64;
 
 pub(crate) const STRUCTURE_NOTIFY: u32 = 1 << 17;
 pub(crate) const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
+pub(crate) const SUBSTRUCTURE_REDIRECT: u32 = 1 << 20;
 
 /// Retained bytes charged for one client-created colormap (C-149, C-25).
 const COLORMAP_BYTES: usize = 16;
@@ -2272,6 +2273,24 @@ impl Server {
         }
         if request.event_mask & !EVENT_MASK_MASK_DEFINED != 0 {
             self.send_error(id, ERROR_VALUE, sequence, request.event_mask, 25, 0);
+            return;
+        }
+        // The bounded ICCCM withdrawal notice C-144 admits in every profile
+        // (ADR-015); a refusal keeps the generic type-18 answer below.
+        if let Some(notice) = withdrawal_notice(
+            self.root,
+            order,
+            request.destination,
+            request.propagate == 1,
+            request.event_mask,
+            &request.event,
+        ) {
+            let targets = self.send_event_targets(request.destination, request.event_mask, false);
+            for target in targets {
+                self.send_event(target, Some((id, sequence)), |recipient, seq| {
+                    withdrawal_notice_event(recipient, seq, &notice)
+                });
+            }
             return;
         }
         let code = request.event[0] & 0x7F;
@@ -7089,6 +7108,60 @@ fn selection_clear(
     bytes
 }
 
+/// The sender's `window` field of an admitted withdrawal notice, kept as
+/// opaque data: no lookup, map-state check or lifetime requirement (C-144).
+struct WithdrawalNotice {
+    event: u32,
+    window: u32,
+}
+
+/// Match the ADR-015 withdrawal form in sender byte order: a synthetic
+/// `UnmapNotify` (18) aimed at the screen root with `propagate=False`, the
+/// exact `SubstructureNotify | SubstructureRedirect` mask, payload `event`
+/// equal to that root and `from_configure=False`.  Anything else keeps the
+/// generic event-layout answer.
+fn withdrawal_notice(
+    root: u32,
+    order: ByteOrder,
+    destination: u32,
+    propagate: bool,
+    event_mask: u32,
+    payload: &[u8],
+) -> Option<WithdrawalNotice> {
+    if payload[0] & 0x7F != 18
+        || destination != root
+        || propagate
+        || event_mask != SUBSTRUCTURE_NOTIFY | SUBSTRUCTURE_REDIRECT
+        || payload[12] != 0
+    {
+        return None;
+    }
+    let event = order.u32([payload[4], payload[5], payload[6], payload[7]]);
+    if event != root {
+        return None;
+    }
+    Some(WithdrawalNotice {
+        event,
+        window: order.u32([payload[8], payload[9], payload[10], payload[11]]),
+    })
+}
+
+/// 32-byte synthetic `UnmapNotify` for one recipient: byte 0 is `0x92`, bytes
+/// 2–3 carry the recipient's sequence, and `from_configure` stays zero.  Every
+/// unused byte is zero; the sender's sequence is not forwarded (C-144).
+fn withdrawal_notice_event(
+    recipient: ByteOrder,
+    sequence: u16,
+    notice: &WithdrawalNotice,
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 18 | 0x80;
+    bytes[2..4].copy_from_slice(&recipient.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&recipient.put_u32(notice.event));
+    bytes[8..12].copy_from_slice(&recipient.put_u32(notice.window));
+    bytes
+}
+
 /// `ClientMessage` (33) re-encoded for the recipient with the synthetic bit
 /// and recipient sequence; format-8 payloads stay byte-identical (C-144).
 fn client_message_event(
@@ -7328,5 +7401,110 @@ mod tests {
                 && block.height == 2),
             "bottom block kept its wide origin: {blocks:?}"
         );
+    }
+
+    fn withdrawal_payload(order: ByteOrder, root: u32, window: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 32];
+        payload[0] = 18;
+        payload[4..8].copy_from_slice(&order.put_u32(root));
+        payload[8..12].copy_from_slice(&order.put_u32(window));
+        payload
+    }
+
+    const WITHDRAWAL_MASK: u32 = SUBSTRUCTURE_NOTIFY | SUBSTRUCTURE_REDIRECT;
+
+    #[test]
+    fn withdrawal_notice__matches_only_the_bounded_icccm_form() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let root = 0x25;
+            let payload = withdrawal_payload(order, root, 0x0108_0002);
+            let notice = withdrawal_notice(root, order, root, false, WITHDRAWAL_MASK, &payload)
+                .expect("the ADR-015 form is admitted");
+            assert_eq!(notice.event, root);
+            assert_eq!(notice.window, 0x0108_0002);
+
+            // Either input setting of the synthetic bit is the same layout.
+            let mut synthetic = payload.clone();
+            synthetic[0] = 18 | 0x80;
+            assert!(
+                withdrawal_notice(root, order, root, false, WITHDRAWAL_MASK, &synthetic).is_some(),
+                "the synthetic bit must not change the layout"
+            );
+
+            // Every other field is part of the form.
+            assert!(
+                withdrawal_notice(root, order, root, true, WITHDRAWAL_MASK, &payload).is_none(),
+                "propagate=True is outside the form"
+            );
+            assert!(
+                withdrawal_notice(root, order, 0x0100_0001, false, WITHDRAWAL_MASK, &payload)
+                    .is_none(),
+                "a non-root destination is outside the form"
+            );
+            assert!(
+                withdrawal_notice(root, order, root, false, SUBSTRUCTURE_NOTIFY, &payload)
+                    .is_none(),
+                "a mask without SubstructureRedirect is outside the form"
+            );
+            assert!(
+                withdrawal_notice(
+                    root,
+                    order,
+                    root,
+                    false,
+                    WITHDRAWAL_MASK | STRUCTURE_NOTIFY,
+                    &payload
+                )
+                .is_none(),
+                "an extra mask bit is outside the form"
+            );
+            let mut other_event = payload.clone();
+            other_event[4..8].copy_from_slice(&order.put_u32(0x0100_0001));
+            assert!(
+                withdrawal_notice(root, order, root, false, WITHDRAWAL_MASK, &other_event)
+                    .is_none(),
+                "payload event must be the root"
+            );
+            let mut from_configure = payload.clone();
+            from_configure[12] = 1;
+            assert!(
+                withdrawal_notice(root, order, root, false, WITHDRAWAL_MASK, &from_configure)
+                    .is_none(),
+                "from_configure=True is outside the form"
+            );
+            let mut other_code = payload;
+            other_code[0] = 19;
+            assert!(
+                withdrawal_notice(root, order, root, false, WITHDRAWAL_MASK, &other_code).is_none(),
+                "another core event code is outside the form"
+            );
+        }
+    }
+
+    #[test]
+    fn withdrawal_notice_event__encodes_recipient_order_and_zeroes_unused_bytes() {
+        let notice = WithdrawalNotice {
+            event: 0x25,
+            window: 0x0108_0002,
+        };
+        for (recipient, sequence) in [(ByteOrder::Little, 0x1234), (ByteOrder::Big, 0x1234)] {
+            let bytes = withdrawal_notice_event(recipient, sequence, &notice);
+            assert_eq!(bytes[0], 0x92);
+            assert_eq!(recipient.u16([bytes[2], bytes[3]]), sequence);
+            assert_eq!(
+                recipient.u32([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                notice.event
+            );
+            assert_eq!(
+                recipient.u32([bytes[8], bytes[9], bytes[10], bytes[11]]),
+                notice.window
+            );
+            assert_eq!(bytes[1], 0, "pad byte must stay zero");
+            assert_eq!(bytes[12], 0, "from_configure must stay false");
+            assert!(
+                bytes[13..].iter().all(|byte| *byte == 0),
+                "unused bytes must stay zero"
+            );
+        }
     }
 }

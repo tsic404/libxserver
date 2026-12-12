@@ -3,7 +3,7 @@
 //! Requests and events are assembled and inspected independently in
 //! `core_wire`; DAMAGE expectations reuse the XFIXES/DAMAGE wire helpers.
 
-use xserver_core::{HostEvent, Server, Status, ENABLED_SHAPE, ENABLED_XFIXES_DAMAGE};
+use xserver_core::{HostEvent, Server, Status, ENABLED_SHAPE, ENABLED_XFIXES_DAMAGE, ENABLED_XKB};
 
 use crate::core_wire::{self, WindowAttributes, INPUT_ONLY, INPUT_OUTPUT};
 use crate::ensure;
@@ -20,8 +20,18 @@ const STRUCTURE: u32 = core_wire::EVENT_MASK_STRUCTURE_NOTIFY;
 const COLOR_MAP_CHANGE: u32 = 1 << 23;
 const ROOT_VISUAL: u32 = 0x0000_0021;
 
+/// Host input kinds that commit a seat transition on the next dispatch.
+const SEAT_ACTIVATE: u32 = 6;
+
 fn pump(server: &mut Server) {
     server.run_until_idle();
+}
+
+/// Commit a queued seat transition, which only the host drive loop applies.
+fn drive(server: &mut Server) {
+    for _ in 0..8 {
+        server.dispatch(4096);
+    }
 }
 
 fn drain_events(client: &mut Client) {
@@ -205,6 +215,16 @@ fn sync_sequence(client: &mut Client, server: &mut Server) -> Result<u16, String
     let reply = client.roundtrip_reply(server, &core_wire::get_geometry(order, client.root));
     ensure!(reply[0] == 1, "sync reply was an error");
     Ok(order.u16(&reply[2..4]))
+}
+
+/// The ICCCM withdrawal notice C-144 admits in every profile (ADR-015): a
+/// synthetic `UnmapNotify` for the root, with `from_configure` false.
+fn withdrawal_payload(order: Order, event: u32, window: u32) -> [u8; 32] {
+    let mut payload = [0u8; 32];
+    payload[0] = 18;
+    payload[4..8].copy_from_slice(&order.put_u32(event));
+    payload[8..12].copy_from_slice(&order.put_u32(window));
+    payload
 }
 
 fn exchange_error(client: &mut Client, server: &mut Server, request: &[u8]) -> ErrorPacket {
@@ -676,6 +696,579 @@ pub fn synthetic_client_messages_keep_payload_and_sequence() -> Result<(), Strin
         !receiver.has_pending(),
         "rejected SendEvent requests delivered an event"
     );
+    Ok(())
+}
+
+/// TC-241 / AC-145: the bounded ICCCM withdrawal notice is delivered once to
+/// each root subscriber whose selection intersects the mask, in that
+/// recipient's byte order, with an opaque `window` field; no subscriber is a
+/// silent void success, and every off-form type-18 request keeps
+/// `BadImplementation`.
+pub fn withdrawal_notice_reaches_only_root_subscribers() -> Result<(), String> {
+    let mask = SUBSTRUCTURE | 1 << 20;
+    let opaque_window = 0x00AB_CDEF;
+    for order in [Order::Le, Order::Be] {
+        let mut server = session::default_server();
+        let mut sender = Client::connect(&mut server, order);
+        let mut both = Client::connect(&mut server, order);
+        let mut notify = Client::connect(&mut server, order);
+        let mut disjoint = Client::connect(&mut server, order);
+        let root = sender.root;
+        select_mask(&mut both, &mut server, root, mask);
+        select_mask(&mut notify, &mut server, root, SUBSTRUCTURE);
+        select_mask(&mut disjoint, &mut server, root, STRUCTURE);
+        let sequence = sync_sequence(&mut both, &mut server)?;
+        let notify_sequence = sync_sequence(&mut notify, &mut server)?;
+
+        let payload = withdrawal_payload(order, root, opaque_window);
+        sender.send_and_pump(
+            &mut server,
+            &core_wire::send_event(order, 0, root, mask, &payload),
+        );
+
+        let event = both.event();
+        ensure!(
+            event[0] == 0x92,
+            "{order:?} delivered event code {:#x}",
+            event[0]
+        );
+        ensure!(event[1] == 0, "{order:?} pad byte is {}", event[1]);
+        ensure!(
+            order.u16(&event[2..4]) == sequence,
+            "{order:?} recipient sequence {} is not {sequence}",
+            order.u16(&event[2..4])
+        );
+        ensure!(
+            order.u32(&event[4..8]) == root,
+            "{order:?} payload event is not the root"
+        );
+        ensure!(
+            order.u32(&event[8..12]) == opaque_window,
+            "{order:?} payload window differs from the sender's field"
+        );
+        ensure!(event[12] == 0, "{order:?} from_configure is not false");
+        ensure!(
+            event[13..].iter().all(|byte| *byte == 0),
+            "{order:?} unused outbound bytes are not zero"
+        );
+        // C-143 selects by mask intersection: a `SubstructureNotify`-only
+        // subscriber matches, while a disjoint selection stays untouched.
+        let notify_event = notify.event();
+        ensure!(
+            notify_event[0] == 0x92
+                && order.u16(&notify_event[2..4]) == notify_sequence
+                && order.u32(&notify_event[4..8]) == root
+                && order.u32(&notify_event[8..12]) == opaque_window,
+            "{order:?} the intersect-only subscriber saw a different notice"
+        );
+        ensure!(
+            !disjoint.has_pending(),
+            "{order:?} a disjoint subscriber got the notice"
+        );
+        ensure!(
+            !sender.has_pending(),
+            "{order:?} sender received an event or an error"
+        );
+
+        // No root subscriber: the request is a void success (not an error).
+        let mut bare = session::default_server();
+        let mut lone = Client::connect(&mut bare, order);
+        let bare_root = lone.root;
+        let payload = withdrawal_payload(order, bare_root, opaque_window);
+        lone.send_and_pump(
+            &mut bare,
+            &core_wire::send_event(order, 0, bare_root, mask, &payload),
+        );
+        ensure!(
+            !lone.has_pending(),
+            "{order:?} an unselected notice answered on the wire"
+        );
+
+        // Off-form type-18 requests keep the generic layout refusal.
+        let mut server = session::default_server();
+        let mut sender = Client::connect(&mut server, order);
+        let mut watcher = Client::connect(&mut server, order);
+        let root = sender.root;
+        select_mask(&mut watcher, &mut server, root, mask);
+        let child = sender.xid(0x0A00);
+        create_window(
+            &mut sender,
+            &mut server,
+            child,
+            root,
+            5,
+            5,
+            20,
+            20,
+            1,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        drain_events(&mut watcher);
+        let valid = withdrawal_payload(order, root, opaque_window);
+        let mut other_event = valid;
+        other_event[4..8].copy_from_slice(&order.put_u32(child));
+        let mut from_configure = valid;
+        from_configure[12] = 1;
+        let mut other_code = valid;
+        other_code[0] = 19;
+        let cases: [([u8; 32], u8, u32, u32, u32, &str); 7] = [
+            (
+                valid,
+                0,
+                root,
+                SUBSTRUCTURE,
+                18,
+                "mask without the redirect bit",
+            ),
+            (valid, 0, root, mask | STRUCTURE, 18, "an extra mask bit"),
+            (valid, 0, child, mask, 18, "a child destination"),
+            (valid, 1, root, mask, 18, "propagate=True"),
+            (other_event, 0, root, mask, 18, "a non-root payload event"),
+            (from_configure, 0, root, mask, 18, "from_configure=True"),
+            (other_code, 0, root, mask, 19, "another core event code"),
+        ];
+        for (payload, propagate, destination, event_mask, bad_value, context) in cases {
+            let error = expect_error(
+                &mut sender,
+                &mut server,
+                &core_wire::send_event(order, propagate, destination, event_mask, &payload),
+                17,
+                context,
+            )?;
+            ensure!(
+                error.bad_value == bad_value,
+                "{order:?} {context}: bad value {:#x} is not {bad_value:#x}",
+                error.bad_value
+            );
+            ensure!(
+                error.major == 25 && error.minor == 0,
+                "{order:?} {context}: error names {}.{}",
+                error.major,
+                error.minor
+            );
+        }
+        ensure!(
+            !watcher.has_pending(),
+            "{order:?} a refused notice was delivered"
+        );
+    }
+    Ok(())
+}
+
+/// Input payload for the admitted withdrawal form.  A dirty payload sets the
+/// unused bytes nonzero so a preserved input byte is visible in the delivery.
+fn withdrawal_request(
+    order: Order,
+    root: u32,
+    window: u32,
+    synthetic: u8,
+    dirty: bool,
+) -> [u8; 32] {
+    let mut payload = [0u8; 32];
+    payload[0] = 18 | synthetic;
+    payload[2..4].copy_from_slice(&order.put_u16(0x5A5A));
+    payload[4..8].copy_from_slice(&order.put_u32(root));
+    payload[8..12].copy_from_slice(&order.put_u32(window));
+    if dirty {
+        payload[1] = 0x7F;
+        for byte in &mut payload[13..] {
+            *byte = 0xA5;
+        }
+    }
+    payload
+}
+
+/// The exact 32-byte event a recipient in `recipient` order must receive.
+fn expected_withdrawal_event(recipient: Order, sequence: u16, root: u32, window: u32) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 0x92;
+    bytes[2..4].copy_from_slice(&recipient.put_u16(sequence));
+    bytes[4..8].copy_from_slice(&recipient.put_u32(root));
+    bytes[8..12].copy_from_slice(&recipient.put_u32(window));
+    bytes
+}
+
+/// TC-241 / AC-145: the admitted notice crosses byte orders in the core-only
+/// and xkb-only profiles.  Each pair sends from one order to the other with
+/// both synthetic-bit input settings, a distinct payload XID and sequence
+/// marker, and dirty unused input bytes; the received event must equal the
+/// recipient-order form byte for byte, and no sender request sequence may
+/// leak into it.
+pub fn withdrawal_notice_crosses_byte_orders() -> Result<(), String> {
+    let mask = SUBSTRUCTURE | 1 << 20;
+    for (label, enabled) in [("core-only", 0u32), ("xkb-only", ENABLED_XKB)] {
+        for sender_order in [Order::Le, Order::Be] {
+            let recipient_order = opposite(sender_order);
+            for synthetic in [0u8, 0x80] {
+                let context = format!(
+                    "{label} {sender_order:?}->{recipient_order:?} synthetic={synthetic:#x}"
+                );
+                let mut server = session::server_with_extensions(enabled);
+                let mut sender = Client::connect(&mut server, sender_order);
+                let mut first = Client::connect(&mut server, recipient_order);
+                let mut second = Client::connect(&mut server, recipient_order);
+                let root = sender.root;
+                select_mask(&mut first, &mut server, root, mask);
+                select_mask(&mut second, &mut server, root, SUBSTRUCTURE);
+                let first_sequence = sync_sequence(&mut first, &mut server)?;
+                sync_sequence(&mut second, &mut server)?;
+                let second_sequence = sync_sequence(&mut second, &mut server)?;
+                for _ in 0..3 {
+                    sync_sequence(&mut sender, &mut server)?;
+                }
+                ensure!(
+                    first_sequence != second_sequence,
+                    "{context}: the recipient sequences coincide"
+                );
+
+                let window = 0x00CD_EF01;
+                let payload = withdrawal_request(sender_order, root, window, synthetic, true);
+                sender.send_and_pump(
+                    &mut server,
+                    &core_wire::send_event(sender_order, 0, root, mask, &payload),
+                );
+                let sender_sequence = sender.sequence();
+                ensure!(
+                    sender_sequence != first_sequence && sender_sequence != second_sequence,
+                    "{context}: the sender sequence {sender_sequence} collides with a recipient"
+                );
+                // Delimit the void request with a later round trip.
+                sync_sequence(&mut sender, &mut server)?;
+
+                let first_event = first.event();
+                ensure!(
+                    first_event
+                        == expected_withdrawal_event(recipient_order, first_sequence, root, window)
+                            .to_vec(),
+                    "{context}: the both-bit subscriber saw {first_event:02x?}"
+                );
+                let second_event = second.event();
+                ensure!(
+                    second_event
+                        == expected_withdrawal_event(
+                            recipient_order,
+                            second_sequence,
+                            root,
+                            window
+                        )
+                        .to_vec(),
+                    "{context}: the notify-only subscriber saw {second_event:02x?}"
+                );
+                ensure!(
+                    !first.has_pending() && !second.has_pending(),
+                    "{context}: a recipient received a second copy"
+                );
+                ensure!(
+                    !sender.has_pending(),
+                    "{context}: the sender received an event"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// TC-241 / AC-145: the synthetic notice is delivered exactly once per
+/// matching connection, leaves a live mapped payload window and the focus
+/// unchanged, is distinguishable from a real `UnmapWindow` notification, and
+/// still preserves a retired XID without recreating the window.
+pub fn withdrawal_notice_delivers_once_and_runs_no_action() -> Result<(), String> {
+    let mask = SUBSTRUCTURE | 1 << 20;
+    for order in [Order::Le, Order::Be] {
+        let mut server = session::default_server();
+        let mut sender = Client::connect(&mut server, order);
+        let mut both = Client::connect(&mut server, order);
+        let mut notify = Client::connect(&mut server, order);
+        let root = sender.root;
+        select_mask(&mut both, &mut server, root, mask);
+        select_mask(&mut notify, &mut server, root, SUBSTRUCTURE);
+
+        let live = sender.xid(0x0C00);
+        create_window(
+            &mut sender,
+            &mut server,
+            live,
+            root,
+            20,
+            20,
+            40,
+            30,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        sender.send_and_pump(&mut server, &core_wire::map_window(order, live));
+        // Activate the seat through the supported host path and commit a real
+        // focus target with a non-default revert policy: a cleared pair is
+        // then distinguishable from an untouched one.
+        assert_eq!(
+            server.inject_input(SEAT_ACTIVATE, 2, 2, 0, 0, 1),
+            Status::Ok,
+            "{order:?} the seat activation was refused"
+        );
+        drive(&mut server);
+        sender.send_and_pump(&mut server, &core_wire::set_input_focus(order, 2, live, 0));
+        ensure!(
+            !sender.has_pending(),
+            "{order:?} the fixture focus request answered"
+        );
+        let before_attributes = core_wire::parse_window_attributes(
+            order,
+            &sender.roundtrip_reply(&mut server, &core_wire::get_window_attributes(order, live)),
+        );
+        let before_focus = core_wire::parse_input_focus(
+            order,
+            &sender.roundtrip_reply(&mut server, &core_wire::get_input_focus(order)),
+        );
+        ensure!(
+            before_focus == (2, live),
+            "{order:?} the fixture did not commit revert {:#x} on {live:#x}: {before_focus:?}",
+            before_focus.0
+        );
+        drain_events(&mut both);
+        drain_events(&mut notify);
+        let both_sequence = sync_sequence(&mut both, &mut server)?;
+        let notify_sequence = sync_sequence(&mut notify, &mut server)?;
+
+        let payload = withdrawal_request(order, root, live, 0, false);
+        sender.send_and_pump(
+            &mut server,
+            &core_wire::send_event(order, 0, root, mask, &payload),
+        );
+        sync_sequence(&mut sender, &mut server)?;
+
+        let both_event = both.event();
+        ensure!(
+            both_event == expected_withdrawal_event(order, both_sequence, root, live).to_vec(),
+            "{order:?} the both-bit subscriber saw {both_event:02x?}"
+        );
+        ensure!(
+            !both.has_pending(),
+            "{order:?} the both-bit subscriber received a second copy"
+        );
+        let notify_event = notify.event();
+        ensure!(
+            notify_event == expected_withdrawal_event(order, notify_sequence, root, live).to_vec(),
+            "{order:?} the notify-only subscriber saw {notify_event:02x?}"
+        );
+        ensure!(
+            !notify.has_pending(),
+            "{order:?} the notify-only subscriber received a second copy"
+        );
+
+        let after_attributes = core_wire::parse_window_attributes(
+            order,
+            &sender.roundtrip_reply(&mut server, &core_wire::get_window_attributes(order, live)),
+        );
+        ensure!(
+            before_attributes.map_state == 2 && after_attributes.map_state == 2,
+            "{order:?} the payload window left the viewable state: {before_attributes:?} -> {after_attributes:?}"
+        );
+        ensure!(
+            before_attributes.map_is_installed == after_attributes.map_is_installed,
+            "{order:?} the notice changed map_is_installed"
+        );
+        let after_focus = core_wire::parse_input_focus(
+            order,
+            &sender.roundtrip_reply(&mut server, &core_wire::get_input_focus(order)),
+        );
+        ensure!(
+            before_focus == after_focus,
+            "{order:?} the notice changed focus {before_focus:?} -> {after_focus:?}"
+        );
+
+        // A real UnmapWindow notification is a separate, non-synthetic event.
+        sender.send_and_pump(&mut server, &core_wire::unmap_window(order, live));
+        for (label, client) in [("both-bit", &mut both), ("notify-only", &mut notify)] {
+            let event = client.event();
+            ensure!(
+                event[0] == 18
+                    && order.u32(&event[4..8]) == root
+                    && order.u32(&event[8..12]) == live,
+                "{order:?} {label} real UnmapNotify is {event:02x?}"
+            );
+            ensure!(
+                event != expected_withdrawal_event(order, 0, root, live).to_vec(),
+                "{order:?} {label} real UnmapNotify satisfied the notice check"
+            );
+        }
+
+        // The admitted notice still delivers after that real notification.
+        let both_sequence = sync_sequence(&mut both, &mut server)?;
+        let payload = withdrawal_request(order, root, live, 0x80, true);
+        sender.send_and_pump(
+            &mut server,
+            &core_wire::send_event(order, 0, root, mask, &payload),
+        );
+        sync_sequence(&mut sender, &mut server)?;
+        let event = both.event();
+        ensure!(
+            event == expected_withdrawal_event(order, both_sequence, root, live).to_vec(),
+            "{order:?} the post-unmap notice is {event:02x?}"
+        );
+        ensure!(
+            !both.has_pending(),
+            "{order:?} the post-unmap notice was duplicated"
+        );
+
+        // A retired payload XID is preserved without recreating the window.
+        sender.send_and_pump(&mut server, &core_wire::destroy_window(order, live));
+        drain_events(&mut both);
+        drain_events(&mut notify);
+        let both_sequence = sync_sequence(&mut both, &mut server)?;
+        let payload = withdrawal_request(order, root, live, 0, true);
+        sender.send_and_pump(
+            &mut server,
+            &core_wire::send_event(order, 0, root, mask, &payload),
+        );
+        sync_sequence(&mut sender, &mut server)?;
+        let event = both.event();
+        ensure!(
+            event == expected_withdrawal_event(order, both_sequence, root, live).to_vec(),
+            "{order:?} the retired-XID notice is {event:02x?}"
+        );
+        let attributes =
+            sender.roundtrip_reply(&mut server, &core_wire::get_window_attributes(order, live));
+        ensure!(
+            attributes[0] == 0 && attributes[1] == 3,
+            "{order:?} the retired payload window was recreated or the query answered {:02x?}",
+            &attributes[..2]
+        );
+        ensure!(
+            !sender.has_pending(),
+            "{order:?} the sender received an unexpected packet"
+        );
+    }
+    Ok(())
+}
+
+/// TC-241 / AC-145: a type-18 request reports `BadLength`, `BadWindow`,
+/// `BadValue` and only then the layout refusal, all before any delivery; an
+/// off-form notice never reaches the destination's own subscriber, and the
+/// admitted form still delivers afterwards on the same connection.
+pub fn withdrawal_notice_request_errors_precede_the_layout_rule() -> Result<(), String> {
+    let mask = SUBSTRUCTURE | 1 << 20;
+    for order in [Order::Le, Order::Be] {
+        let mut server = session::default_server();
+        let mut sender = Client::connect(&mut server, order);
+        let mut root_watcher = Client::connect(&mut server, order);
+        let mut child_watcher = Client::connect(&mut server, order);
+        let root = sender.root;
+        select_mask(&mut root_watcher, &mut server, root, mask);
+        let child = sender.xid(0x0D00);
+        create_window(
+            &mut sender,
+            &mut server,
+            child,
+            root,
+            10,
+            10,
+            30,
+            30,
+            0,
+            INPUT_OUTPUT,
+            &WindowAttributes::default(),
+        );
+        select_mask(&mut child_watcher, &mut server, child, mask);
+        drain_events(&mut root_watcher);
+        drain_events(&mut child_watcher);
+        let valid = withdrawal_request(order, root, child, 0, false);
+
+        let short = core_wire::send_event_frame(order, 0, root, mask, &[0x92, 1, 2, 3]);
+        let error = expect_error(
+            &mut sender,
+            &mut server,
+            &short,
+            16,
+            "type-18 with a complete frame of the wrong event length",
+        )?;
+        ensure!(
+            error.bad_value == 4 && error.major == 25 && error.minor == 0,
+            "{order:?} the wrong-length refusal is {error:?}"
+        );
+
+        let pixmap = sender.xid(0x0E00);
+        create_pixmap(&mut sender, &mut server, 24, pixmap, 8, 8);
+        let error = expect_error(
+            &mut sender,
+            &mut server,
+            &core_wire::send_event(order, 0, pixmap, mask, &valid),
+            3,
+            "type-18 to an explicit non-window",
+        )?;
+        ensure!(
+            error.bad_value == pixmap && error.major == 25 && error.minor == 0,
+            "{order:?} the non-window refusal is {error:?}"
+        );
+
+        let error = expect_error(
+            &mut sender,
+            &mut server,
+            &core_wire::send_event(order, 2, root, mask, &valid),
+            2,
+            "type-18 with a non-boolean propagate",
+        )?;
+        ensure!(
+            error.bad_value == 2 && error.major == 25 && error.minor == 0,
+            "{order:?} the propagate refusal is {error:?}"
+        );
+
+        let error = expect_error(
+            &mut sender,
+            &mut server,
+            &core_wire::send_event(order, 0, root, 1 << 30, &valid),
+            2,
+            "type-18 with an undefined mask bit",
+        )?;
+        ensure!(
+            error.bad_value == 1 << 30 && error.major == 25 && error.minor == 0,
+            "{order:?} the mask refusal is {error:?}"
+        );
+
+        let error = expect_error(
+            &mut sender,
+            &mut server,
+            &core_wire::send_event(order, 0, child, mask, &valid),
+            17,
+            "type-18 to a live non-root destination",
+        )?;
+        ensure!(
+            error.bad_value == 18 && error.major == 25 && error.minor == 0,
+            "{order:?} the layout refusal is {error:?}"
+        );
+        ensure!(
+            !child_watcher.has_pending(),
+            "{order:?} a refused notice reached the destination's own subscriber"
+        );
+        ensure!(
+            !root_watcher.has_pending(),
+            "{order:?} a refused notice reached a root subscriber"
+        );
+
+        // Recovery: the admitted form still delivers on the same connection.
+        let sequence = sync_sequence(&mut root_watcher, &mut server)?;
+        let window = 0x00CD_EF01;
+        let payload = withdrawal_request(order, root, window, 0, true);
+        sender.send_and_pump(
+            &mut server,
+            &core_wire::send_event(order, 0, root, mask, &payload),
+        );
+        sync_sequence(&mut sender, &mut server)?;
+        let event = root_watcher.event();
+        ensure!(
+            event == expected_withdrawal_event(order, sequence, root, window).to_vec(),
+            "{order:?} the recovery notice is {event:02x?}"
+        );
+        ensure!(
+            !root_watcher.has_pending(),
+            "{order:?} the recovery notice was duplicated"
+        );
+        ensure!(
+            !child_watcher.has_pending(),
+            "{order:?} the recovery notice reached the child subscriber"
+        );
+    }
     Ok(())
 }
 

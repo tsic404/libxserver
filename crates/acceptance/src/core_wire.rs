@@ -429,6 +429,29 @@ pub fn parse_window_attributes(order: Order, reply: &[u8]) -> WindowAttributeRep
     }
 }
 
+/// `GetInputFocus` (43): the reported focus pair, without changing it.
+pub fn get_input_focus(order: Order) -> Vec<u8> {
+    Raw::new().u8(43).u8(0).u16(order, 1).done()
+}
+
+/// `SetInputFocus` (42) naming a live window and a revert policy.
+pub fn set_input_focus(order: Order, revert_to: u8, window: u32, time: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(42)
+        .u8(revert_to)
+        .u16(order, 3)
+        .u32(order, window)
+        .u32(order, time)
+        .done()
+}
+
+/// `(revert_to, focus)` from a `GetInputFocus` reply.
+pub fn parse_input_focus(order: Order, reply: &[u8]) -> (u8, u32) {
+    assert_eq!(reply[0], 1, "GetInputFocus reply type");
+    assert_eq!(order.u32(&reply[4..8]), 0, "GetInputFocus reply length");
+    (reply[1], order.u32(&reply[8..12]))
+}
+
 pub fn delete_property(order: Order, window: u32, property: u32) -> Vec<u8> {
     Raw::new()
         .u8(19)
@@ -986,6 +1009,29 @@ pub fn send_event(
         .u32(order, destination)
         .u32(order, event_mask)
         .raw(event)
+        .done()
+}
+
+/// `SendEvent` with a caller-chosen event body, so a complete and nonzero
+/// frame can carry fewer or more than 32 event bytes.  The length check runs
+/// before any layout rule (C-144).
+pub fn send_event_frame(
+    order: Order,
+    propagate: u8,
+    destination: u32,
+    event_mask: u32,
+    event: &[u8],
+) -> Vec<u8> {
+    let padded = event.len().div_ceil(4) * 4;
+    let units = ((12 + padded) / 4) as u16;
+    Raw::new()
+        .u8(25)
+        .u8(propagate)
+        .u16(order, units)
+        .u32(order, destination)
+        .u32(order, event_mask)
+        .raw(event)
+        .fill(0, padded - event.len())
         .done()
 }
 
