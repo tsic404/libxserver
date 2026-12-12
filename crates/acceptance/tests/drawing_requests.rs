@@ -105,3 +105,15 @@ fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
     // TC-325 / AC-210.
     acceptance::drawing_requests::new_minors__follow_selection_and_negotiation()
 }
+
+#[test]
+fn bitmap_cursor__accepts_depth_one_sources_with_either_mask_form() -> Result<(), String> {
+    // TC-340 / AC-220.
+    acceptance::drawing_requests::bitmap_cursor__accepts_depth_one_sources_with_either_mask_form()
+}
+
+#[test]
+fn bitmap_cursor__rejects_bad_operands_and_recovers_the_budget() -> Result<(), String> {
+    // TC-341 / AC-221.
+    acceptance::drawing_requests::bitmap_cursor__rejects_bad_operands_and_recovers_the_budget()
+}

@@ -703,6 +703,41 @@ pub fn decode_create_colormap_request(order: ByteOrder, frame: &[u8]) -> WireRes
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CreateCursorRequest {
+    pub cid: u32,
+    pub source: u32,
+    pub mask: u32,
+    pub fore_red: u16,
+    pub fore_green: u16,
+    pub fore_blue: u16,
+    pub back_red: u16,
+    pub back_green: u16,
+    pub back_blue: u16,
+    pub x: u16,
+    pub y: u16,
+}
+
+pub fn decode_create_cursor_request(order: ByteOrder, frame: &[u8]) -> WireResult<CreateCursorRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(93, false)?;
+    c.require_units(8)?;
+    let cid = c.read_u32()?;
+    let source = c.read_u32()?;
+    let mask = c.read_u32()?;
+    let fore_red = c.read_u16()?;
+    let fore_green = c.read_u16()?;
+    let fore_blue = c.read_u16()?;
+    let back_red = c.read_u16()?;
+    let back_green = c.read_u16()?;
+    let back_blue = c.read_u16()?;
+    let x = c.read_u16()?;
+    let y = c.read_u16()?;
+    c.expect_end()?;
+    Ok(CreateCursorRequest { cid, source, mask, fore_red, fore_green, fore_blue, back_red, back_green, back_blue, x, y })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateGCRequest {
     pub cid: u32,
     pub drawable: u32,

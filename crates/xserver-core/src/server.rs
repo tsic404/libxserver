@@ -16,23 +16,24 @@ use xserver_wire::generated::core::{
     decode_change_gc_request, decode_change_property_request,
     decode_change_window_attributes_request, decode_clear_area_request, decode_close_font_request,
     decode_configure_window_request, decode_copy_area_request, decode_create_colormap_request,
-    decode_create_gc_request, decode_create_glyph_cursor_request, decode_create_pixmap_request,
-    decode_create_window_request, decode_delete_property_request, decode_destroy_window_request,
-    decode_fill_poly_request, decode_free_colormap_request, decode_free_cursor_request,
-    decode_free_gc_request, decode_free_pixmap_request, decode_get_atom_name_request,
-    decode_get_geometry_request, decode_get_image_request, decode_get_property_request,
-    decode_get_selection_owner_request, decode_get_window_attributes_request,
-    decode_grab_server_request, decode_image_text8_request, decode_intern_atom_request,
-    decode_list_fonts_with_info_request, decode_map_subwindows_request, decode_map_window_request,
-    decode_open_font_request, decode_poly_fill_arc_request, decode_poly_fill_rectangle_request,
-    decode_poly_line_request, decode_poly_rectangle_request, decode_poly_segment_request,
-    decode_poly_text8_request, decode_put_image_request, decode_query_best_size_request,
-    decode_query_colors_request, decode_query_extension_request, decode_query_font_request,
-    decode_query_tree_request, decode_send_event_request, decode_set_clip_rectangles_request,
-    decode_set_selection_owner_request, decode_translate_coordinates_request,
-    decode_ungrab_server_request, decode_unmap_window_request, encode_get_atom_name_reply,
-    encode_get_geometry_reply, encode_get_image_reply, encode_get_property_reply,
-    encode_get_selection_owner_reply, encode_get_window_attributes_reply, encode_intern_atom_reply,
+    decode_create_cursor_request, decode_create_gc_request, decode_create_glyph_cursor_request,
+    decode_create_pixmap_request, decode_create_window_request, decode_delete_property_request,
+    decode_destroy_window_request, decode_fill_poly_request, decode_free_colormap_request,
+    decode_free_cursor_request, decode_free_gc_request, decode_free_pixmap_request,
+    decode_get_atom_name_request, decode_get_geometry_request, decode_get_image_request,
+    decode_get_property_request, decode_get_selection_owner_request,
+    decode_get_window_attributes_request, decode_grab_server_request, decode_image_text8_request,
+    decode_intern_atom_request, decode_list_fonts_with_info_request, decode_map_subwindows_request,
+    decode_map_window_request, decode_open_font_request, decode_poly_fill_arc_request,
+    decode_poly_fill_rectangle_request, decode_poly_line_request, decode_poly_rectangle_request,
+    decode_poly_segment_request, decode_poly_text8_request, decode_put_image_request,
+    decode_query_best_size_request, decode_query_colors_request, decode_query_extension_request,
+    decode_query_font_request, decode_query_tree_request, decode_send_event_request,
+    decode_set_clip_rectangles_request, decode_set_selection_owner_request,
+    decode_translate_coordinates_request, decode_ungrab_server_request,
+    decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
+    encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
+    encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
     encode_query_extension_reply, encode_query_font_reply, encode_query_tree_reply,
     encode_translate_coordinates_reply, GetAtomNameReply, GetGeometryReply, GetImageReply,
@@ -307,7 +308,7 @@ pub(crate) struct FontResource {
     pub(crate) font: &'static crate::font::CatalogFont,
 }
 
-/// One cursor image, independent of the ID that names it (C-157, C-205).
+/// One cursor image, independent of the ID that names it (C-157, C-205, C-215).
 /// The image is retained for the lifetime of the binding; no admitted protocol
 /// request reads it, so the fields are write-only today (C-205, C-206).
 #[derive(Debug)]
@@ -316,10 +317,13 @@ pub(crate) struct CursorImage {
     pub(crate) owner: ClientId,
     pub(crate) width: u16,
     pub(crate) height: u16,
-    pub(crate) x_hot: i16,
-    pub(crate) y_hot: i16,
-    /// Source ink and mask rows in cursor space, one bit per column; C-205
-    /// cursors leave both empty and carry `argb` instead.
+    /// Unsigned `CARD16` hotspot offsets, kept without truncation or sign
+    /// reinterpretation (C-215).
+    pub(crate) x_hot: i32,
+    pub(crate) y_hot: i32,
+    /// Source ink and mask rows in cursor space: a flat row-major run of
+    /// `cursor_row_stride(width)` words per row, one bit per column from the
+    /// low bit. C-205 cursors leave both empty and carry `argb` instead.
     pub(crate) source: Vec<u32>,
     pub(crate) mask: Vec<u32>,
     /// Premultiplied ARGB32 rows captured from a RENDER picture (C-205).
@@ -1053,6 +1057,7 @@ impl Server {
             78 => self.create_colormap(id, order, sequence, frame),
             79 => self.free_colormap(id, order, sequence, frame),
             99 => self.list_extensions(id, order, sequence, frame),
+            93 => self.create_cursor(id, order, sequence, frame),
             94 => self.create_glyph_cursor(id, order, sequence, frame),
             95 => self.free_cursor(id, order, sequence, frame),
             101 => self.get_keyboard_mapping(id, order, sequence, frame),
@@ -4618,7 +4623,7 @@ impl Server {
         let source_rows = cursor_rows(source_glyph, width, height, x_hot, y_hot);
         let mask_rows = match mask_glyph {
             Some(glyph) => cursor_rows(glyph, width, height, x_hot, y_hot),
-            None => vec![u32::MAX; height as usize],
+            None => vec![u32::MAX; height as usize * cursor_row_stride(width)],
         };
         let cursor_bytes = source_rows
             .len()
@@ -4636,8 +4641,108 @@ impl Server {
                     owner: id,
                     width,
                     height,
-                    x_hot: saturating_i16(x_hot),
-                    y_hot: saturating_i16(y_hot),
+                    x_hot,
+                    y_hot,
+                    source: source_rows,
+                    mask: mask_rows,
+                    argb: None,
+                }),
+                name: None,
+            },
+        );
+        self.retained_bytes_used += cursor_bytes;
+        self.consume_grant(id, request.cid);
+    }
+
+    /// Core `CreateCursor` (93): snapshot a live depth-1 source bitmap and an
+    /// optional same-size depth-1 mask into one retained cursor image (C-215).
+    /// Hotspots are unsigned `CARD16` offsets accepted inclusively: a value
+    /// equal to the source extent is kept, one above either bound is
+    /// `BadMatch`. Colors are ignored and the mask is stored explicitly.
+    fn create_cursor(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let request = match decode_create_cursor_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, 93, 0, error);
+                return;
+            }
+        };
+        let client = self.clients.get(&id).expect("client exists");
+        if !owns_xid(client, request.cid) || self.resource_used(request.cid) {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, 93, 0);
+            return;
+        }
+        // A missing, retired, foreign or wrong-type pixmap is `BadPixmap`; a
+        // live foreign one is indistinguishable from a missing ID here (C-11).
+        let source_extent = match self.pixmaps.get(&request.source) {
+            Some(pixmap) if pixmap.owner == id && pixmap.depth == 1 => {
+                Ok((pixmap.width, pixmap.height))
+            }
+            Some(pixmap) if pixmap.owner == id => Err(ERROR_MATCH),
+            _ => Err(ERROR_PIXMAP),
+        };
+        let (width, height) = match source_extent {
+            Ok(extent) => extent,
+            Err(code) => {
+                self.send_error(id, code, sequence, request.source, 93, 0);
+                return;
+            }
+        };
+        if request.mask != 0 {
+            let mask = match self.pixmaps.get(&request.mask) {
+                Some(pixmap) if pixmap.owner == id && pixmap.depth == 1 => {
+                    if pixmap.width != width || pixmap.height != height {
+                        Err(ERROR_MATCH)
+                    } else {
+                        Ok(())
+                    }
+                }
+                Some(pixmap) if pixmap.owner == id => Err(ERROR_MATCH),
+                _ => Err(ERROR_PIXMAP),
+            };
+            if let Err(code) = mask {
+                self.send_error(id, code, sequence, request.mask, 93, 0);
+                return;
+            }
+        }
+        // Inclusive bounds: equality on either axis is accepted (C-215).
+        if u32::from(request.x) > u32::from(width) || u32::from(request.y) > u32::from(height) {
+            self.send_error(id, ERROR_MATCH, sequence, request.source, 93, 0);
+            return;
+        }
+        // Preflight the source and the effective mask against C-25 before
+        // allocating or claiming the ID (C-215).
+        let row_words = cursor_row_stride(width).saturating_mul(height as usize);
+        let cursor_bytes = row_words.saturating_mul(2).saturating_mul(4);
+        if self.retained_bytes_used.saturating_add(cursor_bytes) > self.host.limits.max_pixmap_bytes
+        {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 93, 0);
+            return;
+        }
+        let source_rows = match self.pixmaps[&request.source].bitmap.as_ref() {
+            Some(bitmap) => bitmap_cursor_rows(bitmap),
+            // A depth-1 pixmap without bitmap storage cannot occur here.
+            None => vec![0; row_words],
+        };
+        // `mask=None` supplies a display bit for every pixel in the extent; an
+        // explicit zero mask hides it (C-215).
+        let mask_rows = if request.mask == 0 {
+            vec![u32::MAX; row_words]
+        } else {
+            match self.pixmaps[&request.mask].bitmap.as_ref() {
+                Some(bitmap) => bitmap_cursor_rows(bitmap),
+                None => vec![0; row_words],
+            }
+        };
+        self.cursors.insert(
+            request.cid,
+            CursorResource {
+                image: Rc::new(CursorImage {
+                    owner: id,
+                    width,
+                    height,
+                    x_hot: i32::from(request.x),
+                    y_hot: i32::from(request.y),
                     source: source_rows,
                     mask: mask_rows,
                     argb: None,
@@ -6790,6 +6895,12 @@ fn saturating_i16(value: i32) -> i16 {
     value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
+/// Words per cursor image row: one bit per column from the low bit of each
+/// word (C-157, C-215).
+fn cursor_row_stride(width: u16) -> usize {
+    (usize::from(width) + 31) / 32
+}
+
 /// Cursor-space rows for one glyph: source ink shifted to the hot spot and
 /// clipped to the cursor bitmap.
 fn cursor_rows(
@@ -6799,14 +6910,14 @@ fn cursor_rows(
     x_hot: i32,
     y_hot: i32,
 ) -> Vec<u32> {
-    let mut rows = vec![0u32; height as usize];
+    let stride = cursor_row_stride(width);
+    let mut rows = vec![0u32; stride * height as usize];
     let ink_width = i32::from(glyph.right) - i32::from(glyph.left);
     for (row, bits) in glyph.rows.iter().enumerate() {
         let target_row = y_hot + row as i32;
         if target_row < 0 || target_row >= i32::from(height) {
             continue;
         }
-        let mut shifted = 0u32;
         for column in 0..ink_width.max(0) {
             if bits & (1 << column) == 0 {
                 continue;
@@ -6815,9 +6926,24 @@ fn cursor_rows(
             if target_column < 0 || target_column >= i32::from(width) {
                 continue;
             }
-            shifted |= 1 << target_column;
+            let word = target_row as usize * stride + target_column as usize / 32;
+            rows[word] |= 1 << (target_column as usize % 32);
         }
-        rows[target_row as usize] |= shifted;
+    }
+    rows
+}
+
+/// Cursor-space rows for one depth-1 bitmap, copied at admission so later
+/// pixmap writes or release leave the snapshot alone (C-215).
+fn bitmap_cursor_rows(bitmap: &Bitmap) -> Vec<u32> {
+    let stride = cursor_row_stride(bitmap.width);
+    let mut rows = vec![0u32; stride * bitmap.height as usize];
+    for y in 0..bitmap.height as usize {
+        for x in 0..bitmap.width as usize {
+            if bitmap.get(x as i32, y as i32) {
+                rows[y * stride + x / 32] |= 1 << (x % 32);
+            }
+        }
     }
     rows
 }
@@ -7506,5 +7632,340 @@ mod tests {
                 "unused bytes must stay zero"
             );
         }
+    }
+
+    fn bitmap_cursor_frame(
+        order: ByteOrder,
+        cid: u32,
+        source: u32,
+        mask: u32,
+        x: u16,
+        y: u16,
+    ) -> Vec<u8> {
+        let mut frame = vec![93u8, 0];
+        frame.extend_from_slice(&order.put_u16(8));
+        frame.extend_from_slice(&order.put_u32(cid));
+        frame.extend_from_slice(&order.put_u32(source));
+        frame.extend_from_slice(&order.put_u32(mask));
+        for _ in 0..6 {
+            frame.extend_from_slice(&order.put_u16(0));
+        }
+        frame.extend_from_slice(&order.put_u16(x));
+        frame.extend_from_slice(&order.put_u16(y));
+        frame
+    }
+
+    fn bitmap_cursor_server() -> (Server, ClientId) {
+        let mut server = Server::new(ServerConfig::new(b"bitmap cursor module".to_vec()))
+            .expect("core profile starts");
+        let (_peer, stream) = UnixStream::pair().expect("local stream pair");
+        let client = server.adopt(stream).expect("adopt a local client");
+        server.clients.get_mut(&client).unwrap().order = Some(ByteOrder::Little);
+        (server, client)
+    }
+
+    fn depth_one_bitmap(owner: ClientId, identity: u64, width: u16, height: u16) -> Pixmap {
+        Pixmap {
+            identity,
+            owner,
+            width,
+            height,
+            depth: 1,
+            pixels: Rc::new(RefCell::new(Vec::new())),
+            bitmap: Some(Bitmap::new(width, height)),
+            bytes: Bitmap::storage_bytes(width, height),
+            shared: None,
+        }
+    }
+
+    fn deep_pixmap(owner: ClientId, identity: u64, width: u16, height: u16) -> Pixmap {
+        Pixmap {
+            identity,
+            owner,
+            width,
+            height,
+            depth: 24,
+            pixels: Rc::new(RefCell::new(vec![0; width as usize * height as usize])),
+            bitmap: None,
+            bytes: width as usize * height as usize * 4,
+            shared: None,
+        }
+    }
+
+    fn queued_code(server: &Server, client: ClientId) -> Option<u8> {
+        server.clients[&client].output.get(1).copied()
+    }
+
+    #[test]
+    fn bitmap_cursor__keeps_zero_source_bits_unsigned_hotspots_and_both_mask_forms() {
+        let (mut server, client) = bitmap_cursor_server();
+        let base = server.clients[&client].base;
+        let source = base | 0x11;
+        let wide_source = base | 0x12;
+        let tall_source = base | 0x13;
+        server
+            .pixmaps
+            .insert(source, depth_one_bitmap(client, 1, 1, 1));
+        server
+            .pixmaps
+            .insert(wide_source, depth_one_bitmap(client, 2, 32768, 1));
+        server
+            .pixmaps
+            .insert(tall_source, depth_one_bitmap(client, 3, 1, 32768));
+        let before = server.retained_bytes_used;
+
+        // The source may be its own mask; the hotspot sits on the far edge.
+        let explicit = base | 0x21;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            &bitmap_cursor_frame(ByteOrder::Little, explicit, source, source, 1, 1),
+        );
+        let image = Rc::clone(&server.cursors[&explicit].image);
+        assert_eq!(image.source, vec![0]);
+        assert_eq!(image.mask, vec![0]);
+        assert_eq!((image.x_hot, image.y_hot), (1, 1));
+        assert_eq!(server.retained_bytes_used, before + 8);
+
+        // An omitted mask displays every pixel; the color pair is not stored.
+        let omitted = base | 0x22;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            2,
+            &bitmap_cursor_frame(ByteOrder::Little, omitted, source, 0, 1, 1),
+        );
+        let image = Rc::clone(&server.cursors[&omitted].image);
+        assert_eq!(image.source, vec![0]);
+        assert_eq!(image.mask, vec![u32::MAX]);
+        assert_eq!((image.x_hot, image.y_hot), (1, 1));
+        assert_eq!(server.retained_bytes_used, before + 16);
+
+        // Hotspots above 32767 stay unsigned at the extent edge.
+        let wide = base | 0x23;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            3,
+            &bitmap_cursor_frame(ByteOrder::Little, wide, wide_source, 0, 32768, 1),
+        );
+        let image = Rc::clone(&server.cursors[&wide].image);
+        assert_eq!((image.x_hot, image.y_hot), (32768, 1));
+        assert_eq!(image.source.len(), 1024);
+        assert_eq!(image.mask.len(), 1024);
+
+        let tall = base | 0x24;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            4,
+            &bitmap_cursor_frame(ByteOrder::Little, tall, tall_source, 0, 1, 32768),
+        );
+        let image = Rc::clone(&server.cursors[&tall].image);
+        assert_eq!((image.x_hot, image.y_hot), (1, 32768));
+        assert_eq!(image.source.len(), 32768);
+        assert_eq!(image.mask.len(), 32768);
+    }
+
+    #[test]
+    fn bitmap_cursor__rejections_are_atomic_and_release_budget() {
+        let (mut server, client) = bitmap_cursor_server();
+        let base = server.clients[&client].base;
+        let source = base | 0x11;
+        let wide = base | 0x12;
+        let deep = base | 0x13;
+        let missing = base | 0x40;
+        server
+            .pixmaps
+            .insert(source, depth_one_bitmap(client, 1, 1, 1));
+        server
+            .pixmaps
+            .insert(wide, depth_one_bitmap(client, 2, 2, 1));
+        server.pixmaps.insert(deep, deep_pixmap(client, 3, 1, 1));
+        let before = server.retained_bytes_used;
+        let rejected: [(u8, u32, u32, u32, u16, u16); 6] = [
+            // Hotspot one past either extent.
+            (ERROR_MATCH, base | 0x21, source, 0, 2, 0),
+            (ERROR_MATCH, base | 0x22, source, source, 0, 2),
+            // Depth and mask size mismatches.
+            (ERROR_MATCH, base | 0x23, deep, 0, 0, 0),
+            (ERROR_MATCH, base | 0x24, source, deep, 0, 0),
+            (ERROR_MATCH, base | 0x25, source, wide, 0, 0),
+            // A missing operand and an occupied new ID.
+            (ERROR_PIXMAP, base | 0x26, missing, 0, 0, 0),
+        ];
+        for (code, cid, source_id, mask, x, y) in rejected {
+            server.clients.get_mut(&client).unwrap().output.clear();
+            server.create_cursor(
+                client,
+                ByteOrder::Little,
+                1,
+                &bitmap_cursor_frame(ByteOrder::Little, cid, source_id, mask, x, y),
+            );
+            assert_eq!(
+                queued_code(&server, client),
+                Some(code),
+                "operand ({source_id:#x}, {mask:#x}, {x}, {y}) answered the wrong error"
+            );
+            assert!(server.cursors.get(&cid).is_none());
+            assert!(!server.resource_used(cid));
+            assert_eq!(server.retained_bytes_used, before);
+        }
+        server.clients.get_mut(&client).unwrap().output.clear();
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            2,
+            &bitmap_cursor_frame(ByteOrder::Little, source, source, 0, 0, 0),
+        );
+        assert_eq!(
+            queued_code(&server, client),
+            Some(ERROR_IDCHOICE),
+            "a live pixmap ID was claimed as a cursor"
+        );
+        assert_eq!(server.retained_bytes_used, before);
+        server.clients.get_mut(&client).unwrap().output.clear();
+        // A corrected request reuses the candidate ID the rejection left free.
+        let candidate = base | 0x21;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            3,
+            &bitmap_cursor_frame(ByteOrder::Little, candidate, source, 0, 1, 1),
+        );
+        assert!(server.cursors.contains_key(&candidate));
+        assert_eq!(server.retained_bytes_used, before + 8);
+
+        // A full retained budget rejects without a charge, then recovers.
+        let budgeted = base | 0x31;
+        let charged = server.retained_bytes_used;
+        server.host.limits.max_pixmap_bytes = charged + 7;
+        server.clients.get_mut(&client).unwrap().output.clear();
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            4,
+            &bitmap_cursor_frame(ByteOrder::Little, budgeted, source, 0, 1, 1),
+        );
+        assert_eq!(queued_code(&server, client), Some(ERROR_ALLOC));
+        assert!(server.cursors.get(&budgeted).is_none());
+        assert_eq!(server.retained_bytes_used, charged);
+        server.clients.get_mut(&client).unwrap().output.clear();
+        server.host.limits.max_pixmap_bytes = charged + 8;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            5,
+            &bitmap_cursor_frame(ByteOrder::Little, budgeted, source, 0, 1, 1),
+        );
+        assert!(server.cursors.contains_key(&budgeted));
+        assert_eq!(server.retained_bytes_used, charged + 8);
+    }
+
+    #[test]
+    fn bitmap_cursor__a_bound_image_survives_its_id_and_charges_until_unbound() {
+        let (mut server, client) = bitmap_cursor_server();
+        let base = server.clients[&client].base;
+        let source = base | 0x11;
+        server
+            .pixmaps
+            .insert(source, depth_one_bitmap(client, 1, 1, 1));
+        let before = server.retained_bytes_used;
+        let cursor = base | 0x21;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            &bitmap_cursor_frame(ByteOrder::Little, cursor, source, 0, 1, 1),
+        );
+        assert_eq!(server.retained_bytes_used, before + 8);
+        let image = Rc::clone(&server.cursors[&cursor].image);
+        let root = server.root;
+        server.bind_window_cursor(root, Some(image));
+        // Retiring the ID leaves the image charged through its binding (C-206).
+        let mut frame = vec![95u8, 0];
+        frame.extend_from_slice(&ByteOrder::Little.put_u16(2));
+        frame.extend_from_slice(&ByteOrder::Little.put_u32(cursor));
+        server.free_cursor(client, ByteOrder::Little, 2, &frame);
+        assert!(server.cursors.get(&cursor).is_none());
+        assert_eq!(server.retained_bytes_used, before + 8);
+        assert!(server.windows[&root].cursor.is_some());
+        // The last binding releases the image and its charge.
+        server.bind_window_cursor(root, None);
+        assert_eq!(server.retained_bytes_used, before);
+    }
+
+    #[test]
+    fn bitmap_cursor__keeps_the_admission_snapshot_across_operand_writes_and_release() {
+        let (mut server, client) = bitmap_cursor_server();
+        let base = server.clients[&client].base;
+        let source = base | 0x11;
+        let mask = base | 0x12;
+        let mut source_bitmap = depth_one_bitmap(client, 1, 4, 2);
+        for (x, y) in [(0, 0), (3, 0), (1, 1)] {
+            source_bitmap.bitmap.as_mut().unwrap().set(x, y, true);
+        }
+        server.pixmaps.insert(source, source_bitmap);
+        let mut mask_bitmap = depth_one_bitmap(client, 2, 4, 2);
+        for (x, y) in [(0, 0), (2, 1)] {
+            mask_bitmap.bitmap.as_mut().unwrap().set(x, y, true);
+        }
+        server.pixmaps.insert(mask, mask_bitmap);
+        let before = server.retained_bytes_used;
+
+        // The admitted cursor keeps the source and mask bits it saw.
+        let first = base | 0x21;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            1,
+            &bitmap_cursor_frame(ByteOrder::Little, first, source, mask, 3, 2),
+        );
+        let image = Rc::clone(&server.cursors[&first].image);
+        assert_eq!(image.source, vec![0b1001, 0b0010]);
+        assert_eq!(image.mask, vec![0b0001, 0b0100]);
+        assert_eq!((image.x_hot, image.y_hot), (3, 2));
+        assert_eq!(server.retained_bytes_used, before + 16);
+
+        // Repainting both operands changes a later cursor but not the snapshot.
+        for pixmap in [source, mask] {
+            let bitmap = server
+                .pixmaps
+                .get_mut(&pixmap)
+                .unwrap()
+                .bitmap
+                .as_mut()
+                .unwrap();
+            for y in 0..2 {
+                for x in 0..4 {
+                    bitmap.set(x, y, true);
+                }
+            }
+        }
+        let second = base | 0x22;
+        server.create_cursor(
+            client,
+            ByteOrder::Little,
+            2,
+            &bitmap_cursor_frame(ByteOrder::Little, second, source, mask, 0, 0),
+        );
+        assert_eq!(server.cursors[&second].image.source, vec![0b1111, 0b1111]);
+        assert_eq!(server.cursors[&second].image.mask, vec![0b1111, 0b1111]);
+        assert_eq!(server.cursors[&first].image.source, vec![0b1001, 0b0010]);
+        assert_eq!(server.cursors[&first].image.mask, vec![0b0001, 0b0100]);
+
+        // Releasing both operands leaves the retained snapshots unchanged.
+        for pixmap in [source, mask] {
+            let mut frame = vec![54u8, 0];
+            frame.extend_from_slice(&ByteOrder::Little.put_u16(2));
+            frame.extend_from_slice(&ByteOrder::Little.put_u32(pixmap));
+            server.free_pixmap(client, ByteOrder::Little, 3, &frame);
+            assert!(!server.pixmaps.contains_key(&pixmap));
+        }
+        assert_eq!(server.cursors[&first].image.source, vec![0b1001, 0b0010]);
+        assert_eq!(server.cursors[&first].image.mask, vec![0b0001, 0b0100]);
+        assert_eq!(server.cursors[&second].image.source, vec![0b1111, 0b1111]);
+        assert_eq!(server.cursors[&second].image.mask, vec![0b1111, 0b1111]);
     }
 }

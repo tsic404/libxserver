@@ -65,6 +65,7 @@ pub static CORE_REQUESTS: &[RequestCodec] = &[
     RequestCodec { name: "CreateColormap", major_opcode: Some(78), minor_opcode: None, codec_only: true },
     RequestCodec { name: "FreeColormap", major_opcode: Some(79), minor_opcode: None, codec_only: true },
     RequestCodec { name: "QueryColors", major_opcode: Some(91), minor_opcode: None, codec_only: true },
+    RequestCodec { name: "CreateCursor", major_opcode: Some(93), minor_opcode: None, codec_only: true },
     RequestCodec { name: "CreateGlyphCursor", major_opcode: Some(94), minor_opcode: None, codec_only: true },
     RequestCodec { name: "FreeCursor", major_opcode: Some(95), minor_opcode: None, codec_only: true },
     RequestCodec { name: "QueryBestSize", major_opcode: Some(97), minor_opcode: None, codec_only: true },
