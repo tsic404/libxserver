@@ -254,7 +254,8 @@ pub fn present_request_sets_complete(
 
 /// The pair's declared request sets, event ranges, and error ranges must be
 /// exactly the contract's (C-72, C-77, C-84). A partial implementation, such
-/// as one missing only `SetGCClipRegion`, never reaches service.
+/// as one missing only `SetGCClipRegion`, never reaches service. XFIXES
+/// reserves both protocol event codes, 0 and 1 (C-9, C-72).
 pub fn request_sets_complete(xfixes: &ExtensionDescriptor, damage: &ExtensionDescriptor) -> bool {
     let mut xfixes_minors = xfixes.request_minors.clone();
     xfixes_minors.sort_unstable();
@@ -262,10 +263,28 @@ pub fn request_sets_complete(xfixes: &ExtensionDescriptor, damage: &ExtensionDes
     damage_minors.sort_unstable();
     xfixes.name == "XFIXES"
         && xfixes_minors == [0, 2, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20, 23]
-        && xfixes.event_range == 1
+        && xfixes.event_range == 2
         && xfixes.error_range == 1
         && damage.name == "DAMAGE"
         && damage_minors == [0, 1, 2, 3, 4]
         && damage.event_range == 1
         && damage.error_range == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::{damage_extension, xfixes_extension};
+
+    #[test]
+    fn request_sets_complete__requires_both_xfixes_event_codes() {
+        let damage = damage_extension();
+        assert!(request_sets_complete(&xfixes_extension(), &damage));
+        let mut undersized = xfixes_extension();
+        undersized.event_range = 1;
+        assert!(
+            !request_sets_complete(&undersized, &damage),
+            "a one-slot XFIXES range must not pass the profile contract"
+        );
+    }
 }

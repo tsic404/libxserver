@@ -1,6 +1,6 @@
 # Acceptance carrier map
 
-Design anchor: `tsic/lume-design@bacf26ef36ebca684ae2d7a7a8aa63b36ce3ead1` (`libxserver/docs/verification/`).
+Design anchor: `tsic/lume-design@755425e2833d93d08dbda45e603b41170c7aa4bc` (`libxserver/docs/verification/`).
 Tested implementation: `tsic404/libxserver@6dd7d6f86d1ed7c5f806ac332139b9899a7ba3c5` plus this change.
 
 Every `AC-` heading and every `TC-` bullet from `criteria.md`, plus every `TC-` bullet from `uat.md`,
@@ -375,6 +375,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-323 | AC-208 | drawing_requests.rs::render_cursor__outlives_source_and_retires_its_id | unit |  |
 | TC-324 | AC-209 | drawing_requests.rs::cursor_name__interns_exact_bytes_for_a_live_cursor | unit |  |
 | TC-325 | AC-210 | drawing_requests.rs::new_minors__follow_selection_and_negotiation | unit |  |
+| TC-342 | AC-222 | extension_event_ranges.rs::supported_profiles__cover_protocol_codes_and_advertise_registered_ranges | unit |  |
 
 ## User acceptance journeys
 
