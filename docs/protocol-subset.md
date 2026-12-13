@@ -328,7 +328,9 @@ state. Unmatched releases are ignored.
   extension clear.
 - Registration is complete before the first client; a descriptor without a
   handler for every declared request prevents service. Major opcodes use
-  128–255; ordinary-event ranges use 64–127; error ranges use 128–255. Bytewise
+  128–255; ordinary-event ranges use 64–127, each covering every relative event
+  code its protocol assigns and never overlapping another extension's range;
+  error ranges use 128–255. Bytewise
   name order fixes allocation, sparse ranges reserve their holes, and
   duplicates, invalid descriptors, or exhausted ranges prevent service.
 - The test profile registers `LIBXSERVER-TEST` (major 1, minor 0). Its
@@ -560,7 +562,9 @@ and `QueryExtension` reports a dynamic major in 128–255 with zero bases.
 standard `XFIXES` extension together with `DAMAGE` 1.1. Either both are present
 or the selection fails; a partial pair never creates an instance. XFIXES
 declares `SelectionNotify` at relative event 0 and `BadRegion` at relative
-error 0.
+error 0. The protocol also assigns `CursorNotify` at relative event 1; both
+event slots stay reserved so no other extension can be allocated a code that
+collides with it (C-9, C-72).
 
 - `QueryVersion` (minor 0) caps the offered pair at 2.0 in major/minor order,
   per connection. `SelectSelectionInput` requires a negotiated major of at

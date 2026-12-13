@@ -177,6 +177,9 @@ pub fn render_extension() -> ExtensionDescriptor {
 /// The XFIXES 2.0 subset: `SelectSelectionInput` (C-165), the region minor
 /// set, `SetGCClipRegion` and `SetCursorName` (C-72, C-207).
 /// `SelectionNotify` is relative event 0 and `BadRegion` is relative error 0.
+/// The protocol also assigns `CursorNotify` at relative event 1; both event
+/// slots stay reserved even though this subset emits only `SelectionNotify`
+/// (C-9, C-72).
 pub fn xfixes_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "XFIXES",
@@ -185,7 +188,7 @@ pub fn xfixes_extension() -> ExtensionDescriptor {
     );
     descriptor.major_version = 2;
     descriptor.minor_version = 0;
-    descriptor.event_range = 1;
+    descriptor.event_range = 2;
     descriptor.error_range = 1;
     descriptor
 }
@@ -484,4 +487,51 @@ pub fn test_registry() -> ExtensionRegistry {
         .expect("test descriptor is valid");
     registry.seal().expect("test registry fits");
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// XFIXES assigns ordinary event codes 0 (`SelectionNotify`) and 1
+    /// (`CursorNotify`); the registry must reserve both slots (C-9, C-72).
+    const XFIXES_PROTOCOL_EVENT_CODES: u8 = 2;
+
+    fn sealed(enabled: u32) -> ExtensionRegistry {
+        let mut registry = ExtensionRegistry::new();
+        for descriptor in crate::profile::select(enabled).expect("selection is linked") {
+            registry
+                .register(descriptor)
+                .expect("descriptor is complete");
+        }
+        registry.seal().expect("profile ranges fit");
+        registry
+    }
+
+    #[test]
+    fn xfixes_extension__reserves_both_protocol_event_codes() {
+        assert_eq!(xfixes_extension().event_range, XFIXES_PROTOCOL_EVENT_CODES);
+    }
+
+    #[test]
+    fn sealed_profile__starts_xkeyboard_after_both_xfixes_codes() {
+        let registry = sealed(crate::profile::ENABLED_XFIXES_DAMAGE | crate::profile::ENABLED_XKB);
+        let xfixes_base = u16::from(
+            registry
+                .find_name(b"XFIXES")
+                .and_then(|extension| extension.event_base)
+                .expect("XFIXES reserves an event slot"),
+        );
+        let xkb_base = u16::from(
+            registry
+                .find_name(b"XKEYBOARD")
+                .and_then(|extension| extension.event_base)
+                .expect("XKEYBOARD reserves an event slot"),
+        );
+        assert_eq!(
+            xkb_base,
+            xfixes_base + u16::from(XFIXES_PROTOCOL_EVENT_CODES),
+            "XKEYBOARD must start after both XFIXES event codes"
+        );
+    }
 }
