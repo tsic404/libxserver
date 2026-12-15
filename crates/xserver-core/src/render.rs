@@ -892,6 +892,10 @@ impl Server {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, opcode, 27);
             return;
         }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 27);
+            return;
+        }
         let Some(picture) = self.pictures.get(&request.source).cloned() else {
             self.render_error(id, sequence, PICTURE_OFFSET, request.source, opcode, 27);
             return;
@@ -1266,6 +1270,10 @@ impl Server {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 4);
             return;
         }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 4);
+            return;
+        }
         let (source, drawable_is_pixmap, drawable_depth) =
             if let Some(window) = self.windows.get(&request.drawable) {
                 if window.input_only {
@@ -1509,6 +1517,10 @@ impl Server {
             return;
         }
         if self.picture_count(id) >= PICTURE_LIMIT {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 33);
+            return;
+        }
+        if !self.xwm_resource_room(id) {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 33);
             return;
         }

@@ -1,12 +1,24 @@
 use crate::ensure;
-use crate::session::{parse_error, pump, Client};
+use crate::session::{parse_error, pump, pump_dispatch, Client, COOKIE};
 use crate::wirebytes::{Order, Raw};
+use xserver_core::{Server, ServerConfig};
+
+/// One embedded instance with a single client slot, configured the way an ABI
+/// host configures `xsv_create_v2`: the failed Setup peer stays open, so only
+/// the library can release the slot.
+fn single_client_server() -> Server {
+    let mut config = ServerConfig::new(COOKIE);
+    config.embedded = true;
+    config.max_clients = 1;
+    Server::new(config).expect("single-client embedded server starts")
+}
 
 pub fn run() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
-        // Invalid cookie: setup failure envelope, then close.
-        let mut server = crate::session::default_server();
-        let mut refused = Client::open(&mut server, order, b"not-the-cookie")
+        // Invalid cookie: the failure envelope and the close both have to come
+        // from the budgeted dispatch loop, not `run_until_idle`'s reap pass.
+        let mut server = single_client_server();
+        let mut refused = Client::open_driven(&mut server, order, b"not-the-cookie", pump_dispatch)
             .map_err(|error| format!("{order:?} refused setup: {error}"))?;
         ensure!(
             refused.setup_status == 0,
@@ -26,6 +38,14 @@ pub fn run() -> Result<(), String> {
         ensure!(
             refused.eof(),
             "{order:?} connection stayed open after setup failure"
+        );
+        // The refused peer still holds its descriptor; the slot must be free.
+        let mut admitted = Client::open_driven(&mut server, order, COOKIE, pump_dispatch)
+            .map_err(|error| format!("{order:?} legal client after failed setup: {error}"))?;
+        ensure!(
+            admitted.setup_status == 1,
+            "{order:?} legal client status {} after failed setup",
+            admitted.setup_status
         );
 
         // Zero request length closes the connection without resynchronization.

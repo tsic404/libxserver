@@ -21,6 +21,6 @@ pub mod generated;
 pub use byteorder::{ByteOrder, ADVERTISED_REQUEST_UNITS};
 pub use cursor::{Cursor, ReplyHeader, RequestHeader};
 pub use error::{WireError, WireErrorKind, WireResult};
-pub use frame::{FrameDecoder, FramePoll, SetupPoll};
+pub use frame::{FrameDecoder, FramePoll, SetupPoll, BIG_REQUESTS_MAX_UNITS};
 pub use reply_stream::ReplyStream;
 pub use writer::Writer;

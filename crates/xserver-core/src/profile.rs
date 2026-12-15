@@ -5,6 +5,51 @@
 //! complete descriptors that the protocol layer registers and discovers.
 
 use crate::registry::ExtensionDescriptor;
+/// ABI major 2 profile bit 0: `core_modern` (Profile admission).  Adds the
+/// X01 core request family and BIG-REQUESTS; the core-only profile is the
+/// absence of this bit.
+pub const PROFILE_CORE_MODERN: u64 = 1 << 0;
+/// ABI major 2 profile bit 1: `xwm_icccm_ewmh`.  It depends on
+/// `core_modern` and the host XWM role endpoint.
+pub const PROFILE_XWM_ICCCM_EWMH: u64 = 1 << 1;
+/// ABI major 2 profile bits 2-8, named for the admission table so a host can
+/// select them once their handlers exist.  This artifact serves only bits 0-1.
+pub const PROFILE_RENDER_ARGB: u64 = 1 << 2;
+pub const PROFILE_PRESENT_SOFTWARE: u64 = 1 << 3;
+pub const PROFILE_DRI3_DMABUF: u64 = 1 << 4;
+pub const PROFILE_PRESENT_TIMELINE: u64 = 1 << 5;
+pub const PROFILE_XI2_MODERN: u64 = 1 << 6;
+pub const PROFILE_RANDR_LOGICAL: u64 = 1 << 7;
+pub const PROFILE_SHM_FD: u64 = 1 << 8;
+/// Every bit the admission table assigns; any other bit is reserved.
+pub const PROFILE_KNOWN: u64 = PROFILE_CORE_MODERN
+    | PROFILE_XWM_ICCCM_EWMH
+    | PROFILE_RENDER_ARGB
+    | PROFILE_PRESENT_SOFTWARE
+    | PROFILE_DRI3_DMABUF
+    | PROFILE_PRESENT_TIMELINE
+    | PROFILE_XI2_MODERN
+    | PROFILE_RANDR_LOGICAL
+    | PROFILE_SHM_FD;
+
+/// Profiles this artifact implements.  A selection naming any other known bit
+/// is refused instead of advertising an unimplemented capability.
+pub const PROFILE_SUPPORTED: u64 = PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH;
+
+/// Admission for an ABI major 2 `enabled_profiles` selection.  Reserved bits
+/// and dependency gaps refuse the whole selection; no profile is implied.
+pub fn admit_profiles(enabled: u64) -> Result<u64, ProfileError> {
+    if enabled & !PROFILE_KNOWN != 0 {
+        return Err(ProfileError::UnknownBits((enabled & !PROFILE_KNOWN) as u32));
+    }
+    if enabled & PROFILE_XWM_ICCCM_EWMH != 0 && enabled & PROFILE_CORE_MODERN == 0 {
+        return Err(ProfileError::Unavailable("xwm_icccm_ewmh"));
+    }
+    if enabled & !PROFILE_SUPPORTED != 0 {
+        return Err(ProfileError::Unavailable("profile handlers"));
+    }
+    Ok(enabled)
+}
 
 /// `enabled_extensions` bit for XC-MISC 1.1 (C-32).
 pub const ENABLED_XC_MISC: u32 = 0x1;
@@ -251,7 +296,6 @@ pub fn present_request_sets_complete(
         && present.event_range == 0
         && present.error_range == 0
 }
-
 /// The pair's declared request sets, event ranges, and error ranges must be
 /// exactly the contract's (C-72, C-77, C-84). A partial implementation, such
 /// as one missing only `SetGCClipRegion`, never reaches service. XFIXES
@@ -286,5 +330,36 @@ mod tests {
             !request_sets_complete(&undersized, &damage),
             "a one-slot XFIXES range must not pass the profile contract"
         );
+    }
+
+    #[test]
+    fn admit_profiles__refuses_unknown_bits_and_missing_dependencies() {
+        assert_eq!(admit_profiles(0), Ok(0));
+        assert_eq!(admit_profiles(PROFILE_CORE_MODERN), Ok(PROFILE_CORE_MODERN));
+        assert_eq!(
+            admit_profiles(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH),
+            Ok(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH)
+        );
+        assert_eq!(
+            admit_profiles(PROFILE_XWM_ICCCM_EWMH),
+            Err(ProfileError::Unavailable("xwm_icccm_ewmh"))
+        );
+        assert_eq!(
+            admit_profiles(1 << 31),
+            Err(ProfileError::UnknownBits(1 << 31))
+        );
+        assert_eq!(
+            admit_profiles(PROFILE_RENDER_ARGB),
+            Err(ProfileError::Unavailable("profile handlers"))
+        );
+    }
+
+    #[test]
+    fn big_requests_extension__declares_one_complete_request() {
+        let descriptor = crate::registry::big_requests_extension();
+        assert_eq!(descriptor.name, "BIG-REQUESTS");
+        assert_eq!(descriptor.major_version, 1);
+        assert_eq!(descriptor.request_minors, vec![0]);
+        assert!(descriptor.is_complete());
     }
 }

@@ -11,3 +11,4 @@ crate-type = ["cdylib"]
 
 [dependencies]
 xserver-core = { path = "../xserver-core" }
+xserver-wire = { path = "../xserver-wire" }

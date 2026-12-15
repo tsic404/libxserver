@@ -64,6 +64,20 @@ core GetKeyboardMapping
 core GetModifierMapping
 core QueryExtension
 
+# X01 core_modern request family (xproto.xml).  These stay outside the
+# core-only profile and answer BadRequest unless `core_modern` is selected.
+core DestroySubwindows
+core ChangeSaveSet
+core ReparentWindow
+core UnmapSubwindows
+core CirculateWindow
+core ListProperties
+core GrabButton
+core UngrabButton
+core GrabKey
+core UngrabKey
+core WarpPointer
+
 # Standard extensions qualify each request with the input's extension-xname.
 # XFIXES imports SHAPE and DAMAGE imports XFIXES, so several inputs declare a
 # `QueryVersion`; the qualifier names the input that admits the request.

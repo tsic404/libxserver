@@ -1,4 +1,7 @@
 use crate::{ByteOrder, WireError, WireResult};
+/// Maximum length one BIG-REQUESTS frame may declare, in four-byte units
+/// (4 MiB including both headers, X01).
+pub const BIG_REQUESTS_MAX_UNITS: u32 = 1_048_576;
 
 /// One poll result from the bounded request framer.
 #[derive(Debug, PartialEq, Eq)]
@@ -81,14 +84,47 @@ impl FrameDecoder {
         Ok(SetupPoll::Frame(&self.buffer[start..start + total]))
     }
 
+    /// Poll one request frame with the default 16-bit length rule.
     pub fn poll(&mut self, order: ByteOrder) -> WireResult<FramePoll<'_>> {
+        self.poll_with_big_requests(order, false)
+    }
+
+    /// Poll one request frame.  After BIG-REQUESTS `Enable` the caller passes
+    /// `big_requests = true`: a zero 16-bit length then names the next
+    /// `CARD32` as the total length including both headers (X01).
+    pub fn poll_with_big_requests(
+        &mut self,
+        order: ByteOrder,
+        big_requests: bool,
+    ) -> WireResult<FramePoll<'_>> {
         let available = &self.buffer[self.consumed..];
         if available.len() < 4 {
             return Ok(FramePoll::Pending);
         }
         let units = order.u16([available[2], available[3]]);
         if units == 0 {
-            return Ok(FramePoll::Closed);
+            if !big_requests {
+                return Ok(FramePoll::Closed);
+            }
+            if available.len() < 8 {
+                return Ok(FramePoll::Pending);
+            }
+            let total_units = order.u32([available[4], available[5], available[6], available[7]]);
+            // A length below the two headers cannot be a frame and one above
+            // the fixed cap cannot be served; both close the connection
+            // instead of guessing a boundary (X01).  The available bytes are
+            // consumed so a caller that polls again never re-hits this frame.
+            if total_units < 2 || total_units > BIG_REQUESTS_MAX_UNITS {
+                self.consumed = self.buffer.len();
+                return Ok(FramePoll::Closed);
+            }
+            let total = total_units as usize * 4;
+            if available.len() < total {
+                return Ok(FramePoll::Pending);
+            }
+            let start = self.consumed;
+            self.consumed += total;
+            return Ok(FramePoll::Frame(&self.buffer[start..start + total]));
         }
         let total = units as usize * 4;
         if available.len() < total {

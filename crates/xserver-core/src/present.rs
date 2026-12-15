@@ -300,6 +300,10 @@ impl Server {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.eid, opcode, 3);
             return;
         }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 3);
+            return;
+        }
         if request.event_mask != 0 {
             self.present_contexts.insert(
                 request.eid,

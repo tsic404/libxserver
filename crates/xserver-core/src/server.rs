@@ -13,26 +13,30 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use xserver_wire::generated::core::{
-    decode_change_gc_request, decode_change_property_request,
-    decode_change_window_attributes_request, decode_clear_area_request, decode_close_font_request,
-    decode_configure_window_request, decode_copy_area_request, decode_create_colormap_request,
-    decode_create_cursor_request, decode_create_gc_request, decode_create_glyph_cursor_request,
-    decode_create_pixmap_request, decode_create_window_request, decode_delete_property_request,
-    decode_destroy_window_request, decode_fill_poly_request, decode_free_colormap_request,
-    decode_free_cursor_request, decode_free_gc_request, decode_free_pixmap_request,
-    decode_get_atom_name_request, decode_get_geometry_request, decode_get_image_request,
-    decode_get_property_request, decode_get_selection_owner_request,
-    decode_get_window_attributes_request, decode_grab_server_request, decode_image_text8_request,
-    decode_intern_atom_request, decode_list_fonts_with_info_request, decode_map_subwindows_request,
-    decode_map_window_request, decode_open_font_request, decode_poly_fill_arc_request,
-    decode_poly_fill_rectangle_request, decode_poly_line_request, decode_poly_rectangle_request,
-    decode_poly_segment_request, decode_poly_text8_request, decode_put_image_request,
-    decode_query_best_size_request, decode_query_colors_request, decode_query_extension_request,
-    decode_query_font_request, decode_query_tree_request, decode_send_event_request,
-    decode_set_clip_rectangles_request, decode_set_selection_owner_request,
-    decode_translate_coordinates_request, decode_ungrab_server_request,
-    decode_unmap_window_request, encode_get_atom_name_reply, encode_get_geometry_reply,
-    encode_get_image_reply, encode_get_property_reply, encode_get_selection_owner_reply,
+    decode_change_gc_request, decode_change_property_request, decode_change_save_set_request,
+    decode_change_window_attributes_request, decode_circulate_window_request,
+    decode_clear_area_request, decode_close_font_request, decode_configure_window_request,
+    decode_copy_area_request, decode_create_colormap_request, decode_create_cursor_request,
+    decode_create_gc_request, decode_create_glyph_cursor_request, decode_create_pixmap_request,
+    decode_create_window_request, decode_delete_property_request,
+    decode_destroy_subwindows_request, decode_destroy_window_request, decode_fill_poly_request,
+    decode_free_colormap_request, decode_free_cursor_request, decode_free_gc_request,
+    decode_free_pixmap_request, decode_get_atom_name_request, decode_get_geometry_request,
+    decode_get_image_request, decode_get_property_request, decode_get_selection_owner_request,
+    decode_get_window_attributes_request, decode_grab_button_request, decode_grab_key_request,
+    decode_grab_server_request, decode_image_text8_request, decode_intern_atom_request,
+    decode_list_fonts_with_info_request, decode_list_properties_request,
+    decode_map_subwindows_request, decode_map_window_request, decode_open_font_request,
+    decode_poly_fill_arc_request, decode_poly_fill_rectangle_request, decode_poly_line_request,
+    decode_poly_rectangle_request, decode_poly_segment_request, decode_poly_text8_request,
+    decode_put_image_request, decode_query_best_size_request, decode_query_colors_request,
+    decode_query_extension_request, decode_query_font_request, decode_query_tree_request,
+    decode_reparent_window_request, decode_send_event_request, decode_set_clip_rectangles_request,
+    decode_set_selection_owner_request, decode_translate_coordinates_request,
+    decode_ungrab_button_request, decode_ungrab_key_request, decode_ungrab_server_request,
+    decode_unmap_subwindows_request, decode_unmap_window_request, decode_warp_pointer_request,
+    encode_get_atom_name_reply, encode_get_geometry_reply, encode_get_image_reply,
+    encode_get_property_reply, encode_get_selection_owner_reply,
     encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
     encode_query_extension_reply, encode_query_font_reply, encode_query_tree_reply,
@@ -42,13 +46,13 @@ use xserver_wire::generated::core::{
     QueryFontReply, QueryTreeReply, TranslateCoordinatesReply, CHARINFO,
     CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
     CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, CW_SAVE_UNDER,
-    ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE, ERROR_FONT,
-    ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH, ERROR_NAME,
-    ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW, EVENT_MASK_COLOR_MAP_CHANGE,
-    EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED, EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND,
-    GC_CAP_STYLE, GC_CLIP_MASK, GC_CLIP_ORIGIN_X, GC_CLIP_ORIGIN_Y, GC_FILL_STYLE, GC_FONT,
-    GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES, GC_LINE_WIDTH, GC_MASK_DEFINED,
-    GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
+    ERROR_ACCESS, ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE,
+    ERROR_FONT, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH,
+    ERROR_NAME, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+    EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
+    EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_CAP_STYLE, GC_CLIP_MASK, GC_CLIP_ORIGIN_X,
+    GC_CLIP_ORIGIN_Y, GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES,
+    GC_LINE_WIDTH, GC_MASK_DEFINED, GC_PLANE_MASK, GC_SUBWINDOW_MODE, GC_TILE, RGB,
 };
 use xserver_wire::generated::extension::{
     decode_echo32_request, decode_get_version_request, decode_get_xidlist_request,
@@ -59,6 +63,7 @@ use xserver_wire::generated::extension::{
 use xserver_wire::semantics::encode_error;
 use xserver_wire::{
     ByteOrder, FrameDecoder, FramePoll, SetupPoll, WireErrorKind, Writer, ADVERTISED_REQUEST_UNITS,
+    BIG_REQUESTS_MAX_UNITS,
 };
 
 use crate::bitmap::{Bitmap, BITMAP_SCANLINE_PAD};
@@ -145,6 +150,35 @@ pub(crate) enum ClientState {
     Closing,
 }
 
+/// One registered passive grab (X01).  `device` 0 is a button grab, 1 a key
+/// grab; `code` 0 means `AnyButton` or `AnyKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PassiveGrabKey {
+    pub window: u32,
+    pub modifiers: u16,
+    pub device: u8,
+    pub code: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PassiveGrab {
+    pub owner: ClientId,
+    pub window: u32,
+    pub owner_events: bool,
+    pub event_mask: u16,
+}
+
+pub(crate) const PASSIVE_BUTTON: u8 = 0;
+pub(crate) const PASSIVE_KEY: u8 = 1;
+
+/// Adopted connection role: ordinary application or the unique XWM role
+/// endpoint (X02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientRole {
+    Application,
+    Xwm,
+}
+
 pub(crate) struct Client {
     pub(crate) stream: UnixStream,
     pub(crate) order: Option<ByteOrder>,
@@ -183,6 +217,13 @@ pub(crate) struct Client {
     pub(crate) shm: crate::shm::ShmClientState,
     /// XI2 version and live subscriptions (C-173, C-175).
     pub(crate) xi2: crate::xinput::Xi2ClientState,
+    /// BIG-REQUESTS `Enable` was answered; a zero 16-bit length now carries
+    /// a `CARD32` total length (X01).
+    pub(crate) big_requests: bool,
+    /// Windows this connection added to its save set (X01).
+    pub(crate) save_set: BTreeSet<u32>,
+    /// Connection role bound by the adopt call (X02).
+    pub(crate) role: ClientRole,
 }
 
 pub(crate) struct Window {
@@ -204,7 +245,7 @@ pub(crate) struct Window {
     pub(crate) save_under: bool,
     /// Creation-time `BitGravity`; C-53 windows omit it and report Forget.
     pub(crate) bit_gravity: u8,
-    pub(crate) pixels: Vec<u32>,
+    pub(crate) pixels: crate::pixels::WindowPixels,
     pub(crate) background_pixel: u32,
     pub(crate) border_pixel: u32,
     /// `BackgroundPixmap=None`: clearing leaves pixels untouched (C-54).
@@ -430,6 +471,21 @@ pub struct ServerConfig {
     /// Host-facing limits; only the embedded mode uses them.
     pub limits: Limits,
     pub embedded: bool,
+    /// ABI major 2 profile bits admitted for this instance (Profile
+    /// admission).  `0` keeps the v1 core-only surface.
+    pub profiles: u64,
+    /// ABI major: `1` for `xsv_create`, `2` for `xsv_create_v2`.
+    pub abi_major: u32,
+    /// X screen millimetres; `0` means `floor(pixels / 4)`.
+    pub root_width_mm: u16,
+    pub root_height_mm: u16,
+    /// XWM-role resource sub-quota; `0` leaves the instance total as the
+    /// only bound.
+    pub xwm_max_resources: usize,
+    /// Window and Pixmap count quotas from `xsv_config_v2`; `0` keeps the v1
+    /// surface free of a count bound.
+    pub max_windows: usize,
+    pub max_pixmaps: usize,
 }
 
 impl ServerConfig {
@@ -444,6 +500,13 @@ impl ServerConfig {
             xid_mask: XID_MASK,
             limits: Limits::default(),
             embedded: false,
+            profiles: 0,
+            abi_major: 1,
+            root_width_mm: 0,
+            root_height_mm: 0,
+            xwm_max_resources: 0,
+            max_windows: 0,
+            max_pixmaps: 0,
         }
     }
 
@@ -462,6 +525,8 @@ pub enum ServerError {
     Registry(RegistryError),
     Io(std::io::Error),
     TooManyClients,
+    /// The requested connection role is unavailable in this profile (X02).
+    RoleUnavailable,
 }
 
 impl std::fmt::Display for ServerError {
@@ -470,6 +535,7 @@ impl std::fmt::Display for ServerError {
             Self::Registry(error) => write!(f, "{error}"),
             Self::Io(error) => write!(f, "{error}"),
             Self::TooManyClients => write!(f, "client limit reached"),
+            Self::RoleUnavailable => write!(f, "connection role is unavailable"),
         }
     }
 }
@@ -497,6 +563,23 @@ pub struct Server {
     pub(crate) max_request_units: u16,
     pub(crate) max_clients: usize,
     pub(crate) xid_mask: u32,
+    /// Admitted ABI major 2 profiles; `0` is the core-only surface.
+    pub(crate) profiles: u64,
+    /// Registered passive grabs keyed by window, modifiers and device code
+    /// (X01).  A conflicting grab answers `BadAccess` and changes nothing.
+    pub(crate) passive_grabs: BTreeMap<PassiveGrabKey, PassiveGrab>,
+    /// ABI major of this instance (1 or 2).
+    pub(crate) abi_major: u32,
+    /// X screen millimetres reported by Setup.
+    pub(crate) root_width_mm: u16,
+    pub(crate) root_height_mm: u16,
+    /// XWM-role resource sub-quota; `0` disables the extra bound.
+    pub(crate) xwm_max_resources: usize,
+    /// Window and Pixmap count quotas from `xsv_config_v2`; `0` is unbounded.
+    pub(crate) max_windows: usize,
+    pub(crate) max_pixmaps: usize,
+    /// ABI major 2 window/XWM policy state and host event queue.
+    pub(crate) wm: crate::wm::WmState,
     pub(crate) windows: BTreeMap<u32, Window>,
     pub(crate) pixmaps: BTreeMap<u32, Pixmap>,
     pub(crate) gcs: BTreeMap<u32, GcResource>,
@@ -555,6 +638,10 @@ pub struct Server {
     /// XI2 per-window cursor overrides keyed by `(X window, actual master
     /// device)`, shared by every connection (C-178, C-206).
     pub(crate) xi2_cursors: BTreeMap<(u32, u16), Rc<CursorImage>>,
+    /// Re-entrancy guard for the overflow disconnect sweep: cleanup of one
+    /// slow client may queue events for another, and the outer sweep picks
+    /// that one up.
+    draining_overflow: bool,
 }
 
 impl Server {
@@ -607,6 +694,12 @@ impl Server {
         let root = setup::ROOT_WINDOW;
         let width = config.root_width;
         let height = config.root_height;
+        // The X screen may legitimately be configured up to 65535x65535; a
+        // 17 GiB eager root buffer would be an out-of-memory abort, so the
+        // backing is lazily committed above 16M pixels (see `pixels`).
+        let root_pixels = usize::from(width) * usize::from(height);
+        let root_backing =
+            crate::pixels::WindowPixels::zeroed(root_pixels).map_err(ServerError::Io)?;
         let root_window = Window {
             identity: 1,
             parent: root,
@@ -629,7 +722,7 @@ impl Server {
             selections: BTreeMap::new(),
             children: Vec::new(),
             border_pixels: BTreeMap::new(),
-            pixels: vec![0; width as usize * height as usize],
+            pixels: root_backing,
             surface: None,
             shape: ShapeState::default(),
             background_none: false,
@@ -651,6 +744,23 @@ impl Server {
             max_request_units: config.max_request_units,
             max_clients: config.max_clients,
             xid_mask: config.xid_mask,
+            profiles: config.profiles,
+            passive_grabs: BTreeMap::new(),
+            abi_major: config.abi_major,
+            root_width_mm: if config.root_width_mm == 0 {
+                config.root_width / 4
+            } else {
+                config.root_width_mm
+            },
+            root_height_mm: if config.root_height_mm == 0 {
+                config.root_height / 4
+            } else {
+                config.root_height_mm
+            },
+            xwm_max_resources: config.xwm_max_resources,
+            max_windows: config.max_windows,
+            max_pixmaps: config.max_pixmaps,
+            wm: crate::wm::WmState::new(),
             windows,
             pixmaps: BTreeMap::new(),
             gcs: BTreeMap::new(),
@@ -666,7 +776,7 @@ impl Server {
             next_client_id: 0,
             host: HostState::new(config.limits, config.embedded),
             poll,
-            retained_bytes_used: width as usize * height as usize * 4,
+            retained_bytes_used: root_pixels * 4,
             regions: BTreeMap::new(),
             selection_owners: BTreeMap::new(),
             selection_inputs: BTreeMap::new(),
@@ -681,6 +791,7 @@ impl Server {
             now: 0,
             xi2_grab: None,
             xi2_cursors: BTreeMap::new(),
+            draining_overflow: false,
         })
     }
 
@@ -705,6 +816,28 @@ impl Server {
     /// Adopt a connected local stream, handing it back unchanged on failure so
     /// the embedded caller retains ownership (C-14).
     pub fn try_adopt(&mut self, stream: UnixStream) -> Result<ClientId, (UnixStream, ServerError)> {
+        self.try_adopt_role(stream, ClientRole::Application)
+    }
+
+    /// Adopt a connected stream with its connection role (X02).  The XWM
+    /// role is unique per instance and only admitted when `xwm_icccm_ewmh`
+    /// is enabled.
+    pub fn try_adopt_role(
+        &mut self,
+        stream: UnixStream,
+        role: ClientRole,
+    ) -> Result<ClientId, (UnixStream, ServerError)> {
+        if role == ClientRole::Xwm
+            && (self.profiles & crate::profile::PROFILE_XWM_ICCCM_EWMH == 0
+                || self.wm.xwm.is_some())
+        {
+            let error = if self.profiles & crate::profile::PROFILE_XWM_ICCCM_EWMH == 0 {
+                ServerError::RoleUnavailable
+            } else {
+                ServerError::TooManyClients
+            };
+            return Err((stream, error));
+        }
         if self.clients.len() >= self.max_clients {
             return Err((stream, ServerError::TooManyClients));
         }
@@ -752,9 +885,54 @@ impl Server {
                 randr: crate::randr::RandrClientState::default(),
                 shm: crate::shm::ShmClientState::default(),
                 xi2: crate::xinput::Xi2ClientState::default(),
+                big_requests: false,
+                save_set: BTreeSet::new(),
+                role,
             },
         );
+        if role == ClientRole::Xwm {
+            self.wm.xwm = Some(id);
+        }
         Ok(id)
+    }
+
+    /// Pre-check an ABI major 2 role without touching a descriptor: returns
+    /// `0` when the role may be adopted, `3` for an invalid role or profile,
+    /// `2` when capacity or the single XWM role is already taken (X02).
+    pub fn role_admission(&self, role: u32) -> u32 {
+        let role = match role {
+            crate::wm::ROLE_APPLICATION => ClientRole::Application,
+            crate::wm::ROLE_XWM => ClientRole::Xwm,
+            _ => return crate::wm::V2_INVALID,
+        };
+        if role == ClientRole::Xwm && self.profiles & crate::profile::PROFILE_XWM_ICCCM_EWMH == 0 {
+            return crate::wm::V2_INVALID;
+        }
+        if role == ClientRole::Xwm && self.wm.xwm.is_some() {
+            return crate::wm::V2_LIMIT;
+        }
+        if self.clients.len() >= self.max_clients {
+            return crate::wm::V2_LIMIT;
+        }
+        crate::wm::V2_OK
+    }
+
+    /// Adopt a connected stream for the ABI major 2 role code: `1` is an
+    /// application and `2` the XWM role (X02).
+    pub fn adopt_role_stream(
+        &mut self,
+        stream: UnixStream,
+        role: u32,
+    ) -> Result<ClientId, (UnixStream, ServerError)> {
+        let role = match role {
+            crate::wm::ROLE_APPLICATION => ClientRole::Application,
+            crate::wm::ROLE_XWM => ClientRole::Xwm,
+            _ => return Err((stream, ServerError::RoleUnavailable)),
+        };
+        if role == ClientRole::Xwm && self.profiles & crate::profile::PROFILE_XWM_ICCCM_EWMH == 0 {
+            return Err((stream, ServerError::RoleUnavailable));
+        }
+        self.try_adopt_role(stream, role)
     }
 
     /// Drive reads, complete frames, request handling, and queued writes until
@@ -864,7 +1042,8 @@ impl Server {
         }
         let polled: Result<Option<Vec<u8>>, xserver_wire::WireError> = {
             let client = self.clients.get_mut(&id).expect("client exists");
-            match client.decoder.poll(order) {
+            let big_requests = client.big_requests;
+            match client.decoder.poll_with_big_requests(order, big_requests) {
                 Ok(FramePoll::Frame(frame)) => Ok(Some(frame.to_vec())),
                 Ok(FramePoll::Pending) => Ok(None),
                 Ok(FramePoll::Closed) => {
@@ -877,14 +1056,7 @@ impl Server {
         match polled {
             Ok(Some(frame)) => {
                 self.handle_request(id, &frame);
-                if self
-                    .clients
-                    .get(&id)
-                    .map(|client| client.overflow)
-                    .unwrap_or(false)
-                {
-                    self.drop_client(id);
-                }
+                self.disconnect_overflowed_clients();
                 true
             }
             Ok(None) => false,
@@ -964,15 +1136,40 @@ impl Server {
             .as_ref()
             .map(|request| request.order)
             .unwrap_or(ByteOrder::Little);
+        let role = self
+            .clients
+            .get(&id)
+            .map(|client| client.role)
+            .unwrap_or(ClientRole::Application);
         let reason: Option<&'static [u8]> = match &parsed {
             Err(_) => Some(b"malformed setup request"),
             Ok(request) if request.major != 11 || request.minor != 0 => {
                 Some(b"X11 protocol 11.0 required")
             }
-            Ok(request) if request.auth_name != b"MIT-MAGIC-COOKIE-1" => {
+            // The XWM role endpoint completes standard Setup with empty auth
+            // name and data and never reuses an application cookie (X02).
+            Ok(request)
+                if role == ClientRole::Xwm
+                    && (!request.auth_name.is_empty() || !request.auth_data.is_empty()) =>
+            {
+                Some(b"XWM role requires empty authentication")
+            }
+            Ok(request)
+                if role == ClientRole::Xwm
+                    && (self.profiles & crate::profile::PROFILE_XWM_ICCCM_EWMH == 0) =>
+            {
+                Some(b"XWM role is unavailable")
+            }
+            Ok(request)
+                if role == ClientRole::Application
+                    && request.auth_name != b"MIT-MAGIC-COOKIE-1" =>
+            {
                 Some(b"MIT-MAGIC-COOKIE-1 authorization required")
             }
-            Ok(request) if request.auth_data != self.cookie.as_slice() => {
+            Ok(request)
+                if role == ClientRole::Application
+                    && request.auth_data != self.cookie.as_slice() =>
+            {
                 Some(b"invalid authorization data")
             }
             Ok(_) => None,
@@ -991,6 +1188,8 @@ impl Server {
             mask,
             self.root_width,
             self.root_height,
+            self.root_width_mm,
+            self.root_height_mm,
             self.max_request_units,
         );
         if let Some(client) = self.clients.get_mut(&id) {
@@ -1004,6 +1203,11 @@ impl Server {
     }
 
     fn fail_setup(&mut self, id: ClientId, order: ByteOrder, reason: &[u8]) {
+        // A role connection that never completed Setup gives its slot back
+        // immediately: it holds no X11 resources and is not an active XWM.
+        if self.wm.xwm == Some(id) {
+            self.wm.xwm = None;
+        }
         if let Some(client) = self.clients.get_mut(&id) {
             client.order = Some(order);
             client
@@ -1027,6 +1231,14 @@ impl Server {
         let opcode = frame[0];
         if opcode >= 128 {
             self.handle_extension(id, order, sequence, frame);
+            return;
+        }
+        // X01's incremental core requests belong to `core_modern` only; the
+        // default core-only surface answers BadRequest exactly as before.
+        if self.profiles & crate::profile::PROFILE_CORE_MODERN == 0
+            && matches!(opcode, 5 | 6 | 7 | 11 | 13 | 21 | 28 | 29 | 33 | 34 | 41)
+        {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 0);
             return;
         }
         match opcode {
@@ -1097,6 +1309,17 @@ impl Server {
             101 => self.get_keyboard_mapping(id, order, sequence, frame),
             117 => self.get_pointer_mapping(id, order, sequence, frame),
             119 => self.get_modifier_mapping(id, order, sequence, frame),
+            5 => self.destroy_subwindows(id, order, sequence, frame),
+            6 => self.change_save_set(id, order, sequence, frame),
+            7 => self.reparent_window(id, order, sequence, frame),
+            11 => self.unmap_subwindows(id, order, sequence, frame),
+            13 => self.circulate_window(id, order, sequence, frame),
+            21 => self.list_properties(id, order, sequence, frame),
+            28 => self.grab_button(id, order, sequence, frame),
+            29 => self.ungrab_button(id, order, sequence, frame),
+            33 => self.grab_key(id, order, sequence, frame),
+            34 => self.ungrab_key(id, order, sequence, frame),
+            41 => self.warp_pointer(id, order, sequence, frame),
             other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
         }
     }
@@ -1146,10 +1369,49 @@ impl Server {
             ExtensionKind::Shm => self.handle_shm(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XInput => self.handle_xinput(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XTest => self.handle_xtest(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::BigRequests => self.handle_big_requests(id, order, sequence, frame),
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }
         }
+    }
+    /// BIG-REQUESTS 1.0 `Enable` (X01): the one request in the extension.
+    /// A successful reply fixes the frame cap at 4 MiB for this connection;
+    /// later zero-length frames carry their total length in the next
+    /// `CARD32`.
+    fn handle_big_requests(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+        let opcode = frame[0];
+        let minor = frame[1];
+        if minor != 0 {
+            self.send_error(
+                id,
+                ERROR_REQUEST,
+                sequence,
+                opcode as u32,
+                opcode,
+                minor as u16,
+            );
+            return;
+        }
+        if frame.len() != 4 {
+            self.send_error(
+                id,
+                ERROR_LENGTH,
+                sequence,
+                frame.len() as u32,
+                opcode,
+                minor as u16,
+            );
+            return;
+        }
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.big_requests = true;
+        }
+        let mut reply = vec![0u8; 32];
+        reply[0] = 1;
+        reply[2..4].copy_from_slice(&order.put_u16(sequence));
+        reply[8..12].copy_from_slice(&order.put_u32(BIG_REQUESTS_MAX_UNITS));
+        self.queue(id, reply);
     }
 
     fn handle_xc_misc(
@@ -1392,9 +1654,20 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.mode as u32, 18, 0);
             return;
         }
-        // Only Replace is part of the startup subset; Prepend and Append are
-        // valid core forms outside it.
-        if request.mode != 0 {
+        // `core_modern` adds Append (X01); Prepend stays outside the admitted
+        // core forms.
+        if request.mode == 1 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.mode as u32,
+                18,
+                0,
+            );
+            return;
+        }
+        if request.mode == 2 && self.profiles & crate::profile::PROFILE_CORE_MODERN == 0 {
             self.send_error(
                 id,
                 ERROR_IMPLEMENTATION,
@@ -1421,6 +1694,10 @@ impl Server {
             self.send_error(id, ERROR_ATOM, sequence, request.type_, 18, 0);
             return;
         }
+        if self.property_write_denied(id, request.window, request.property) {
+            self.send_error(id, ERROR_ACCESS, sequence, request.property, 18, 0);
+            return;
+        }
         let element = request.format as usize / 8;
         let needed = (request.data_len as usize).saturating_mul(element);
         // The wire payload is padded to four-byte alignment; only `needed`
@@ -1431,11 +1708,25 @@ impl Server {
             return;
         }
         let data = canonical_property_data(order, request.format, &request.data[..needed]);
-        let replaced = self
+        let existing = self
             .windows
             .get(&request.window)
-            .and_then(|window| window.properties.get(&request.property))
-            .map_or(0, |property| property.data.len());
+            .and_then(|window| window.properties.get(&request.property));
+        // Append keeps the payload when type and format agree; otherwise it
+        // replaces the property, exactly like the core rule.
+        let (replaced, data) = match existing {
+            Some(property) if request.mode == 2 => {
+                if property.type_atom == request.type_ && property.format == request.format {
+                    let mut combined = property.data.clone();
+                    combined.extend_from_slice(&data);
+                    (property.data.len(), combined)
+                } else {
+                    (property.data.len(), data)
+                }
+            }
+            Some(property) => (property.data.len(), data),
+            None => (0, data),
+        };
         let next_used = self
             .retained_bytes_used
             .saturating_sub(replaced)
@@ -2391,6 +2682,9 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, u32::from(format), 25, 0);
             return;
         }
+        if request.destination == self.root {
+            self.wm_client_message(id, order, sequence, &request.event);
+        }
         let targets = self.send_event_targets(
             request.destination,
             request.event_mask,
@@ -2482,6 +2776,10 @@ impl Server {
                 return;
             }
         };
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 78, 0);
+            return;
+        }
         if request.alloc > 1 {
             self.send_error(id, ERROR_VALUE, sequence, u32::from(request.alloc), 78, 0);
             return;
@@ -3136,6 +3434,16 @@ impl Server {
                 return;
             }
         };
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 1, 0);
+            return;
+        }
+        // `max_windows` bounds the client windows of the instance (the root
+        // is not counted); an over-quota request changes nothing.
+        if self.max_windows > 0 && self.windows.len().saturating_sub(1) >= self.max_windows {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 1, 0);
+            return;
+        }
         let client = self.clients.get(&id).expect("client exists");
         let owned = owns_xid(client, request.wid);
         let parent_exists = self.windows.contains_key(&request.parent);
@@ -3300,9 +3608,12 @@ impl Server {
             return;
         }
         let pixels = if input_only {
-            Vec::new()
+            crate::pixels::WindowPixels::dense(Vec::new())
         } else {
-            vec![background; request.width as usize * request.height as usize]
+            crate::pixels::WindowPixels::dense(vec![
+                background;
+                request.width as usize * request.height as usize
+            ])
         };
         let mut selections = BTreeMap::new();
         if let Some(mask) = request.value_list.event_mask {
@@ -3451,6 +3762,29 @@ impl Server {
                 Some(gravity as u8)
             }
         };
+        if let Some(mask) = request.value_list.event_mask {
+            if request.window == self.root
+                && self.xwm_enabled()
+                && mask & SUBSTRUCTURE_REDIRECT != 0
+            {
+                // X02: the unique XWM role owns root SubstructureRedirect; a
+                // selection by any other connection (or while another owner
+                // holds it) is BadAccess and leaves every attribute intact.
+                let other_owner = self
+                    .windows
+                    .get(&self.root)
+                    .map(|window| {
+                        window.selections.iter().any(|(owner, existing)| {
+                            *owner != id && existing & SUBSTRUCTURE_REDIRECT != 0
+                        })
+                    })
+                    .unwrap_or(false);
+                if !self.is_xwm_client(id) || other_owner {
+                    self.send_error(id, ERROR_ACCESS, sequence, 0, 2, 0);
+                    return;
+                }
+            }
+        }
         let mut border_changed = false;
         let window = self
             .windows
@@ -3523,6 +3857,14 @@ impl Server {
         if window.mapped {
             return;
         }
+        match self.defer_map_window(id, sequence, request.window) {
+            Some(true) => return,
+            Some(false) => {
+                self.send_error(id, ERROR_ALLOC, sequence, 0, 8, 0);
+                return;
+            }
+            None => {}
+        }
         if !self.map_window_entry(id, sequence, request.window, 8) {
             return;
         }
@@ -3557,6 +3899,14 @@ impl Server {
             {
                 continue;
             }
+            match self.defer_map_window(id, sequence, child) {
+                Some(true) => continue,
+                Some(false) => {
+                    self.send_error(id, ERROR_ALLOC, sequence, 0, 9, 0);
+                    return;
+                }
+                None => {}
+            }
             if !self.map_window_entry(id, sequence, child, 9) {
                 return;
             }
@@ -3569,7 +3919,13 @@ impl Server {
     /// Commit one map, emit `MapNotify`, and update the host.  Returns false
     /// when the map was rejected with `BadAlloc` (C-25); the rejection carries
     /// the opcode of the request that triggered it (C-6).
-    fn map_window_entry(&mut self, id: ClientId, sequence: u16, window_id: u32, major: u8) -> bool {
+    pub(crate) fn map_window_entry(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        window_id: u32,
+        major: u8,
+    ) -> bool {
         let Some(window) = self.windows.get(&window_id) else {
             return false;
         };
@@ -3614,7 +3970,7 @@ impl Server {
     /// A window that just became viewable and every mapped descendant it makes
     /// visible deliver `Expose` after the map notifications (C-56).  The batch
     /// per window ends with `count = 0`.
-    fn expose_newly_visible(&mut self, id: ClientId, sequence: u16, window_id: u32) {
+    pub(crate) fn expose_newly_visible(&mut self, id: ClientId, sequence: u16, window_id: u32) {
         let mut visible = Vec::new();
         self.collect_visible(window_id, &mut visible);
         for window in visible {
@@ -3711,7 +4067,13 @@ impl Server {
 
     /// Core `ConfigureWindow` for interior geometry and sibling/stack-mode
     /// restacking. Stacking is a real core operation GTK3 uses before draw.
-    fn configure_window(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
+    pub(crate) fn configure_window(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        frame: &[u8],
+    ) {
         let request = match decode_configure_window_request(order, frame) {
             Ok(request) => request,
             Err(error) => {
@@ -3786,6 +4148,30 @@ impl Server {
         if let Some(border) = values.border_width {
             new.4 = border.min(u16::MAX as u32) as u16;
         }
+        if values.x.is_some()
+            || values.y.is_some()
+            || values.width.is_some()
+            || values.height.is_some()
+        {
+            match self.defer_configure_window(
+                id,
+                sequence,
+                request.window,
+                (
+                    i32::from(new.0),
+                    i32::from(new.1),
+                    u32::from(new.2),
+                    u32::from(new.3),
+                ),
+            ) {
+                Some(true) => return,
+                Some(false) => {
+                    self.send_error(id, ERROR_ALLOC, sequence, 0, 12, 0);
+                    return;
+                }
+                None => {}
+            }
+        }
         let geometry_changed = new != old;
         let mut resized_pixels = None;
         if geometry_changed {
@@ -3830,7 +4216,7 @@ impl Server {
                         }
                     }
                     self.retained_bytes_used = self.retained_bytes_used + new_bytes - old_bytes;
-                    resized_pixels = Some(pixels);
+                    resized_pixels = Some(crate::pixels::WindowPixels::dense(pixels));
                 }
             }
             let border_freed = self
@@ -4068,7 +4454,7 @@ impl Server {
     }
 
     /// The sibling immediately above `window_id`, or `None` (C-138 `above`).
-    fn above_sibling(&self, window_id: u32) -> u32 {
+    pub(crate) fn above_sibling(&self, window_id: u32) -> u32 {
         let Some(window) = self.windows.get(&window_id) else {
             return 0;
         };
@@ -4278,6 +4664,10 @@ impl Server {
             self.send_error(id, ERROR_ATOM, sequence, request.property, 19, 0);
             return;
         }
+        if self.property_write_denied(id, request.window, request.property) {
+            self.send_error(id, ERROR_ACCESS, sequence, request.property, 19, 0);
+            return;
+        }
         let removed = self
             .windows
             .get_mut(&request.window)
@@ -4305,6 +4695,50 @@ impl Server {
             });
         }
     }
+    /// Release the role-owned root state when the unique XWM disconnects or
+    /// exits.  The management properties were written by the XWM, and the
+    /// policy state derived from them; neither outlives the role, so a new
+    /// XWM starts from the live compositor tree (X02).
+    pub(crate) fn release_xwm_root_state(&mut self) {
+        let root = self.root;
+        let atoms: Vec<u32> = self
+            .windows
+            .get(&root)
+            .map(|window| window.properties.keys().copied().collect())
+            .unwrap_or_default();
+        for atom in atoms {
+            if !self.protected_root_property(atom) {
+                continue;
+            }
+            let removed = self
+                .windows
+                .get_mut(&root)
+                .and_then(|window| window.properties.remove(&atom));
+            let Some(property) = removed else {
+                continue;
+            };
+            self.retained_bytes_used = self.retained_bytes_used.saturating_sub(property.data.len());
+            let targets: Vec<ClientId> = self
+                .windows
+                .get(&root)
+                .map(|window| {
+                    window
+                        .selections
+                        .iter()
+                        .filter(|(_, mask)| (*mask & EVENT_MASK_PROPERTY_CHANGE) != 0)
+                        .map(|(client, _)| *client)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let now = self.now;
+            for target in targets {
+                self.send_event(target, None, |order, seq| {
+                    property_notify(order, seq, root, atom, now, 1)
+                });
+            }
+        }
+        self.wm.window_states.clear();
+    }
 
     /// `SetSelectionOwner` (C-140, C-163): record or clear the owner, send
     /// `SelectionClear` to a replaced owner, and notify XFIXES subscribers.
@@ -4322,6 +4756,10 @@ impl Server {
         }
         if !self.atoms.is_defined(request.selection) {
             self.send_error(id, ERROR_ATOM, sequence, request.selection, 22, 0);
+            return;
+        }
+        if self.selection_owner_denied(id, request.selection) {
+            self.send_error(id, ERROR_ACCESS, sequence, request.selection, 22, 0);
             return;
         }
         let now = self.now;
@@ -4484,6 +4922,10 @@ impl Server {
         let client = self.clients.get(&id).expect("client exists");
         if !owns_xid(client, request.fid) || self.resource_used(request.fid) {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.fid, 45, 0);
+            return;
+        }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 45, 0);
             return;
         }
         let Some(font) = crate::font::resolve(&request.name) else {
@@ -4733,6 +5175,10 @@ impl Server {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, 94, 0);
             return;
         }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 94, 0);
+            return;
+        }
         let Some(source) = self.fonts.get(&request.source_font) else {
             self.send_error(id, ERROR_FONT, sequence, request.source_font, 94, 0);
             return;
@@ -4840,6 +5286,10 @@ impl Server {
         let client = self.clients.get(&id).expect("client exists");
         if !owns_xid(client, request.cid) || self.resource_used(request.cid) {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, 93, 0);
+            return;
+        }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 93, 0);
             return;
         }
         // A missing, retired, foreign or wrong-type pixmap is `BadPixmap`; a
@@ -5099,6 +5549,16 @@ impl Server {
                 return;
             }
         };
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 53, 0);
+            return;
+        }
+        // `max_pixmaps` bounds the live Pixmaps of the instance; an
+        // over-quota request claims no ID and allocates nothing.
+        if self.max_pixmaps > 0 && self.pixmaps.len() >= self.max_pixmaps {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 53, 0);
+            return;
+        }
         let client = self.clients.get(&id).expect("client exists");
         if !owns_xid(client, request.pid) || self.resource_used(request.pid) {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.pid, 53, 0);
@@ -5219,6 +5679,10 @@ impl Server {
                 return;
             }
         };
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, 55, 0);
+            return;
+        }
         let client = self.clients.get(&id).expect("client exists");
         if !owns_xid(client, request.cid) || self.resource_used(request.cid) {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.cid, 55, 0);
@@ -6587,13 +7051,41 @@ impl Server {
         };
         let bytes = build(order, sequence);
         let limit = self.host.limits.max_output_bytes;
+        let mut overflowed = false;
         if let Some(client) = self.clients.get_mut(&target) {
             if client.output.len() + bytes.len() > limit {
                 client.overflow = true;
-                return;
+                overflowed = true;
+            } else {
+                client.output.extend_from_slice(&bytes);
             }
-            client.output.extend_from_slice(&bytes);
         }
+        if overflowed {
+            self.disconnect_overflowed_clients();
+        }
+    }
+
+    /// Disconnect every client whose queued output exceeded
+    /// `max_output_bytes`.  Runs after any enqueue, so a slow recipient
+    /// pushed over the bound by another connection's events is dropped
+    /// immediately instead of silently losing output (X01/TC-X01).
+    pub(crate) fn disconnect_overflowed_clients(&mut self) {
+        if self.draining_overflow {
+            return;
+        }
+        self.draining_overflow = true;
+        loop {
+            let next = self
+                .clients
+                .iter()
+                .find(|(_, client)| client.overflow)
+                .map(|(id, _)| *id);
+            let Some(id) = next else {
+                break;
+            };
+            self.drop_client(id);
+        }
+        self.draining_overflow = false;
     }
 
     pub(crate) fn send_error(
@@ -6633,14 +7125,19 @@ impl Server {
 
     pub(crate) fn queue(&mut self, id: ClientId, bytes: Vec<u8>) {
         let limit = self.host.limits.max_output_bytes;
+        let mut overflowed = false;
         if let Some(client) = self.clients.get_mut(&id) {
             if client.output.len() + bytes.len() > limit {
                 // The slow recipient is disconnected with cleanup instead of
                 // buffering without bound (C-12, C-25).
                 client.overflow = true;
-                return;
+                overflowed = true;
+            } else {
+                client.output.extend_from_slice(&bytes);
             }
-            client.output.extend_from_slice(&bytes);
+        }
+        if overflowed {
+            self.disconnect_overflowed_clients();
         }
     }
 
@@ -7422,7 +7919,8 @@ impl Server {
         true
     }
 
-    fn destroy_window_tree(&mut self, window_id: u32, current: Option<(ClientId, u16)>) {
+    pub(crate) fn destroy_window_tree(&mut self, window_id: u32, current: Option<(ClientId, u16)>) {
+        self.drop_passive_grabs_on(window_id);
         self.retire_window_pictures(window_id);
         let children = self
             .windows
@@ -7436,6 +7934,7 @@ impl Server {
         let Some(mut window) = self.windows.remove(&window_id) else {
             return;
         };
+        self.wm_window_destroyed(window_id, window.identity, window.surface.map(|id| id.0));
         for client in self.clients.values_mut() {
             client.randr.selections.remove(&window_id);
         }
@@ -7499,6 +7998,11 @@ impl Server {
         self.drop_client_selection_inputs(id);
         self.drop_selection_owners_for_client(id);
         self.release_shm_attachments(id);
+        // X01 cleanup: passive grabs end with the connection, and save-set
+        // windows move to the closest ancestor that is not being destroyed.
+        self.drop_passive_grabs_for(id);
+        self.release_save_set(id);
+        self.wm_client_gone(id);
         let owned_windows: Vec<u32> = self
             .windows
             .iter()
@@ -8192,7 +8696,7 @@ fn create_notify(order: ByteOrder, sequence: u16, event: &CreateWindowEvent) -> 
     bytes
 }
 
-fn map_notify(
+pub(crate) fn map_notify(
     order: ByteOrder,
     sequence: u16,
     event: u32,
@@ -8207,7 +8711,7 @@ fn map_notify(
     bytes[12] = override_redirect as u8;
     bytes
 }
-fn unmap_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8; 32] {
+pub(crate) fn unmap_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8; 32] {
     let mut bytes = [0u8; 32];
     bytes[0] = 18;
     bytes[2..4].copy_from_slice(&order.put_u16(sequence));
@@ -8216,7 +8720,7 @@ fn unmap_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8
     bytes
 }
 
-fn configure_notify(
+pub(crate) fn configure_notify(
     order: ByteOrder,
     sequence: u16,
     event: u32,
@@ -8240,7 +8744,7 @@ fn configure_notify(
     bytes
 }
 
-fn destroy_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8; 32] {
+pub(crate) fn destroy_notify(order: ByteOrder, sequence: u16, event: u32, window: u32) -> [u8; 32] {
     let mut bytes = [0u8; 32];
     bytes[0] = 17;
     bytes[2..4].copy_from_slice(&order.put_u16(sequence));

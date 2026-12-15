@@ -89,6 +89,14 @@ pub fn pump(server: &mut Server) {
     server.run_until_idle();
 }
 
+/// Drive the embedded product loop the way a host calls `xsv_dispatch`:
+/// budgeted `Server::dispatch` passes without `run_until_idle`'s reap pass.
+pub fn pump_dispatch(server: &mut Server) {
+    for _ in 0..64 {
+        let _ = server.dispatch(4096);
+    }
+}
+
 pub fn setup_request(order: Order, cookie: &[u8]) -> Vec<u8> {
     let name = b"MIT-MAGIC-COOKIE-1";
     let order_byte = match order {
@@ -141,6 +149,15 @@ impl Client {
     }
 
     pub fn open(server: &mut Server, order: Order, cookie: &[u8]) -> Result<Self, String> {
+        Self::open_driven(server, order, cookie, pump)
+    }
+
+    pub fn open_driven(
+        server: &mut Server,
+        order: Order,
+        cookie: &[u8],
+        drive: fn(&mut Server),
+    ) -> Result<Self, String> {
         let (server_end, mut client_end) = UnixStream::pair().map_err(|error| error.to_string())?;
         client_end
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -151,7 +168,7 @@ impl Client {
         client_end
             .write_all(&setup_request(order, cookie))
             .map_err(|error| format!("write setup: {error}"))?;
-        pump(server);
+        drive(server);
         let mut head = [0u8; 8];
         read_exact(&mut client_end, &mut head).map_err(|error| format!("setup header: {error}"))?;
         let units = order.u16(&head[6..8]);

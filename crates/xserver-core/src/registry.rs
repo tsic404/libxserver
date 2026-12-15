@@ -27,6 +27,7 @@ pub enum ExtensionKind {
     Shm,
     XInput,
     XTest,
+    BigRequests,
 }
 
 impl ExtensionKind {
@@ -88,6 +89,8 @@ impl ExtensionKind {
                 declared.sort_unstable();
                 declared == [0, 2]
             }
+            // BIG-REQUESTS 1.0 declares only `Enable` (minor 0).
+            Self::BigRequests => minors == [0],
         }
     }
 }
@@ -131,6 +134,11 @@ impl ExtensionDescriptor {
 /// The G2 test extension. `Echo32` is request minor 1 (C-10).
 pub fn test_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("LIBXSERVER-TEST", &[1], ExtensionKind::TestEcho32)
+}
+/// BIG-REQUESTS 1.0: `Enable` (minor 0) negotiates the 4 MiB request cap
+/// (X01).  The extension has no events or errors.
+pub fn big_requests_extension() -> ExtensionDescriptor {
+    ExtensionDescriptor::new("BIG-REQUESTS", &[0], ExtensionKind::BigRequests)
 }
 
 /// The standard XC-MISC 1.1 extension (C-34).  `GetVersion`, `GetXIDRange`,

@@ -29,7 +29,7 @@ fn window(parent: u32, id: u32, owner: ClientId) -> Window {
         selections: BTreeMap::new(),
         children: Vec::new(),
         border_pixels: BTreeMap::new(),
-        pixels: vec![0; 16],
+        pixels: crate::pixels::WindowPixels::dense(vec![0; 16]),
         surface: None,
         shape: crate::shape::ShapeState::default(),
         colormap: 0,

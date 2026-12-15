@@ -367,7 +367,7 @@ fn client_window(owner: ClientId, id: u32, parent: u32) -> crate::server::Window
         properties: std::collections::BTreeMap::new(),
         selections: std::collections::BTreeMap::new(),
         children: Vec::new(),
-        pixels: vec![0; 16],
+        pixels: crate::pixels::WindowPixels::dense(vec![0; 16]),
         surface: None,
         border_pixels: std::collections::BTreeMap::new(),
         shape: crate::shape::ShapeState::default(),

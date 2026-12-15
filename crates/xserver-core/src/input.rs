@@ -97,6 +97,9 @@ pub struct PointerGrab {
     pub window: u32,
     pub owner_events: bool,
     pub event_mask: u16,
+    /// Installed by a passive `GrabButton` and released when the last button
+    /// goes up (X01).
+    pub passive: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +107,9 @@ pub struct KeyboardGrab {
     pub owner: u64,
     pub window: u32,
     pub owner_events: bool,
+    /// Installed by a passive `GrabKey` and released when the last key goes up
+    /// (X01).
+    pub passive: bool,
 }
 
 /// One accepted host input record.

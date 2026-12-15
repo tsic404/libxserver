@@ -20,6 +20,7 @@ mod font_data;
 pub(crate) mod glyph;
 pub mod host;
 pub mod input;
+pub(crate) mod pixels;
 pub mod poll;
 pub mod present;
 pub mod profile;
@@ -32,6 +33,8 @@ pub mod server;
 pub mod setup;
 pub mod shape;
 pub mod shm;
+pub mod wm;
+pub mod x01;
 pub mod xfixes;
 pub mod xinput;
 pub mod xkb;
@@ -41,14 +44,17 @@ pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
 pub use input::{FocusTarget, InputRecord, RevertTo};
 pub use profile::{
-    ProfileError, ENABLED_PRESENT, ENABLED_RANDR, ENABLED_RENDER, ENABLED_SHAPE, ENABLED_SHM,
-    ENABLED_XC_MISC, ENABLED_XFIXES_DAMAGE, ENABLED_XI2, ENABLED_XKB, ENABLED_XTEST,
+    admit_profiles, ProfileError, ENABLED_PRESENT, ENABLED_RANDR, ENABLED_RENDER, ENABLED_SHAPE,
+    ENABLED_SHM, ENABLED_XC_MISC, ENABLED_XFIXES_DAMAGE, ENABLED_XI2, ENABLED_XKB, ENABLED_XTEST,
+    PROFILE_CORE_MODERN, PROFILE_DRI3_DMABUF, PROFILE_KNOWN, PROFILE_PRESENT_SOFTWARE,
+    PROFILE_PRESENT_TIMELINE, PROFILE_RANDR_LOGICAL, PROFILE_RENDER_ARGB, PROFILE_SHM_FD,
+    PROFILE_SUPPORTED, PROFILE_XI2_MODERN, PROFILE_XWM_ICCCM_EWMH,
 };
 pub use region::{Region, RegionRect};
 pub use registry::{
-    damage_extension, generic_event_extension, present_extension, randr_extension,
-    render_extension, shape_extension, shm_extension, test_extension, test_registry,
-    xc_misc_extension, xfixes_extension, xinput_extension, xkb_extension,
+    big_requests_extension, damage_extension, generic_event_extension, present_extension,
+    randr_extension, render_extension, shape_extension, shm_extension, test_extension,
+    test_registry, xc_misc_extension, xfixes_extension, xinput_extension, xkb_extension,
     xkb_extension_with_latch_lock_state, xtest_extension, ExtensionDescriptor, ExtensionKind,
     ExtensionRegistry, RegistryError,
 };

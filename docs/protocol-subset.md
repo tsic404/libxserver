@@ -189,6 +189,101 @@ replies carry 32 bytes with zero extra length. Neither request reserves a
 cell or XID, changes a map, window or drawable, or emits an event, and the
 default map's `QueryColors` still answers `BadValue` for an allocated pixel.
 
+### X01 core_modern requests
+
+The `core_modern` profile adds one core request family. The core-only profile
+keeps its existing surface and answers every opcode below with `BadRequest`
+without touching the tree, properties or pixels.
+
+| Request | Opcode | Supported behavior |
+|---|---|---|
+| `DestroySubwindows` | 5 | Destroys every immediate child with one `DestroyNotify` per child; the parent stays. |
+| `ChangeSaveSet` | 6 | `Insert`/`Delete` one live window created by another client; the caller's own window and the root answer `BadMatch`. On disconnect, saved windows move to the closest ancestor that is not being destroyed with their root-space origin preserved and become root-owned. |
+| `ReparentWindow` | 7 | Moves a window under a live parent at the requested interior position; cycles, self-parenting, the root as the moved window and an `InputOutput` child under an `InputOnly` parent answer `BadMatch` before any change. Emits `UnmapNotify`, `ReparentNotify`, then `MapNotify` and re-evaluates viewability. |
+| `UnmapSubwindows` | 11 | Unmaps every mapped immediate child with one `UnmapNotify` each. |
+| `CirculateWindow` | 13 | Raises the lowest mapped child (`RaiseLowest`) or lowers the highest (`LowerHighest`) and reports `CirculateNotify`; an undefined direction is `BadValue`. |
+| `ListProperties` | 21 | One 32-byte reply naming the committed property atoms, with `atoms_len` and one `ATOM` per property. |
+| `GrabButton` | 28 | Registers one passive button grab; a conflicting grab by another connection answers `Access`. The admitted subset confines no grab and binds no cursor. |
+| `UngrabButton` | 29 | Removes the caller's matching passive button grab; `AnyButton` removes every button and `AnyModifier` every modifier set. |
+| `GrabKey` | 33 | Registers one passive key grab with the same conflict rule. |
+| `UngrabKey` | 34 | Removes the caller's matching passive key grab. |
+| `WarpPointer` | 41 | Moves the logical session pointer while the seat is active, clamps to the screen and honours a `src_window` rectangle; an inactive seat moves nothing. |
+| `ChangeProperty(Append)` | 18 | Appends to an existing property of the same type and format and replaces it otherwise; `Prepend` stays `BadImplementation`. |
+
+`BIG-REQUESTS` 1.0 is registered with `core_modern` and provides only
+`Enable` (minor 0). Its reply fixes the maximum request length at 1,048,576
+four-byte units (4 MiB, both headers included). After a successful `Enable`,
+a zero 16-bit length names the next `CARD32` as the total length including both
+headers; a declared length below two units closes the connection and a length
+above the cap is a bounded protocol failure. Ordinary nonzero `CARD16` lengths
+stay under the setup cap.
+
+### ABI major 2 host surface
+
+`xsv_abi_version()` keeps returning 1 and every v1 entry point keeps its
+behavior. `xsv_abi_version_v2()` reports 2; `xsv_create_v2` builds an instance
+with a v2 event stream, and the v1 and v2 calls do not mix on one instance:
+
+- `xsv_create_v2` validates the whole `xsv_config_v2` before reserving
+  anything and returns `XSV_V2_INVALID` without an instance on a bad field.
+  `root_width`/`root_height` are 1..=65535 pixels; zero millimetres means
+  `floor(pixels / 4)`; `cookie` is 1..=4096 bytes and is deep-copied;
+  `max_request_units` accepts 0 (4096) or 4096..=65535, `max_output_bytes`
+  accepts 0 (262144) or 1..=67108864, `max_queued_input` accepts 0 (64) or
+  1..=65536; every resource quota must be nonzero; `enabled_profiles` must
+  close over its dependencies with no reserved bit.
+- `xsv_adopt_client_v2(instance, fd, role)` checks instance major, role,
+  profile and descriptor first and capacity afterwards: a v1 instance, an
+  invalid role, a non-Unix/unconnected descriptor, or `XSV_CLIENT_XWM`
+  without `xwm_icccm_ewmh` returns `XSV_V2_INVALID`; a full instance or a
+  second active XWM returns `XSV_V2_LIMIT`. Every rejection keeps the
+  descriptor with the caller.
+- Both roles complete standard X11 11.0 Setup inside the library. The
+  application role must present `MIT-MAGIC-COOKIE-1` with the copied cookie
+  (omission, wrong name or wrong data is Setup Failed); the XWM role must
+  present empty auth name and data and is rejected when either is nonempty.
+- `xsv_next_event_v2` dequeues one event, writes only the selected record and
+  returns `XSV_V2_LIMIT` without dequeuing when the caller's `size` is too
+  small. `xsv_next_event` on a v2 instance and `xsv_next_event_v2` on a v1
+  instance both return `XSV_V2_INVALID` and consume nothing.
+- `xsv_resolve_window_v2` commits one host decision: an accepted map or
+  configure applies the decided root geometry, an accepted state request
+  advances the window's state version, and a rejected configure answers the
+  request window with a `ConfigureNotify` at its current geometry. A stale
+  window generation or instance generation returns `XSV_V2_STALE`, a
+  duplicate or unknown request returns `XSV_V2_NOT_FOUND`, and a destroyed or
+  recreated window cannot be changed by a late completion.
+
+#### X02 ICCCM/EWMH role policy
+
+With `xwm_icccm_ewmh` selected, one XWM role connection per instance owns the
+screen's window policy:
+
+- Only the role connection may take `WM_S0` or `_NET_WM_CM_S0`; an ordinary
+  connection gets `BadAccess` and the owner is unchanged.
+- Only the role connection may write or delete the root properties
+  `_NET_SUPPORTING_WM_CHECK`, `_NET_SUPPORTED`, `_NET_CLIENT_LIST`,
+  `_NET_CLIENT_LIST_STACKING`, `_NET_ACTIVE_WINDOW`, `_NET_CURRENT_DESKTOP`
+  and `_NET_NUMBER_OF_DESKTOPS`; ordinary writes get `BadAccess` with the
+  bytes, type, format and item count unchanged. `_NET_WM_DESKTOP` on a client
+  window is role-only; the window owner keeps `_NET_WM_NAME`,
+  `_NET_WM_VISIBLE_NAME`, `_NET_WM_WINDOW_TYPE` and `_NET_WM_STATE`.
+- An ordinary `MapWindow` or geometry `ConfigureWindow` on a managed root
+  child (an `InputOutput`, non-override-redirect root child) becomes a
+  `WINDOW_REQUEST` event instead of committing. A role request commits
+  directly.
+- A root `ClientMessage` of type `_NET_WM_STATE` becomes one policy request
+  for action 0/1/2 with a supported first atom and either a second supported
+  distinct atom or `None`; both slots `None`, a repeated atom, an unknown
+  atom, an invalid action or an invalid source indication produce no request
+  and the `SendEvent` itself still succeeds. `WM_CHANGE_STATE` IconicState
+  becomes a hidden-state request, `_NET_ACTIVE_WINDOW` an activate request
+  and `_NET_CLOSE_WINDOW` a `WINDOW_CLOSE_REQUEST`; `WM_DELETE_WINDOW`
+  remains a client message the application may ignore.
+- The XWM role's resource creations are bounded by `max_xwm_resources` as
+  well as the instance total; over that sub-quota the create answers
+  `BadAlloc`.
+
 ## Events
 
 Structure events `CreateNotify` (16), `DestroyNotify` (17), `UnmapNotify` (18),

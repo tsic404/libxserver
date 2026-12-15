@@ -121,6 +121,16 @@ impl Server {
                 }];
             }
             self.refresh_surface(surface);
+            self.wm_surface_upserted(
+                xid,
+                surface.0,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                stacking,
+                override_redirect,
+            );
             return;
         }
         self.damage_ancestor_surface(xid);
@@ -131,6 +141,7 @@ impl Server {
             return;
         }
         if let Some(surface) = self.windows.get(&xid).and_then(|window| window.surface) {
+            self.wm_surface_hidden(xid, surface.0);
             self.host.push_hide(surface);
         } else {
             self.damage_ancestor_surface(xid);
@@ -306,6 +317,106 @@ impl Server {
             }];
         }
         self.refresh_surface(surface);
+    }
+    /// Full invalidation of one surface: its cached frame no longer reflects
+    /// the compositor tree (C-16).
+    pub(crate) fn damage_surface_full(&mut self, surface: SurfaceId) {
+        let Some(record) = self.host.surfaces.get_mut(&surface) else {
+            return;
+        };
+        let (width, height) = (record.rect.width, record.rect.height);
+        if record.mapped {
+            record.damage = vec![Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }];
+        }
+        self.refresh_surface(surface);
+    }
+
+    /// Root-child window that owns `xid`'s top-level surface.
+    pub(crate) fn top_level_surface_owner(&self, xid: u32) -> Option<u32> {
+        self.surface_for_window(xid).map(|(_, owner)| owner)
+    }
+
+    /// Re-sync host surface stacking with the current root-child order after a
+    /// restack and let the host observe each changed index (C-16, ABI v2).
+    pub(crate) fn host_resync_surface_stacking(&mut self) {
+        if !self.host.embedded {
+            return;
+        }
+        let Some(root) = self.windows.get(&self.root) else {
+            return;
+        };
+        let children = root.children.clone();
+        let mut changed = Vec::new();
+        for (index, xid) in children.iter().enumerate() {
+            let Some(window) = self.windows.get(xid) else {
+                continue;
+            };
+            if window.input_only || !window.mapped {
+                continue;
+            }
+            let Some(surface) = window.surface else {
+                continue;
+            };
+            let stacking = index as u32;
+            let needs_upsert = self
+                .host
+                .surfaces
+                .get(&surface)
+                .map(|record| record.stacking != stacking)
+                .unwrap_or(false);
+            if !needs_upsert {
+                continue;
+            }
+            let rect = SurfaceRect {
+                x: window.x as i32,
+                y: window.y as i32,
+                width: window.width as u32,
+                height: window.height as u32,
+            };
+            let override_redirect = window.override_redirect;
+            if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                record.stacking = stacking;
+            }
+            changed.push((*xid, surface, rect, stacking, override_redirect));
+        }
+        for (xid, surface, rect, stacking, override_redirect) in changed {
+            self.host.push_upsert(
+                surface,
+                Upsert {
+                    rect,
+                    stacking,
+                    is_override_redirect: override_redirect,
+                    transient: None,
+                },
+            );
+            self.wm_surface_upserted(
+                xid,
+                surface.0,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                stacking,
+                override_redirect,
+            );
+            // `push_upsert` drops queued frames and clears damage; the host
+            // still needs a frame for the new stacking generation, so the
+            // surface is repainted in full (C-16).
+            if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                record.damage = vec![Damage {
+                    x: 0,
+                    y: 0,
+                    width: rect.width,
+                    height: rect.height,
+                }];
+            }
+            self.refresh_surface(surface);
+        }
     }
 
     /// A committed visible shape change damages the owning surface and reruns
@@ -501,6 +612,10 @@ impl Server {
             }
             break;
         }
+        // A rejected Setup leaves no resources to unwind; close the client as
+        // soon as its failure envelope is flushed so a peer that never
+        // disconnects cannot keep a client slot (design :108, :141).
+        self.reap();
         self.sync_output_interest();
         // A full host queue throttles further state changes; the host drains
         // events before progress resumes, so do not renew readiness for it.
@@ -608,7 +723,21 @@ impl Server {
         }
         let order = client.order.unwrap_or(ByteOrder::Little);
         let units = order.u16([header[2], header[3]]);
-        units == 0 || available >= units as usize * 4
+        if units == 0 {
+            if !client.big_requests {
+                return true;
+            }
+            if available < 8 {
+                return false;
+            }
+            let big = client.decoder.peek(8);
+            let total = order.u32([big[4], big[5], big[6], big[7]]);
+            if total < 2 {
+                return true;
+            }
+            return available >= total as usize * 4;
+        }
+        available >= units as usize * 4
     }
 
     // ------------------------------------------------------------------- input
@@ -816,6 +945,20 @@ impl Server {
             return self.root;
         }
         self.hit_test(self.host.seat.pointer_x, self.host.seat.pointer_y)
+    }
+
+    /// The window under the logical pointer, for passive-grab lookup (X01).
+    pub(crate) fn pointer_window(&self) -> u32 {
+        self.pointer_target()
+    }
+
+    /// The window a key event is delivered to, for passive-grab lookup (X01).
+    pub(crate) fn key_target(&self) -> u32 {
+        match self.host.seat.focus {
+            FocusTarget::None => self.root,
+            FocusTarget::PointerRoot => self.pointer_target(),
+            FocusTarget::Window(window) => window,
+        }
     }
 
     fn hit_test(&self, x: i32, y: i32) -> u32 {
@@ -1062,6 +1205,30 @@ impl Server {
     }
 
     fn emit_button(&mut self, button: u8, press: bool, state: u16) {
+        // A matching passive grab becomes the active grab before routing, so
+        // the triggering ButtonPress goes to the grab window (X01).
+        if press && self.host.seat.pointer_grab.is_none() {
+            if let Some(grab) = self.passive_button_grab(button, state) {
+                self.host.seat.pointer_grab = Some(PointerGrab {
+                    owner: grab.owner,
+                    window: grab.window,
+                    owner_events: grab.owner_events,
+                    event_mask: grab.event_mask,
+                    passive: true,
+                });
+            }
+        }
+        if !press && self.host.seat.buttons.is_empty() {
+            if self
+                .host
+                .seat
+                .pointer_grab
+                .map(|grab| grab.passive)
+                .unwrap_or(false)
+            {
+                self.host.seat.pointer_grab = None;
+            }
+        }
         let kind = if press { BUTTON_PRESS } else { BUTTON_RELEASE };
         let mask = if press {
             BUTTON_PRESS_MASK
@@ -1108,6 +1275,28 @@ impl Server {
     }
 
     fn emit_key(&mut self, keycode: u8, press: bool, state: u16) {
+        // The same passive-grab activation for the keyboard (X01).
+        if press && self.host.seat.keyboard_grab.is_none() {
+            if let Some(grab) = self.passive_key_grab(keycode, state) {
+                self.host.seat.keyboard_grab = Some(KeyboardGrab {
+                    owner: grab.owner,
+                    window: grab.window,
+                    owner_events: grab.owner_events,
+                    passive: true,
+                });
+            }
+        }
+        if !press && self.host.seat.keys.is_empty() {
+            if self
+                .host
+                .seat
+                .keyboard_grab
+                .map(|grab| grab.passive)
+                .unwrap_or(false)
+            {
+                self.host.seat.keyboard_grab = None;
+            }
+        }
         let kind = if press { KEY_PRESS } else { KEY_RELEASE };
         let mask = if press {
             KEY_PRESS_MASK
@@ -1232,7 +1421,7 @@ impl Server {
 
     // ------------------------------------------------------------------- focus
 
-    fn set_focus(&mut self, target: FocusTarget) {
+    pub(crate) fn set_focus(&mut self, target: FocusTarget) {
         let old = self.host.seat.focus;
         if old == target {
             return;
@@ -1607,6 +1796,7 @@ impl Server {
                     window: request.grab_window,
                     owner_events: request.owner_events != 0,
                     event_mask: request.event_mask,
+                    passive: false,
                 });
                 GRAB_SUCCESS
             };
@@ -1683,6 +1873,7 @@ impl Server {
             owner: id,
             window: request.grab_window,
             owner_events: request.owner_events != 0,
+            passive: false,
         });
     }
 

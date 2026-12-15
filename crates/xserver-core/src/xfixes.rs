@@ -277,6 +277,10 @@ impl Server {
             self.send_error(id, ERROR_IDCHOICE, sequence, request.region, opcode, 5);
             return;
         }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 5);
+            return;
+        }
         let region = clip_to_domain(Region::from_rects(request.rectangles.iter().map(wire_rect)));
         self.regions
             .insert(request.region, RegionResource { owner: id, region });
