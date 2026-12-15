@@ -106,6 +106,45 @@ pub fn encode_pointfix(w: &mut Writer, value: &POINTFIX) -> WireResult<()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TRANSFORM {
+    pub matrix11: i32,
+    pub matrix12: i32,
+    pub matrix13: i32,
+    pub matrix21: i32,
+    pub matrix22: i32,
+    pub matrix23: i32,
+    pub matrix31: i32,
+    pub matrix32: i32,
+    pub matrix33: i32,
+}
+
+pub fn decode_transform(c: &mut Cursor<'_>) -> WireResult<TRANSFORM> {
+    let matrix11 = c.read_i32()?;
+    let matrix12 = c.read_i32()?;
+    let matrix13 = c.read_i32()?;
+    let matrix21 = c.read_i32()?;
+    let matrix22 = c.read_i32()?;
+    let matrix23 = c.read_i32()?;
+    let matrix31 = c.read_i32()?;
+    let matrix32 = c.read_i32()?;
+    let matrix33 = c.read_i32()?;
+    Ok(TRANSFORM { matrix11, matrix12, matrix13, matrix21, matrix22, matrix23, matrix31, matrix32, matrix33 })
+}
+
+pub fn encode_transform(w: &mut Writer, value: &TRANSFORM) -> WireResult<()> {
+    w.write_i32(value.matrix11)?;
+    w.write_i32(value.matrix12)?;
+    w.write_i32(value.matrix13)?;
+    w.write_i32(value.matrix21)?;
+    w.write_i32(value.matrix22)?;
+    w.write_i32(value.matrix23)?;
+    w.write_i32(value.matrix31)?;
+    w.write_i32(value.matrix32)?;
+    w.write_i32(value.matrix33)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TRAPEZOID {
     pub top: i32,
     pub bottom: i32,
@@ -2784,6 +2823,23 @@ pub fn decode_set_picture_filter_request(order: ByteOrder, frame: &[u8]) -> Wire
     }
     c.expect_end()?;
     Ok(SetPictureFilterRequest { picture, filter, values })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetPictureTransformRequest {
+    pub picture: u32,
+    pub transform: TRANSFORM,
+}
+
+pub fn decode_set_picture_transform_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetPictureTransformRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(28, true)?;
+    c.require_units(11)?;
+    let picture = c.read_u32()?;
+    let transform = decode_transform(&mut c)?;
+    c.expect_end()?;
+    Ok(SetPictureTransformRequest { picture, transform })
 }
 
 

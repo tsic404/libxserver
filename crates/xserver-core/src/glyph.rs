@@ -120,7 +120,7 @@ fn write_runs<F>(
     width: u16,
     height: u16,
     coverage: &[u16],
-    samples: &[Sample],
+    samples: &[Option<Sample>],
     clip: &F,
 ) -> Vec<RegionRect>
 where
@@ -133,7 +133,7 @@ where
         for x in 0..=row {
             let inside = x < row
                 && coverage[y * row + x] != 0
-                && samples[y * row + x].alpha != 0
+                && samples[y * row + x].is_some_and(|sample| sample.alpha != 0)
                 && clip(left + x as i32, top + y as i32);
             match (run, inside) {
                 (None, true) => run = Some(x as i32),
@@ -461,8 +461,12 @@ impl Server {
         let Some(dst) = self.owned_picture(id, sequence, opcode, minor, request.dst) else {
             return;
         };
+        if src.source == PictureSource::Gradient {
+            self.send_error(id, ERROR_MATCH, sequence, request.src, opcode, minor);
+            return;
+        }
         match dst.source {
-            PictureSource::Solid(_) => {
+            PictureSource::Solid(_) | PictureSource::Gradient => {
                 self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, minor);
                 return;
             }
@@ -542,7 +546,12 @@ impl Server {
                 let clip = self.destination_clip(&dst);
                 // Sample every glyph before the first write so an aliased
                 // source returns the pixels from before this request (C-67).
-                type Planned = (Rc<Glyph>, (i32, i32, u16, u16), (usize, usize), Vec<Sample>);
+                type Planned = (
+                    Rc<Glyph>,
+                    (i32, i32, u16, u16),
+                    (usize, usize),
+                    Vec<Option<Sample>>,
+                );
                 let mut planned: Vec<Planned> = Vec::new();
                 for (glyph, x, y) in &placements {
                     let Some((left, top, right, bottom)) = clip_rect(
@@ -593,13 +602,15 @@ impl Server {
                     if spans.is_empty() {
                         continue;
                     }
+                    let mask_alphas: Vec<Option<u16>> =
+                        coverage.iter().map(|value| Some(*value)).collect();
                     let _ = self.composite_into(
                         &dst,
                         dst.format,
                         (left, top, width, height),
                         OP_OVER,
                         &samples,
-                        &coverage,
+                        &mask_alphas,
                         &clip,
                     );
                     written.extend(spans);
@@ -710,13 +721,15 @@ impl Server {
                 if written.is_empty() {
                     return;
                 }
+                let mask_alphas: Vec<Option<u16>> =
+                    coverage.iter().map(|value| Some(*value)).collect();
                 let _ = self.composite_into(
                     &dst,
                     dst.format,
                     (left as i32, top as i32, width, height),
                     OP_OVER,
                     &samples,
-                    &coverage,
+                    &mask_alphas,
                     &clip,
                 );
                 self.report_render_damage(id, sequence, &dst, written);
@@ -738,7 +751,7 @@ impl Server {
         y: i32,
         width: u16,
         height: u16,
-    ) -> Vec<Sample> {
+    ) -> Vec<Option<Sample>> {
         let start_x = i32::from(src_x) + x - i32::from(align.0);
         let start_y = i32::from(src_y) + y - i32::from(align.1);
         let mut samples = Vec::with_capacity(width as usize * height as usize);
@@ -827,7 +840,7 @@ mod tests {
             alpha: 0,
         };
         let coverage = vec![0xFFFF, 0, 0xFFFF, 0xFFFF];
-        let samples = vec![sample; 4];
+        let samples = vec![Some(sample); 4];
         // The empty coverage pixel breaks the run; the second row is whole.
         let runs = write_runs(5, 7, 2, 2, &coverage, &samples, &|_, _| true);
         assert_eq!(runs.len(), 2);
@@ -838,7 +851,7 @@ mod tests {
         assert_eq!((runs[1].x, runs[1].y, runs[1].width), (5, 8, 2));
 
         // A source clip that only lets the empty pixel through writes nothing.
-        let clipped = vec![blank, sample, blank, blank];
+        let clipped = vec![Some(blank), Some(sample), Some(blank), Some(blank)];
         assert!(write_runs(0, 0, 2, 2, &coverage, &clipped, &|_, _| true).is_empty());
         // The destination clip removes the only covered pixel as well.
         let single = vec![0xFFFF, 0, 0, 0];

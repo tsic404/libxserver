@@ -142,8 +142,10 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `QueryVersion`, `QueryPictFormats`, `CreatePicture`, `ChangePicture`,
   `SetPictureClipRectangles`, `FreePicture`, `Composite`, `Trapezoids`,
   `CreateGlyphSet`, `FreeGlyphSet`, `AddGlyphs`, `FreeGlyphs`,
-  `CompositeGlyphs8`, `CompositeGlyphs16`, `FillRectangles`, and
-  `CreateSolidFill`, with A1/A8/XRGB24/ARGB32 formats, depth-8/32 pixmaps,
+  `CompositeGlyphs8`, `CompositeGlyphs16`, `FillRectangles`, `CreateCursor`,
+  `SetPictureTransform`, `SetPictureFilter`, `CreateSolidFill` and
+  `CreateLinearGradient`, with A1/A8/XRGB24/ARGB32 formats, depth-8/32
+  pixmaps, bounded Picture transforms, the two-stop gradient source,
   `Src`/`Over` compositing, and owner-scoped A8 glyph sets drawn with `Over`.
 - The `shape` profile registers the standard `SHAPE` 1.1 extension: client
   bounding/clip/input regions, effective clipping of frames and pointer hits,

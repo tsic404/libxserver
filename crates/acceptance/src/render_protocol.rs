@@ -21,7 +21,7 @@ const ERROR_BAD_IMPLEMENTATION: u8 = 17;
 const ERROR_BAD_REQUEST: u8 = 1;
 const ERROR_BAD_VALUE: u8 = 2;
 
-fn render_server() -> Server {
+pub(crate) fn render_server() -> Server {
     server_with_extensions(ENABLED_RENDER)
 }
 
@@ -38,7 +38,7 @@ fn render_server_with_pixmap_limit(limit: usize) -> Server {
     Server::new(config).expect("bounded RENDER profile starts")
 }
 
-fn attach(server: &mut Server, order: Order) -> (Client, u8, u8) {
+pub(crate) fn attach(server: &mut Server, order: Order) -> (Client, u8, u8) {
     let mut client = Client::connect(server, order);
     let (major, _event, error) =
         extension_identity(&mut client, server, order, b"RENDER").expect("RENDER is discoverable");
@@ -81,7 +81,14 @@ pub(crate) fn pixmap_picture(
     }
 }
 
-fn create_pixmap(client: &mut Client, server: &mut Server, depth: u8, pixmap: u32, w: u16, h: u16) {
+pub(crate) fn create_pixmap(
+    client: &mut Client,
+    server: &mut Server,
+    depth: u8,
+    pixmap: u32,
+    w: u16,
+    h: u16,
+) {
     client.send_and_pump(
         server,
         &core_wire::create_pixmap(client.order, depth, pixmap, client.root, w, h),
@@ -93,7 +100,7 @@ fn create_pixmap(client: &mut Client, server: &mut Server, depth: u8, pixmap: u3
     }
 }
 
-fn image(
+pub(crate) fn image(
     client: &mut Client,
     server: &mut Server,
     drawable: u32,
@@ -110,7 +117,13 @@ fn image(
     core_wire::parse_image(client.order, &reply)
 }
 
-fn pixel(client: &mut Client, server: &mut Server, drawable: u32, x: u16, y: u16) -> u32 {
+pub(crate) fn pixel(
+    client: &mut Client,
+    server: &mut Server,
+    drawable: u32,
+    x: u16,
+    y: u16,
+) -> u32 {
     let image = image(client, server, drawable, x as i16, y as i16, 1, 1, u32::MAX);
     render::zpixmap_pixel(&image, 1, 0, 0)
 }
@@ -1449,8 +1462,8 @@ pub fn clipped_source_tiles_with_normal_repeat() -> Result<(), String> {
             "{order:?} clipped source lost its readable sample"
         );
         ensure!(
-            pixel(&mut client, &mut server, destination, 1, 1) == 0,
-            "{order:?} source clip did not limit Normal-repeat reads"
+            pixel(&mut client, &mut server, destination, 1, 1) == 0x0000_FF00,
+            "{order:?} a source-clipped sample overwrote its destination pixel"
         );
     }
     Ok(())

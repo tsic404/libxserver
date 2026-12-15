@@ -146,7 +146,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-103 | AC-62 | render_extension.rs::picture_formats__match_the_contract_in_both_orders | unit |  |
 | TC-104 | AC-62 | probe_depths.rs::render_absent__core_probe_pixmaps_still_work; render_extension.rs::render_depths__create_and_read_back_with_render_selected | unit |  |
 | TC-105 | AC-63 | render_extension.rs::version_replies__cap_at_0_11 | unit |  |
-| TC-106 | AC-63 | render_extension.rs::out_of_set_requests__stay_recoverable | unit |  |
+| TC-106 | AC-63 | render_extension.rs::out_of_set_requests__stay_recoverable; render_extension.rs::bounded_transforms__admit_the_subset_and_reject_in_order; render_extension.rs::drawable_transforms__sample_sources_and_masks_with_exact_mapping | unit |  |
 | TC-107 | AC-64 | render_extension.rs::picture_ids__follow_owner_and_pixmap_lifetime | unit |  |
 | TC-108 | AC-64 | render_extension.rs::picture_creation__follows_the_connection_allocation | unit |  |
 | TC-109 | AC-65 | render_extension.rs::picture_clips__restrict_writes_to_their_union | unit |  |
@@ -156,10 +156,15 @@ per-case report lines and the comments are where the design number stays.
 | TC-113 | AC-67 | render_extension.rs::overlapping_fill_rectangles__compose_in_order | unit |  |
 | TC-114 | AC-68 | render_extension.rs::trapezoid_coverage__matches_the_contract | unit |  |
 | TC-115 | AC-68 | render_extension.rs::overlapping_traps__saturate_an_explicit_mask | unit |  |
-| TC-116 | AC-69 | render_extension.rs::invalid_attributes_and_traps__preserve_state | unit |  |
+| TC-116 | AC-69 | render_extension.rs::invalid_attributes_and_traps__preserve_state; render_extension.rs::gradient_filters_and_attributes__follow_the_picture_matrix | unit |  |
 | TC-117 | AC-72 | render_extension.rs::picture_credit_and_raster_limit__are_recoverable | unit |  |
 | TC-118 | AC-70 | render_extension.rs::render_writes__appear_in_frames_respecting_shape | unit |  |
 | TC-120 | AC-72 | render_extension.rs::operand_failures__are_classified_and_recoverable | unit |  |
+| TC-343 | AC-63 | render_extension.rs::linear_gradients__admit_two_stops_and_reject_operands_in_order | unit |  |
+| TC-344 | AC-66 | render_extension.rs::gradient_trapezoids__sample_registration_transform_filter_and_repeat | unit |  |
+| TC-345 | AC-68 | render_extension.rs::gradient_trapezoids__sample_registration_transform_filter_and_repeat | unit |  |
+| TC-346 | AC-69 | render_extension.rs::gradient_filters_and_attributes__follow_the_picture_matrix | unit |  |
+| TC-347 | AC-72 | render_extension.rs::gradient_errors__preserve_state_and_allow_id_reuse | unit |  |
 
 ## G8: XFIXES Regions and DAMAGE 1.1
 

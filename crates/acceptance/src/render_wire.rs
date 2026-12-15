@@ -415,3 +415,50 @@ pub fn argb(pixel: u32) -> (u8, u8, u8, u8) {
     let (red, green, blue) = rgb(pixel);
     (red, green, blue, ((pixel >> 24) & 0xFF) as u8)
 }
+
+/// `SetPictureTransform` (28): one `PICTURE` and nine row-major 16.16 fields.
+pub fn set_picture_transform(order: Order, major: u8, picture: u32, matrix: [i32; 9]) -> Vec<u8> {
+    let mut raw = Raw::new()
+        .u8(major)
+        .u8(28)
+        .u16(order, 11)
+        .u32(order, picture);
+    for value in matrix {
+        raw = raw.u32(order, value as u32);
+    }
+    raw.done()
+}
+
+/// `CreateLinearGradient` (34): a `PICTURE`, two `POINTFIX` endpoints, then
+/// the parallel stop-position and `COLOR` arrays.
+pub fn create_linear_gradient(
+    order: Order,
+    major: u8,
+    picture: u32,
+    p1: (i32, i32),
+    p2: (i32, i32),
+    stops: &[(i32, Color)],
+) -> Vec<u8> {
+    let units = 7 + 3 * stops.len() as u16;
+    let mut raw = Raw::new()
+        .u8(major)
+        .u8(34)
+        .u16(order, units)
+        .u32(order, picture)
+        .u32(order, p1.0 as u32)
+        .u32(order, p1.1 as u32)
+        .u32(order, p2.0 as u32)
+        .u32(order, p2.1 as u32)
+        .u32(order, stops.len() as u32);
+    for (position, _) in stops {
+        raw = raw.u32(order, *position as u32);
+    }
+    for (_, color) in stops {
+        raw = raw
+            .u16(order, color.red)
+            .u16(order, color.green)
+            .u16(order, color.blue)
+            .u16(order, color.alpha);
+    }
+    raw.done()
+}

@@ -16,14 +16,15 @@ use xserver_wire::generated::extension::{
     decode_create_picture_request, decode_create_solid_fill_request,
     decode_fill_rectangles_request, decode_free_picture_request,
     decode_render_query_version_request, decode_set_picture_clip_rectangles_request,
-    decode_set_picture_filter_request, decode_trapezoids_request,
-    encode_render_query_version_reply, ChangePictureRequest, ChangePictureValueList,
-    CompositeRequest, CreatePictureRequest, CreatePictureValueList, FillRectanglesRequest,
-    RenderQueryVersionReply, SetPictureClipRectanglesRequest, TrapezoidsRequest, COLOR,
-    CP_ALPHA_MAP, CP_ALPHA_XORIGIN, CP_ALPHA_YORIGIN, CP_CLIP_MASK, CP_CLIP_XORIGIN,
-    CP_CLIP_YORIGIN, CP_COMPONENT_ALPHA, CP_DITHER, CP_GRAPHICS_EXPOSURE, CP_MASK_DEFINED,
-    CP_POLY_EDGE, CP_POLY_MODE, CP_REPEAT, CP_SUBWINDOW_MODE, TRAPEZOID,
+    decode_set_picture_filter_request, decode_set_picture_transform_request,
+    decode_trapezoids_request, encode_render_query_version_reply, ChangePictureRequest,
+    ChangePictureValueList, CompositeRequest, CreatePictureRequest, CreatePictureValueList,
+    FillRectanglesRequest, RenderQueryVersionReply, SetPictureClipRectanglesRequest,
+    TrapezoidsRequest, COLOR, CP_ALPHA_MAP, CP_ALPHA_XORIGIN, CP_ALPHA_YORIGIN, CP_CLIP_MASK,
+    CP_CLIP_XORIGIN, CP_CLIP_YORIGIN, CP_COMPONENT_ALPHA, CP_DITHER, CP_GRAPHICS_EXPOSURE,
+    CP_MASK_DEFINED, CP_POLY_EDGE, CP_POLY_MODE, CP_REPEAT, CP_SUBWINDOW_MODE, TRAPEZOID,
 };
+use xserver_wire::render_gradient::decode_create_linear_gradient_request;
 use xserver_wire::ByteOrder;
 
 use std::rc::Rc;
@@ -44,9 +45,16 @@ const OP_SATURATE: u8 = 13;
 
 const REPEAT_NONE: u32 = 0;
 const REPEAT_NORMAL: u32 = 1;
+const REPEAT_PAD: u32 = 2;
 const SUBWINDOW_CLIP_BY_CHILDREN: u32 = 0;
 const POLY_MODE_PRECISE: u32 = 0;
 const POLY_MODE_IMPRECISE: u32 = 1;
+/// Raw 16.16 one and half used for exact sample-point and gradient arithmetic.
+const FIXED_ONE: i64 = 1 << 16;
+const FIXED_HALF: i64 = 1 << 15;
+/// Raw 16.16 unit the bounded matrix requires for its scale and identity
+/// entries (C-65).
+const FIXED_UNIT: i32 = 1 << 16;
 
 /// Attribute slots shared by `CreatePicture` and `ChangePicture`; the two
 /// generated switch structs carry the same fields.
@@ -314,6 +322,81 @@ pub(crate) enum PictureSource {
     LivePixmap(u32),
     RetiredPixmap(u64),
     Solid(Sample),
+    /// The admitted two-stop linear gradient: source-only, no drawable.
+    Gradient,
+}
+
+/// The bounded Picture transform: axis reflections and arbitrary translations
+/// in 16.16 (C-65).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PictureTransform {
+    /// `+1` or `-1`; the wire scale was checked to be exactly 16.16 one.
+    scale_x: i32,
+    scale_y: i32,
+    /// Raw signed 16.16 translations.
+    translate_x: i32,
+    translate_y: i32,
+}
+
+impl Default for PictureTransform {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl PictureTransform {
+    pub(crate) const fn identity() -> Self {
+        Self {
+            scale_x: 1,
+            scale_y: 1,
+            translate_x: 0,
+            translate_y: 0,
+        }
+    }
+
+    fn is_identity(&self) -> bool {
+        self.scale_x == 1 && self.scale_y == 1 && self.translate_x == 0 && self.translate_y == 0
+    }
+
+    /// Map an untransformed source pixel index through the matrix and floor the
+    /// mapped coordinate to the selected pixel (C-67).
+    fn map_source_index(&self, x: i32, y: i32) -> (i32, i32) {
+        if self.is_identity() {
+            return (x, y);
+        }
+        let center_x = i64::from(x) * FIXED_ONE + FIXED_HALF;
+        let center_y = i64::from(y) * FIXED_ONE + FIXED_HALF;
+        (
+            floor_fixed(i64::from(self.scale_x) * center_x + i64::from(self.translate_x)),
+            floor_fixed(i64::from(self.scale_y) * center_y + i64::from(self.translate_y)),
+        )
+    }
+}
+
+/// Floor a raw 16.16 value to an integer coordinate without wrapping.
+fn floor_fixed(value: i64) -> i32 {
+    let floor = value.div_euclid(FIXED_ONE);
+    i32::try_from(floor).unwrap_or(if floor < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// One linear-gradient stop: a signed 16.16 position and straight 16-bit
+/// channels (C-64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GradientStop {
+    position: i32,
+    red: u16,
+    green: u16,
+    blue: u16,
+    alpha: u16,
+}
+
+/// The admitted two-stop linear gradient owned with its Picture (C-64).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Gradient {
+    /// Endpoints in 16.16 source coordinates.
+    p1: (i32, i32),
+    p2: (i32, i32),
+    stops: [GradientStop; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,6 +428,15 @@ pub(crate) struct Picture {
     pub(crate) repeat_normal: bool,
     pub(crate) clip: Option<PictureClip>,
     pub(crate) poly_smooth: bool,
+    pub(crate) transform: PictureTransform,
+    /// Set only for `PictureSource::Gradient`.
+    pub(crate) gradient: Option<Rc<Gradient>>,
+    /// Selected sampler on a gradient Picture; drawable-backed Pictures stay
+    /// on nearest (C-69).
+    pub(crate) bilinear: bool,
+    /// `Repeat=Pad` on a gradient Picture; drawable repeats stay in
+    /// `repeat_normal` (C-65).
+    pub(crate) repeat_pad: bool,
 }
 
 /// A retired pixmap whose pixels a picture still retains (C-64).
@@ -477,50 +569,75 @@ impl Server {
         }
     }
 
-    /// One sample from a source picture.  `None` repeat makes missing pixels
+    /// One sample from a drawable-backed or solid source picture. `None`
+    /// suppresses the destination write when the source clip rejects the
+    /// selected sample (C-66, C-67). `None` repeat makes missing pixels
     /// transparent; `Normal` tiles a pixmap (C-67).
-    pub(crate) fn sample_picture(&self, picture: &Picture, x: i32, y: i32) -> Sample {
-        if let Some(clip) = &picture.clip {
-            if !clip.region().contains(x, y) {
-                return Sample::TRANSPARENT;
-            }
-        }
+    pub(crate) fn sample_picture(&self, picture: &Picture, x: i32, y: i32) -> Option<Sample> {
         match picture.source {
-            PictureSource::Solid(sample) => sample,
+            PictureSource::Solid(sample) => Some(sample),
+            // Gradient sampling uses the continuous source grid in
+            // `sample_gradient`; other roles are rejected before sampling.
+            PictureSource::Gradient => None,
             PictureSource::Window(window) => {
-                let Some(record) = self.windows.get(&window) else {
-                    return Sample::TRANSPARENT;
-                };
-                if x < 0 || y < 0 || x >= record.width as i32 || y >= record.height as i32 {
-                    return Sample::TRANSPARENT;
+                let (px, py) = picture.transform.map_source_index(x, y);
+                if !picture_allows_clip(picture, px, py) {
+                    return None;
                 }
-                self.window_pixel(window, x, y)
-                    .map(|pixel| Sample::decode(RenderFormat::Xrgb24, pixel))
-                    .unwrap_or(Sample::TRANSPARENT)
+                let Some(record) = self.windows.get(&window) else {
+                    return Some(Sample::TRANSPARENT);
+                };
+                if px < 0 || py < 0 || px >= record.width as i32 || py >= record.height as i32 {
+                    return Some(Sample::TRANSPARENT);
+                }
+                Some(
+                    self.window_pixel(window, px, py)
+                        .map(|pixel| Sample::decode(RenderFormat::Xrgb24, pixel))
+                        .unwrap_or(Sample::TRANSPARENT),
+                )
             }
             source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
+                let (px, py) = picture.transform.map_source_index(x, y);
+                if !picture_allows_clip(picture, px, py) {
+                    return None;
+                }
                 let Some(pixmap) = self.picture_pixmap(source) else {
-                    return Sample::TRANSPARENT;
+                    return Some(Sample::TRANSPARENT);
                 };
                 let (width, height) = (pixmap.width as i32, pixmap.height as i32);
-                let (mut sample_x, mut sample_y) = (x, y);
+                let (mut sample_x, mut sample_y) = (px, py);
                 if picture.repeat_normal {
                     sample_x = sample_x.rem_euclid(width.max(1));
                     sample_y = sample_y.rem_euclid(height.max(1));
                 } else if sample_x < 0 || sample_y < 0 || sample_x >= width || sample_y >= height {
-                    return Sample::TRANSPARENT;
+                    return Some(Sample::TRANSPARENT);
                 }
                 if let Some(bitmap) = pixmap.bitmap.as_ref() {
-                    return Sample::decode(
+                    return Some(Sample::decode(
                         RenderFormat::A1,
                         u32::from(bitmap.get(sample_x, sample_y)),
-                    );
+                    ));
                 }
                 let index = sample_y as usize * pixmap.width as usize + sample_x as usize;
                 let pixel = pixmap.read_pixel(index);
-                Sample::decode(picture.format, pixel)
+                Some(Sample::decode(picture.format, pixel))
             }
         }
+    }
+
+    /// Sample a gradient Picture at an untransformed source pixel index whose
+    /// center is the C-69 sample point (C-69).
+    fn sample_gradient(&self, picture: &Picture, x: i32, y: i32) -> Sample {
+        let Some(gradient) = picture.gradient.as_ref() else {
+            return Sample::TRANSPARENT;
+        };
+        let center_x = i64::from(x) * FIXED_ONE + FIXED_HALF;
+        let center_y = i64::from(y) * FIXED_ONE + FIXED_HALF;
+        let mapped_x = i64::from(picture.transform.scale_x) * center_x
+            + i64::from(picture.transform.translate_x);
+        let mapped_y = i64::from(picture.transform.scale_y) * center_y
+            + i64::from(picture.transform.translate_y);
+        gradient.sample(mapped_x, mapped_y, picture.bilinear, picture.repeat_pad)
     }
 
     fn snapshot_source(
@@ -530,7 +647,7 @@ impl Server {
         origin_y: i32,
         width: u16,
         height: u16,
-    ) -> Vec<Sample> {
+    ) -> Vec<Option<Sample>> {
         let mut samples = Vec::with_capacity(width as usize * height as usize);
         for y in 0..height as i32 {
             for x in 0..width as i32 {
@@ -547,17 +664,17 @@ impl Server {
         origin_y: i32,
         width: u16,
         height: u16,
-    ) -> Vec<u16> {
+    ) -> Vec<Option<u16>> {
         let count = width as usize * height as usize;
         let Some(picture) = picture else {
-            return vec![0xFFFF; count];
+            return vec![Some(0xFFFF); count];
         };
         let mut alphas = Vec::with_capacity(count);
         for y in 0..height as i32 {
             for x in 0..width as i32 {
                 alphas.push(
                     self.sample_picture(picture, origin_x + x, origin_y + y)
-                        .alpha,
+                        .map(|sample| sample.alpha),
                 );
             }
         }
@@ -572,8 +689,8 @@ impl Server {
         destination_format: RenderFormat,
         destination_rect: (i32, i32, u16, u16),
         op: u8,
-        samples: &[Sample],
-        mask_alphas: &[u16],
+        samples: &[Option<Sample>],
+        mask_alphas: &[Option<u16>],
         clip: &F,
     ) -> Vec<crate::host::Damage>
     where
@@ -610,10 +727,13 @@ impl Server {
                         else {
                             continue;
                         };
-                        let alpha = mask_alphas[y as usize * width as usize + x as usize];
+                        let slot = y as usize * width as usize + x as usize;
+                        let (Some(sample), Some(alpha)) = (samples[slot], mask_alphas[slot]) else {
+                            continue;
+                        };
                         let result = compose(
                             op,
-                            samples[y as usize * width as usize + x as usize],
+                            sample,
                             alpha,
                             Sample::decode(destination_format, current),
                         )
@@ -658,10 +778,13 @@ impl Server {
                         let Some(current) = current else {
                             continue;
                         };
-                        let alpha = mask_alphas[y as usize * width as usize + x as usize];
+                        let slot = y as usize * width as usize + x as usize;
+                        let (Some(sample), Some(alpha)) = (samples[slot], mask_alphas[slot]) else {
+                            continue;
+                        };
                         let result = compose(
                             op,
-                            samples[y as usize * width as usize + x as usize],
+                            sample,
                             alpha,
                             Sample::decode(destination_format, current),
                         )
@@ -687,7 +810,7 @@ impl Server {
                 }
                 push_row_damage(&mut damage, &changed);
             }
-            PictureSource::Solid(_) => {}
+            PictureSource::Solid(_) | PictureSource::Gradient => {}
         }
         damage
     }
@@ -749,7 +872,7 @@ impl Server {
                     None => return Vec::new(),
                 }
             }
-            PictureSource::Solid(_) => return Vec::new(),
+            PictureSource::Solid(_) | PictureSource::Gradient => return Vec::new(),
         };
         let (dst_x, dst_y, request_width, request_height) = destination_rect;
         let mut spans = Vec::new();
@@ -839,6 +962,7 @@ impl Server {
                 }
                 self.render_create_cursor(id, order, sequence, opcode, frame);
             }
+            28 => self.render_set_transform(id, order, sequence, opcode, frame),
             30 => {
                 if !self.render_minor_ready(id, 6) {
                     self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
@@ -847,6 +971,7 @@ impl Server {
                 self.render_set_filter(id, order, sequence, opcode, frame);
             }
             33 => self.render_create_solid_fill(id, order, sequence, opcode, frame),
+            34 => self.render_create_linear_gradient(id, order, sequence, opcode, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
         }
     }
@@ -901,7 +1026,7 @@ impl Server {
             return;
         }
         match picture.source {
-            PictureSource::Solid(_) => {
+            PictureSource::Solid(_) | PictureSource::Gradient => {
                 self.send_error(id, ERROR_MATCH, sequence, request.source, opcode, 27);
                 return;
             }
@@ -979,8 +1104,8 @@ impl Server {
         self.consume_grant(id, request.cid);
     }
 
-    /// RENDER `SetPictureFilter` (30): the only admitted form explicitly
-    /// selects the default nearest sampler (C-204).
+    /// RENDER `SetPictureFilter` (30): `nearest` on drawable-backed Pictures;
+    /// `nearest` or `bilinear` on the admitted gradient Picture (C-69, C-204).
     fn render_set_filter(
         &mut self,
         id: ClientId,
@@ -1004,12 +1129,160 @@ impl Server {
             self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 30);
             return;
         }
-        if matches!(picture.source, PictureSource::Solid(_))
-            || request.filter != b"nearest"
-            || !request.values.is_empty()
-        {
+        let (selected, allowed) = match picture.source {
+            PictureSource::Gradient => match request.filter.as_slice() {
+                b"nearest" => (false, true),
+                b"bilinear" => (true, true),
+                _ => (false, false),
+            },
+            // A solid has no filter state; naming it is `BadMatch` (C-204).
+            PictureSource::Solid(_) => (false, false),
+            _ => (false, request.filter == b"nearest"),
+        };
+        if !allowed || !request.values.is_empty() {
             self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 30);
+            return;
         }
+        if picture.source == PictureSource::Gradient {
+            if let Some(picture) = self.pictures.get_mut(&request.picture) {
+                picture.bilinear = selected;
+            }
+        }
+    }
+
+    /// RENDER `SetPictureTransform` (28): replace only the named Picture's
+    /// transform with the bounded subset, in the ordered checks of C-70.
+    fn render_set_transform(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_set_picture_transform_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 28, error);
+                return;
+            }
+        };
+        if !self.render_minor_ready(id, 6) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 28);
+            return;
+        }
+        let Some(picture) = self.pictures.get(&request.picture) else {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 28);
+            return;
+        };
+        if picture.owner != id {
+            self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 28);
+            return;
+        }
+        if matches!(picture.source, PictureSource::Solid(_)) {
+            self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 28);
+            return;
+        }
+        let transform = match transform_from_wire(&request.transform) {
+            Ok(transform) => transform,
+            Err(MatrixError::Singular) => {
+                self.send_error(id, ERROR_VALUE, sequence, request.picture, opcode, 28);
+                return;
+            }
+            Err(MatrixError::OutOfSubset) => {
+                self.send_error(id, ERROR_REQUEST, sequence, request.picture, opcode, 28);
+                return;
+            }
+        };
+        if let Some(picture) = self.pictures.get_mut(&request.picture) {
+            picture.transform = transform;
+        }
+    }
+
+    /// RENDER `CreateLinearGradient` (34): claim a free XID for the admitted
+    /// two-stop gradient source Picture, checking operands before creating it
+    /// (C-64, C-70).
+    fn render_create_linear_gradient(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        frame: &[u8],
+    ) {
+        let request = match decode_create_linear_gradient_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, 34, error);
+                return;
+            }
+        };
+        if !self.render_minor_ready(id, 11) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 34);
+            return;
+        }
+        let client = self.clients.get(&id).expect("client exists");
+        if !crate::server::owns_xid(client, request.picture) || self.resource_used(request.picture)
+        {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.picture, opcode, 34);
+            return;
+        }
+        // A zero-length vector has no direction; reject it before the count
+        // check so every free-XID operand error is `BadValue` (C-70).
+        let dx = i128::from(request.p2.0) - i128::from(request.p1.0);
+        let dy = i128::from(request.p2.1) - i128::from(request.p1.1);
+        if dx == 0 && dy == 0 {
+            self.send_error(id, ERROR_VALUE, sequence, request.picture, opcode, 34);
+            return;
+        }
+        for (index, stop) in request.stops.iter().enumerate() {
+            let out_of_range = stop.position < 0 || stop.position > FIXED_UNIT;
+            let not_increasing = index > 0 && stop.position <= request.stops[index - 1].position;
+            if out_of_range || not_increasing {
+                self.send_error(id, ERROR_VALUE, sequence, request.picture, opcode, 34);
+                return;
+            }
+        }
+        if request.stops.len() != 2 {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.picture,
+                opcode,
+                34,
+            );
+            return;
+        }
+        if self.picture_count(id) >= PICTURE_LIMIT {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 34);
+            return;
+        }
+        let stops = [
+            gradient_stop(&request.stops[0]),
+            gradient_stop(&request.stops[1]),
+        ];
+        let gradient = Gradient {
+            p1: request.p1,
+            p2: request.p2,
+            stops,
+        };
+        self.pictures.insert(
+            request.picture,
+            Picture {
+                owner: id,
+                format: RenderFormat::Argb32,
+                source: PictureSource::Gradient,
+                repeat_normal: false,
+                clip: None,
+                poly_smooth: false,
+                transform: PictureTransform::identity(),
+                gradient: Some(Rc::new(gradient)),
+                bilinear: false,
+                repeat_pad: false,
+            },
+        );
+        self.consume_grant(id, request.picture);
     }
 
     fn render_query_version(
@@ -1311,6 +1584,10 @@ impl Server {
                 repeat_normal: attributes.repeat_normal,
                 clip: None,
                 poly_smooth: attributes.poly_smooth,
+                transform: PictureTransform::identity(),
+                gradient: None,
+                bilinear: false,
+                repeat_pad: false,
             },
         );
         self.consume_grant(id, request.pid);
@@ -1354,6 +1631,10 @@ impl Server {
         };
         if picture.owner != id {
             self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 5);
+            return;
+        }
+        if picture.source == PictureSource::Gradient {
+            self.change_gradient_picture(id, sequence, opcode, request);
             return;
         }
         if matches!(picture.source, PictureSource::Solid(_)) {
@@ -1402,6 +1683,35 @@ impl Server {
         }
     }
 
+    /// `ChangePicture` on a gradient Picture dispatches by `valueMask`: only
+    /// the exact `Repeat` bit with `None` or `Pad` commits (C-65).
+    fn change_gradient_picture(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &ChangePictureRequest,
+    ) {
+        if request.value_mask == 0 {
+            return;
+        }
+        let repeat_value = match request.value_list.repeat {
+            Some(REPEAT_NONE) => Some(false),
+            Some(REPEAT_PAD) => Some(true),
+            _ => None,
+        };
+        match (request.value_mask == CP_REPEAT, repeat_value) {
+            (true, Some(repeat_pad)) => {
+                if let Some(picture) = self.pictures.get_mut(&request.picture) {
+                    picture.repeat_pad = repeat_pad;
+                }
+            }
+            _ => {
+                self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 5);
+            }
+        }
+    }
+
     fn render_set_clip(
         &mut self,
         id: ClientId,
@@ -1435,7 +1745,10 @@ impl Server {
             self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 6);
             return;
         }
-        if matches!(picture.source, PictureSource::Solid(_)) {
+        if matches!(
+            picture.source,
+            PictureSource::Solid(_) | PictureSource::Gradient
+        ) {
             self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 6);
             return;
         }
@@ -1521,6 +1834,10 @@ impl Server {
                 repeat_normal: false,
                 clip: None,
                 poly_smooth: false,
+                transform: PictureTransform::identity(),
+                gradient: None,
+                bilinear: false,
+                repeat_pad: false,
             },
         );
         self.consume_grant(id, request.picture);
@@ -1563,6 +1880,21 @@ impl Server {
             return;
         };
         if matches!(dst.source, PictureSource::Solid(_)) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
+            return;
+        }
+        if src.source == PictureSource::Gradient {
+            self.send_error(id, ERROR_MATCH, sequence, request.src, opcode, 8);
+            return;
+        }
+        if mask
+            .as_ref()
+            .is_some_and(|picture| picture.source == PictureSource::Gradient)
+        {
+            self.send_error(id, ERROR_MATCH, sequence, request.mask, opcode, 8);
+            return;
+        }
+        if dst.source == PictureSource::Gradient {
             self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
             return;
         }
@@ -1646,7 +1978,10 @@ impl Server {
         let Some(dst) = self.owned_picture(id, sequence, opcode, 26, request.dst) else {
             return;
         };
-        if matches!(dst.source, PictureSource::Solid(_)) {
+        if matches!(
+            dst.source,
+            PictureSource::Solid(_) | PictureSource::Gradient
+        ) {
             self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 26);
             return;
         }
@@ -1666,8 +2001,8 @@ impl Server {
                 continue;
             }
             let count = rect.width as usize * rect.height as usize;
-            let samples = vec![color; count];
-            let mask_alphas = vec![0xFFFF; count];
+            let samples = vec![Some(color); count];
+            let mask_alphas = vec![Some(0xFFFF); count];
             written.extend(self.render_write_spans(
                 &dst,
                 (rect.x as i32, rect.y as i32, rect.width, rect.height),
@@ -1743,7 +2078,10 @@ impl Server {
         let Some(dst) = self.owned_picture(id, sequence, opcode, 10, request.dst) else {
             return;
         };
-        if matches!(dst.source, PictureSource::Solid(_)) {
+        if matches!(
+            dst.source,
+            PictureSource::Solid(_) | PictureSource::Gradient
+        ) {
             self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 10);
             return;
         }
@@ -1795,20 +2133,32 @@ impl Server {
         // of (or above) the first trap (C-69).
         let source_x = request.src_x as i32 + (bounds.left - origin_x);
         let source_y = request.src_y as i32 + (bounds.top - origin_y);
-        let samples = self.snapshot_source(&src, source_x, source_y, width, height);
+        let samples: Vec<Option<Sample>> = if src.source == PictureSource::Gradient {
+            let mut samples = Vec::with_capacity(width as usize * height as usize);
+            for y in 0..height as i32 {
+                for x in 0..width as i32 {
+                    samples.push(Some(self.sample_gradient(&src, source_x + x, source_y + y)));
+                }
+            }
+            samples
+        } else {
+            self.snapshot_source(&src, source_x, source_y, width, height)
+        };
         match mask_format {
             Some(format) => {
                 let mut coverage = vec![0u16; width as usize * height as usize];
                 for trap in &traps {
                     trap.accumulate(format, &bounds, width, &mut coverage);
                 }
+                let mask_alphas: Vec<Option<u16>> =
+                    coverage.iter().map(|value| Some(*value)).collect();
                 let _ = self.composite_into(
                     &dst,
                     dst.format,
                     (bounds.left, bounds.top, width, height),
                     op,
                     &samples,
-                    &coverage,
+                    &mask_alphas,
                     &clip,
                 );
             }
@@ -1823,13 +2173,15 @@ impl Server {
                 for trap in &traps {
                     let mut coverage = vec![0u16; width as usize * height as usize];
                     trap.accumulate(format, &bounds, width, &mut coverage);
+                    let mask_alphas: Vec<Option<u16>> =
+                        coverage.iter().map(|value| Some(*value)).collect();
                     let _ = self.composite_into(
                         &dst,
                         dst.format,
                         (bounds.left, bounds.top, width, height),
                         op,
                         &samples,
-                        &coverage,
+                        &mask_alphas,
                         &clip,
                     );
                 }
@@ -1925,7 +2277,7 @@ impl Server {
             source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => self
                 .picture_pixmap(source)
                 .map(|pixmap| (pixmap.width as i32, pixmap.height as i32)),
-            PictureSource::Solid(_) => None,
+            PictureSource::Solid(_) | PictureSource::Gradient => None,
         }
     }
 
@@ -1935,6 +2287,185 @@ impl Server {
 
     pub(crate) fn raster_bytes_allowed(&self, pixels: u64) -> bool {
         pixels.saturating_mul(4) <= self.host.limits.max_pixmap_bytes as u64
+    }
+}
+
+/// Whether a Picture clip admits a selected source-pixel index (C-66).
+fn picture_allows_clip(picture: &Picture, x: i32, y: i32) -> bool {
+    picture
+        .clip
+        .as_ref()
+        .is_none_or(|clip| clip.region().contains(x, y))
+}
+
+/// Why a supplied transform matrix was rejected (C-65, C-70).
+enum MatrixError {
+    Singular,
+    OutOfSubset,
+}
+
+/// Classify a wire matrix: a zero determinant is `BadValue`, then any
+/// nonsingular matrix outside `[[±1,0,tx],[0,±1,ty],[0,0,1]]` is
+/// `BadRequest` (C-65, C-70).
+fn transform_from_wire(
+    matrix: &xserver_wire::generated::extension::TRANSFORM,
+) -> Result<PictureTransform, MatrixError> {
+    let m11 = i128::from(matrix.matrix11);
+    let m12 = i128::from(matrix.matrix12);
+    let m13 = i128::from(matrix.matrix13);
+    let m21 = i128::from(matrix.matrix21);
+    let m22 = i128::from(matrix.matrix22);
+    let m23 = i128::from(matrix.matrix23);
+    let m31 = i128::from(matrix.matrix31);
+    let m32 = i128::from(matrix.matrix32);
+    let m33 = i128::from(matrix.matrix33);
+    let determinant = m11 * (m22 * m33 - m23 * m32) - m12 * (m21 * m33 - m23 * m31)
+        + m13 * (m21 * m32 - m22 * m31);
+    if determinant == 0 {
+        return Err(MatrixError::Singular);
+    }
+    let scale = |value: i32| {
+        if value == FIXED_UNIT {
+            Some(1)
+        } else if value == -FIXED_UNIT {
+            Some(-1)
+        } else {
+            None
+        }
+    };
+    let (Some(scale_x), Some(scale_y)) = (scale(matrix.matrix11), scale(matrix.matrix22)) else {
+        return Err(MatrixError::OutOfSubset);
+    };
+    if matrix.matrix12 != 0
+        || matrix.matrix21 != 0
+        || matrix.matrix31 != 0
+        || matrix.matrix32 != 0
+        || matrix.matrix33 != FIXED_UNIT
+    {
+        return Err(MatrixError::OutOfSubset);
+    }
+    Ok(PictureTransform {
+        scale_x,
+        scale_y,
+        translate_x: matrix.matrix13,
+        translate_y: matrix.matrix23,
+    })
+}
+
+fn gradient_stop(stop: &xserver_wire::render_gradient::LinearGradientStop) -> GradientStop {
+    GradientStop {
+        position: stop.position,
+        red: stop.color.red,
+        green: stop.color.green,
+        blue: stop.color.blue,
+        alpha: stop.color.alpha,
+    }
+}
+
+/// Floor a raw 16.16 value to an integer coordinate.
+fn floor_fixed_i64(value: i64) -> i64 {
+    value.div_euclid(FIXED_ONE)
+}
+
+/// Round `numerator / denominator` to nearest, ties toward positive infinity.
+/// `denominator` is always positive.
+fn round_div(numerator: i128, denominator: i128) -> i128 {
+    (numerator + denominator / 2).div_euclid(denominator)
+}
+
+impl Gradient {
+    /// Sample the gradient at a mapped 16.16 point under the selected filter
+    /// and repeat mode (C-69).
+    fn sample(&self, x: i64, y: i64, bilinear: bool, pad: bool) -> Sample {
+        if bilinear {
+            self.sample_bilinear(x, y, pad)
+        } else {
+            self.sample_center(floor_fixed_i64(x), floor_fixed_i64(y), pad)
+        }
+    }
+
+    /// Evaluate the gradient at the center of virtual pixel `(i, j)`.
+    fn sample_center(&self, i: i64, j: i64, pad: bool) -> Sample {
+        let qx = i * FIXED_ONE + FIXED_HALF;
+        let qy = j * FIXED_ONE + FIXED_HALF;
+        self.sample_point(qx, qy, pad)
+    }
+
+    fn sample_point(&self, qx: i64, qy: i64, pad: bool) -> Sample {
+        let dx = i128::from(self.p2.0) - i128::from(self.p1.0);
+        let dy = i128::from(self.p2.1) - i128::from(self.p1.1);
+        // Creation rejects a zero-length vector, so the denominator is positive.
+        let denominator = dx * dx + dy * dy;
+        // Scale the dimensional `t = num/den` into the stops' 16.16 units.
+        let numerator = ((i128::from(qx) - i128::from(self.p1.0)) * dx
+            + (i128::from(qy) - i128::from(self.p1.1)) * dy)
+            * i128::from(FIXED_ONE);
+        let first = i128::from(self.stops[0].position);
+        let last = i128::from(self.stops[1].position);
+        let t_num = if numerator - first * denominator < 0 {
+            if !pad {
+                return Sample::TRANSPARENT;
+            }
+            first * denominator
+        } else if numerator - last * denominator > 0 {
+            if !pad {
+                return Sample::TRANSPARENT;
+            }
+            last * denominator
+        } else {
+            numerator
+        };
+        let span_num = t_num - first * denominator;
+        let span_den = (last - first) * denominator;
+        let interpolate = |c0: u16, c1: u16| -> u16 {
+            let value = i128::from(c0) * (span_den - span_num) + i128::from(c1) * span_num;
+            round_div(value, span_den).clamp(0, 0xFFFF) as u16
+        };
+        let s0 = self.stops[0];
+        let s1 = self.stops[1];
+        let alpha = interpolate(s0.alpha, s1.alpha);
+        let premultiply = |channel: u16| -> u16 {
+            round_div(i128::from(channel) * i128::from(alpha), 65535).clamp(0, 0xFFFF) as u16
+        };
+        Sample {
+            red: premultiply(interpolate(s0.red, s1.red)),
+            green: premultiply(interpolate(s0.green, s1.green)),
+            blue: premultiply(interpolate(s0.blue, s1.blue)),
+            alpha,
+        }
+    }
+
+    /// Four-tap bilinear filtering of the generated gradient pixels (C-69).
+    fn sample_bilinear(&self, x: i64, y: i64, pad: bool) -> Sample {
+        let u = x - FIXED_HALF;
+        let v = y - FIXED_HALF;
+        let i = floor_fixed_i64(u);
+        let j = floor_fixed_i64(v);
+        let fx = u - i * FIXED_ONE;
+        let fy = v - j * FIXED_ONE;
+        let taps = [
+            (
+                self.sample_center(i, j, pad),
+                (FIXED_ONE - fx) * (FIXED_ONE - fy),
+            ),
+            (self.sample_center(i + 1, j, pad), fx * (FIXED_ONE - fy)),
+            (self.sample_center(i, j + 1, pad), (FIXED_ONE - fx) * fy),
+            (self.sample_center(i + 1, j + 1, pad), fx * fy),
+        ];
+        let weight_den = i128::from(FIXED_ONE * FIXED_ONE);
+        let channel = |pick: fn(&Sample) -> u16| -> u16 {
+            let sum: i128 = taps
+                .iter()
+                .map(|(sample, weight)| i128::from(pick(sample)) * i128::from(*weight))
+                .sum();
+            round_div(sum, weight_den).clamp(0, 0xFFFF) as u16
+        };
+        Sample {
+            red: channel(|sample| sample.red),
+            green: channel(|sample| sample.green),
+            blue: channel(|sample| sample.blue),
+            alpha: channel(|sample| sample.alpha),
+        }
     }
 }
 

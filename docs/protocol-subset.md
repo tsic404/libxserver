@@ -68,6 +68,11 @@ declared at
 `tsic/lume-design@7ff8c5087000f929881d2f9226ebbb386cb130e3`
 (ADR-012; C-62, C-70, C-208–C-215; AC-210–AC-215, TC-326–TC-333).
 
+The bounded RENDER Picture transform and two-stop gradient source are declared
+at `tsic/lume-design@026637b54fcd691fe75b479fc1cbe579964a04b3`
+(ADR-016, ADR-017; C-62, C-64–C-71, C-204; AC-63, AC-66, AC-68, AC-69,
+AC-72; TC-106, TC-116, TC-343–TC-347).
+
 The solid polygon fill contract is declared separately, on the same G13
 design commit:
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
@@ -349,19 +354,44 @@ ordinary events. The subset covers
 `Composite` (8), `Trapezoids` (10), `CreateGlyphSet` (17), `FreeGlyphSet` (19),
 `AddGlyphs` (20), `FreeGlyphs` (22), `CompositeGlyphs8` (23),
 `CompositeGlyphs16` (24), `FillRectangles` (26), `CreateCursor` (27),
-`SetPictureFilter` (30) and `CreateSolidFill` (33); other well-framed minors are
-`BadRequest`.
+`SetPictureTransform` (28), `SetPictureFilter` (30), `CreateSolidFill` (33)
+and `CreateLinearGradient` (34); other well-framed minors are `BadRequest`.
 
-`CreateCursor` (27) requires negotiating at least 0.5 and `SetPictureFilter`
-(30) requires at least 0.6; without the required version they answer
+`CreateCursor` (27) requires negotiating at least 0.5; `SetPictureFilter` (30)
+and `SetPictureTransform` (28) require at least 0.6; `CreateLinearGradient`
+(34) requires at least 0.11, an intentional narrowing of upstream RENDER,
+which defines that request at 0.10. Without the required version they answer
 `BadRequest`, as they do on a connection that never negotiated. The glyph
 requests need prior negotiation at any supported version, and `FreeGlyphs`
 (22) needs at least 0.3.
 
 - `SetPictureFilter` (30) accepts the exact name `nearest` with no parameters
-  on a drawable Picture and explicitly selects the default sampler; a different
-  name, extra parameters or a solid Picture is `BadMatch`, and a missing,
-  foreign or wrong-type Picture uses the RENDER `Picture` error offset (C-204).
+  on a drawable Picture and explicitly selects the default sampler. On the
+  admitted gradient Picture it accepts `nearest` or `bilinear` with no
+  parameters; `bilinear` on any other Picture, a different name, extra
+  parameters or a solid Picture is `BadMatch`, and a missing, foreign or
+  wrong-type Picture uses the RENDER `Picture` error offset (C-204).
+- `SetPictureTransform` (28) replaces only the named Picture's transform with
+  `[[sx, 0, tx], [0, sy, ty], [0, 0, 1]]`, where each scale is exactly `+1`
+  or `-1` in 16.16 and both translations are any signed 16.16 value. It checks
+  framing (`BadLength`), prior 0.6 negotiation (`BadRequest`), a live
+  caller-owned Picture (`Picture`), an eligible type (drawable-backed or the
+  gradient Picture; a solid is `BadMatch`), a zero determinant (`BadValue`),
+  then the bounded subset (`BadRequest`). Identity is the default; `ChangePicture`
+  and `SetPictureFilter` do not reset it, and freeing the Picture or its owner
+  disconnecting discards it. Sampling maps each untransformed source sample
+  center through the matrix with exact signed fixed-point arithmetic and floors
+  the result; a source-clipped sample suppresses the destination write
+  (C-64–C-70).
+- `CreateLinearGradient` (34) claims a free XID for a source-only Picture with
+  no drawable. It admits exactly two stops whose 16.16 positions lie in
+  `[0,1]` and increase strictly; stop colors are four straight 16-bit channels.
+  A malformed frame is `BadLength`, an occupied XID `BadIDChoice`, a
+  zero-length vector and out-of-range or non-increasing stops `BadValue`, and
+  another stop count `BadImplementation`, all without creating a Picture. The
+  Picture is a valid source only for `Trapezoids`; any other source,
+  destination or mask role, and `SetPictureClipRectangles`, is `BadMatch`
+  (C-64, C-66, C-70, C-209).
 - `CreateCursor` (27) claims a core `CURSOR` ID from a caller-owned ARGB32
   pixmap Picture, capturing its premultiplied pixels and an in-bounds hotspot;
   the captured image survives `FreePixmap` and repainting, a solid source or an
@@ -395,13 +425,21 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   as `None`, and only pixmap sources tile. `PolyMode=Precise` and `Imprecise`
   are both accepted and use the same polygon coverage. `Pad`/`Reflect` and
   unsupported protocol-legal attributes are `BadImplementation`, unknown bits
-  or invalid enums are `BadValue`.
+  or invalid enums are `BadValue`. On the gradient Picture, `ChangePicture`
+  dispatches by `valueMask`: a zero mask is a no-op; only the exact `Repeat`
+  bit with `None` or `Pad` succeeds; any other defined bit or combination is
+  `BadMatch`, and an unknown bit is `BadValue` first. The gradient has no clip,
+  and `SetPictureClipRectangles` on it is `BadMatch` (C-65, C-66).
 - `Trapezoids` samples A1 at the pixel center and A8 on a centered 17×15 grid.
   A1/A8 coverage saturates across the list before one composite; with mask
   format `None` each trap composites once in order using `PolyEdge`.
-  Horizontal or crossed sides are `BadValue` before any write. Missing
-  drawables, `InputOnly`, and format mismatches use `BadDrawable`/`BadMatch`;
-  unknown formats, pictures, and operators use the RENDER error offsets.
+  Horizontal or crossed sides are `BadValue` before any write. A gradient
+  source first applies C-69 registration in continuous source coordinates,
+  then the Picture transform once, then the nearest or bilinear tap rule and
+  the per-tap `Repeat` before straight-channel interpolation and
+  premultiplication. Missing drawables, `InputOnly`, and format mismatches use
+  `BadDrawable`/`BadMatch`; unknown formats, pictures, and operators use the
+  RENDER error offsets.
 - `CreateGlyphSet` (17) claims a free XID for an empty Direct A8 set whose
   `CARD32` glyph IDs are local to it. `AddGlyphs` (20) pairs the ID and metric
   arrays with the glyph images: each A8 row is padded to four bytes, padding is
@@ -413,9 +451,11 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   sets are charged against the instance storage bound (C-208).
 - `CompositeGlyphs8` and `CompositeGlyphs16` (23, 24) draw the glyph-element
   stream with `Over` only, from a supported Picture including a solid fill, to
-  a live XRGB24 or ARGB32 Picture. The pen starts at the drawable origin, each
-  element's signed deltas apply before drawing, a glyph is placed at the pen
-  minus its bearings, and its signed advances move the pen without wrapping.
+  a live XRGB24 or ARGB32 Picture. A gradient Picture is not a supported
+  source or destination and gives `BadMatch`. The pen starts at the drawable
+  origin, each element's signed deltas apply before drawing, a glyph is placed
+  at the pen minus its bearings, and its signed advances move the pen without
+  wrapping.
   `src-x`/`src-y` align to the pen after the first element's deltas and stay
   aligned through later elements. The source is sampled for every glyph before
   the first write, so a source that aliases the destination still returns
