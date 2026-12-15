@@ -6,7 +6,7 @@
 //! and reports in drawable-local coordinates.
 
 use xserver_wire::generated::core::{
-    ERROR_DRAWABLE, ERROR_IDCHOICE, ERROR_MATCH, ERROR_REQUEST, ERROR_VALUE,
+    ERROR_ALLOC, ERROR_DRAWABLE, ERROR_IDCHOICE, ERROR_MATCH, ERROR_REQUEST, ERROR_VALUE,
 };
 use xserver_wire::generated::extension::{
     decode_add_request, decode_create_request, decode_damage_query_version_request,
@@ -224,6 +224,10 @@ impl Server {
         }
         if request.level > LEVEL_NON_EMPTY {
             self.send_error(id, ERROR_VALUE, sequence, request.level as u32, opcode, 1);
+            return;
+        }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 1);
             return;
         }
         self.damage_monitors.insert(

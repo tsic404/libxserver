@@ -52,6 +52,9 @@ pub struct Limits {
     pub max_leases: usize,
     pub max_queued_input: usize,
     pub max_output_bytes: usize,
+    /// Undelivered v2 host event queue bound (X02; `xsv_config_v2`
+    /// `max_pending_events`).
+    pub max_pending_events: usize,
 }
 
 impl Default for Limits {
@@ -65,6 +68,7 @@ impl Default for Limits {
             max_leases: 128,
             max_queued_input: 64,
             max_output_bytes: 256 * 1024,
+            max_pending_events: 256,
         }
     }
 }

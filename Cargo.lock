@@ -20,6 +20,7 @@ name = "xserver-abi"
 version = "0.1.0"
 dependencies = [
  "xserver-core",
+ "xserver-wire",
 ]
 
 [[package]]

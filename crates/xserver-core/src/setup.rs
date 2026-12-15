@@ -80,6 +80,8 @@ pub fn success(
     mask: u32,
     width: u16,
     height: u16,
+    width_mm: u16,
+    height_mm: u16,
     max_request_units: u16,
 ) -> Vec<u8> {
     const VENDOR: &[u8] = b"libxserver";
@@ -133,8 +135,8 @@ pub fn success(
     push_u32(&mut body, 0); // current input masks
     push_u16(&mut body, width);
     push_u16(&mut body, height);
-    push_u16(&mut body, width / 4);
-    push_u16(&mut body, height / 4);
+    push_u16(&mut body, width_mm);
+    push_u16(&mut body, height_mm);
     push_u16(&mut body, 1); // min installed maps
     push_u16(&mut body, 1); // max installed maps
     push_u32(&mut body, ROOT_VISUAL);

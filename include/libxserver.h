@@ -233,8 +233,219 @@ xsv_status xsv_next_event(xsv_instance *instance, xsv_event *event);
 xsv_status xsv_inject_input(xsv_instance *instance, const xsv_input *input);
 xsv_status xsv_frame_done(xsv_instance *instance, uint64_t token, uint32_t outcome);
 
+/*
+ * ABI major 2 (X02, Profile admission).  `xsv_abi_version()` keeps returning
+ * 1; `xsv_abi_version_v2()` reports 2.  An ABI major 2 instance has its own
+ * event stream, its own adopt call and its own window decisions; mixing the
+ * v1 and v2 calls on one instance returns XSV_V2_INVALID and consumes
+ * nothing.
+ */
+#define XSV_ABI_VERSION_V2 2u
+
+typedef enum xsv_status_v2 {
+    XSV_V2_OK = 0,
+    XSV_V2_AGAIN = 1,
+    XSV_V2_LIMIT = 2,
+    XSV_V2_INVALID = 3,
+    XSV_V2_STALE = 4,
+    XSV_V2_NOT_FOUND = 5
+} xsv_status_v2;
+
+/* xsv_adopt_client_v2 role values. */
+enum {
+    XSV_CLIENT_APPLICATION = 1,
+    XSV_CLIENT_XWM = 2
+};
+
+/* xsv_event_v2 tags. */
+enum {
+    XSV_EVENT_V2_WINDOW_REQUEST = 1,
+    XSV_EVENT_V2_WINDOW_CLOSE_REQUEST = 2,
+    XSV_EVENT_V2_DISPLAY_CONFIG_REQUEST = 3,
+    XSV_EVENT_V2_TOPOLOGY_CHANGED = 4,
+    XSV_EVENT_V2_SURFACE_UPSERT = 5,
+    XSV_EVENT_V2_SURFACE_HIDE = 6,
+    XSV_EVENT_V2_SURFACE_DESTROY = 7,
+    XSV_EVENT_V2_BUFFER = 8
+};
+
+/* xsv_window_request_v2.request_kind values. */
+enum {
+    XSV_REQUEST_MAP = 1,
+    XSV_REQUEST_CONFIGURE = 2,
+    XSV_REQUEST_EWMH_STATE = 3,
+    XSV_REQUEST_ACTIVATE = 4
+};
+
+/* xsv_window_result_v2.decision values. */
+enum {
+    XSV_DECISION_REJECT = 0,
+    XSV_DECISION_ACCEPT = 1
+};
+
+/* Window state bits shared by request, decision and committed state. */
+#define XSV_STATE_FULLSCREEN (1u << 0)
+#define XSV_STATE_MAXIMIZED_VERT (1u << 1)
+#define XSV_STATE_MAXIMIZED_HORZ (1u << 2)
+#define XSV_STATE_HIDDEN (1u << 3)
+#define XSV_STATE_DEMANDS_ATTENTION (1u << 4)
+
+/* xsv_surface_upsert_v2.flags: override-redirect presentation hint. */
+#define XSV_SURFACE_OVERRIDE_REDIRECT (1u << 0)
+
+typedef struct xsv_format_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t fourcc;      /* DRM FourCC, host native byte order */
+    uint32_t plane_count; /* 1-4 */
+    uint64_t modifier;
+    uint32_t color_model;
+    uint32_t color_range;
+    uint32_t sync_modes;
+    uint32_t reserved;    /* must be zero */
+} xsv_format_v2;
+
+/*
+ * ABI major 2 creation record.  `size` is sizeof(xsv_config_v2); `cookie` and
+ * `formats` are borrowed only for the call and deep-copied on success.  A
+ * zero `root_width_mm`/`root_height_mm` means floor(pixels / 4); a zero
+ * `max_request_units`, `max_output_bytes` or `max_queued_input` selects the
+ * documented default.
+ */
+typedef struct xsv_config_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t flags;       /* must be zero */
+    uint32_t root_width;  /* 1..=65535 pixels */
+    uint32_t root_height;
+    uint32_t root_width_mm;  /* 0..=65535 millimetres, 0 means pixels/4 */
+    uint32_t root_height_mm;
+    uint32_t max_clients;       /* 1..=65535, applications plus XWM */
+    uint32_t max_windows;
+    uint32_t max_pixmaps;
+    uint32_t max_bytes;
+    uint32_t max_pending_events;
+    uint32_t max_fds;
+    uint32_t max_xwm_resources;
+    uint32_t max_request_units; /* 0 or 4096..=65535 */
+    uint32_t max_output_bytes;  /* 0 or 1..=67108864 */
+    uint32_t max_queued_input;  /* 0 or 1..=65536 */
+    uint32_t cookie_len;        /* 1..=4096 */
+    uint32_t format_count;
+    uint32_t reserved;          /* must be zero */
+    uint64_t enabled_profiles;  /* Profile admission bits */
+    uint64_t max_buffer_bytes;
+    const uint8_t *cookie;
+    const xsv_format_v2 *formats;
+} xsv_config_v2;
+
+typedef struct xsv_window_request_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t request_kind;
+    uint32_t requested_state;
+    uint32_t state_mask;
+    uint32_t reserved;
+    uint64_t instance_generation;
+    uint64_t request_id;
+    uint64_t window_generation;
+    uint64_t expected_state_version;
+    uint32_t xid;
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+} xsv_window_request_v2;
+
+typedef struct xsv_window_close_request_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t protocol;    /* 1: _NET_CLOSE_WINDOW */
+    uint32_t reserved;
+    uint64_t instance_generation;
+    uint64_t request_id;
+    uint64_t window_generation;
+    uint32_t xid;
+    uint32_t reserved2;
+    uint64_t monotonic_ns;
+} xsv_window_close_request_v2;
+
+typedef struct xsv_surface_upsert_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t flags;
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stacking;
+    uint32_t xid;
+    uint32_t reserved;
+    uint64_t window_generation;
+    uint64_t transient_instance_generation;
+    uint32_t transient_xid;
+    uint32_t transient_reserved;
+    uint64_t transient_window_generation;
+} xsv_surface_upsert_v2;
+
+typedef union xsv_event_payload_v2 {
+    xsv_window_request_v2 window_request;
+    xsv_window_close_request_v2 window_close_request;
+    xsv_surface_upsert_v2 surface_upsert;
+    uint64_t reserved[18];
+} xsv_event_payload_v2;
+
+typedef struct xsv_event_v2 {
+    uint32_t size;        /* caller capacity; preserved on success */
+    uint32_t abi_version; /* 2 */
+    uint32_t tag;         /* XSV_EVENT_V2_* */
+    uint32_t flags;
+    uint64_t instance_generation;
+    uint64_t sequence;
+    uint64_t request_id;
+    uint64_t object_id;
+    uint64_t object_generation;
+    uint64_t frame_sequence;
+    uint32_t xid;
+    uint32_t status;
+    uint32_t payload_size;
+    uint32_t fd_count;    /* 0-5 */
+    uint64_t monotonic_ns;
+    int32_t fds[5];
+    uint32_t reserved;
+    xsv_event_payload_v2 payload;
+} xsv_event_v2;
+
+typedef struct xsv_window_result_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t decision;    /* XSV_DECISION_* */
+    uint32_t state_mask;
+    uint64_t instance_generation;
+    uint64_t request_id;
+    uint64_t window_generation;
+    uint32_t xid;
+    int32_t x;
+    int32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t state;
+    uint32_t focus;
+    uint32_t reserved;
+} xsv_window_result_v2;
+
+/* ABI major 2 entry points (X02). */
+uint32_t xsv_abi_version_v2(void);
+xsv_status_v2 xsv_create_v2(const xsv_config_v2 *config, xsv_instance **out_instance);
+xsv_status_v2 xsv_adopt_client_v2(xsv_instance *instance, int fd, uint32_t role);
+xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
+xsv_status_v2 xsv_resolve_window_v2(
+    xsv_instance *instance,
+    const xsv_window_result_v2 *result);
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* LIBXSERVER_H */
+

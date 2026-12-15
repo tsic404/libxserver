@@ -232,6 +232,10 @@ impl Server {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 17);
             return;
         }
+        if !self.xwm_resource_room(id) {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 17);
+            return;
+        }
         self.glyph_sets.insert(
             request.gsid,
             GlyphSet {

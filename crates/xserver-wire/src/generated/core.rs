@@ -110,6 +110,16 @@ pub const KEY_BUT_MASK_BUTTON3: u32 = 1024;
 pub const KEY_BUT_MASK_BUTTON4: u32 = 2048;
 pub const KEY_BUT_MASK_BUTTON5: u32 = 4096;
 pub const KEY_BUT_MASK_MASK_DEFINED: u32 = 8191;
+pub const MOD_MASK_SHIFT: u32 = 1;
+pub const MOD_MASK_LOCK: u32 = 2;
+pub const MOD_MASK_CONTROL: u32 = 4;
+pub const MOD_MASK_1: u32 = 8;
+pub const MOD_MASK_2: u32 = 16;
+pub const MOD_MASK_3: u32 = 32;
+pub const MOD_MASK_4: u32 = 64;
+pub const MOD_MASK_5: u32 = 128;
+pub const MOD_MASK_ANY: u32 = 32768;
+pub const MOD_MASK_MASK_DEFINED: u32 = 33023;
 
 pub type ATOM = u32;
 pub type BOOL32 = u32;
@@ -447,6 +457,23 @@ pub fn decode_change_property_request(order: ByteOrder, frame: &[u8]) -> WireRes
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeSaveSetRequest {
+    pub mode: u8,
+    pub window: u32,
+}
+
+pub fn decode_change_save_set_request(order: ByteOrder, frame: &[u8]) -> WireResult<ChangeSaveSetRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(6, false)?;
+    c.require_units(2)?;
+    let mode = header.data;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(ChangeSaveSetRequest { mode, window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeWindowAttributesRequest {
     pub window: u32,
     pub value_mask: u32,
@@ -529,6 +556,23 @@ pub fn decode_change_window_attributes_request(order: ByteOrder, frame: &[u8]) -
     }
     c.expect_end()?;
     Ok(ChangeWindowAttributesRequest { window, value_mask, value_list })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CirculateWindowRequest {
+    pub direction: u8,
+    pub window: u32,
+}
+
+pub fn decode_circulate_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<CirculateWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(13, false)?;
+    c.require_units(2)?;
+    let direction = header.data;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(CirculateWindowRequest { direction, window })
 }
 
 
@@ -1033,6 +1077,21 @@ pub fn decode_delete_property_request(order: ByteOrder, frame: &[u8]) -> WireRes
     let property = c.read_u32()?;
     c.expect_end()?;
     Ok(DeletePropertyRequest { window, property })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DestroySubwindowsRequest {
+    pub window: u32,
+}
+
+pub fn decode_destroy_subwindows_request(order: ByteOrder, frame: &[u8]) -> WireResult<DestroySubwindowsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(5, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(DestroySubwindowsRequest { window })
 }
 
 
@@ -1651,6 +1710,64 @@ pub fn encode_get_window_attributes_reply(order: ByteOrder, sequence: u16, value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabButtonRequest {
+    pub owner_events: u8,
+    pub grab_window: u32,
+    pub event_mask: u16,
+    pub pointer_mode: u8,
+    pub keyboard_mode: u8,
+    pub confine_to: u32,
+    pub cursor: u32,
+    pub button: u8,
+    pub modifiers: u16,
+}
+
+pub fn decode_grab_button_request(order: ByteOrder, frame: &[u8]) -> WireResult<GrabButtonRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(28, false)?;
+    c.require_units(6)?;
+    let owner_events = header.data;
+    let grab_window = c.read_u32()?;
+    let event_mask = c.read_u16()?;
+    let pointer_mode = c.read_u8()?;
+    let keyboard_mode = c.read_u8()?;
+    let confine_to = c.read_u32()?;
+    let cursor = c.read_u32()?;
+    let button = c.read_u8()?;
+    c.skip(1)?;
+    let modifiers = c.read_u16()?;
+    c.expect_end()?;
+    Ok(GrabButtonRequest { owner_events, grab_window, event_mask, pointer_mode, keyboard_mode, confine_to, cursor, button, modifiers })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrabKeyRequest {
+    pub owner_events: u8,
+    pub grab_window: u32,
+    pub modifiers: u16,
+    pub key: u8,
+    pub pointer_mode: u8,
+    pub keyboard_mode: u8,
+}
+
+pub fn decode_grab_key_request(order: ByteOrder, frame: &[u8]) -> WireResult<GrabKeyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(33, false)?;
+    c.require_units(4)?;
+    let owner_events = header.data;
+    let grab_window = c.read_u32()?;
+    let modifiers = c.read_u16()?;
+    let key = c.read_u8()?;
+    let pointer_mode = c.read_u8()?;
+    let keyboard_mode = c.read_u8()?;
+    c.skip(3)?;
+    c.expect_end()?;
+    Ok(GrabKeyRequest { owner_events, grab_window, modifiers, key, pointer_mode, keyboard_mode })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GrabKeyboardRequest {
     pub owner_events: u8,
     pub grab_window: u32,
@@ -1926,6 +2043,53 @@ pub fn encode_list_fonts_with_info_reply(order: ByteOrder, sequence: u16, value:
     }
     w.write_bytes(&value.name)?;
     w.pad((4 - (value.name.len() % 4)) % 4)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListPropertiesRequest {
+    pub window: u32,
+}
+
+pub fn decode_list_properties_request(order: ByteOrder, frame: &[u8]) -> WireResult<ListPropertiesRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(21, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(ListPropertiesRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListPropertiesReply {
+    pub atoms: Vec<u32>,
+}
+
+pub const LIST_PROPERTIES_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_list_properties_reply(order: ByteOrder, frame: &[u8]) -> WireResult<ListPropertiesReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let atoms_len = c.read_u16()? as usize;
+    c.skip(22)?;
+    let mut atoms = Vec::with_capacity(atoms_len);
+    for _ in 0..atoms_len {
+        atoms.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(ListPropertiesReply { atoms })
+}
+
+
+pub fn encode_list_properties_reply(order: ByteOrder, sequence: u16, value: &ListPropertiesReply) -> WireResult<Vec<u8>> {
+    let atoms_len = value.atoms.len();
+    if atoms_len > u16::MAX as usize { return Err(WireError::value_too_large("atoms_len")); }
+    let mut w = Writer::reply(order, 0, sequence, (32) + atoms_len * 4)?;
+    w.write_u16(atoms_len as u16)?;
+    w.pad(22)?;
+    for item in &value.atoms {
+        w.write_u32(*item)?;
+    }
     Ok(w.finish())
 }
 
@@ -2579,6 +2743,27 @@ pub fn encode_query_tree_reply(order: ByteOrder, sequence: u16, value: &QueryTre
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReparentWindowRequest {
+    pub window: u32,
+    pub parent: u32,
+    pub x: i16,
+    pub y: i16,
+}
+
+pub fn decode_reparent_window_request(order: ByteOrder, frame: &[u8]) -> WireResult<ReparentWindowRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(7, false)?;
+    c.require_units(4)?;
+    let window = c.read_u32()?;
+    let parent = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    c.expect_end()?;
+    Ok(ReparentWindowRequest { window, parent, x, y })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendEventRequest {
     pub propagate: u8,
     pub destination: u32,
@@ -2727,6 +2912,46 @@ pub fn encode_translate_coordinates_reply(order: ByteOrder, sequence: u16, value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UngrabButtonRequest {
+    pub button: u8,
+    pub grab_window: u32,
+    pub modifiers: u16,
+}
+
+pub fn decode_ungrab_button_request(order: ByteOrder, frame: &[u8]) -> WireResult<UngrabButtonRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(29, false)?;
+    c.require_units(3)?;
+    let button = header.data;
+    let grab_window = c.read_u32()?;
+    let modifiers = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(UngrabButtonRequest { button, grab_window, modifiers })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UngrabKeyRequest {
+    pub key: u8,
+    pub grab_window: u32,
+    pub modifiers: u16,
+}
+
+pub fn decode_ungrab_key_request(order: ByteOrder, frame: &[u8]) -> WireResult<UngrabKeyRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(34, false)?;
+    c.require_units(3)?;
+    let key = header.data;
+    let grab_window = c.read_u32()?;
+    let modifiers = c.read_u16()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(UngrabKeyRequest { key, grab_window, modifiers })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UngrabKeyboardRequest {
     pub time: u32,
 }
@@ -2770,6 +2995,21 @@ pub fn decode_ungrab_server_request(order: ByteOrder, frame: &[u8]) -> WireResul
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnmapSubwindowsRequest {
+    pub window: u32,
+}
+
+pub fn decode_unmap_subwindows_request(order: ByteOrder, frame: &[u8]) -> WireResult<UnmapSubwindowsRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(11, false)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(UnmapSubwindowsRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UnmapWindowRequest {
     pub window: u32,
 }
@@ -2781,6 +3021,35 @@ pub fn decode_unmap_window_request(order: ByteOrder, frame: &[u8]) -> WireResult
     let window = c.read_u32()?;
     c.expect_end()?;
     Ok(UnmapWindowRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WarpPointerRequest {
+    pub src_window: u32,
+    pub dst_window: u32,
+    pub src_x: i16,
+    pub src_y: i16,
+    pub src_width: u16,
+    pub src_height: u16,
+    pub dst_x: i16,
+    pub dst_y: i16,
+}
+
+pub fn decode_warp_pointer_request(order: ByteOrder, frame: &[u8]) -> WireResult<WarpPointerRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(41, false)?;
+    c.require_units(6)?;
+    let src_window = c.read_u32()?;
+    let dst_window = c.read_u32()?;
+    let src_x = c.read_i16()?;
+    let src_y = c.read_i16()?;
+    let src_width = c.read_u16()?;
+    let src_height = c.read_u16()?;
+    let dst_x = c.read_i16()?;
+    let dst_y = c.read_i16()?;
+    c.expect_end()?;
+    Ok(WarpPointerRequest { src_window, dst_window, src_x, src_y, src_width, src_height, dst_x, dst_y })
 }
 
 

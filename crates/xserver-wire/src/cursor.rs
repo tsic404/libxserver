@@ -152,7 +152,20 @@ impl<'a> Cursor<'a> {
                 "request opcode does not match selected definition",
             ));
         }
-        self.position = 4;
+        // After BIG-REQUESTS `Enable`, a zero 16-bit length means the next
+        // CARD32 is the total length including both headers; the request
+        // fields then start after that word (X01).
+        self.position = if units == 0 {
+            if self.bytes.len() < 8 {
+                return Err(WireError::bad_length(
+                    "truncated BIG-REQUESTS length",
+                    self.bytes.len() as u32,
+                ));
+            }
+            8
+        } else {
+            4
+        };
         Ok(RequestHeader {
             opcode,
             data,
@@ -170,10 +183,28 @@ impl<'a> Cursor<'a> {
         Ok(self.order.u16([self.bytes[2], self.bytes[3]]))
     }
 
+    /// Declared length in units, following the BIG-REQUESTS CARD32 form when
+    /// the 16-bit field is zero (X01).
+    fn declared_units_wide(&self) -> WireResult<u32> {
+        let units = self.declared_units()?;
+        if units != 0 {
+            return Ok(u32::from(units));
+        }
+        if self.bytes.len() < 8 {
+            return Err(WireError::bad_length(
+                "truncated BIG-REQUESTS length",
+                self.bytes.len() as u32,
+            ));
+        }
+        Ok(self
+            .order
+            .u32([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]]))
+    }
+
     /// Require the declared length and the bounded frame to describe exactly
     /// `units` four-byte units.
     pub fn require_units(&self, units: usize) -> WireResult<()> {
-        let declared = self.declared_units()? as usize;
+        let declared = self.declared_units_wide()? as usize;
         if declared != units {
             return Err(WireError::bad_length(
                 "declared request length",
@@ -190,8 +221,8 @@ impl<'a> Cursor<'a> {
     }
 
     /// Require the bounded frame to contain exactly the declared units.
-    pub fn require_frame_matches_header(&self, units: u16) -> WireResult<()> {
-        if self.bytes.len() != units as usize * 4 {
+    pub fn require_frame_matches_header(&self, _units: u16) -> WireResult<()> {
+        if self.bytes.len() != self.declared_units_wide()? as usize * 4 {
             return Err(WireError::bad_length(
                 "request frame length",
                 self.bytes.len() as u32,
