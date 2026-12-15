@@ -2699,17 +2699,13 @@ pub fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
         let xfixes_major = extension_identity(&mut client, &mut server, order, b"XFIXES")
             .unwrap()
             .0;
-        let rejected: [(Vec<u8>, u8); 7] = [
+        let rejected: [(Vec<u8>, u8); 6] = [
             (
                 bare_extension_request(order, render_major, 11, 1),
                 ERROR_BAD_REQUEST,
             ),
             (
                 bare_extension_request(order, render_major, 23, 1),
-                ERROR_BAD_REQUEST,
-            ),
-            (
-                bare_extension_request(order, render_major, 28, 1),
                 ERROR_BAD_REQUEST,
             ),
             (

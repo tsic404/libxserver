@@ -179,6 +179,7 @@ pub static EXTENSIONS: &[ExtensionCodec] = &[
             RequestCodec { name: "Trapezoids", major_opcode: None, minor_opcode: Some(10), codec_only: true },
             RequestCodec { name: "FillRectangles", major_opcode: None, minor_opcode: Some(26), codec_only: true },
             RequestCodec { name: "CreateCursor", major_opcode: None, minor_opcode: Some(27), codec_only: true },
+            RequestCodec { name: "SetPictureTransform", major_opcode: None, minor_opcode: Some(28), codec_only: true },
             RequestCodec { name: "SetPictureFilter", major_opcode: None, minor_opcode: Some(30), codec_only: true },
             RequestCodec { name: "CreateSolidFill", major_opcode: None, minor_opcode: Some(33), codec_only: true },
         ],

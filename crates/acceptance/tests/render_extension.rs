@@ -142,3 +142,39 @@ fn saturate__stays_out_of_fill_rectangles() -> Result<(), String> {
     // TC-279 / AC-172.
     acceptance::render_protocol::saturate_stays_out_of_fill_rectangles()
 }
+
+#[test]
+fn bounded_transforms__admit_the_subset_and_reject_in_order() -> Result<(), String> {
+    // TC-106 / AC-63.
+    acceptance::render_gradient::picture_transform__admits_bounded_subset_with_ordered_errors()
+}
+
+#[test]
+fn linear_gradients__admit_two_stops_and_reject_operands_in_order() -> Result<(), String> {
+    // TC-343 / AC-63.
+    acceptance::render_gradient::linear_gradient__creation_and_operand_errors_follow_the_contract()
+}
+
+#[test]
+fn gradient_trapezoids__sample_registration_transform_filter_and_repeat() -> Result<(), String> {
+    // TC-344, TC-345 / AC-66, AC-68.
+    acceptance::render_gradient::gradient_trapezoids__sample_registered_transformed_pixels()
+}
+
+#[test]
+fn drawable_transforms__sample_sources_and_masks_with_exact_mapping() -> Result<(), String> {
+    // TC-106 / AC-63, AC-66.
+    acceptance::render_gradient::drawable_transform__reflects_translates_and_clips_samples()
+}
+
+#[test]
+fn gradient_filters_and_attributes__follow_the_picture_matrix() -> Result<(), String> {
+    // TC-346 / AC-69.
+    acceptance::render_gradient::gradient_filters_and_attributes__follow_the_gradient_matrix()
+}
+
+#[test]
+fn gradient_errors__preserve_state_and_allow_id_reuse() -> Result<(), String> {
+    // TC-347 / AC-72.
+    acceptance::render_gradient::gradient_errors__preserve_state_and_allow_reuse()
+}

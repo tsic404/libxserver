@@ -56,6 +56,10 @@ fn argb_picture(owner: ClientId, source: u32) -> Picture {
         repeat_normal: false,
         clip: None,
         poly_smooth: false,
+        transform: PictureTransform::identity(),
+        gradient: None,
+        bilinear: false,
+        repeat_pad: false,
     }
 }
 

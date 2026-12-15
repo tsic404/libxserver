@@ -45,7 +45,7 @@ impl ExtensionKind {
                 declared.sort_unstable();
                 declared
                     == [
-                        0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 30, 33,
+                        0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 28, 30, 33, 34,
                     ]
             }
             Self::XFixes => {
@@ -156,13 +156,14 @@ pub fn shape_extension() -> ExtensionDescriptor {
 /// The standard RENDER 0.11 subset (C-62). `QueryVersion`, `QueryPictFormats`,
 /// `CreatePicture`, `ChangePicture`, `SetPictureClipRectangles`, `FreePicture`,
 /// `Composite`, `Trapezoids`, `FillRectangles`, `CreateCursor`,
-/// `SetPictureFilter` and `CreateSolidFill` are minors 0, 1, 4-8, 10, 26, 27,
-/// 30 and 33; the glyph requests are minors 17, 19, 20, 22, 23 and 24 (C-208).
+/// `SetPictureTransform`, `SetPictureFilter`, `CreateSolidFill` and
+/// `CreateLinearGradient` are minors 0, 1, 4-8, 10, 26, 27, 28, 30, 33 and
+/// 34; the glyph requests are minors 17, 19, 20, 22, 23 and 24 (C-208).
 pub fn render_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(
         "RENDER",
         &[
-            0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 30, 33,
+            0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 28, 30, 33, 34,
         ],
         ExtensionKind::Render,
     );

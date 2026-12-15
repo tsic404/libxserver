@@ -138,6 +138,10 @@ extension CreateSolidFill
 # Cursor creation and nearest-filter selection (C-204, C-205).
 extension RENDER:CreateCursor
 extension SetPictureFilter
+# Bounded Picture transform (C-62, C-64-C-70); the fixed 44-byte TRANSFORM
+# record is generated, while the variable-stop gradient request is decoded
+# by hand in xserver-wire.
+extension SetPictureTransform
 
 # XKEYBOARD 1.0 read subset (vendor/xcb-proto-1.17.0/src/xkb.xml).  The flat
 # generator emits the requests whose body and reply are fixed records.  The
