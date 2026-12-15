@@ -44,10 +44,17 @@ impl ExtensionKind {
             Self::Render => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
+                // The G1–G13 `render` profile additionally adopts the bounded
+                // transform and gradient requests (ADR-016, ADR-017); X04's
+                // `render_argb` profile does not (C-X04 RENDER boundary).
                 declared
                     == [
                         0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 28, 30, 33, 34,
                     ]
+                    || declared
+                        == [
+                            0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 30, 33,
+                        ]
             }
             Self::XFixes => {
                 let mut declared = minors.to_vec();
@@ -71,11 +78,12 @@ impl ExtensionKind {
                 declared.sort_unstable();
                 declared == [0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 42]
             }
-            // The SysV request set is all-or-nothing (C-128, C-129).
+            // The SysV request set is all-or-nothing (C-128, C-129); the
+            // `shm_fd` profile's descriptor adds the two FD minors (X04).
             Self::Shm => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
-                declared == [0, 1, 2, 3, 4, 5]
+                declared == [0, 1, 2, 3, 4, 5] || declared == [0, 1, 2, 3, 4, 5, 6, 7]
             }
             // The XI2 subset declares exactly its admitted minors (C-173).
             Self::XInput => {
@@ -129,6 +137,18 @@ impl ExtensionDescriptor {
     pub fn is_complete(&self) -> bool {
         self.kind.handles_all(&self.request_minors)
     }
+}
+
+/// The X04 `render_argb` subset: the baseline RENDER requests without
+/// `SetPictureTransform` (28) and `CreateLinearGradient` (34).  Those bounded
+/// forms belong to the G1–G13 `render` profile only, so an X04 instance never
+/// advertises or accepts them (C-X04 RENDER boundary).
+pub fn render_extension_x04() -> ExtensionDescriptor {
+    let mut descriptor = render_extension();
+    descriptor
+        .request_minors
+        .retain(|minor| *minor != 28 && *minor != 34);
+    descriptor
 }
 
 /// The G2 test extension. `Echo32` is request minor 1 (C-10).
@@ -281,6 +301,19 @@ pub fn randr_extension() -> ExtensionDescriptor {
 pub fn shm_extension() -> ExtensionDescriptor {
     let mut descriptor =
         ExtensionDescriptor::new("MIT-SHM", &[0, 1, 2, 3, 4, 5], ExtensionKind::Shm);
+    descriptor.major_version = 1;
+    descriptor.minor_version = 2;
+    descriptor.event_range = 1;
+    descriptor.error_range = 1;
+    descriptor
+}
+
+/// MIT-SHM with the `shm_fd` tier's `AttachFd` (6) and `CreateSegment` (7)
+/// minors (X04).  The version reply stays 1.2: the FD tier is not advertised
+/// through it (X04).
+pub fn shm_fd_extension() -> ExtensionDescriptor {
+    let mut descriptor =
+        ExtensionDescriptor::new("MIT-SHM", &[0, 1, 2, 3, 4, 5, 6, 7], ExtensionKind::Shm);
     descriptor.major_version = 1;
     descriptor.minor_version = 2;
     descriptor.event_range = 1;

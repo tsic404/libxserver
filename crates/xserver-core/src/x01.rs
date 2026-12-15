@@ -198,9 +198,30 @@ impl crate::server::Server {
                 self.expose_newly_visible(id, sequence, request.window);
             }
         }
-        // A root-child surface follows root-child membership only.
+        // A root-child surface follows root-child membership only: the old
+        // exported identity ends with the move, so the same transaction hides
+        // it and releases the record it occupied (C-V2-LIFECYCLE, C-16).
         if old_parent == self.root && request.parent != self.root {
-            self.host_unmapped_window(request.window);
+            let retired = self
+                .windows
+                .get(&request.window)
+                .map(|window| (window.surface, window.identity));
+            match retired {
+                Some((Some(surface), identity)) => {
+                    // The identity never comes back, so the move retires it:
+                    // one `DESTROY` for it (never a `HIDE`), and the record,
+                    // its XID index and its delivered leases go with it.
+                    self.drop_v2_frames(surface);
+                    self.wm_window_destroyed(request.window, identity, Some(surface.0));
+                    self.host_destroyed_window(
+                        request.window,
+                        Some(surface),
+                        was_mapped,
+                        old_parent,
+                    );
+                }
+                _ => self.damage_ancestor_surface(request.window),
+            }
             if let Some(window) = self.windows.get_mut(&request.window) {
                 window.surface = None;
             }
@@ -600,7 +621,7 @@ impl crate::server::Server {
     }
 
     /// Whether `candidate` is `window` or lies below it in the tree.
-    fn is_descendant(&self, candidate: u32, window: u32) -> bool {
+    pub(crate) fn is_descendant(&self, candidate: u32, window: u32) -> bool {
         let mut current = candidate;
         loop {
             if current == window {

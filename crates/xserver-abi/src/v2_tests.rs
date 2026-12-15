@@ -456,12 +456,28 @@ fn next_policy_event(instance: *mut XsvInstance) -> Option<XsvEventV2> {
     None
 }
 
+/// Settle any delivered software frame the helper dequeued: these X02 tests
+/// read window and surface events, while the X04 lease carriers cover returning
+/// a `FRAME` token through `xsv_buffer_done_v2`.
+fn settle_frame(instance: *mut XsvInstance, event: &XsvEventV2) {
+    if event.header.tag != EVENT_V2_FRAME {
+        return;
+    }
+    let token = unsafe { event.payload.frame.token };
+    assert_eq!(
+        xsv_buffer_done_v2(instance, token, BUFFER_PRESENTED, -1),
+        0,
+        "frame lease settles"
+    );
+}
+
 fn next_v2(instance: *mut XsvInstance) -> Option<XsvEventV2> {
     let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
     event.header.size = std::mem::size_of::<XsvEventV2>() as u32;
     event.header.abi_version = 2;
     let code = xsv_next_event_v2(instance, &mut event);
     if code == 0 {
+        settle_frame(instance, &event);
         Some(event)
     } else {
         assert_eq!(code, 1, "unexpected next_event_v2 status {code}");
@@ -568,7 +584,7 @@ fn config_bounds__reject_negative_cases_without_instance() {
     ));
     cases.push((
         "unsupported profile",
-        Box::new(|c| c.enabled_profiles = 1 << 2),
+        Box::new(|c| c.enabled_profiles = 1 << 3),
     ));
     for (name, mutate) in cases {
         let mut config = base;
@@ -576,6 +592,13 @@ fn config_bounds__reject_negative_cases_without_instance() {
         let code = try_create(&config).expect_err(name);
         assert_eq!(code, 3, "{name}: expected XSV_V2_INVALID");
     }
+    // X04's `render_argb` and `shm_fd` profiles are implemented: creation
+    // succeeds and the instance keeps both the RENDER and MIT-SHM request
+    // sets the profile depends on.
+    let mut argb = base;
+    argb.enabled_profiles = (1 << 2) | (1 << 8);
+    let instance = create(&argb);
+    teardown(instance);
     // Wrong size/version and a malformed format entry are also invalid.
     let mut short = base;
     short.size = (CONFIG_V2_ABI_BYTES as u32) - 1;
@@ -2199,4 +2222,216 @@ fn output_overflow__disconnects_the_slow_client_from_another_connection() {
     let reply = read_reply(&mut healthy, ByteOrder::Little).expect("healthy reply");
     assert_eq!(geometry(ByteOrder::Little, &reply).2, 320);
     teardown(instance);
+}
+
+// ---------------------------------------------------- X04 software frames
+
+/// `H = offsetof(xsv_event_v2, payload)` of the public record.
+const EVENT_H: usize = EVENT_V2_PAYLOAD_OFFSET;
+/// `M = H + sizeof(xsv_frame_descriptor_v2)`.
+const EVENT_M: usize = EVENT_V2_PAYLOAD_OFFSET + FRAME_DESCRIPTOR_V2_BYTES;
+
+#[test]
+fn payload_bytes__covers_every_event_tag() {
+    assert_eq!(v2_payload_bytes(EVENT_V2_WINDOW_REQUEST), Some(80));
+    assert_eq!(v2_payload_bytes(EVENT_V2_WINDOW_CLOSE_REQUEST), Some(56));
+    assert_eq!(v2_payload_bytes(EVENT_V2_SURFACE_UPSERT), Some(72));
+    assert_eq!(v2_payload_bytes(EVENT_V2_SURFACE_HIDE), Some(0));
+    assert_eq!(v2_payload_bytes(EVENT_V2_SURFACE_DESTROY), Some(0));
+    assert_eq!(v2_payload_bytes(EVENT_V2_FRAME), Some(64));
+    assert_eq!(
+        v2_payload_bytes(EVENT_V2_BUFFER),
+        Some(BUFFER_DESCRIPTOR_V2_BYTES)
+    );
+    assert_eq!(v2_payload_bytes(0), None);
+    assert_eq!(v2_payload_bytes(10), None);
+    // A missing record or instance is rejected before anything is touched.
+    assert_eq!(
+        xsv_next_event_v2(std::ptr::null_mut(), std::ptr::null_mut()),
+        V2_INVALID
+    );
+    assert_eq!(
+        xsv_buffer_done_v2(std::ptr::null_mut(), 1, BUFFER_PRESENTED, -1),
+        V2_INVALID
+    );
+    // A v1 instance rejects the v2 return entry and consumes nothing.
+    let cookie = COOKIE;
+    let v1 = {
+        let mut config: XsvConfig = unsafe { std::mem::zeroed() };
+        config.v1.size = CONFIG_V1_BYTES as u32;
+        config.v1.abi_version = 1;
+        config.v1.root_width = 64;
+        config.v1.root_height = 64;
+        config.v1.max_clients = 1;
+        config.v1.max_request_units = 4096;
+        config.v1.max_pixmap_bytes = 1 << 20;
+        config.v1.max_surfaces = 8;
+        config.v1.frame_credit = 1;
+        config.v1.max_leases = 4;
+        config.v1.max_queued_input = 4;
+        config.v1.max_output_bytes = 1 << 16;
+        config.v1.cookie = cookie.as_ptr();
+        config.v1.cookie_len = cookie.len() as u32;
+        let mut out: *mut XsvInstance = std::ptr::null_mut();
+        assert_eq!(xsv_create(&config, &mut out), 0, "v1 create");
+        out
+    };
+    assert_eq!(
+        xsv_buffer_done_v2(v1, 0, BUFFER_PRESENTED, -1),
+        V2_INVALID,
+        "a v2 return on a v1 instance is INVALID"
+    );
+    assert_eq!(xsv_stop(v1), 0, "stop");
+    assert_eq!(xsv_destroy(v1), 0, "destroy");
+}
+
+/// Read one v2 event with an explicit capacity.
+fn next_with_capacity(instance: *mut XsvInstance, capacity: usize) -> (u32, XsvEventV2) {
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = capacity as u32;
+    event.header.abi_version = 2;
+    let code = xsv_next_event_v2(instance, &mut event);
+    (code, event)
+}
+
+#[test]
+fn software_frame__capacity_lease_and_teardown_matrix() {
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_RENDER_ARGB;
+    let instance = create(&config);
+    let (mut app, base) = open_app(instance, ROLE_APPLICATION, ByteOrder::Little, cookie, false)
+        .expect("application setup");
+    let window = base | 1;
+    send(
+        &mut app,
+        &create_window_request(
+            ByteOrder::Little,
+            window,
+            xserver_core::setup::ROOT_WINDOW,
+            0,
+            0,
+            24,
+            24,
+            0,
+        ),
+    );
+    send(&mut app, &map_request(ByteOrder::Little, window));
+    pump(instance);
+
+    // The mapping notification precedes the frame.
+    let upsert = next_v2(instance).expect("upsert");
+    assert_eq!(
+        upsert.header.tag,
+        xserver_core::wm::EVENT_TAG_SURFACE_UPSERT
+    );
+    let frame_at_head = instance;
+    let (code, record) = next_with_capacity(frame_at_head, EVENT_H - 1);
+    assert_eq!(code, V2_INVALID, "a record below H is INVALID");
+    assert_eq!(record.header.size, (EVENT_H - 1) as u32, "record preserved");
+    let (code, record) = next_with_capacity(frame_at_head, EVENT_M - 1);
+    assert_eq!(code, V2_LIMIT, "a capacity below M is LIMIT");
+    assert_eq!(record.header.size, (EVENT_M - 1) as u32, "record preserved");
+    let (code, record) = next_with_capacity(frame_at_head, EVENT_M);
+    assert_eq!(code, V2_OK, "a capacity of M delivers the frame");
+    assert_eq!(record.header.tag, EVENT_V2_FRAME);
+    assert_eq!(record.header.flags, 0);
+    assert_eq!(record.header.request_id, 0);
+    assert_eq!(record.header.status, V2_OK);
+    assert_eq!(record.header.fd_count, 0);
+    let raw = unsafe { record.payload.frame };
+    assert_eq!(raw.size, FRAME_DESCRIPTOR_V2_BYTES as u32);
+    assert_eq!(raw.abi_version, 2);
+    assert_eq!(raw.width, 24);
+    assert_eq!(raw.height, 24);
+    assert_eq!(raw.stride_bytes, 96);
+    assert_eq!(raw.byte_len, 24 * 24 * 4);
+    assert_eq!(raw.format, 1, "a depth-24 surface uses BGRX8888");
+    assert!(!raw.pixels.is_null(), "the snapshot has readable pixels");
+    assert!(raw.damage_count >= 1, "the first frame damages the surface");
+    let token = raw.token;
+    assert_ne!(token, 0, "the token is nonzero");
+
+    // A fenced settle is invalid and keeps the lease; the settle is once.
+    let (fd_a, fd_b) = UnixStream::pair().expect("socketpair");
+    let raw_fd = {
+        use std::os::unix::io::IntoRawFd;
+        fd_a.into_raw_fd()
+    };
+    assert_eq!(
+        xsv_buffer_done_v2(instance, token, BUFFER_PRESENTED, raw_fd),
+        V2_INVALID,
+        "a fenced FRAME settle is INVALID"
+    );
+    assert_eq!(
+        xsv_buffer_done_v2(instance, token, BUFFER_PRESENTED, -1),
+        V2_OK,
+        "the active lease settles"
+    );
+    assert_eq!(
+        xsv_buffer_done_v2(instance, token, BUFFER_PRESENTED, -1),
+        xserver_core::wm::V2_NOT_FOUND,
+        "a settled token is not found again"
+    );
+    assert_eq!(
+        xsv_buffer_done_v2(instance, token, 9, -1),
+        V2_INVALID,
+        "an unknown outcome is INVALID"
+    );
+    assert_eq!(
+        xsv_frame_done(instance, token, 1),
+        3,
+        "the v1 entry rejects a v2 instance"
+    );
+    drop(fd_b);
+    // SAFETY: the descriptor came from `into_raw_fd` above and is not reused.
+    unsafe { <UnixStream as std::os::unix::io::FromRawFd>::from_raw_fd(raw_fd) };
+
+    // A delivered lease delays destroy; teardown retires it once.  A remap
+    // sends a fresh `SURFACE_UPSERT` and a full-damage first frame.
+    let _ = next_v2(instance);
+    send(
+        &mut app,
+        &wire_request(
+            ByteOrder::Little,
+            10,
+            0,
+            &u32_bytes(ByteOrder::Little, window),
+        ),
+    );
+    pump(instance);
+    let _ = next_v2(instance);
+    let _ = next_v2(instance);
+    send(&mut app, &map_request(ByteOrder::Little, window));
+    pump(instance);
+    // `next_v2` settles what it reads, so the held lease needs the raw read.
+    let mut held = 0u64;
+    loop {
+        let (code, event) = next_with_capacity(instance, std::mem::size_of::<XsvEventV2>());
+        assert_eq!(code, V2_OK, "the remap streams events");
+        if event.header.tag == EVENT_V2_FRAME {
+            held = unsafe { event.payload.frame.token };
+            break;
+        }
+    }
+    assert_ne!(held, 0, "the remap delivers a frame");
+    pump(instance);
+    let _ = next_v2(instance);
+    assert_eq!(xsv_stop(instance), 0, "stop");
+    assert_eq!(
+        xsv_destroy(instance),
+        4,
+        "an outstanding lease reports BUSY"
+    );
+    assert_eq!(
+        xsv_buffer_done_v2(instance, held, BUFFER_DROPPED, -1),
+        xserver_core::wm::V2_STALE,
+        "a retired lease settles as STALE"
+    );
+    assert_eq!(
+        xsv_buffer_done_v2(instance, held, BUFFER_DROPPED, -1),
+        xserver_core::wm::V2_NOT_FOUND,
+        "the retired lease settles once"
+    );
+    assert_eq!(xsv_destroy(instance), 0, "destroy after settlement");
 }

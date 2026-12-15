@@ -360,6 +360,7 @@ fn client_window(owner: ClientId, id: u32, parent: u32) -> crate::server::Window
         height: 4,
         border_width: 0,
         depth: 24,
+        visual: crate::setup::ROOT_VISUAL,
         input_only: false,
         mapped: true,
         override_redirect: false,

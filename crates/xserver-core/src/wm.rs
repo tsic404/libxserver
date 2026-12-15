@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use xserver_wire::ByteOrder;
@@ -32,6 +33,7 @@ pub const EVENT_TAG_WINDOW_CLOSE_REQUEST: u32 = 2;
 pub const EVENT_TAG_SURFACE_UPSERT: u32 = 5;
 pub const EVENT_TAG_SURFACE_HIDE: u32 = 6;
 pub const EVENT_TAG_SURFACE_DESTROY: u32 = 7;
+pub const EVENT_TAG_FRAME: u32 = 9;
 
 /// `xsv_window_request_v2.request_kind` values.
 pub const REQUEST_KIND_MAP: u32 = 1;
@@ -89,6 +91,33 @@ pub struct WindowCloseRequest {
     pub monotonic_ns: u64,
 }
 
+/// One delivered software snapshot of a top-level surface subtree
+/// (C-X04-FRAME).  `pixels` is shared so a queued frame is never copied; the
+/// delivered lease keeps the same buffer until its token is returned.
+#[derive(Clone, Debug)]
+pub struct SoftwareFrame {
+    pub instance_generation: u64,
+    pub surface: u64,
+    pub xid: u32,
+    pub window_generation: u64,
+    pub frame_sequence: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub byte_len: u64,
+    pub token: u64,
+    pub pixels: Arc<Vec<u8>>,
+    pub damage: Vec<crate::host::Damage>,
+}
+
+impl SoftwareFrame {
+    /// Byte length of this snapshot, the readable span behind `pixels`.
+    pub fn pixel_bytes(&self) -> usize {
+        self.pixels.len()
+    }
+}
+
 /// One queued event for the ABI major 2 stream.
 #[derive(Clone, Debug)]
 pub enum V2Event {
@@ -119,6 +148,20 @@ pub enum V2Event {
         xid: u32,
         window_generation: u64,
     },
+    Frame(SoftwareFrame),
+}
+
+/// One lifecycle notification collected by an open transaction, with the
+/// ordering key the batch needs: `HIDE`/`DESTROY` first in pre-commit stacking
+/// order, then `UPSERT` in post-commit stacking order, ties by XID
+/// (C-V2-LIFECYCLE).
+#[derive(Clone, Debug)]
+pub struct PendingLifecycle {
+    pub rank: u8,
+    pub stacking: u32,
+    pub xid: u32,
+    pub surface: u64,
+    pub event: V2Event,
 }
 
 /// One dequeued candidate with its instance event sequence and timestamp.
@@ -155,6 +198,16 @@ pub struct WmState {
     pub instance_generation: u64,
     pub xwm: Option<ClientId>,
     pub events: VecDeque<QueuedV2Event>,
+    /// Remainder of the last committed lifecycle transaction: committed
+    /// notifications the queue had no room for (C-V2-LIFECYCLE `S`).  At most
+    /// one batch waits here, which bounds it by `2 * max_windows`.
+    pub backlog: VecDeque<QueuedV2Event>,
+    /// Notifications collected while one X11 transaction is committing.
+    pub transaction: Option<Vec<PendingLifecycle>>,
+    /// Root stacking order captured when the transaction opened: a retired
+    /// identity is ranked by the order the host last saw, not by a cache
+    /// (C-V2-LIFECYCLE ordering).
+    pub pre_stack: Option<Vec<u32>>,
     next_request_id: u64,
     next_event_sequence: u64,
     pending: BTreeMap<u64, PendingRequest>,
@@ -170,6 +223,9 @@ impl WmState {
             instance_generation: NEXT_INSTANCE_GENERATION.fetch_add(1, Ordering::Relaxed),
             xwm: None,
             events: VecDeque::new(),
+            backlog: VecDeque::new(),
+            transaction: None,
+            pre_stack: None,
             next_request_id: 1,
             next_event_sequence: 1,
             pending: BTreeMap::new(),
@@ -245,6 +301,11 @@ impl Server {
         if self.wm.events.len() >= self.host.limits.max_pending_events {
             return false;
         }
+        self.push_v2_event_unchecked(event);
+        true
+    }
+
+    fn push_v2_event_unchecked(&mut self, event: V2Event) {
         let sequence = self.wm.next_event_sequence;
         self.wm.next_event_sequence = sequence.wrapping_add(1);
         let monotonic_ns = self.wm.now_ns();
@@ -253,15 +314,422 @@ impl Server {
             monotonic_ns,
             event,
         });
+    }
+
+    /// Record one lifecycle notification.  Inside an open transaction it is
+    /// collected (one per identity, newest wins) and committed atomically;
+    /// outside one it is a committed notification of its own (teardown paths).
+    pub(crate) fn push_v2_lifecycle(&mut self, event: V2Event) -> bool {
+        let surface = match &event {
+            V2Event::SurfaceUpsert { surface, .. }
+            | V2Event::SurfaceHide { surface, .. }
+            | V2Event::SurfaceDestroy { surface, .. } => *surface,
+            _ => return self.push_v2_event(event),
+        };
+        let entry = self.lifecycle_entry(surface, event);
+        match self.wm.transaction.as_mut() {
+            Some(pending) => {
+                match pending.iter_mut().find(|queued| queued.surface == surface) {
+                    Some(slot) => *slot = entry,
+                    None => pending.push(entry),
+                }
+                true
+            }
+            None => {
+                self.commit_lifecycle(entry);
+                true
+            }
+        }
+    }
+
+    /// Ordering key of one notification: `HIDE`/`DESTROY` (rank 0) before
+    /// `UPSERT` (rank 1); hidden identities keep the stacking index of their
+    /// last export, `UPSERT` uses the committed one; ties by XID.
+    fn lifecycle_entry(&self, surface: u64, event: V2Event) -> PendingLifecycle {
+        let id = crate::host::SurfaceId(surface);
+        let (rank, stacking, xid) = match &event {
+            V2Event::SurfaceUpsert { stacking, xid, .. } => (1, *stacking, *xid),
+            V2Event::SurfaceHide { xid, .. } | V2Event::SurfaceDestroy { xid, .. } => (
+                0,
+                self.wm
+                    .pre_stack
+                    .as_ref()
+                    .and_then(|stack| stack.iter().position(|child| child == xid))
+                    .map(|position| position as u32)
+                    .or_else(|| self.host.surfaces.get(&id).map(|record| record.stacking))
+                    .unwrap_or(0),
+                *xid,
+            ),
+            _ => (2, 0, 0),
+        };
+        PendingLifecycle {
+            rank,
+            stacking,
+            xid,
+            surface,
+            event,
+        }
+    }
+
+    /// Append one committed notification: the queue takes what fits, the rest
+    /// waits in this transaction's backlog (C-V2-LIFECYCLE capacity).
+    fn commit_lifecycle(&mut self, entry: PendingLifecycle) {
+        let sequence = self.wm.next_event_sequence;
+        self.wm.next_event_sequence = sequence.wrapping_add(1);
+        let monotonic_ns = self.wm.now_ns();
+        let queued = QueuedV2Event {
+            sequence,
+            monotonic_ns,
+            event: entry.event,
+        };
+        if self.wm.events.len() < self.host.limits.max_pending_events && self.wm.backlog.is_empty()
+        {
+            self.wm.events.push_back(queued);
+        } else {
+            self.wm.backlog.push_back(queued);
+        }
+    }
+
+    // ----------------------------------------------- C-V2-LIFECYCLE storage
+
+    /// `Q`: events a legal read can dequeue right now.
+    pub(crate) fn dequeueable_events(&self) -> usize {
+        self.wm.events.len()
+    }
+
+    /// `S`: the committed batch remainder waiting for queue room.
+    pub(crate) fn backlog_events(&self) -> usize {
+        self.wm.backlog.len()
+    }
+
+    /// Opcodes that commit window-tree state and therefore produce lifecycle
+    /// notifications (C-V2-LIFECYCLE).  `CirculateWindow` and the two
+    /// subwindow families restack or rewrite whole subtrees, so they need the
+    /// same reservation as their single-window counterparts.
+    pub(crate) fn is_lifecycle_opcode(opcode: u8) -> bool {
+        matches!(opcode, 1 | 4 | 5 | 7 | 8 | 9 | 10 | 11 | 12 | 13)
+    }
+
+    pub(crate) fn subtree_surfaces(&self, xid: u32, out: &mut Vec<u64>) {
+        let Some(window) = self.windows.get(&xid) else {
+            return;
+        };
+        if let Some(surface) = window.surface {
+            out.push(surface.0);
+        }
+        let children = window.children.clone();
+        for child in children {
+            self.subtree_surfaces(child, out);
+        }
+    }
+
+    pub(crate) fn parent_surfaces(&self, xid: u32, out: &mut Vec<u64>) {
+        let Some(parent) = self.windows.get(&xid).map(|window| window.parent) else {
+            return;
+        };
+        for child in self
+            .windows
+            .get(&parent)
+            .map(|window| window.children.clone())
+            .unwrap_or_default()
+        {
+            self.subtree_surfaces(child, out);
+        }
+    }
+
+    /// Surfaces one window identity can notify: its own subtree, plus its
+    /// siblings when the change can shift their stacking index.
+    pub(crate) fn surfaces_around(&self, xid: u32, with_stacking: bool) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.subtree_surfaces(xid, &mut out);
+        if with_stacking {
+            self.parent_surfaces(xid, &mut out);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Surfaces a window-tree request may notify before it runs.  A frame of
+    /// any other Surface is not capacity this transaction frees.
+    pub(crate) fn lifecycle_surfaces(&self, frame: &[u8], order: ByteOrder) -> Vec<u64> {
+        let word = |offset: usize| -> Option<u32> {
+            let bytes = frame.get(offset..offset + 4)?;
+            Some(match order {
+                ByteOrder::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                ByteOrder::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            })
+        };
+        let opcode = frame.first().copied().unwrap_or(0);
+        let mut out = Vec::new();
+        match opcode {
+            // CreateWindow notifies nothing that is already exported.
+            1 => {}
+            // DestroyWindow / MapWindow / UnmapWindow: the whole subtree.
+            4 | 8 | 10 => {
+                if let Some(xid) = word(4) {
+                    self.subtree_surfaces(xid, &mut out);
+                }
+            }
+            // DestroySubwindows / MapSubwindows / UnmapSubwindows: the
+            // children's subtrees.
+            5 | 9 | 11 => {
+                if let Some(xid) = word(4) {
+                    for child in self
+                        .windows
+                        .get(&xid)
+                        .map(|window| window.children.clone())
+                        .unwrap_or_default()
+                    {
+                        self.subtree_surfaces(child, &mut out);
+                    }
+                }
+            }
+            // ReparentWindow moves the subtree between two stacking lists.
+            7 => {
+                if let Some(xid) = word(4) {
+                    self.subtree_surfaces(xid, &mut out);
+                    self.parent_surfaces(xid, &mut out);
+                }
+                if let Some(parent) = word(8) {
+                    for child in self
+                        .windows
+                        .get(&parent)
+                        .map(|window| window.children.clone())
+                        .unwrap_or_default()
+                    {
+                        self.subtree_surfaces(child, &mut out);
+                    }
+                }
+            }
+            // ConfigureWindow restacks the window's siblings only when the
+            // value mask carries stack mode or sibling.
+            12 => {
+                // The value mask is a `CARD16` at offset 8; it must be read in
+                // the request's own byte order in both endiannesses.
+                let mask = frame.get(8..10).map(|bytes| match order {
+                    ByteOrder::Little => u16::from_le_bytes([bytes[0], bytes[1]]),
+                    ByteOrder::Big => u16::from_be_bytes([bytes[0], bytes[1]]),
+                });
+                let stacking = mask
+                    .map(|mask| mask & ((1 << 5) | (1 << 6)) != 0)
+                    .unwrap_or(false);
+                if let Some(xid) = word(4) {
+                    self.subtree_surfaces(xid, &mut out);
+                    if stacking {
+                        self.parent_surfaces(xid, &mut out);
+                    }
+                }
+            }
+            // CirculateWindow reorders the window's children.
+            13 => {
+                if let Some(xid) = word(4) {
+                    for child in self
+                        .windows
+                        .get(&xid)
+                        .map(|window| window.children.clone())
+                        .unwrap_or_default()
+                    {
+                        self.subtree_surfaces(child, &mut out);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether a lifecycle-producing transaction may commit.  One batch's
+    /// remainder may wait at a time, so a new lifecycle transaction is held
+    /// back until the host has drained it (C-V2-LIFECYCLE back-pressure).
+    pub(crate) fn lifecycle_admission_open(&self) -> bool {
+        self.lifecycle_admission_open_for(&[])
+    }
+
+    /// Admission against one transaction's affected Surfaces: queued frames of
+    /// those identities are freed by the commit itself, so they count as room;
+    /// a frame of any other Surface does not.
+    pub(crate) fn lifecycle_admission_open_for(&self, affected: &[u64]) -> bool {
+        if !self.wm.backlog.is_empty() || self.wm.transaction.is_some() {
+            return false;
+        }
+        let freed = self
+            .wm
+            .events
+            .iter()
+            .filter(|queued| match &queued.event {
+                V2Event::Frame(frame) => affected.contains(&frame.surface),
+                _ => false,
+            })
+            .count();
+        self.wm.events.len().saturating_sub(freed) < self.host.limits.max_pending_events
+    }
+
+    /// Open one window-tree transaction.  The caller validates the request
+    /// first and, when this refuses, leaves the request in the connection's
+    /// input order instead of applying part of it.
+    pub(crate) fn begin_lifecycle_transaction(&mut self, affected: &[u64]) -> bool {
+        if !self.lifecycle_admission_open_for(affected) {
+            return false;
+        }
+        self.wm.transaction = Some(Vec::new());
+        // The pre-commit stacking order is what a retired identity is ordered
+        // by, so it is captured before the request rewrites the tree.
+        self.wm.pre_stack = self
+            .windows
+            .get(&self.root)
+            .map(|window| window.children.clone());
         true
     }
 
-    pub fn peek_v2_event(&self) -> Option<QueuedV2Event> {
+    /// Drop an open transaction without committing it (a rejected request).
+    pub(crate) fn abandon_lifecycle_transaction(&mut self) {
+        self.wm.transaction = None;
+        self.wm.pre_stack = None;
+    }
+
+    /// Commit the collected notifications atomically: drop the frames they
+    /// invalidate, fill the queue in batch order, keep the remainder as this
+    /// transaction's backlog, then repaint what is visible again.
+    pub(crate) fn commit_lifecycle_transaction(&mut self) {
+        let Some(mut pending) = self.wm.transaction.take() else {
+            return;
+        };
+        let _ = self.wm.pre_stack.take();
+        pending.sort_by_key(|entry| (entry.rank, entry.stacking, entry.xid));
+        // A queued snapshot of an affected identity no longer matches its new
+        // notification, so no affected frame is delivered; freeing all of them
+        // first is what gives the whole batch its room.
+        for entry in &pending {
+            self.drop_queued_frames(entry.surface);
+        }
+        for entry in pending {
+            self.commit_lifecycle(entry);
+        }
+        if self.abi_major == 2 {
+            self.retry_pending_frames();
+        }
+    }
+
+    /// Drop the undelivered frames of one Surface, releasing their pool charge.
+    fn drop_queued_frames(&mut self, surface: u64) {
+        let mut dropped = Vec::new();
+        self.wm.events.retain(|queued| match &queued.event {
+            V2Event::Frame(frame) if frame.surface == surface => {
+                dropped.push(frame.pixel_bytes());
+                false
+            }
+            _ => true,
+        });
+        for bytes in dropped {
+            self.host
+                .release_v2_frame(crate::host::SurfaceId(surface), bytes);
+        }
+    }
+
+    /// Backfill the queue from the committed backlog, in order and ahead of any
+    /// new event, leaving the queued events in place (C-V2-LIFECYCLE dequeue).
+    pub(crate) fn flush_lifecycle_backlog(&mut self) {
+        while self.wm.events.len() < self.host.limits.max_pending_events {
+            let Some(next) = self.wm.backlog.pop_front() else {
+                break;
+            };
+            self.wm.events.push_back(next);
+        }
+    }
+
+    /// Whether the backend still owes the host committed notifications.
+    pub(crate) fn lifecycle_work_pending(&self) -> bool {
+        !self.wm.backlog.is_empty()
+    }
+
+    /// Drop one undelivered software frame to make room for a lifecycle
+    /// notification; its reservation leaves the frame pool and its damage
+    /// returns to the surface so a later snapshot still covers it.
+    fn evict_queued_frame(&mut self) -> bool {
+        let Some(index) = self
+            .wm
+            .events
+            .iter()
+            .rposition(|queued| matches!(queued.event, V2Event::Frame(_)))
+        else {
+            return false;
+        };
+        let Some(queued) = self.wm.events.remove(index) else {
+            return false;
+        };
+        if let V2Event::Frame(frame) = queued.event {
+            let surface = crate::host::SurfaceId(frame.surface);
+            self.host.release_v2_frame(surface, frame.pixel_bytes());
+            self.restore_damage(surface, frame.damage);
+        }
+        true
+    }
+
+    /// Drop the committed backlog with the instance; only `xsv_stop` or a
+    /// `XSV_FATAL` termination may do this (C-19, C-V2-LIFECYCLE termination).
+    pub(crate) fn clear_pending_lifecycle(&mut self) {
+        self.wm.backlog.clear();
+        self.wm.transaction = None;
+    }
+
+    pub fn peek_v2_event(&mut self) -> Option<QueuedV2Event> {
+        self.flush_lifecycle_backlog();
         self.wm.events.front().cloned()
     }
 
+    /// Dequeue the head event.  A `FRAME` becomes a delivered lease here, so
+    /// the pixel pointer keeps pointing at the same buffer until the token
+    /// returns (C-X04-FRAME).
     pub fn pop_v2_event(&mut self) -> Option<QueuedV2Event> {
-        self.wm.events.pop_front()
+        let event = self.wm.events.pop_front()?;
+        // Delivery state first: a dequeued `UPSERT` is what makes the
+        // generation's frames admissible (C-X04-FRAME).
+        match &event.event {
+            V2Event::SurfaceUpsert { surface, .. } => {
+                if let Some(record) = self
+                    .host
+                    .surfaces
+                    .get_mut(&crate::host::SurfaceId(*surface))
+                {
+                    record.announced = true;
+                }
+            }
+            V2Event::SurfaceHide { surface, .. } | V2Event::SurfaceDestroy { surface, .. } => {
+                if let Some(record) = self
+                    .host
+                    .surfaces
+                    .get_mut(&crate::host::SurfaceId(*surface))
+                {
+                    record.announced = false;
+                }
+            }
+            _ => {}
+        }
+        if self.abi_major == 2 {
+            // A freed slot is the host's permission to commit what the backlog
+            // and the paused connections still owe (C-V2-LIFECYCLE).  The slot
+            // goes to that work first: a retried frame would take it back and
+            // starve the committed batch.
+            let waiting = self.lifecycle_work_waiting();
+            self.flush_lifecycle_backlog();
+            self.resume_lifecycle_work();
+            if !waiting {
+                self.retry_pending_frames();
+            }
+        }
+        if let V2Event::Frame(frame) = &event.event {
+            let surface = crate::host::SurfaceId(frame.surface);
+            self.host.deliver_v2_frame(
+                surface,
+                frame.token,
+                frame.pixels.clone(),
+                frame.damage.clone(),
+            );
+        }
+        Some(event)
     }
 
     /// Enqueue one policy request for a managed window.  Returns the request
@@ -410,6 +878,61 @@ impl Server {
         if pending_window_generation != result.window_generation || pending_xid != result.xid {
             return V2_STALE;
         }
+        // A host decision that commits window-tree state is a lifecycle
+        // transaction.  While a committed batch is still waiting, the decision
+        // reports LIMIT and keeps the request pending; the host retries with the
+        // same record after draining (C-V2-LIFECYCLE back-pressure).
+        if result.decision == 1
+            && matches!(
+                self.wm
+                    .pending
+                    .get(&result.request_id)
+                    .map(|pending| pending.request.request_kind),
+                Some(REQUEST_KIND_MAP)
+                    | Some(REQUEST_KIND_CONFIGURE)
+                    | Some(REQUEST_KIND_EWMH_STATE)
+            )
+            && !self.lifecycle_admission_open_for(&self.surfaces_around(
+                result.xid,
+                matches!(
+                    self.wm
+                        .pending
+                        .get(&result.request_id)
+                        .map(|pending| pending.request.request_kind),
+                    Some(REQUEST_KIND_CONFIGURE)
+                ),
+            ))
+        {
+            return V2_LIMIT;
+        }
+        // An accepted decision that would exceed the instance's pixel budget
+        // returns LIMIT and keeps the request pending, so the host can retry
+        // with a fitting geometry (X04 frame storage).
+        if result.decision == 1
+            && matches!(
+                self.wm
+                    .pending
+                    .get(&result.request_id)
+                    .map(|pending| pending.request.request_kind),
+                Some(REQUEST_KIND_MAP) | Some(REQUEST_KIND_CONFIGURE)
+            )
+        {
+            let current = self
+                .windows
+                .get(&result.xid)
+                .map(|window| window.width as usize * window.height as usize * 4)
+                .unwrap_or(0);
+            let wanted = result.width as usize * result.height as usize * 4;
+            let ledger = self
+                .retained_bytes_used
+                .saturating_sub(current)
+                .saturating_add(wanted);
+            if wanted > self.host.limits.max_pixmap_bytes
+                || ledger > self.host.limits.max_pixmap_bytes
+            {
+                return V2_LIMIT;
+            }
+        }
         let pending = self.wm.pending.remove(&result.request_id).expect("pending");
         // A window destroyed or recreated since the request makes it stale.
         let live_identity = self.windows.get(&result.xid).map(|window| window.identity);
@@ -435,10 +958,17 @@ impl Server {
                 stale: false,
             },
         );
+        let transaction = self.begin_lifecycle_transaction(&self.surfaces_around(
+            result.xid,
+            pending.request.request_kind == REQUEST_KIND_CONFIGURE,
+        ));
         if result.decision == 0 {
             self.reject_window_request(&pending, result);
         } else {
             self.accept_window_request(&pending, result);
+        }
+        if transaction {
+            self.commit_lifecycle_transaction();
         }
         V2_OK
     }
@@ -616,7 +1146,12 @@ impl Server {
         self.cancel_requests_for_window(xid);
         if self.abi_major == 2 {
             if let Some(surface) = surface {
-                self.push_v2_event(V2Event::SurfaceDestroy {
+                let surface_id = crate::host::SurfaceId(surface);
+                if let Some(record) = self.host.surfaces.get_mut(&surface_id) {
+                    record.announced = false;
+                }
+                self.host.drop_idle_cache(surface_id);
+                self.push_v2_lifecycle(V2Event::SurfaceDestroy {
                     instance_generation: self.wm.instance_generation,
                     surface,
                     xid,
@@ -671,7 +1206,13 @@ impl Server {
         } else {
             0
         };
-        self.push_v2_event(V2Event::SurfaceUpsert {
+        if let Some(record) = self.host.surfaces.get_mut(&crate::host::SurfaceId(surface)) {
+            // Announced means "the host already dequeued this generation's
+            // UPSERT"; the notification committed now may still sit in the
+            // queue or the backlog (C-V2-LIFECYCLE).
+            record.announced = false;
+        }
+        self.push_v2_lifecycle(V2Event::SurfaceUpsert {
             instance_generation: self.wm.instance_generation,
             surface,
             xid,
@@ -696,7 +1237,10 @@ impl Server {
             .get(&xid)
             .map(|window| window.identity)
             .unwrap_or(0);
-        self.push_v2_event(V2Event::SurfaceHide {
+        if let Some(record) = self.host.surfaces.get_mut(&crate::host::SurfaceId(surface)) {
+            record.announced = false;
+        }
+        self.push_v2_lifecycle(V2Event::SurfaceHide {
             instance_generation: self.wm.instance_generation,
             surface,
             xid,
@@ -942,5 +1486,183 @@ impl Server {
             .filter(|context| context.owner == id)
             .count();
         count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v2_server(max_pending_events: usize, max_windows: usize) -> Server {
+        let mut config = crate::server::ServerConfig::new(b"wm-queue".to_vec());
+        config.abi_major = 2;
+        config.embedded = true;
+        config.limits.max_pending_events = max_pending_events;
+        config.max_windows = max_windows;
+        Server::new(config).expect("v2 instance")
+    }
+
+    fn upsert(surface: u64, stacking: u32, xid: u32) -> V2Event {
+        V2Event::SurfaceUpsert {
+            instance_generation: 1,
+            surface,
+            xid,
+            window_generation: 1,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            stacking,
+            flags: 0,
+            transient: None,
+        }
+    }
+
+    fn hide(surface: u64, xid: u32) -> V2Event {
+        V2Event::SurfaceHide {
+            instance_generation: 1,
+            surface,
+            xid,
+            window_generation: 1,
+        }
+    }
+
+    fn destroy(surface: u64, xid: u32) -> V2Event {
+        V2Event::SurfaceDestroy {
+            instance_generation: 1,
+            surface,
+            xid,
+            window_generation: 1,
+        }
+    }
+
+    fn deliver_one(server: &mut Server) -> V2Event {
+        server.pop_v2_event().expect("a committed event").event
+    }
+
+    /// A batch larger than the queue commits atomically: the queue takes `N`,
+    /// the ordered remainder waits in the backlog, and `Q + S` stays inside
+    /// `N + 2W` (C-V2-LIFECYCLE capacity).
+    #[test]
+    fn lifecycle__batch_remainder_waits_in_the_backlog_and_drains_in_order() {
+        let mut server = v2_server(1, 8);
+        assert!(server.begin_lifecycle_transaction(&[]));
+        let order = [9u32, 3, 7, 1, 5, 2];
+        for (index, xid) in order.iter().enumerate() {
+            server.push_v2_lifecycle(destroy(index as u64 + 1, *xid));
+        }
+        server.commit_lifecycle_transaction();
+        assert_eq!(server.dequeueable_events(), 1, "Q is the queue bound");
+        assert_eq!(server.backlog_events(), 5, "S holds the batch remainder");
+        let n = server.host.limits.max_pending_events;
+        let w = server.max_windows;
+        assert!(server.dequeueable_events() <= n);
+        assert!(server.backlog_events() <= 2 * w);
+        assert!(server.dequeueable_events() + server.backlog_events() <= n + 2 * w);
+        // Ties by XID: ascending delivery order, one read at a time.
+        for xid in [1u32, 2, 3, 5, 7, 9] {
+            match deliver_one(&mut server) {
+                V2Event::SurfaceDestroy { xid: delivered, .. } => assert_eq!(delivered, xid),
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(server.dequeueable_events() <= n);
+            assert!(server.dequeueable_events() + server.backlog_events() <= n + 2 * w);
+        }
+        assert_eq!(server.backlog_events(), 0);
+        assert!(server.peek_v2_event().is_none());
+    }
+
+    /// A transaction reserves its whole batch before committing: a full queue
+    /// with no droppable frame holds it back, a batch with one free slot puts
+    /// its remainder in the backlog, and no identity is counted twice
+    /// (C-V2-LIFECYCLE capacity).
+    #[test]
+    fn lifecycle__a_waiting_batch_holds_back_the_next_transaction() {
+        let mut server = v2_server(1, 8);
+        assert!(server.begin_lifecycle_transaction(&[]));
+        server.push_v2_lifecycle(upsert(1, 0, 10));
+        server.push_v2_lifecycle(upsert(2, 1, 11));
+        server.commit_lifecycle_transaction();
+        assert_eq!(server.dequeueable_events(), 1);
+        assert_eq!(server.backlog_events(), 1, "one batch remainder, not two");
+        // The remainder owns the next slot and the queue is full: a further
+        // transaction has no room and must not commit.
+        assert!(!server.begin_lifecycle_transaction(&[]));
+        assert!(!server.lifecycle_admission_open());
+        let first = deliver_one(&mut server);
+        assert!(matches!(first, V2Event::SurfaceUpsert { surface: 1, .. }));
+        assert_eq!(server.backlog_events(), 0, "the backlog backfills the slot");
+        assert_eq!(server.dequeueable_events(), 1);
+        assert!(
+            !server.begin_lifecycle_transaction(&[]),
+            "the slot is taken"
+        );
+        let second = deliver_one(&mut server);
+        assert!(matches!(second, V2Event::SurfaceUpsert { surface: 2, .. }));
+        assert!(server.begin_lifecycle_transaction(&[]));
+        server.push_v2_lifecycle(upsert(3, 2, 12));
+        server.commit_lifecycle_transaction();
+        let last = deliver_one(&mut server);
+        assert!(matches!(last, V2Event::SurfaceUpsert { surface: 3, .. }));
+    }
+
+    /// One batch touches at most the union of the pre- and post-commit window
+    /// sets, so its notifications stay inside `2W` and each identity carries
+    /// one notification only (no double counting on `Q + S`).
+    #[test]
+    fn lifecycle__commit_counts_every_identity_once_within_two_windows() {
+        let max_windows = 8;
+        let mut server = v2_server(1, max_windows);
+        assert!(server.begin_lifecycle_transaction(&[]));
+        for index in 0..max_windows {
+            server.push_v2_lifecycle(destroy(index as u64 + 1, index as u32 + 1));
+        }
+        // An identity that hid and then retired still carries one `DESTROY`.
+        server.push_v2_lifecycle(hide(1, 1));
+        server.commit_lifecycle_transaction();
+        let committed = server.dequeueable_events() + server.backlog_events();
+        assert_eq!(committed, max_windows, "one notification per identity");
+        assert!(server.backlog_events() <= 2 * max_windows);
+        assert!(server.dequeueable_events() + server.backlog_events() <= 1 + 2 * max_windows);
+        let mut delivered = 0;
+        while server.pop_v2_event().is_some() {
+            delivered += 1;
+            assert!(server.dequeueable_events() <= 1);
+            assert!(server.backlog_events() <= 2 * max_windows);
+        }
+        assert_eq!(
+            delivered, committed,
+            "every counted notification is delivered"
+        );
+    }
+
+    /// Within one batch `HIDE`/`DESTROY` come first in pre-commit stacking
+    /// order and `UPSERT` follows in post-commit stacking order; one identity
+    /// carries at most one notification (C-V2-LIFECYCLE order).
+    #[test]
+    fn lifecycle__batch_order_is_stacking_then_xid() {
+        let mut server = v2_server(8, 8);
+        assert!(server.begin_lifecycle_transaction(&[]));
+        server.push_v2_lifecycle(upsert(3, 4, 30));
+        server.push_v2_lifecycle(hide(2, 20));
+        server.push_v2_lifecycle(destroy(1, 12));
+        server.push_v2_lifecycle(upsert(4, 0, 40));
+        // The same identity is re-announced inside the batch: newest wins.
+        server.push_v2_lifecycle(upsert(3, 5, 30));
+        server.commit_lifecycle_transaction();
+        let mut tags = Vec::new();
+        while let Some(queued) = server.pop_v2_event() {
+            tags.push(match queued.event {
+                V2Event::SurfaceDestroy { surface, .. } => (0u8, surface),
+                V2Event::SurfaceHide { surface, .. } => (1, surface),
+                V2Event::SurfaceUpsert { surface, .. } => (2, surface),
+                _ => (9, 0),
+            });
+        }
+        assert_eq!(
+            tags,
+            vec![(0, 1), (1, 2), (2, 4), (2, 3)],
+            "destroys and hides first, then upserts from the bottom of the stack"
+        );
     }
 }

@@ -63,15 +63,67 @@ fn create_and_map(
 }
 
 /// One host event in delivery order.
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 enum HostStep {
     Upsert(xserver_core::SurfaceId, u32),
     Frame(xserver_core::SurfaceId, u32, u32, Vec<u8>),
 }
 
-/// Drain the host queue in order, reading frame pixels before releasing the
-/// lease so the next frame can be produced.
+/// One `SURFACE_UPSERT` record of the v2 stream: sequence, surface id, xid,
+/// window generation, instance generation and stacking index.
+type UpsertRecord = (u64, u64, u32, u64, u64, u32);
+
+/// Drain the v2 stream in order, reading frame pixels before returning the
+/// lease so the next frame can be produced, and collect the surface records.
+/// A v2 instance delivers its software frames on that stream
+/// (`XSV_EVENT_V2_FRAME`).
+fn drain_stream(server: &mut Server, upserts: &mut Vec<UpsertRecord>) -> Vec<HostStep> {
+    let mut steps = Vec::new();
+    while let Some(queued) = server.pop_v2_event() {
+        match queued.event {
+            V2Event::SurfaceUpsert {
+                instance_generation,
+                surface,
+                xid,
+                window_generation,
+                stacking,
+                ..
+            } => {
+                upserts.push((
+                    queued.sequence,
+                    surface,
+                    xid,
+                    window_generation,
+                    instance_generation,
+                    stacking,
+                ));
+                steps.push(HostStep::Upsert(xserver_core::SurfaceId(surface), stacking));
+            }
+            V2Event::Frame(frame) => {
+                let pixels = server
+                    .frame_pixels(frame.token)
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default();
+                let _ = server.finish_lease_v2(frame.token, -1);
+                steps.push(HostStep::Frame(
+                    xserver_core::SurfaceId(frame.surface),
+                    frame.width,
+                    frame.height,
+                    pixels,
+                ));
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// Drain the stream this instance actually delivers on and keep its ordered
+/// host steps: ABI major 2 uses the v2 stream, ABI major 1 the v1 queue.
 fn host_steps(server: &mut Server) -> Vec<HostStep> {
+    if server.abi_major() == 2 {
+        return drain_stream(server, &mut Vec::new());
+    }
     let mut steps = Vec::new();
     while let Some(event) = server.pop_host_event() {
         match event {
@@ -165,29 +217,9 @@ pub fn circulate__updates_host_surface_stacking() -> Result<(), String> {
     // Read the mapping generation from the v2 stream but leave the host event
     // queue untouched: the restack must repaint the mapped surfaces without a
     // pre-drain.
-    let mut mapped: Vec<(u64, u64, u32, u64, u64, u32)> = Vec::new();
-    let mut last_map_sequence = 0;
-    while let Some(queued) = server.pop_v2_event() {
-        last_map_sequence = queued.sequence;
-        if let V2Event::SurfaceUpsert {
-            instance_generation,
-            surface,
-            xid,
-            window_generation,
-            stacking,
-            ..
-        } = queued.event
-        {
-            mapped.push((
-                queued.sequence,
-                surface,
-                xid,
-                window_generation,
-                instance_generation,
-                stacking,
-            ));
-        }
-    }
+    let mut mapped: Vec<UpsertRecord> = Vec::new();
+    let _ = drain_stream(&mut server, &mut mapped);
+    let last_map_sequence = mapped.iter().map(|entry| entry.0).max().unwrap_or(0);
     ensure!(
         mapped.len() == 2,
         "expected two mapping SURFACE_UPSERT events: {mapped:?}"
@@ -209,7 +241,8 @@ pub fn circulate__updates_host_surface_stacking() -> Result<(), String> {
         &mut server,
         &crate::x01_core_modern::circulate_window(order, 0, root),
     );
-    let steps = host_steps(&mut server);
+    let mut restacked: Vec<UpsertRecord> = Vec::new();
+    let steps = drain_stream(&mut server, &mut restacked);
     for (label, surface, expected_stacking) in [("bottom", bottom.1, 1u32), ("top", top.1, 0u32)] {
         let surface = xserver_core::SurfaceId(surface);
         let last_upsert = steps
@@ -238,27 +271,6 @@ pub fn circulate__updates_host_surface_stacking() -> Result<(), String> {
 
     // The v2 stream carries the same change per surface: the new stacking,
     // stable generations and a strictly increasing sequence.
-    let mut restacked: Vec<(u64, u64, u32, u64, u64, u32)> = Vec::new();
-    while let Some(queued) = server.pop_v2_event() {
-        if let V2Event::SurfaceUpsert {
-            instance_generation,
-            surface,
-            xid,
-            window_generation,
-            stacking,
-            ..
-        } = queued.event
-        {
-            restacked.push((
-                queued.sequence,
-                surface,
-                xid,
-                window_generation,
-                instance_generation,
-                stacking,
-            ));
-        }
-    }
     ensure!(
         restacked.len() == 2,
         "expected two restack SURFACE_UPSERT events: {restacked:?}"

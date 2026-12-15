@@ -21,7 +21,17 @@ const WINDOW_REQUEST_V2_BYTES: usize = 80;
 const WINDOW_CLOSE_REQUEST_V2_BYTES: usize = 56;
 const SURFACE_UPSERT_V2_BYTES: usize = 72;
 const WINDOW_RESULT_V2_BYTES: usize = 72;
+/// `offsetof(xsv_event_v2, payload)`: the fixed prefix, `H` in ABI v2 event
+/// capacity.
 const EVENT_V2_PAYLOAD_OFFSET: usize = 112;
+const FRAME_DESCRIPTOR_V2_BYTES: usize = std::mem::size_of::<XsvFrameDescriptorV2>();
+const DAMAGE_RECT_V2_BYTES: usize = std::mem::size_of::<XsvDamageRectV2>();
+/// The core damage rectangle and the ABI record are the same four 32-bit
+/// fields in the same order, which is why the lease array can be handed out.
+const _: () = assert!(
+    std::mem::size_of::<xserver_core::host::Damage>() == std::mem::size_of::<XsvDamageRectV2>()
+);
+const BUFFER_DESCRIPTOR_V2_BYTES: usize = std::mem::size_of::<XsvBufferDescriptorV2>();
 
 const ROLE_APPLICATION: u32 = 1;
 const ROLE_XWM: u32 = 2;
@@ -31,6 +41,8 @@ const EVENT_V2_WINDOW_CLOSE_REQUEST: u32 = 2;
 const EVENT_V2_SURFACE_UPSERT: u32 = 5;
 const EVENT_V2_SURFACE_HIDE: u32 = 6;
 const EVENT_V2_SURFACE_DESTROY: u32 = 7;
+const EVENT_V2_BUFFER: u32 = 8;
+const EVENT_V2_FRAME: u32 = 9;
 
 const HARD_MAX_WINDOWS: u32 = 1_048_576;
 const HARD_MAX_PIXMAPS: u32 = 1_048_576;
@@ -62,6 +74,8 @@ const EVENT_FRAME: u32 = 4;
 
 const PRESENTED: u32 = 1;
 const DROPPED: u32 = 2;
+const BUFFER_PRESENTED: u32 = 1;
+const BUFFER_DROPPED: u32 = 2;
 
 const AF_UNIX: u16 = 1;
 const MIN_REQUEST_UNITS: u32 = 4096;
@@ -167,157 +181,211 @@ pub struct XsvEvent {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XsvFormatV2 {
-    size: u32,
-    abi_version: u32,
-    fourcc: u32,
-    plane_count: u32,
-    modifier: u64,
-    color_model: u32,
-    color_range: u32,
-    sync_modes: u32,
-    reserved: u32,
+    pub size: u32,
+    pub abi_version: u32,
+    pub fourcc: u32,
+    pub plane_count: u32,
+    pub modifier: u64,
+    pub color_model: u32,
+    pub color_range: u32,
+    pub sync_modes: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct XsvConfigV2 {
-    size: u32,
-    abi_version: u32,
-    flags: u32,
-    root_width: u32,
-    root_height: u32,
-    root_width_mm: u32,
-    root_height_mm: u32,
-    max_clients: u32,
-    max_windows: u32,
-    max_pixmaps: u32,
-    max_bytes: u32,
-    max_pending_events: u32,
-    max_fds: u32,
-    max_xwm_resources: u32,
-    max_request_units: u32,
-    max_output_bytes: u32,
-    max_queued_input: u32,
-    cookie_len: u32,
-    format_count: u32,
-    reserved: u32,
-    enabled_profiles: u64,
-    max_buffer_bytes: u64,
-    cookie: *const u8,
-    formats: *const XsvFormatV2,
+    pub size: u32,
+    pub abi_version: u32,
+    pub flags: u32,
+    pub root_width: u32,
+    pub root_height: u32,
+    pub root_width_mm: u32,
+    pub root_height_mm: u32,
+    pub max_clients: u32,
+    pub max_windows: u32,
+    pub max_pixmaps: u32,
+    pub max_bytes: u32,
+    pub max_pending_events: u32,
+    pub max_fds: u32,
+    pub max_xwm_resources: u32,
+    pub max_request_units: u32,
+    pub max_output_bytes: u32,
+    pub max_queued_input: u32,
+    pub cookie_len: u32,
+    pub format_count: u32,
+    pub reserved: u32,
+    pub enabled_profiles: u64,
+    pub max_buffer_bytes: u64,
+    pub cookie: *const u8,
+    pub formats: *const XsvFormatV2,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XsvWindowRequestV2 {
-    size: u32,
-    abi_version: u32,
-    request_kind: u32,
-    requested_state: u32,
-    state_mask: u32,
-    reserved: u32,
-    instance_generation: u64,
-    request_id: u64,
-    window_generation: u64,
-    expected_state_version: u64,
-    xid: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+    pub size: u32,
+    pub abi_version: u32,
+    pub request_kind: u32,
+    pub requested_state: u32,
+    pub state_mask: u32,
+    pub reserved: u32,
+    pub instance_generation: u64,
+    pub request_id: u64,
+    pub window_generation: u64,
+    pub expected_state_version: u64,
+    pub xid: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XsvWindowCloseRequestV2 {
-    size: u32,
-    abi_version: u32,
-    protocol: u32,
-    reserved: u32,
-    instance_generation: u64,
-    request_id: u64,
-    window_generation: u64,
-    xid: u32,
-    reserved2: u32,
-    monotonic_ns: u64,
+    pub size: u32,
+    pub abi_version: u32,
+    pub protocol: u32,
+    pub reserved: u32,
+    pub instance_generation: u64,
+    pub request_id: u64,
+    pub window_generation: u64,
+    pub xid: u32,
+    pub reserved2: u32,
+    pub monotonic_ns: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XsvSurfaceUpsertV2 {
-    size: u32,
-    abi_version: u32,
-    flags: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    stacking: u32,
-    xid: u32,
-    reserved: u32,
-    window_generation: u64,
-    transient_instance_generation: u64,
-    transient_xid: u32,
-    transient_reserved: u32,
-    transient_window_generation: u64,
+    pub size: u32,
+    pub abi_version: u32,
+    pub flags: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub stacking: u32,
+    pub xid: u32,
+    pub reserved: u32,
+    pub window_generation: u64,
+    pub transient_instance_generation: u64,
+    pub transient_xid: u32,
+    pub transient_reserved: u32,
+    pub transient_window_generation: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvDamageRectV2 {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Inline `XSV_EVENT_V2_FRAME` payload (C-X04-FRAME).  Field order and units
+/// are frozen by the design.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvFrameDescriptorV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_bytes: u32,
+    pub damage_count: u32,
+    pub reserved: u32,
+    pub byte_len: u64,
+    pub token: u64,
+    pub pixels: *const u8,
+    pub damage: *const XsvDamageRectV2,
+}
+
+/// Inline `XSV_EVENT_V2_BUFFER` payload (X03).  A software frame never uses
+/// it; `BUFFER` stays the GPU descriptor event.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvBufferDescriptorV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub plane_count: u32,
+    pub flags: u32,
+    pub fd_count: u32,
+    pub modifier: u64,
+    pub buffer_id: u64,
+    pub buffer_generation: u64,
+    pub acquire_sync_value: u64,
+    pub plane_fd_index: [u32; 4],
+    pub offset_bytes: [u32; 4],
+    pub stride_bytes: [u32; 4],
+    pub acquire_sync_fd_index: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct XsvWindowResultV2 {
-    size: u32,
-    abi_version: u32,
-    decision: u32,
-    state_mask: u32,
-    instance_generation: u64,
-    request_id: u64,
-    window_generation: u64,
-    xid: u32,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    state: u32,
-    focus: u32,
-    reserved: u32,
+    pub size: u32,
+    pub abi_version: u32,
+    pub decision: u32,
+    pub state_mask: u32,
+    pub instance_generation: u64,
+    pub request_id: u64,
+    pub window_generation: u64,
+    pub xid: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub state: u32,
+    pub focus: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union XsvEventPayloadV2 {
-    window_request: XsvWindowRequestV2,
-    window_close_request: XsvWindowCloseRequestV2,
-    surface_upsert: XsvSurfaceUpsertV2,
-    reserved: [u64; 18],
+    pub window_request: XsvWindowRequestV2,
+    pub window_close_request: XsvWindowCloseRequestV2,
+    pub surface_upsert: XsvSurfaceUpsertV2,
+    pub frame: XsvFrameDescriptorV2,
+    pub buffer: XsvBufferDescriptorV2,
+    pub reserved: [u64; 18],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct XsvEventV2Header {
-    size: u32,
-    abi_version: u32,
-    tag: u32,
-    flags: u32,
-    instance_generation: u64,
-    sequence: u64,
-    request_id: u64,
-    object_id: u64,
-    object_generation: u64,
-    frame_sequence: u64,
-    xid: u32,
-    status: u32,
-    payload_size: u32,
-    fd_count: u32,
-    monotonic_ns: u64,
-    fds: [i32; 5],
-    reserved: u32,
+    pub size: u32,
+    pub abi_version: u32,
+    pub tag: u32,
+    pub flags: u32,
+    pub instance_generation: u64,
+    pub sequence: u64,
+    pub request_id: u64,
+    pub object_id: u64,
+    pub object_generation: u64,
+    pub frame_sequence: u64,
+    pub xid: u32,
+    pub status: u32,
+    pub payload_size: u32,
+    pub fd_count: u32,
+    pub monotonic_ns: u64,
+    pub fds: [i32; 5],
+    pub reserved: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct XsvEventV2 {
-    header: XsvEventV2Header,
-    payload: XsvEventPayloadV2,
+    pub header: XsvEventV2Header,
+    pub payload: XsvEventPayloadV2,
 }
 
 #[repr(C)]
@@ -353,7 +421,22 @@ const SOCK_STREAM: i32 = 1;
 pub struct XsvInstance {
     server: Server,
     v2: bool,
+    /// Thread that created the instance.  Every v2 entry point is defined on
+    /// this owner thread only (ABI v2 event capacity); a call from another
+    /// thread is rejected before it touches the queue or a lease.
+    owner: std::thread::ThreadId,
     _formats: Vec<XsvFormatV2>,
+}
+
+/// Whether the caller may use `instance` at all.  `owner` and `v2` are written
+/// once by `xsv_create_v2`, so they are read through raw pointers: a foreign
+/// thread must not form a borrow of an instance the owner thread is using
+/// (ABI v2 owner thread).
+fn usable_by_caller(instance: *mut XsvInstance) -> bool {
+    // SAFETY: both fields are initialised at creation and never mutated after.
+    let owner = unsafe { std::ptr::read(std::ptr::addr_of!((*instance).owner)) };
+    let v2 = unsafe { std::ptr::read(std::ptr::addr_of!((*instance).v2)) };
+    v2 && owner == std::thread::current().id()
 }
 
 fn status(status: Status) -> u32 {
@@ -421,12 +504,16 @@ fn read_config(config: *const XsvConfig) -> Result<(Vec<u8>, u32, u32, Limits, u
         max_clients: raw.max_clients as usize,
         max_request_units: raw.max_request_units as u16,
         max_pixmap_bytes: raw.max_pixmap_bytes as usize,
+        // ABI major 1 has no software frame pool: its frames stay bounded by
+        // `frame_credit` and `max_leases` exactly as before.
+        max_frame_bytes: 0,
         max_surfaces: raw.max_surfaces as usize,
         frame_credit: raw.frame_credit as usize,
         max_leases: raw.max_leases as usize,
         max_queued_input: raw.max_queued_input as usize,
         max_output_bytes: raw.max_output_bytes as usize,
         max_pending_events: 256,
+        max_fds: 64,
     };
     Ok((
         cookie,
@@ -566,6 +653,7 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
     let instance = Box::new(XsvInstance {
         server,
         v2: false,
+        owner: std::thread::current().id(),
         _formats: Vec::new(),
     });
     // SAFETY: `out` is writable per the caller contract.
@@ -673,6 +761,7 @@ pub extern "C" fn xsv_next_event(instance: *mut XsvInstance, event: *mut XsvEven
             stride,
             pixels,
             damage,
+            format,
             ..
         } => Some((
             token.0,
@@ -682,6 +771,7 @@ pub extern "C" fn xsv_next_event(instance: *mut XsvInstance, event: *mut XsvEven
             *height,
             *stride,
             damage.clone(),
+            FRAME_FORMAT_BGRX8888,
         )),
         _ => None,
     };
@@ -701,7 +791,7 @@ pub extern "C" fn xsv_next_event(instance: *mut XsvInstance, event: *mut XsvEven
                 transient_surface: upsert.transient.map(|id| id.0).unwrap_or(0),
             };
         }
-        (_, Some((token, pixels, length, width, height, stride, damage))) => {
+        (_, Some((token, pixels, length, width, height, stride, damage, format))) => {
             let mut rects = [XsvRect {
                 x: 0,
                 y: 0,
@@ -721,7 +811,7 @@ pub extern "C" fn xsv_next_event(instance: *mut XsvInstance, event: *mut XsvEven
                 width,
                 height,
                 stride,
-                format: FRAME_FORMAT_BGRX8888,
+                format,
                 damage_count: damage.len().min(MAX_DAMAGE_RECTS) as u32,
                 damage: rects,
             };
@@ -927,6 +1017,16 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
     {
         return V2_INVALID;
     }
+    // X04: a profile selection also admits the request sets it depends on,
+    // because an ABI major 2 instance has no separate `enabled_extensions`.
+    let Ok(profile_extensions) = xserver_core::profile::profile_extensions(profiles) else {
+        return V2_INVALID;
+    };
+    for descriptor in profile_extensions {
+        if server_config.registry.register(descriptor).is_err() {
+            return V2_INVALID;
+        }
+    }
     let width = raw.root_width as u16;
     let height = raw.root_height as u16;
     server_config.root_width = width;
@@ -953,12 +1053,14 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
         max_clients: raw.max_clients as usize,
         max_request_units: max_request_units as u16,
         max_pixmap_bytes: raw.max_bytes as usize,
+        max_frame_bytes: raw.max_bytes as usize,
         max_surfaces: raw.max_windows as usize,
-        frame_credit: (raw.max_pending_events as usize).min(2),
+        frame_credit: raw.max_pending_events as usize,
         max_leases: raw.max_pending_events as usize,
         max_queued_input: max_queued_input as usize,
         max_output_bytes: max_output_bytes as usize,
         max_pending_events: raw.max_pending_events as usize,
+        max_fds: raw.max_fds as usize,
     };
     let Ok(server) = Server::new(server_config) else {
         return V2_INVALID;
@@ -966,6 +1068,7 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
     let instance = Box::new(XsvInstance {
         server,
         v2: true,
+        owner: std::thread::current().id(),
         _formats: formats,
     });
     // SAFETY: `out` is writable per the caller contract.
@@ -1011,126 +1114,181 @@ pub extern "C" fn xsv_adopt_client_v2(instance: *mut XsvInstance, fd: RawFd, rol
     }
 }
 
-/// Read one ABI major 2 host event.  `XSV_V2_LIMIT` leaves the event queued.
+/// Bytes the inline payload of `tag` occupies, or `None` for an unknown tag.
+/// The ABI v2 event capacity rule keys the required capacity on this value.
+fn v2_payload_bytes(tag: u32) -> Option<usize> {
+    match tag {
+        EVENT_V2_WINDOW_REQUEST => Some(WINDOW_REQUEST_V2_BYTES),
+        EVENT_V2_WINDOW_CLOSE_REQUEST => Some(WINDOW_CLOSE_REQUEST_V2_BYTES),
+        EVENT_V2_SURFACE_UPSERT => Some(SURFACE_UPSERT_V2_BYTES),
+        EVENT_V2_SURFACE_HIDE | EVENT_V2_SURFACE_DESTROY => Some(0),
+        EVENT_V2_BUFFER => Some(BUFFER_DESCRIPTOR_V2_BYTES),
+        EVENT_V2_FRAME => Some(FRAME_DESCRIPTOR_V2_BYTES),
+        _ => None,
+    }
+}
+
+/// Read one ABI major 2 host event.  `size` is the caller's writable capacity:
+/// a record shorter than `H = offsetof(xsv_event_v2, payload)` is
+/// `XSV_V2_INVALID`, a capacity below the head tag's inline-payload end is
+/// `XSV_V2_LIMIT`, and both leave the record, the queue, the leases and the
+/// fds untouched (ABI v2 event capacity).
 #[no_mangle]
 pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvEventV2) -> u32 {
     if instance.is_null() || event.is_null() {
         return V2_INVALID;
     }
+    // The caller must pass a naturally aligned record; an unaligned address
+    // is rejected before any field is read (ABI v2 event capacity).
+    if !(event as usize).is_multiple_of(std::mem::align_of::<XsvEventV2>()) {
+        return V2_INVALID;
+    }
     // SAFETY: the record prefix is readable per the caller contract.
-    let capacity = read_u32(event.cast::<u8>(), 0);
-    if capacity < 8 {
+    let capacity = read_u32(event.cast::<u8>(), 0) as usize;
+    if capacity < EVENT_V2_PAYLOAD_OFFSET || read_u32(event.cast::<u8>(), 4) != ABI_VERSION_V2 {
         return V2_INVALID;
     }
-    if read_u32(event.cast::<u8>(), 4) != ABI_VERSION_V2 {
+    if !usable_by_caller(instance) {
         return V2_INVALID;
     }
-    // SAFETY: the instance pointer is valid for this owner thread.
+    // SAFETY: the caller owns the instance, so the exclusive borrow is sound.
     let inst = unsafe { &mut *instance };
-    if !inst.v2 {
-        return V2_INVALID;
+    if inst.server.is_stopped() || inst.server.is_failed() {
+        // A stopped or retired instance has no events left to hand out; its
+        // delivered leases settle through the same return entry.
+        return xserver_core::wm::V2_AGAIN;
     }
-    if inst.server.is_failed() {
-        return V2_INVALID;
-    }
-    let Some(queued) = inst.server.peek_v2_event() else {
+    let Some(peeked) = inst.server.peek_v2_event() else {
         return xserver_core::wm::V2_AGAIN;
     };
-    let (tag, required, status_extra) = match &queued.event {
-        V2Event::WindowRequest(_) => (
-            EVENT_V2_WINDOW_REQUEST,
-            EVENT_V2_PAYLOAD_OFFSET + WINDOW_REQUEST_V2_BYTES,
-            0u32,
-        ),
-        V2Event::WindowCloseRequest(request) => (
-            EVENT_V2_WINDOW_CLOSE_REQUEST,
-            EVENT_V2_PAYLOAD_OFFSET + WINDOW_CLOSE_REQUEST_V2_BYTES,
-            request.protocol,
-        ),
-        V2Event::SurfaceUpsert { .. } => (
-            EVENT_V2_SURFACE_UPSERT,
-            EVENT_V2_PAYLOAD_OFFSET + SURFACE_UPSERT_V2_BYTES,
-            0u32,
-        ),
-        V2Event::SurfaceHide { .. } => (EVENT_V2_SURFACE_HIDE, EVENT_V2_PAYLOAD_OFFSET, 0u32),
-        V2Event::SurfaceDestroy { .. } => (EVENT_V2_SURFACE_DESTROY, EVENT_V2_PAYLOAD_OFFSET, 0u32),
+    let tag = match &peeked.event {
+        V2Event::WindowRequest(_) => EVENT_V2_WINDOW_REQUEST,
+        V2Event::WindowCloseRequest(_) => EVENT_V2_WINDOW_CLOSE_REQUEST,
+        V2Event::SurfaceUpsert { .. } => EVENT_V2_SURFACE_UPSERT,
+        V2Event::SurfaceHide { .. } => EVENT_V2_SURFACE_HIDE,
+        V2Event::SurfaceDestroy { .. } => EVENT_V2_SURFACE_DESTROY,
+        V2Event::Frame(_) => EVENT_V2_FRAME,
     };
-    if (capacity as usize) < required {
+    let Some(payload_bytes) = v2_payload_bytes(tag) else {
+        return V2_INVALID;
+    };
+    let damage_count = match &peeked.event {
+        V2Event::Frame(frame) => frame.damage.len(),
+        _ => 0,
+    };
+    // The damage array and the pixels live outside the caller's record, so the
+    // required capacity is the inline payload end only (ABI v2 event capacity).
+    let required = EVENT_V2_PAYLOAD_OFFSET + payload_bytes;
+    if capacity < required {
         return V2_LIMIT;
     }
-    let _ = inst.server.pop_v2_event();
-    let (instance_generation, request_id, object_id, object_generation, xid, payload_size) =
-        match &queued.event {
-            V2Event::WindowRequest(request) => (
-                request.instance_generation,
-                request.request_id,
-                u64::from(request.xid),
-                request.window_generation,
-                request.xid,
-                WINDOW_REQUEST_V2_BYTES as u32,
-            ),
-            V2Event::WindowCloseRequest(request) => (
-                request.instance_generation,
-                request.request_id,
-                u64::from(request.xid),
-                request.window_generation,
-                request.xid,
-                WINDOW_CLOSE_REQUEST_V2_BYTES as u32,
-            ),
-            V2Event::SurfaceUpsert {
-                instance_generation,
-                surface,
-                xid,
-                window_generation,
-                ..
+    let Some(queued) = inst.server.pop_v2_event() else {
+        return xserver_core::wm::V2_AGAIN;
+    };
+    let mut header = XsvEventV2Header {
+        size: capacity as u32,
+        abi_version: ABI_VERSION_V2,
+        tag,
+        flags: 0,
+        instance_generation: 0,
+        sequence: queued.sequence,
+        request_id: 0,
+        object_id: 0,
+        object_generation: 0,
+        frame_sequence: 0,
+        xid: 0,
+        status: 0,
+        payload_size: 0,
+        fd_count: 0,
+        monotonic_ns: queued.monotonic_ns,
+        fds: [-1; 5],
+        reserved: 0,
+    };
+    let mut frame_descriptor: Option<XsvFrameDescriptorV2> = None;
+    match &queued.event {
+        V2Event::WindowRequest(request) => {
+            header.instance_generation = request.instance_generation;
+            header.request_id = request.request_id;
+            header.object_id = u64::from(request.xid);
+            header.object_generation = request.window_generation;
+            header.xid = request.xid;
+            header.payload_size = WINDOW_REQUEST_V2_BYTES as u32;
+        }
+        V2Event::WindowCloseRequest(request) => {
+            header.instance_generation = request.instance_generation;
+            header.request_id = request.request_id;
+            header.object_id = u64::from(request.xid);
+            header.object_generation = request.window_generation;
+            header.xid = request.xid;
+            header.status = request.protocol;
+            header.payload_size = WINDOW_CLOSE_REQUEST_V2_BYTES as u32;
+        }
+        V2Event::SurfaceUpsert {
+            instance_generation,
+            surface,
+            xid,
+            window_generation,
+            ..
+        }
+        | V2Event::SurfaceHide {
+            instance_generation,
+            surface,
+            xid,
+            window_generation,
+        }
+        | V2Event::SurfaceDestroy {
+            instance_generation,
+            surface,
+            xid,
+            window_generation,
+        } => {
+            header.instance_generation = *instance_generation;
+            header.request_id = *surface;
+            header.object_id = *surface;
+            header.object_generation = *window_generation;
+            header.xid = *xid;
+            if tag == EVENT_V2_SURFACE_UPSERT {
+                header.payload_size = SURFACE_UPSERT_V2_BYTES as u32;
             }
-            | V2Event::SurfaceHide {
-                instance_generation,
-                surface,
-                xid,
-                window_generation,
-            }
-            | V2Event::SurfaceDestroy {
-                instance_generation,
-                surface,
-                xid,
-                window_generation,
-            } => (
-                *instance_generation,
-                *surface,
-                u64::from(*surface),
-                *window_generation,
-                *xid,
-                if tag == EVENT_V2_SURFACE_UPSERT {
-                    SURFACE_UPSERT_V2_BYTES as u32
-                } else {
-                    0
-                },
-            ),
-        };
-    // SAFETY: `required <= capacity`; only the selected record's bytes are
-    // written and the caller's size byte is preserved.
+        }
+        V2Event::Frame(frame) => {
+            header.instance_generation = frame.instance_generation;
+            header.object_id = frame.surface;
+            header.object_generation = frame.window_generation;
+            header.frame_sequence = frame.frame_sequence;
+            header.xid = frame.xid;
+            header.status = V2_OK;
+            header.payload_size =
+                (FRAME_DESCRIPTOR_V2_BYTES + damage_count * DAMAGE_RECT_V2_BYTES) as u32;
+            let pixels = inst
+                .server
+                .frame_pixels(frame.token)
+                .expect("delivered lease owns pixels");
+            let damage = inst
+                .server
+                .lease_damage(frame.token)
+                .expect("delivered lease owns damage");
+            debug_assert_eq!(pixels.len() as u64, frame.byte_len);
+            frame_descriptor = Some(XsvFrameDescriptorV2 {
+                size: FRAME_DESCRIPTOR_V2_BYTES as u32,
+                abi_version: ABI_VERSION_V2,
+                format: frame.format,
+                width: frame.width,
+                height: frame.height,
+                stride_bytes: frame.stride,
+                damage_count: damage_count as u32,
+                reserved: 0,
+                byte_len: pixels.len() as u64,
+                token: frame.token,
+                pixels: pixels.as_ptr(),
+                damage: damage.as_ptr().cast::<XsvDamageRectV2>(),
+            });
+        }
+    }
+    // SAFETY: `required <= capacity` held, so every byte written lies inside
+    // the caller's record; the input prefix is preserved.
     unsafe {
         std::ptr::write_bytes(event.cast::<u8>(), 0, required);
-        let header = XsvEventV2Header {
-            size: capacity,
-            abi_version: ABI_VERSION_V2,
-            tag,
-            flags: 0,
-            instance_generation,
-            sequence: queued.sequence,
-            request_id,
-            object_id,
-            object_generation,
-            frame_sequence: 0,
-            xid,
-            status: status_extra,
-            payload_size,
-            fd_count: 0,
-            monotonic_ns: queued.monotonic_ns,
-            fds: [-1; 5],
-            reserved: 0,
-        };
         (event as *mut u8)
             .cast::<XsvEventV2Header>()
             .write_unaligned(header);
@@ -1212,9 +1370,38 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
                     });
             }
             V2Event::SurfaceHide { .. } | V2Event::SurfaceDestroy { .. } => {}
+            V2Event::Frame(_) => {
+                payload
+                    .cast::<XsvFrameDescriptorV2>()
+                    .write_unaligned(frame_descriptor.expect("frame descriptor"));
+            }
         }
     }
     V2_OK
+}
+
+/// Return one delivered ABI major 2 lease.  `FRAME` accepts only `-1`, since a
+/// software snapshot holds no device work; a known token with any other
+/// descriptor returns `XSV_V2_INVALID` and keeps the lease and the caller's fd.
+#[no_mangle]
+pub extern "C" fn xsv_buffer_done_v2(
+    instance: *mut XsvInstance,
+    token: u64,
+    outcome: u32,
+    release_sync_fd: i32,
+) -> u32 {
+    if instance.is_null() {
+        return V2_INVALID;
+    }
+    if outcome != BUFFER_PRESENTED && outcome != BUFFER_DROPPED {
+        return V2_INVALID;
+    }
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    // SAFETY: the caller owns the instance, so the exclusive borrow is sound.
+    let inst = unsafe { &mut *instance };
+    inst.server.finish_lease_v2(token, release_sync_fd)
 }
 
 /// Commit the host decision for one pending window request (X02).
@@ -1239,11 +1426,11 @@ pub extern "C" fn xsv_resolve_window_v2(
     if raw.reserved != 0 {
         return V2_INVALID;
     }
-    // SAFETY: the instance pointer is valid for this owner thread.
-    let inst = unsafe { &mut *instance };
-    if !inst.v2 {
+    if !usable_by_caller(instance) {
         return V2_INVALID;
     }
+    // SAFETY: the caller owns the instance, so the exclusive borrow is sound.
+    let inst = unsafe { &mut *instance };
     let decision = raw.decision;
     inst.server.resolve_window_v2(&ResolveWindow {
         decision,

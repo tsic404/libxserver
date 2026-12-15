@@ -289,6 +289,81 @@ screen's window policy:
   well as the instance total; over that sub-quota the create answers
   `BadAlloc`.
 
+### X04 ARGB Window Visual and `shm_fd`
+
+With `render_argb` selected, Setup advertises one depth-32 ARGB Window Visual
+besides the depth-24 root visual, and with `shm_fd` selected MIT-SHM gains the
+two descriptor-carrying minors. An ABI major 2 instance selects both through
+`enabled_profiles`; the profile itself admits the extension sets it depends on
+(RENDER, XFIXES, DAMAGE and SHAPE for `render_argb`; the MIT-SHM request set for
+`shm_fd`).
+
+- The depth-32 Visual is a TrueColor `InputOutput` visual with
+  `alphaMask=0xff` and 8-bit channels: red `0x00ff0000`, green
+  `0x0000ff00`, blue `0x000000ff`, alpha `0xff000000`. It is reported under
+  depth 32 only; without `render_argb`, depth 32 stays pixmap storage with no
+  visual, and a depth-32 Pixmap is never a Window substitute.
+- A depth-32 Window binds a Colormap for that Visual. `CopyFromParent`
+  inherits the parent's visual, so a window whose depth differs from its
+  parent's must name the Visual explicitly; a depth-24 visual cannot create a
+  depth-32 window and vice versa. `GetWindowAttributes` reports the window's
+  own visual.
+- RENDER pixels on a depth-32 window are premultiplied ARGB; `Over` matches
+  `out.rgb = src.rgb + dst.rgb*(1-src.a)` and
+  `out.a = src.a + dst.a*(1-src.a)` per channel, rounded once to 8 bits. A
+  zero source alpha contributes no colour.
+- ABI major 1 keeps its single CPU frame format (`XSV_FORMAT_BGRX8888`, the
+  fourth byte is padding) and `xsv_frame_done`. An ABI major 2 instance
+  delivers every software frame through `xsv_next_event_v2` as a `FRAME=9`
+  event whose inline payload is `xsv_frame_descriptor_v2`; the host decodes
+  alpha only from `FRAME.format` (`XSV_FORMAT_V2_BGRX8888` or
+  `XSV_FORMAT_V2_ARGB8888`). `BUFFER=8` stays the GPU descriptor event and
+  carries no software snapshot.
+- A `FRAME` reports `fd_count=0`, `flags=0`, `request_id=0` and
+  `status=XSV_V2_OK`; `object_id`/`object_generation` match the surface's
+  `SURFACE_UPSERT`, `xid` is the top-level window, `frame_sequence` increases
+  inside the surface generation, `byte_len = 4*w*h` and the damage rectangles
+  are surface-local. The first `UPSERT` of a generation precedes its first
+  frame. `pixels` and `damage` point outside the event record: `pixels` stays
+  valid until the token returns, `damage` only until the next ABI call on the
+  same instance, so copy it before then if it is needed later.
+- `xsv_next_event_v2` treats `size` as the caller's writable capacity: below
+  `H = offsetof(xsv_event_v2, payload)` the call answers `XSV_V2_INVALID`,
+  below the head tag's inline payload end it answers `XSV_V2_LIMIT` and leaves
+  the record, queue, leases and fds untouched. `SURFACE_HIDE`/`SURFACE_DESTROY`
+  need `H`; `FRAME` needs `H + sizeof(xsv_frame_descriptor_v2)`; `BUFFER` needs
+  `H + sizeof(xsv_buffer_descriptor_v2)`.
+- A v2 `FRAME` is settled by `xsv_buffer_done_v2(token, outcome, -1)`: an
+  active lease answers `XSV_V2_OK`, a retired lease `XSV_V2_STALE` once and
+  `XSV_V2_NOT_FOUND` afterwards, and any other `release_sync_fd` answers
+  `XSV_V2_INVALID` while keeping the lease and the caller's descriptor. A
+  delivered lease keeps `xsv_destroy` at `XSV_BUSY` until it is settled.
+- The software frame pool is charged against `max_bytes` independently of
+  drawables and attributes; `max_buffer_bytes` stays GPU-only. One snapshot is
+  exactly `4*w*h`. A wire resize beyond the budget answers `BadAlloc` without
+  changing the geometry, and an accepted `xsv_resolve_window_v2` decision
+  beyond it answers `XSV_V2_LIMIT` while keeping the request pending. When the
+  pool or `max_pending_events` credit is exhausted the damage is retained and
+  merged, and the next dequeue or lease return delivers the current subtree
+  without new drawing. `SURFACE_HIDE` drops undelivered frames; a remap sends
+  `SURFACE_UPSERT` before a full-damage first frame.
+- Every root-child subtree frame is exported through the frozen surface,
+  damage, lease and retirement rules (C-16-C-18); a depth-32 window does not
+  add RENDER requests or operands: transforms, gradients, `QueryFilters`,
+  non-`nearest` filters and non-default repeat remain outside the profile.
+- `_NET_WM_CM_S0` is a compositor-manager ownership probe owned by the XWM
+  role connection only; it does not advertise or enable the X Composite
+  extension or window redirection.
+
+`shm_fd` adds `AttachFd` (6) and `CreateSegment` (7). Both carry a descriptor
+as `SCM_RIGHTS` with the request's first byte; the instance must have
+`shm_fd` selected, and both require the same session Unix authentication as the
+SysV tier. A received descriptor is validated for size, access and
+`read_only` before it is mapped, and a failure closes it and binds no segment.
+`CreateSegment` allocates a `memfd`, maps it and returns the descriptor with
+its reply; the version reply stays 1.2, so the FD tier is not advertised through
+it. Without `shm_fd`, the two minors keep answering `BadRequest`.
+
 ## Events
 
 Structure events `CreateNotify` (16), `DestroyNotify` (17), `UnmapNotify` (18),

@@ -29,7 +29,6 @@ use xserver_wire::ByteOrder;
 
 use std::rc::Rc;
 
-use crate::draw::PIXEL_MASK;
 use crate::region::{Region, RegionRect};
 use crate::server::{ClientId, CursorImage, CursorResource, Pixmap, Server};
 
@@ -741,7 +740,11 @@ impl Server {
                         if let Some(record) = self.windows.get_mut(&window) {
                             record.pixels[index] = result;
                         }
-                        if result & PIXEL_MASK != current & PIXEL_MASK {
+                        // X04: the comparison keeps the destination's depth
+                        // bits, so a changed alpha channel on a depth-32 window
+                        // still reports damage.
+                        let changed_mask = crate::draw::depth_mask(destination_format.depth());
+                        if result & changed_mask != current & changed_mask {
                             changed.push((px, py));
                         }
                     }
@@ -966,7 +969,13 @@ impl Server {
                 }
                 self.render_create_cursor(id, order, sequence, opcode, frame);
             }
-            28 => self.render_set_transform(id, order, sequence, opcode, frame),
+            28 => {
+                if !self.render_bounded_forms_admitted() {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.render_set_transform(id, order, sequence, opcode, frame);
+            }
             30 => {
                 if !self.render_minor_ready(id, 6) {
                     self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
@@ -975,9 +984,23 @@ impl Server {
                 self.render_set_filter(id, order, sequence, opcode, frame);
             }
             33 => self.render_create_solid_fill(id, order, sequence, opcode, frame),
-            34 => self.render_create_linear_gradient(id, order, sequence, opcode, frame),
+            34 => {
+                if !self.render_bounded_forms_admitted() {
+                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+                    return;
+                }
+                self.render_create_linear_gradient(id, order, sequence, opcode, frame);
+            }
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
         }
+    }
+
+    /// Whether this instance may admit the bounded Picture transform and
+    /// two-stop gradient that ADR-016 and ADR-017 add to the G1–G13 `render`
+    /// profile.  X04's `render_argb` profile reuses the baseline RENDER request
+    /// set and must not adopt them (C-X04 RENDER boundary).
+    fn render_bounded_forms_admitted(&self) -> bool {
+        self.abi_major != 2
     }
 
     /// Whether this connection negotiated any supported RENDER 0.x version
@@ -1557,7 +1580,13 @@ impl Server {
                     self.send_error(id, ERROR_MATCH, sequence, request.drawable, opcode, 4);
                     return;
                 }
-                if format != RenderFormat::Xrgb24 {
+                // X04: a depth-32 ARGB window takes ARGB32 pictures; the
+                // depth-24 window keeps its existing XRGB24 picture.
+                let window_format_ok = match window.depth {
+                    32 => format == RenderFormat::Argb32,
+                    _ => format == RenderFormat::Xrgb24,
+                };
+                if !window_format_ok {
                     self.send_error(id, ERROR_MATCH, sequence, request.drawable, opcode, 4);
                     return;
                 }

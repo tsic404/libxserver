@@ -1,0 +1,1661 @@
+//! `TC-V2-LIFECYCLE` carriers on the public ABI major 2 stream.
+//!
+//! Each carrier drives `xsv_create_v2`, `xsv_adopt_client_v2`,
+//! `xsv_dispatch`, `xsv_poll_fd`, `xsv_next_event_v2`,
+//! `xsv_resolve_window_v2` and `xsv_stop` against real authenticated X11
+//! connections.  A batch whose remainder sat in a backlog is only visible as
+//! consecutive successful reads followed by `XSV_V2_AGAIN`, so the drainability
+//! of every delivered notification and the absence of a notification before its
+//! commit are what the public stream can and must prove.
+
+use std::io::{Read, Write};
+use std::mem::{offset_of, size_of};
+use std::net::Shutdown;
+use std::os::fd::IntoRawFd;
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use xserver::{
+    xsv_adopt_client_v2, xsv_buffer_done_v2, xsv_create_v2, xsv_destroy, xsv_dispatch,
+    xsv_next_event_v2, xsv_poll_fd, xsv_resolve_window_v2, xsv_stop, XsvConfigV2, XsvEventV2,
+    XsvInstance, XsvWindowResultV2,
+};
+use xserver_core::{PROFILE_CORE_MODERN, PROFILE_XWM_ICCCM_EWMH};
+
+use crate::core_wire::{self, WindowAttributes};
+use crate::session::COOKIE;
+use crate::wirebytes::{Order, Raw};
+
+const ROLE_APPLICATION: u32 = 1;
+
+/// `H = offsetof(xsv_event_v2, payload)`, the fixed prefix.
+const H: usize = offset_of!(XsvEventV2, payload);
+
+const OK: u32 = 0;
+const AGAIN: u32 = 1;
+const LIMIT: u32 = 2;
+const STALE: u32 = 4;
+const BUSY: u32 = 4;
+const FATAL: u32 = 7;
+
+const TAG_WINDOW_REQUEST: u32 = 1;
+const TAG_UPSERT: u32 = 5;
+const TAG_HIDE: u32 = 6;
+const TAG_DESTROY: u32 = 7;
+const TAG_BUFFER: u32 = 8;
+const TAG_FRAME: u32 = 9;
+
+const SUBSTRUCTURE_NOTIFY: u32 = 1 << 19;
+
+/// One ABI major 2 instance and its owner loop.
+struct World {
+    instance: *mut XsvInstance,
+    destroyed: bool,
+}
+
+impl World {
+    fn create(profiles: u64, max_pending_events: u32, max_windows: u32) -> World {
+        let mut config: XsvConfigV2 = unsafe { std::mem::zeroed() };
+        config.size = size_of::<XsvConfigV2>() as u32;
+        config.abi_version = 2;
+        config.root_width = 320;
+        config.root_height = 240;
+        config.max_clients = 4;
+        config.max_windows = max_windows;
+        config.max_pixmaps = 64;
+        config.max_bytes = 1 << 22;
+        config.max_pending_events = max_pending_events;
+        config.max_fds = 16;
+        config.max_xwm_resources = 64;
+        config.cookie_len = COOKIE.len() as u32;
+        config.enabled_profiles = profiles;
+        config.max_buffer_bytes = 1 << 20;
+        config.cookie = COOKIE.as_ptr();
+        let mut out: *mut XsvInstance = std::ptr::null_mut();
+        assert_eq!(xsv_create_v2(&config, &mut out), OK, "create instance");
+        World {
+            instance: out,
+            destroyed: false,
+        }
+    }
+
+    /// Adopt the unique XWM role connection so host decisions commit as the
+    /// window manager's, as an X11 client would.
+    fn adopt_xwm(&mut self) -> UnixStream {
+        let (server_end, mut client_end) = UnixStream::pair().expect("socketpair");
+        client_end
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        assert_eq!(
+            xsv_adopt_client_v2(self.instance, server_end.into_raw_fd(), 2),
+            OK,
+            "adopt the XWM role"
+        );
+        client_end
+            .write_all(&empty_auth_setup())
+            .expect("xwm setup");
+        self.pump();
+        let reply = read_setup(&mut client_end).expect("xwm setup reply");
+        assert_eq!(reply[0], 1, "the XWM setup succeeds");
+        client_end
+    }
+
+    fn pump(&mut self) {
+        for _ in 0..64 {
+            assert_eq!(xsv_dispatch(self.instance, 4096), OK, "dispatch");
+        }
+    }
+
+    fn poll_readable(&self) -> bool {
+        let fd = xsv_poll_fd(self.instance);
+        let mut entry = PollFd {
+            fd,
+            events: 1,
+            revents: 0,
+        };
+        let ready = unsafe { poll(&mut entry, 1, 0) };
+        ready > 0 && (entry.revents & 1) != 0
+    }
+
+    fn next(&self, capacity: usize) -> (u32, XsvEventV2) {
+        let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+        event.header.size = capacity as u32;
+        event.header.abi_version = 2;
+        let code = xsv_next_event_v2(self.instance, &mut event);
+        (code, event)
+    }
+
+    fn event(&self, capacity: usize) -> Result<XsvEventV2, String> {
+        let (code, event) = self.next(capacity);
+        if code != OK {
+            return Err(format!("unexpected event status {code}"));
+        }
+        if event.header.tag == TAG_BUFFER {
+            return Err("the software path delivered a BUFFER event".into());
+        }
+        Ok(event)
+    }
+
+    fn buffer_done(&self, token: u64, outcome: u32, fd: i32) -> u32 {
+        xsv_buffer_done_v2(self.instance, token, outcome, fd)
+    }
+
+    fn settle(&self, event: &XsvEventV2) -> Result<(), String> {
+        let token = unsafe { event.payload.frame.token };
+        if self.buffer_done(token, 1, -1) != OK {
+            return Err("a drained frame did not settle".into());
+        }
+        Ok(())
+    }
+
+    fn stop(&self) -> u32 {
+        xsv_stop(self.instance)
+    }
+
+    fn destroy(&mut self) -> u32 {
+        let code = xsv_destroy(self.instance);
+        if code == OK {
+            self.destroyed = true;
+        }
+        code
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        let _ = xsv_stop(self.instance);
+        let _ = xsv_destroy(self.instance);
+    }
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+extern "C" {
+    fn poll(fds: *mut PollFd, count: u64, timeout: i32) -> i32;
+}
+
+/// One authenticated application connection.
+struct App {
+    stream: UnixStream,
+    base: u32,
+    root: u32,
+}
+
+impl App {
+    fn adopt(world: &mut World) -> App {
+        let (server_end, client_end) = UnixStream::pair().expect("socketpair");
+        client_end
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        assert_eq!(
+            xsv_adopt_client_v2(world.instance, server_end.into_raw_fd(), ROLE_APPLICATION),
+            OK,
+            "adopt the application connection"
+        );
+        let mut app = App {
+            stream: client_end,
+            base: 0,
+            root: 0,
+        };
+        app.stream
+            .write_all(&crate::session::setup_request(Order::Le, COOKIE))
+            .expect("write setup");
+        world.pump();
+        let reply = read_setup(&mut app.stream).expect("setup reply");
+        assert_eq!(reply[0], 1, "setup succeeds");
+        let order = Order::Le;
+        let vendor_len = order.u16(&reply[24..26]) as usize;
+        let formats_len = reply[29] as usize;
+        let screens = 40 + vendor_len.div_ceil(4) * 4 + formats_len * 8;
+        app.base = order.u32(&reply[12..16]);
+        app.root = order.u32(&reply[screens..screens + 4]);
+        app
+    }
+
+    fn xid(&self, index: u32) -> u32 {
+        self.base | index
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).expect("write request");
+    }
+
+    fn pump_send(&mut self, world: &mut World, bytes: &[u8]) {
+        self.send(bytes);
+        world.pump();
+    }
+
+    fn sync(&mut self, world: &mut World) -> Result<(), String> {
+        world.pump();
+        self.send(&core_wire::get_geometry(Order::Le, self.root));
+        world.pump();
+        let packet = read_packet(&mut self.stream)
+            .map_err(|e| format!("sync(root={:#x}): {e}", self.root))?;
+        if packet[0] == 0 {
+            return Err(format!("request rejected with X error code {}", packet[1]));
+        }
+        Ok(())
+    }
+
+    fn request(&mut self, world: &mut World, bytes: &[u8]) -> Result<(), String> {
+        self.send(bytes);
+        self.sync(world)
+    }
+
+    fn reply(&mut self, world: &mut World, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        self.send(bytes);
+        world.pump();
+        read_reply(&mut self.stream)
+    }
+
+    fn query_tree(&mut self, world: &mut World) -> Result<Vec<u32>, String> {
+        self.query_tree_events(world).map(|(children, _)| children)
+    }
+
+    /// `QueryTree` plus the wire events read on the way to its reply.
+    fn query_tree_events(&mut self, world: &mut World) -> Result<(Vec<u32>, Vec<u8>), String> {
+        self.send(&query_tree(Order::Le, self.root));
+        world.pump();
+        let mut events = Vec::new();
+        let reply = loop {
+            let packet = read_packet(&mut self.stream)?;
+            match packet[0] {
+                1 => break packet,
+                0 => {
+                    return Err(format!(
+                        "QueryTree was rejected with X error code {}",
+                        packet[1]
+                    ))
+                }
+                code => events.push(code),
+            }
+        };
+        Ok((parse_query_tree(Order::Le, &reply).2, events))
+    }
+
+    /// The connection must produce no wire output for the window of time a
+    /// bound request is held back.
+    fn expect_silent(&mut self) -> Result<(), String> {
+        self.stream
+            .set_read_timeout(Some(Duration::from_millis(80)))
+            .map_err(|e| e.to_string())?;
+        let mut drain = [0u8; 64];
+        let outcome = self.stream.read(&mut drain);
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        match outcome {
+            Ok(0) => Ok(()),
+            Ok(_) => Err("a held-back request produced wire output".into()),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// A Setup request with empty auth name and data, the XWM handshake.
+fn empty_auth_setup() -> Vec<u8> {
+    Raw::new()
+        .u8(b'l')
+        .u8(0)
+        .u16(Order::Le, 11)
+        .u16(Order::Le, 0)
+        .u16(Order::Le, 0)
+        .u16(Order::Le, 0)
+        .pad(2)
+        .done()
+}
+
+fn read_setup(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    let mut head = [0u8; 8];
+    stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+    let units = u16::from_le_bytes([head[6], head[7]]) as usize;
+    let mut packet = head.to_vec();
+    let mut rest = vec![0u8; units * 4];
+    stream.read_exact(&mut rest).map_err(|e| e.to_string())?;
+    packet.extend_from_slice(&rest);
+    Ok(packet)
+}
+
+fn read_packet(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    let mut head = [0u8; 8];
+    stream.read_exact(&mut head).map_err(|e| e.to_string())?;
+    let body = if head[0] == 1 {
+        let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        24 + length * 4
+    } else {
+        24
+    };
+    let mut packet = head.to_vec();
+    if body > 0 {
+        let mut rest = vec![0u8; body];
+        stream.read_exact(&mut rest).map_err(|e| e.to_string())?;
+        packet.extend_from_slice(&rest);
+    }
+    Ok(packet)
+}
+
+fn read_reply(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
+    loop {
+        let packet = read_packet(stream)?;
+        if packet[0] == 1 {
+            return Ok(packet);
+        }
+        if packet[0] == 0 {
+            return Err(format!("unexpected X error code {}", packet[1]));
+        }
+    }
+}
+
+fn query_tree(order: Order, window: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(15)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, window)
+        .done()
+}
+
+fn parse_query_tree(order: Order, reply: &[u8]) -> (u32, u32, Vec<u32>) {
+    let root = order.u32(&reply[8..12]);
+    let parent = order.u32(&reply[12..16]);
+    let count = order.u16(&reply[16..18]) as usize;
+    let mut children = Vec::with_capacity(count);
+    for index in 0..count {
+        let start = 32 + index * 4;
+        children.push(order.u32(&reply[start..start + 4]));
+    }
+    (root, parent, children)
+}
+
+fn destroy_subwindows(order: Order, window: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(5)
+        .u8(0)
+        .u16(order, 2)
+        .u32(order, window)
+        .done()
+}
+
+fn configure_size(order: Order, window: u32, width: u16, height: u16) -> Vec<u8> {
+    Raw::new()
+        .u8(12)
+        .u8(0)
+        .u16(order, 5)
+        .u32(order, window)
+        .u16(order, (1 << 2) | (1 << 3))
+        .pad(2)
+        .u32(order, width as u32)
+        .u32(order, height as u32)
+        .done()
+}
+
+/// Consecutive reads with no dispatch in between: only what was committed
+/// and dequeued is delivered, then `AGAIN`.
+fn read_until_again(world: &World) -> Result<Vec<XsvEventV2>, String> {
+    let mut out = Vec::new();
+    loop {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            return Ok(out);
+        }
+        match event.header.tag {
+            TAG_FRAME => world.settle(&event)?,
+            TAG_UPSERT | TAG_HIDE | TAG_DESTROY => out.push(event),
+            TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+            _ => {}
+        }
+    }
+}
+
+/// Drain the stream, settling every frame, letting the owner loop make the
+/// progress a drained queue allows, and return every notification read.
+fn drain_all(world: &mut World) -> Result<Vec<XsvEventV2>, String> {
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let mut got = false;
+        loop {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code != OK {
+                break;
+            }
+            got = true;
+            match event.header.tag {
+                TAG_FRAME => world.settle(&event)?,
+                TAG_UPSERT | TAG_HIDE | TAG_DESTROY => out.push(event),
+                TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+                _ => {}
+            }
+        }
+        if !got {
+            return Ok(out);
+        }
+        world.pump();
+    }
+    Err("the stream did not settle".into())
+}
+
+/// Create and map the six top-levels `A`–`F` whose stacking order differs from
+/// their XID and creation order: bottom to top is `B, D, F, A, C, E`.
+fn map_six_stacked(app: &mut App, world: &mut World) -> Result<Vec<u32>, String> {
+    let order = Order::Le;
+    let mut created = Vec::new();
+    for index in 0..6u32 {
+        let window = app.xid(0x10 + index);
+        created.push(window);
+        app.request(
+            world,
+            &core_wire::create_window(
+                order,
+                window,
+                app.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )
+        .map_err(|e| format!("create {index}: {e}"))?;
+    }
+    let stacked = vec![
+        created[1], created[3], created[5], created[0], created[2], created[4],
+    ];
+    for window in &stacked {
+        app.request(
+            world,
+            &core_wire::configure_window_stack(order, *window, None, Some(0)),
+        )?;
+    }
+    for window in &stacked {
+        app.send(&core_wire::map_window(order, *window));
+    }
+    world.pump();
+    let notifications = drain_all(world)?;
+    let seen: Vec<u32> = notifications
+        .iter()
+        .filter(|event| event.header.tag == TAG_UPSERT)
+        .map(|event| event.header.xid)
+        .collect();
+    if seen != stacked {
+        return Err(format!(
+            "first-map UPSERT order {seen:?} differs from the stacking order {stacked:?}"
+        ));
+    }
+    Ok(stacked)
+}
+
+fn subscribe_to_root(app: &mut App, world: &mut World) -> Result<(), String> {
+    let mut attributes = WindowAttributes::default();
+    attributes.event_mask = Some(SUBSTRUCTURE_NOTIFY);
+    app.request(
+        world,
+        &core_wire::change_window_attributes(Order::Le, app.root, &attributes),
+    )
+}
+
+/// `DestroySubwindows(root)` over six mapped top-levels is one atomic commit:
+/// the head `UPSERT` stays first, a header-only read is `LIMIT`, the observer
+/// sees the whole tree until the batch commits, and the six `DESTROY`
+/// notifications arrive in pre-commit stacking order with the remainder
+/// backfilling one slot at a time (`Q=1`, `S` counting down to 0).
+pub fn batch__destroy_subwindows_is_atomic_and_ordered() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+    let mut app = App::adopt(&mut world);
+    let mut observer = App::adopt(&mut world);
+    let stacked = map_six_stacked(&mut app, &mut world)?;
+    subscribe_to_root(&mut observer, &mut world)?;
+
+    // One geometry UPSERT stays unread at the head of the stream.
+    app.pump_send(&mut world, &configure_size(Order::Le, stacked[0], 16, 16));
+    app.send(&destroy_subwindows(Order::Le, app.root));
+    world.pump();
+
+    if world.next(H).0 != LIMIT {
+        return Err("a header-only read under a full queue must be LIMIT".into());
+    }
+    // The observer still sees every window: no partial commit.
+    let children = observer.query_tree(&mut world)?;
+    if children.len() != 6 {
+        return Err(format!(
+            "the destroy batch committed while the queue was full: {} windows left",
+            children.len()
+        ));
+    }
+    let head = world.event(size_of::<XsvEventV2>())?;
+    if head.header.tag != TAG_UPSERT || head.header.xid != stacked[0] {
+        return Err(format!(
+            "the queued UPSERT was not delivered first: tag {} xid {:#x}",
+            head.header.tag, head.header.xid
+        ));
+    }
+    if !world.poll_readable() {
+        return Err("a held-back lifecycle batch leaves the readiness fd unreadable".into());
+    }
+    world.pump();
+
+    let first = world.event(size_of::<XsvEventV2>())?;
+    if first.header.tag != TAG_DESTROY || first.header.xid != stacked[0] {
+        return Err(format!(
+            "the batch opened with tag {} xid {:#x}",
+            first.header.tag, first.header.xid
+        ));
+    }
+    // The X11 state committed in full with the first delivered notification.
+    let (children, mut notify) = observer.query_tree_events(&mut world)?;
+    if !children.is_empty() {
+        return Err(format!(
+            "the committed batch left {} windows in the root tree",
+            children.len()
+        ));
+    }
+    let mut destroyed = vec![first.header.xid];
+    for _ in 0..5 {
+        let event = world.event(size_of::<XsvEventV2>())?;
+        if event.header.tag != TAG_DESTROY {
+            return Err(format!(
+                "the remainder delivered tag {} instead of DESTROY",
+                event.header.tag
+            ));
+        }
+        destroyed.push(event.header.xid);
+    }
+    if destroyed != stacked {
+        return Err(format!(
+            "the batch order {destroyed:?} differs from the stacking order {stacked:?}"
+        ));
+    }
+    if world.next(H).0 != AGAIN {
+        return Err("six DESTROY notifications did not drain to AGAIN".into());
+    }
+    let mut notices = notify.iter().filter(|code| **code == 17).count();
+    notify.clear();
+    while notices < 6 {
+        let packet = read_packet(&mut observer.stream)?;
+        if packet[0] == 17 {
+            notices += 1;
+        }
+    }
+    Ok(())
+}
+
+/// A held-back request keeps the later buffered requests in the same
+/// connection's input order: they neither commit nor answer until the batch
+/// drains, and the readiness-driven dispatch resumes them without a new write.
+pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+    let mut app = App::adopt(&mut world);
+    let stacked = map_six_stacked(&mut app, &mut world)?;
+    let late = app.xid(0x20);
+
+    app.pump_send(&mut world, &configure_size(Order::Le, stacked[0], 16, 16));
+    // One write carries the batch and the requests that follow it.
+    let mut batch = destroy_subwindows(Order::Le, app.root);
+    batch.extend_from_slice(&core_wire::create_window(
+        Order::Le,
+        late,
+        app.root,
+        0,
+        0,
+        8,
+        8,
+        0,
+        1,
+        &WindowAttributes::default(),
+    ));
+    batch.extend_from_slice(&core_wire::map_window(Order::Le, late));
+    batch.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    app.send(&batch);
+    world.pump();
+
+    // The head UPSERT is delivered, then a header-only read is LIMIT.
+    let head = world.event(size_of::<XsvEventV2>())?;
+    if head.header.tag != TAG_UPSERT {
+        return Err(format!(
+            "the buffered batch did not open with the queued UPSERT: tag {}",
+            head.header.tag
+        ));
+    }
+    // No UPSERT for the late window and no reply to the trailing query yet.
+    app.expect_silent()?;
+    if !world.poll_readable() {
+        return Err("the paused connection left the readiness fd unreadable".into());
+    }
+    world.pump();
+    // The held-back batch commits; its six DESTROY notifications arrive
+    // without any new request from the connection.
+    let mut destroyed = 0;
+    loop {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            break;
+        }
+        match event.header.tag {
+            TAG_DESTROY => destroyed += 1,
+            TAG_FRAME => world.settle(&event)?,
+            TAG_UPSERT => {
+                return Err(format!(
+                    "the buffered MapWindow committed tag UPSERT {:#x} before the batch drained",
+                    event.header.xid
+                ))
+            }
+            TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+            _ => {}
+        }
+    }
+    if destroyed != 6 {
+        return Err(format!(
+            "the buffered batch delivered {destroyed} DESTROY notifications"
+        ));
+    }
+    // Still no reply to the query that follows the buffered map.
+    app.expect_silent()?;
+    if !world.poll_readable() {
+        return Err("the drained connection left the readiness fd unreadable".into());
+    }
+    // One readiness-driven dispatch resumes the buffered requests: the late
+    // window is mapped and the following query is answered.
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    let event = world.event(size_of::<XsvEventV2>())?;
+    if event.header.tag != TAG_UPSERT || event.header.xid != late {
+        return Err(format!(
+            "the buffered MapWindow did not commit after the drain: tag {} xid {:#x}",
+            event.header.tag, event.header.xid
+        ));
+    }
+    let packet = read_packet(&mut app.stream)?;
+    if packet[0] != 1 {
+        return Err(format!(
+            "the buffered GetInputFocus got packet type {}",
+            packet[0]
+        ));
+    }
+    Ok(())
+}
+
+/// A host decision that would commit six notifications under a full queue
+/// returns `LIMIT` without consuming the request, and the identical record
+/// commits once the batch drains.
+pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
+    let mut world = World::create(
+        PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH,
+        1,
+        max_windows_for_decision(),
+    );
+    let _xwm = world.adopt_xwm();
+    let mut a = App::adopt(&mut world);
+    let mut b = App::adopt(&mut world);
+    let order = Order::Le;
+
+    let mut a_windows = Vec::new();
+    for index in 0..6u32 {
+        let window = a.xid(0x10 + index);
+        a_windows.push(window);
+        a.request(
+            &mut world,
+            &core_wire::create_window(
+                order,
+                window,
+                a.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+    }
+    let b_window = b.xid(0x20);
+    b.request(
+        &mut world,
+        &core_wire::create_window(
+            order,
+            b_window,
+            b.root,
+            0,
+            0,
+            8,
+            8,
+            0,
+            1,
+            &WindowAttributes::default(),
+        ),
+    )?;
+    for window in a_windows.iter().chain(std::iter::once(&b_window)) {
+        a.send(&core_wire::map_window(order, *window));
+    }
+    b.send(&core_wire::map_window(order, b_window));
+    world.pump();
+    // Every managed map needs a host decision before it commits.
+    let mut maps = 0;
+    let mut idle = 0;
+    while maps < 7 && idle < 8 {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            idle += 1;
+            world.pump();
+            continue;
+        }
+        idle = 0;
+        match event.header.tag {
+            TAG_WINDOW_REQUEST => {
+                let request = unsafe { event.payload.window_request };
+                let result = XsvWindowResultV2 {
+                    size: size_of::<XsvWindowResultV2>() as u32,
+                    abi_version: 2,
+                    decision: 1,
+                    state_mask: 0,
+                    instance_generation: request.instance_generation,
+                    request_id: request.request_id,
+                    window_generation: request.window_generation,
+                    xid: request.xid,
+                    x: request.x,
+                    y: request.y,
+                    width: request.width,
+                    height: request.height,
+                    state: 0,
+                    focus: 0,
+                    reserved: 0,
+                };
+                if xsv_resolve_window_v2(world.instance, &result) != OK {
+                    return Err("a map decision was rejected".into());
+                }
+                world.pump();
+                maps += 1;
+            }
+            TAG_FRAME => world.settle(&event)?,
+            _ => {}
+        }
+    }
+    if maps != 7 {
+        return Err(format!("seven maps needed a decision, got {maps}"));
+    }
+    // The decision pass left notifications behind.
+    let _ = drain_all(&mut world)?;
+
+    // B's configure request occupies the single queue slot, and the host event
+    // is not read yet: the disconnect below must stay held back while the slot
+    // is taken (C-V2-LIFECYCLE back-pressure).
+    b.pump_send(&mut world, &configure_size(order, b_window, 40, 40));
+    a.stream
+        .shutdown(Shutdown::Both)
+        .map_err(|e| e.to_string())?;
+    drop(a);
+    world.pump();
+    let request = world.event(size_of::<XsvEventV2>())?;
+    if request.header.tag != TAG_WINDOW_REQUEST {
+        return Err(format!(
+            "a managed configure did not raise WINDOW_REQUEST: tag {}",
+            request.header.tag
+        ));
+    }
+    let pending = unsafe { request.payload.window_request };
+    let result = XsvWindowResultV2 {
+        size: size_of::<XsvWindowResultV2>() as u32,
+        abi_version: 2,
+        decision: 1,
+        state_mask: 0,
+        instance_generation: pending.instance_generation,
+        request_id: pending.request_id,
+        window_generation: pending.window_generation,
+        xid: pending.xid,
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 40,
+        state: 0,
+        focus: 0,
+        reserved: 0,
+    };
+    // Readiness-driven dispatch commits the held-back cleanup: one DESTROY
+    // goes to the queue and the rest to the batch remainder (Q=1, S=5).
+    world.pump();
+    if xsv_resolve_window_v2(world.instance, &result) != LIMIT {
+        return Err("a decision that would commit the batch must answer LIMIT".into());
+    }
+    let geometry = geometry_of(&mut b, &mut world, b_window)?;
+    if (geometry.0, geometry.1) != (8, 8) {
+        return Err(format!(
+            "a LIMIT decision changed the geometry to {}x{}",
+            geometry.0, geometry.1
+        ));
+    }
+    world.pump();
+    let destroyed = drain_all(&mut world)?;
+    let destroys: Vec<u32> = destroyed
+        .iter()
+        .filter(|event| event.header.tag == TAG_DESTROY)
+        .map(|event| event.header.xid)
+        .collect();
+    if destroys.len() != 6 {
+        return Err(format!(
+            "A's disconnect committed {} DESTROY notifications",
+            destroys.len()
+        ));
+    }
+    if xsv_resolve_window_v2(world.instance, &result) != OK {
+        return Err("the identical decision did not commit once the batch drained".into());
+    }
+    world.pump();
+    let after = drain_all(&mut world)?;
+    let upsert = after
+        .iter()
+        .find(|event| event.header.tag == TAG_UPSERT && event.header.xid == b_window);
+    if upsert.is_none() {
+        let trace: Vec<(u32, u32)> = after
+            .iter()
+            .map(|event| (event.header.tag, event.header.xid))
+            .collect();
+        return Err(format!(
+            "the retried decision committed no UPSERT for B ({b_window:#x}); trace {trace:?}"
+        ));
+    }
+    let geometry = geometry_of(&mut b, &mut world, b_window)?;
+    if (geometry.0, geometry.1) != (40, 40) {
+        return Err(format!(
+            "the retried decision left B at {}x{}",
+            geometry.0, geometry.1
+        ));
+    }
+    Ok(())
+}
+
+fn max_windows_for_decision() -> u32 {
+    8
+}
+
+fn geometry_of(app: &mut App, world: &mut World, window: u32) -> Result<(u16, u16), String> {
+    let reply = app.reply(world, &core_wire::get_geometry(Order::Le, window))?;
+    let geometry = core_wire::parse_geometry(Order::Le, &reply);
+    Ok((geometry.width, geometry.height))
+}
+
+/// A second window client whose cleanup arrives while the first client's batch
+/// still owns the backlog: its windows stay in the root tree, the backlog does
+/// not grow, and after the first drain the readiness-driven dispatch commits
+/// the second cleanup in stacking order.
+pub fn backlog__is_not_per_connection() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+    let mut first = App::adopt(&mut world);
+    let mut second = App::adopt(&mut world);
+    let mut observer = App::adopt(&mut world);
+    let order = Order::Le;
+
+    // Second's two top-levels are below the first client's six.
+    let low_a = second.xid(0x18);
+    let low_b = second.xid(0x19);
+    for window in [low_a, low_b] {
+        second.request(
+            &mut world,
+            &core_wire::create_window(
+                order,
+                window,
+                second.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+    }
+    let stacked = map_six_stacked(&mut first, &mut world)?;
+    second.send(&core_wire::map_window(order, low_a));
+    second.send(&core_wire::map_window(order, low_b));
+    world.pump();
+    let _ = drain_all(&mut world)?;
+
+    // First client's EOF commits one six-notification batch.
+    first
+        .stream
+        .shutdown(Shutdown::Both)
+        .map_err(|e| e.to_string())?;
+    drop(first);
+    world.pump();
+    if !world.poll_readable() {
+        return Err("the first cleanup left nothing readable".into());
+    }
+    // Second client's EOF arrives while the backlog is still full.
+    second
+        .stream
+        .shutdown(Shutdown::Both)
+        .map_err(|e| e.to_string())?;
+    drop(second);
+    world.pump();
+    let children = observer.query_tree(&mut world)?;
+    if children.len() != 2 || children != vec![low_a, low_b] {
+        return Err(format!(
+            "the second cleanup committed early or lost its windows: {children:?}"
+        ));
+    }
+    // The first batch drains to AGAIN without a second batch sneaking in.
+    let drained = read_until_again(&world)?;
+    let destroyed: Vec<u32> = drained
+        .iter()
+        .filter(|event| event.header.tag == TAG_DESTROY)
+        .map(|event| event.header.xid)
+        .collect();
+    if destroyed != stacked {
+        return Err(format!(
+            "the first cleanup delivered {destroyed:?} instead of {stacked:?}"
+        ));
+    }
+    if !world.poll_readable() {
+        return Err("the second cleanup left the readiness fd unreadable".into());
+    }
+    world.pump();
+    let second_destroyed = read_until_again(&world)?;
+    let order: Vec<u32> = second_destroyed
+        .iter()
+        .filter(|event| event.header.tag == TAG_DESTROY)
+        .map(|event| event.header.xid)
+        .collect();
+    if order != vec![low_a, low_b] {
+        return Err(format!(
+            "the second cleanup delivered {order:?} instead of stacking order"
+        ));
+    }
+    if !observer.query_tree(&mut world)?.is_empty() {
+        return Err("the second cleanup left windows in the root tree".into());
+    }
+    Ok(())
+}
+
+/// A queued frame of an unrelated Surface is not admission capacity: the
+/// window-tree transaction is refused, that frame survives untouched, and the
+/// transaction commits once the host drains it (C-V2-LIFECYCLE back-pressure).
+pub fn backlog__unrelated_frame_is_not_capacity() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+    let mut app = App::adopt(&mut world);
+    let order = Order::Le;
+    let a = app.xid(0x10);
+    let b = app.xid(0x11);
+    for window in [a, b] {
+        app.request(
+            &mut world,
+            &core_wire::create_window(
+                order,
+                window,
+                app.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+        // Each transaction needs its own slot: drain before the next request.
+        let _ = drain_all(&mut world)?;
+        app.request(&mut world, &core_wire::map_window(order, window))?;
+        let _ = drain_all(&mut world)?;
+    }
+
+    // B repaints: its UPSERT is read, so its frame becomes the only slot.
+    app.pump_send(&mut world, &configure_size(order, b, 12, 12));
+    let upsert = world.event(size_of::<XsvEventV2>())?;
+    if upsert.header.tag != TAG_UPSERT || upsert.header.xid != b {
+        return Err(format!(
+            "the repaint opened with tag {} xid {:#x}",
+            upsert.header.tag, upsert.header.xid
+        ));
+    }
+    // A resize of A cannot use another Surface's queued frame as room.
+    app.send(&configure_size(order, a, 20, 20));
+    world.pump();
+    let queued = world.event(size_of::<XsvEventV2>())?;
+    if queued.header.tag != TAG_FRAME || queued.header.xid != b {
+        return Err(format!(
+            "the unrelated frame was dropped or overtaken: tag {} xid {:#x}",
+            queued.header.tag, queued.header.xid
+        ));
+    }
+    let frame = unsafe { queued.payload.frame };
+    if frame.width != 12 || frame.height != 12 {
+        return Err(format!(
+            "the preserved frame is {}x{}",
+            frame.width, frame.height
+        ));
+    }
+    world.settle(&queued)?;
+    // Draining it admits the refused transaction.
+    world.pump();
+    let committed = world.event(size_of::<XsvEventV2>())?;
+    if committed.header.tag != TAG_UPSERT || committed.header.xid != a {
+        return Err(format!(
+            "the refused transaction did not commit after the drain: tag {} xid {:#x}",
+            committed.header.tag, committed.header.xid
+        ));
+    }
+    Ok(())
+}
+
+/// Cross-transaction notifications are delivered in commit order without
+/// merging, a stale-size frame never follows the resize that replaced it, and
+/// a same-XID replacement's `DESTROY` precedes its `UPSERT` and first frame.
+pub fn frames__cross_transaction_order_and_generation() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+    let mut app = App::adopt(&mut world);
+    let order = Order::Le;
+    let a = app.xid(0x10);
+    let b = app.xid(0x11);
+    for window in [a, b] {
+        app.request(
+            &mut world,
+            &core_wire::create_window(
+                order,
+                window,
+                app.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+    }
+    app.request(&mut world, &core_wire::map_window(order, a))?;
+    let _ = drain_all(&mut world)?;
+
+    // Upsert of a resize is unread when the second resize, B's map and A's
+    // hide/remap are requested.
+    app.pump_send(&mut world, &configure_size(order, a, 16, 16));
+    app.send(&configure_size(order, a, 24, 24));
+    app.send(&core_wire::map_window(order, b));
+    app.send(&core_wire::unmap_window(order, a));
+    app.send(&core_wire::map_window(order, a));
+    world.pump();
+
+    let mut trace = Vec::new();
+    for _ in 0..32 {
+        loop {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code != OK {
+                break;
+            }
+            match event.header.tag {
+                TAG_FRAME => {
+                    let frame = unsafe { event.payload.frame };
+                    if frame.width > 8 && frame.height > 8 {
+                        let earlier = trace.last().cloned().unwrap_or((0, 0, 0));
+                        // After a remap the first snapshot is the whole
+                        // surface: a hidden-then-shown window has no retained
+                        // damage to subtract from it.
+                        let damage = unsafe {
+                            std::slice::from_raw_parts(frame.damage, frame.damage_count as usize)
+                        };
+                        let full = damage.iter().any(|rect| {
+                            rect.x == 0
+                                && rect.y == 0
+                                && rect.width == frame.width
+                                && rect.height == frame.height
+                        });
+                        if earlier.0 == TAG_UPSERT
+                            && earlier.1 == event.header.xid
+                            && earlier.2 == frame.width
+                            && !full
+                        {
+                            return Err(format!(
+                                "the first frame after a remap is not full-surface at {}x{}",
+                                frame.width, frame.height
+                            ));
+                        }
+                        if earlier.0 != TAG_UPSERT
+                            || earlier.1 != event.header.xid
+                            || earlier.2 != frame.width
+                        {
+                            return Err(format!(
+                                "frame {}x{} for {:#x} followed {:?}",
+                                frame.width, frame.height, event.header.xid, earlier
+                            ));
+                        }
+                    }
+                    world.settle(&event)?;
+                }
+                TAG_UPSERT | TAG_HIDE | TAG_DESTROY => {
+                    let width = if event.header.tag == TAG_UPSERT {
+                        unsafe { event.payload.surface_upsert.width }
+                    } else {
+                        0
+                    };
+                    trace.push((event.header.tag, event.header.xid, width));
+                }
+                TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+                _ => {}
+            }
+        }
+        world.pump();
+        if trace.len() >= 5 {
+            let labels: Vec<(u32, u32)> = trace.iter().map(|entry| (entry.0, entry.1)).collect();
+            if labels
+                == vec![
+                    (TAG_UPSERT, a),
+                    (TAG_UPSERT, a),
+                    (TAG_UPSERT, b),
+                    (TAG_HIDE, a),
+                    (TAG_UPSERT, a),
+                ]
+            {
+                break;
+            }
+        }
+    }
+    let labels: Vec<(u32, u32)> = trace.iter().map(|entry| (entry.0, entry.1)).collect();
+    let expected = vec![
+        (TAG_UPSERT, a),
+        (TAG_UPSERT, a),
+        (TAG_UPSERT, b),
+        (TAG_HIDE, a),
+        (TAG_UPSERT, a),
+    ];
+    if labels != expected {
+        return Err(format!(
+            "cross-transaction order {labels:?} differs from {expected:?}"
+        ));
+    }
+    let _ = drain_all(&mut world)?;
+
+    // Resize again while a frame may still be queued: the frame read after the
+    // resize notification must match the resized geometry.
+    app.pump_send(&mut world, &configure_size(order, a, 32, 32));
+    let mut saw_new_upsert = false;
+    for _ in 0..16 {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            world.pump();
+            continue;
+        }
+        match event.header.tag {
+            TAG_FRAME => {
+                let frame = unsafe { event.payload.frame };
+                if saw_new_upsert && (frame.width != 32 || frame.height != 32) {
+                    return Err(format!(
+                        "a stale-size frame {}x{} survived the resize",
+                        frame.width, frame.height
+                    ));
+                }
+                world.settle(&event)?;
+            }
+            TAG_UPSERT if event.header.xid == a => {
+                saw_new_upsert = true;
+            }
+            TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+            _ => {}
+        }
+        if saw_new_upsert {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code == OK && event.header.tag == TAG_FRAME {
+                let frame = unsafe { event.payload.frame };
+                if frame.width != 32 || frame.height != 32 {
+                    return Err(format!(
+                        "the resize notification was followed by a {}x{} frame",
+                        frame.width, frame.height
+                    ));
+                }
+                world.settle(&event)?;
+                break;
+            }
+        }
+    }
+    if !saw_new_upsert {
+        return Err("the resize notification never arrived".into());
+    }
+
+    // Same-XID replacement: the old generation's DESTROY precedes the new
+    // UPSERT and its first frame.
+    app.pump_send(&mut world, &core_wire::destroy_window(order, a));
+    app.pump_send(
+        &mut world,
+        &core_wire::create_window(
+            order,
+            a,
+            app.root,
+            0,
+            0,
+            12,
+            12,
+            0,
+            1,
+            &WindowAttributes::default(),
+        ),
+    );
+    app.pump_send(&mut world, &core_wire::map_window(order, a));
+    let mut order_seen: Vec<(u32, u32)> = Vec::new();
+    let mut frame_after_upsert = false;
+    let mut idle = 0;
+    while !frame_after_upsert && idle < 16 {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            idle += 1;
+            world.pump();
+            continue;
+        }
+        idle = 0;
+        match event.header.tag {
+            TAG_FRAME => {
+                let frame = unsafe { event.payload.frame };
+                if frame.width != 12 || frame.height != 12 {
+                    return Err(format!(
+                        "the replacement frame is {}x{}",
+                        frame.width, frame.height
+                    ));
+                }
+                // The replacement's first snapshot follows its own UPSERT.
+                if matches!(order_seen.last(), Some((TAG_UPSERT, xid)) if *xid == a) {
+                    frame_after_upsert = true;
+                }
+                world.settle(&event)?;
+            }
+            TAG_UPSERT | TAG_HIDE | TAG_DESTROY => {
+                order_seen.push((event.header.tag, event.header.xid))
+            }
+            TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+            _ => {}
+        }
+    }
+    let first_destroy = order_seen.iter().position(|entry| entry.0 == TAG_DESTROY);
+    let first_upsert = order_seen
+        .iter()
+        .position(|entry| entry.0 == TAG_UPSERT && entry.1 == a);
+    if first_destroy.is_none() || first_upsert.is_none() || first_destroy > first_upsert {
+        return Err(format!(
+            "the replacement did not follow the old DESTROY: {order_seen:?}"
+        ));
+    }
+    if !frame_after_upsert {
+        return Err(format!(
+            "the replacement delivered no first frame after its UPSERT: {order_seen:?}"
+        ));
+    }
+
+    // A queued old-size frame is dropped by the resize that supersedes it: in
+    // a fresh N=1 instance (no outstanding lease) the 16x16 frame really
+    // occupies the only slot when the 24x24 request lands.
+    {
+        let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+        let mut app = App::adopt(&mut world);
+        let order = Order::Le;
+        let window = app.xid(0x10);
+        app.request(
+            &mut world,
+            &core_wire::create_window(
+                order,
+                window,
+                app.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+        app.request(&mut world, &core_wire::map_window(order, window))?;
+        let _ = drain_all(&mut world)?;
+        app.pump_send(&mut world, &configure_size(order, window, 16, 16));
+        let upsert = world.event(size_of::<XsvEventV2>())?;
+        if upsert.header.tag != TAG_UPSERT {
+            return Err(format!(
+                "the pre-state resize opened with tag {}",
+                upsert.header.tag
+            ));
+        }
+        // The 16x16 frame now holds the only slot; supersede it.
+        app.pump_send(&mut world, &configure_size(order, window, 24, 24));
+        let next = world.event(size_of::<XsvEventV2>())?;
+        if next.header.tag != TAG_UPSERT || next.header.xid != window {
+            return Err(format!(
+                "the superseded frame was delivered before the resize: tag {} xid {:#x}",
+                next.header.tag, next.header.xid
+            ));
+        }
+        let width = unsafe { next.payload.surface_upsert.width };
+        if width != 24 {
+            return Err(format!(
+                "the resize notification still describes {width} pixels"
+            ));
+        }
+        let frame = world.event(size_of::<XsvEventV2>())?;
+        if frame.header.tag != TAG_FRAME {
+            return Err(format!(
+                "the resized surface delivered tag {} instead of a frame",
+                frame.header.tag
+            ));
+        }
+        let raw = unsafe { frame.payload.frame };
+        if raw.width != 24 || raw.height != 24 {
+            return Err(format!(
+                "a stale-size frame {}x{} survived the resize",
+                raw.width, raw.height
+            ));
+        }
+        world.settle(&frame)?;
+    }
+    Ok(())
+}
+
+/// A lingering frame lease survives a disconnect with its pixels intact, and
+/// only a whole-instance stop or fatal fault drops the undelivered remainder.
+pub fn teardown__disconnect_keeps_notifications_and_stop_drops_them() -> Result<(), String> {
+    for fatal_fault in [false, true] {
+        let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+        let mut app = App::adopt(&mut world);
+        let mut observer = App::adopt(&mut world);
+        let stacked = map_six_stacked(&mut app, &mut world)?;
+        let (token, pixels_ptr, pixels_len, sample) =
+            hold_resize_frame(&mut app, &mut world, stacked[0])?;
+
+        // Disconnect the window client while the host still holds the lease.
+        app.stream
+            .shutdown(Shutdown::Both)
+            .map_err(|e| e.to_string())?;
+        drop(app);
+        world.pump();
+        if !world.poll_readable() {
+            return Err("the disconnecting client left nothing readable".into());
+        }
+        let mut destroyed = 0;
+        loop {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code != OK {
+                break;
+            }
+            match event.header.tag {
+                TAG_DESTROY => destroyed += 1,
+                TAG_FRAME => world.settle(&event)?,
+                TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+                _ => {}
+            }
+        }
+        if destroyed != 6 {
+            return Err(format!(
+                "a disconnect under a held lease delivered {destroyed} DESTROY notifications"
+            ));
+        }
+        if !observer.query_tree(&mut world)?.is_empty() {
+            return Err("the observer still sees windows after the disconnect".into());
+        }
+        let reread = unsafe { std::slice::from_raw_parts(pixels_ptr, pixels_len) };
+        if reread != sample.as_slice() {
+            return Err("the held pixels changed during the disconnect".into());
+        }
+        if world.buffer_done(token, 1, -1) != STALE {
+            return Err("a disconnected creator's lease settles as STALE".into());
+        }
+        let _ = drain_all(&mut world)?;
+        assert_eq!(world.stop(), OK, "stop");
+        let destroyed_code = world.destroy();
+        if destroyed_code != OK {
+            return Err(format!(
+                "destroy after settling the last lease returned {destroyed_code}"
+            ));
+        }
+        drop(world);
+
+        // A batch remainder (S>0) is the pre-state of the termination round.
+        let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+        let mut app = App::adopt(&mut world);
+        let stacked = map_six_stacked(&mut app, &mut world)?;
+        let (token, pixels_ptr, pixels_len, sample) =
+            hold_resize_frame(&mut app, &mut world, stacked[0])?;
+        app.pump_send(&mut world, &destroy_subwindows(Order::Le, app.root));
+        let first = world.event(size_of::<XsvEventV2>())?;
+        if first.header.tag != TAG_DESTROY {
+            return Err(format!(
+                "the disconnect round opened with tag {}",
+                first.header.tag
+            ));
+        }
+
+        if fatal_fault {
+            // Controlled environment fault: replacing the borrowed readiness
+            // descriptor makes the next dispatch report XSV_FATAL.
+            let poll_fd = xsv_poll_fd(world.instance);
+            if poll_fd < 0 {
+                return Err("the instance publishes no readiness descriptor".into());
+            }
+            let owned = unsafe { open_quiet(c"/dev/null".as_ptr(), O_RDONLY) };
+            if owned < 0 {
+                return Err("the carrier could not open its replacement descriptor".into());
+            }
+            if unsafe { dup2(owned, poll_fd) } < 0 {
+                return Err("the carrier could not install its replacement descriptor".into());
+            }
+            unsafe { close(owned) };
+            if xsv_dispatch(world.instance, 16) != FATAL {
+                return Err("a failed readiness descriptor must dispatch as FATAL".into());
+            }
+        } else {
+            assert_eq!(world.stop(), OK, "stop");
+        }
+        for _ in 0..4 {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code == OK {
+                return Err(format!(
+                    "a terminated instance still delivered tag {}",
+                    event.header.tag
+                ));
+            }
+            if code != AGAIN {
+                return Err(format!(
+                    "a terminated instance answered a legal read with {code}"
+                ));
+            }
+        }
+        let reread = unsafe { std::slice::from_raw_parts(pixels_ptr, pixels_len) };
+        if reread != sample.as_slice() {
+            return Err("the delivered pixels changed across termination".into());
+        }
+        // Termination closes every live connection before `destroy` may
+        // succeed: the observer's stream reaches EOF, not a half-open socket.
+        let mut drain = [0u8; 64];
+        match observer.stream.read(&mut drain) {
+            Ok(0) => {}
+            Ok(_) => return Err("a live connection still carries bytes after termination".into()),
+            Err(_) => return Err("a live connection stayed open across termination".into()),
+        }
+        let held = world.destroy();
+        if held != BUSY {
+            return Err(format!(
+                "a held lease must delay destroy with BUSY, got {held}"
+            ));
+        }
+        if world.buffer_done(token, 1, -1) != STALE {
+            return Err("a terminated lease settles as STALE".into());
+        }
+        if world.destroy() != OK {
+            return Err("destroy after the final settlement must succeed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Resize `window`, read its `UPSERT`, then take the following `FRAME` without
+/// settling it; returns the token, its pixels pointer/length and a copy.
+fn hold_resize_frame(
+    app: &mut App,
+    world: &mut World,
+    window: u32,
+) -> Result<(u64, *const u8, usize, Vec<u8>), String> {
+    app.pump_send(world, &configure_size(Order::Le, window, 16, 16));
+    let upsert = world.event(size_of::<XsvEventV2>())?;
+    if upsert.header.tag != TAG_UPSERT || upsert.header.xid != window {
+        return Err(format!(
+            "the resize opened with tag {} xid {:#x}",
+            upsert.header.tag, upsert.header.xid
+        ));
+    }
+    let mut idle = 0;
+    loop {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            idle += 1;
+            if idle > 8 {
+                return Err("the resize delivered no frame".into());
+            }
+            world.pump();
+            continue;
+        }
+        if event.header.tag != TAG_FRAME {
+            continue;
+        }
+        let raw = unsafe { event.payload.frame };
+        if raw.width != 16 || raw.height != 16 {
+            return Err(format!("the resize frame is {}x{}", raw.width, raw.height));
+        }
+        let pixels_len = raw.byte_len as usize;
+        let sample = unsafe { std::slice::from_raw_parts(raw.pixels, pixels_len) }.to_vec();
+        return Ok((raw.token, raw.pixels, pixels_len, sample));
+    }
+}
+
+const O_RDONLY: i32 = 0;
+
+extern "C" {
+    fn close(fd: i32) -> i32;
+    fn dup2(old: i32, new: i32) -> i32;
+    #[link_name = "open"]
+    fn open_quiet(path: *const i8, flags: i32, ...) -> i32;
+}
+
+/// A top-level moved under another window retires its Surface with `DESTROY`;
+/// moving it back to the root announces a fresh Surface and delivers its first
+/// frame with full-surface damage (C-V2-LIFECYCLE, C-X04-FRAME).
+pub fn reparent__retires_old_and_reannounces_new() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 4, 8);
+    let mut app = App::adopt(&mut world);
+    let order = Order::Le;
+    let host = app.xid(0x10);
+    let moved = app.xid(0x11);
+    let root = app.root;
+    let mut old_surface = 0u64;
+    for window in [host, moved] {
+        app.request(
+            &mut world,
+            &core_wire::create_window(
+                order,
+                window,
+                root,
+                0,
+                0,
+                12,
+                12,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+        let _ = drain_all(&mut world)?;
+        app.request(&mut world, &core_wire::map_window(order, window))?;
+        for event in drain_all(&mut world)? {
+            if event.header.tag == TAG_UPSERT && event.header.xid == window && window == moved {
+                old_surface = event.header.object_id;
+            }
+        }
+    }
+    if old_surface == 0 {
+        return Err("the moved window exported no surface".into());
+    }
+
+    // Under another top: exactly one DESTROY for the old identity, no HIDE.
+    app.pump_send(&mut world, &reparent_frame(order, moved, host));
+    let retired = drain_all(&mut world)?;
+    let destroys = retired
+        .iter()
+        .filter(|e| e.header.tag == TAG_DESTROY && e.header.object_id == old_surface)
+        .count();
+    if destroys != 1 {
+        return Err(format!(
+            "expected one DESTROY for surface {old_surface}, got {destroys}"
+        ));
+    }
+    if retired
+        .iter()
+        .any(|e| e.header.tag == TAG_HIDE && e.header.object_id == old_surface)
+    {
+        return Err("the retired surface was announced as HIDE".into());
+    }
+
+    // Back to the root: announce the new identity, then paint it in full.
+    app.pump_send(&mut world, &reparent_frame(order, moved, root));
+    let mut announced: Option<(u64, u64)> = None; // (surface, sequence)
+    let mut painted: Option<(u64, u64, bool)> = None; // (surface, sequence, full)
+    loop {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            break;
+        }
+        match event.header.tag {
+            TAG_UPSERT if event.header.xid == moved => {
+                announced = Some((event.header.object_id, event.header.sequence));
+            }
+            TAG_FRAME => {
+                // Frames of other Surfaces (the host repainting) may arrive in
+                // between; only the new identity's own first frame counts.
+                let wanted = announced.map(|(surface, _)| surface);
+                if wanted == Some(event.header.object_id) {
+                    let raw = unsafe { event.payload.frame };
+                    let damage = unsafe {
+                        std::slice::from_raw_parts(raw.damage, raw.damage_count as usize)
+                    };
+                    let full = damage.iter().any(|r| {
+                        r.x == 0 && r.y == 0 && r.width == raw.width && r.height == raw.height
+                    });
+                    painted = Some((event.header.object_id, event.header.sequence, full));
+                }
+                world.settle(&event)?;
+            }
+            _ => {}
+        }
+        if announced.is_some() && painted.is_some() {
+            break;
+        }
+    }
+    let (new_surface, upsert_seq) = announced.ok_or("the move back announced no UPSERT")?;
+    if new_surface == old_surface {
+        return Err("the move back reused the old surface identity".into());
+    }
+    let (frame_surface, frame_seq, full) =
+        painted.ok_or("the new identity delivered no first frame")?;
+    if frame_surface != new_surface {
+        return Err(format!(
+            "the first frame belongs to {frame_surface}, not {new_surface}"
+        ));
+    }
+    if upsert_seq >= frame_seq {
+        return Err("the frame preceded the announcement of its identity".into());
+    }
+    if !full {
+        return Err("the first frame of the new identity is not full-surface".into());
+    }
+    Ok(())
+}
+
+fn reparent_frame(order: Order, window: u32, parent: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(7)
+        .u8(0)
+        .u16(order, 4)
+        .u32(order, window)
+        .u32(order, parent)
+        .i16(order, 0)
+        .i16(order, 0)
+        .done()
+}

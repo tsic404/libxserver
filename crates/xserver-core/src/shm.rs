@@ -21,6 +21,9 @@ use xserver_wire::generated::extension::{
     decode_get_image_request, decode_put_image_request, decode_shm_query_version_request,
     encode_get_image_reply, encode_shm_query_version_reply, GetImageReply, ShmQueryVersionReply,
 };
+use xserver_wire::shm_fd::{
+    decode_attach_fd_request, decode_create_segment_request, encode_create_segment_reply,
+};
 use xserver_wire::ByteOrder;
 
 use crate::draw::{depth_mask, PixelStore};
@@ -32,16 +35,34 @@ pub(crate) const ZPIXMAP: u8 = 2;
 /// `Completion` carries the `PutImage` minor (C-133).
 const COMPLETION_MINOR: u8 = 3;
 
-/// One mapped SysV segment.  `shmdt` runs when the last attachment ID and
-/// shared pixmap reference are gone (C-131, C-135).
+/// One mapped segment.  `shmdt` runs when the last attachment ID and shared
+/// pixmap reference are gone (C-131, C-135); an FD-backed segment (X04) is
+/// unmapped instead and owns no kernel object of its own.
+pub(crate) enum SegmentBacking {
+    SysV(*mut u8),
+    Mapped(*mut u8),
+}
+
 pub(crate) struct Segment {
-    addr: *mut u8,
+    backing: SegmentBacking,
     len: usize,
 }
 
 impl Segment {
     fn new(addr: *mut u8, len: usize) -> Self {
-        Self { addr, len }
+        Self {
+            backing: SegmentBacking::SysV(addr),
+            len,
+        }
+    }
+
+    /// One received descriptor mapped at offset zero (X04).  The descriptor
+    /// itself was closed after `mmap`; the mapping outlives it.
+    fn mapped(addr: *mut u8, len: usize) -> Self {
+        Self {
+            backing: SegmentBacking::Mapped(addr),
+            len,
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -51,21 +72,38 @@ impl Segment {
     pub(crate) fn byte(&self, offset: usize) -> u8 {
         debug_assert!(offset < self.len);
         // SAFETY: `offset` was checked against the mapped length.
-        unsafe { *self.addr.add(offset) }
+        unsafe {
+            match self.backing {
+                SegmentBacking::SysV(addr) | SegmentBacking::Mapped(addr) => *addr.add(offset),
+            }
+        }
     }
 
     pub(crate) fn write_byte(&self, offset: usize, value: u8) {
         debug_assert!(offset < self.len);
         // SAFETY: `offset` was checked against the mapped length.
-        unsafe { *self.addr.add(offset) = value };
+        unsafe {
+            match self.backing {
+                SegmentBacking::SysV(addr) | SegmentBacking::Mapped(addr) => {
+                    *addr.add(offset) = value;
+                }
+            }
+        }
     }
 }
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        // SAFETY: the address came from `shmat` and is detached once.
+        // SAFETY: the address came from `shmat` or `mmap` and is released once.
         unsafe {
-            shmdt(self.addr.cast());
+            match self.backing {
+                SegmentBacking::SysV(addr) => {
+                    shmdt(addr.cast());
+                }
+                SegmentBacking::Mapped(addr) => {
+                    munmap(addr.cast(), self.len);
+                }
+            }
         }
     }
 }
@@ -78,6 +116,9 @@ pub(crate) struct ShmAttachment {
     pub(crate) read_only: bool,
     /// Segment bytes charged to the instance pixel budget.
     pub(crate) bytes: usize,
+    /// The segment was bound from a descriptor (X04) and counts against the
+    /// instance's FD quota.
+    pub(crate) fd_backed: bool,
 }
 
 /// Per-connection SHM state: only the attaching connection may name a SEG ID.
@@ -228,6 +269,92 @@ extern "C" {
     fn geteuid() -> u32;
     fn getegid() -> u32;
     fn getsockopt(fd: i32, level: i32, name: i32, value: *mut c_void, length: *mut u32) -> i32;
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> i32;
+    fn memfd_create(name: *const i8, flags: u32) -> i32;
+    fn ftruncate(fd: i32, length: i64) -> i32;
+    fn fstat(fd: i32, buf: *mut c_void) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_SHARED: i32 = 2;
+const MFD_CLOEXEC: u32 = 1;
+const MFD_ALLOW_SEALING: u32 = 2;
+const F_GETFL: i32 = 3;
+const F_ADD_SEALS: i32 = 1033;
+const F_GET_SEALS: i32 = 1034;
+const F_SEAL_SHRINK: i32 = 0x0002;
+const O_ACCMODE: i32 = 3;
+const O_RDONLY: i32 = 0;
+/// `struct stat` on Linux x86-64 is 144 bytes with `st_size` at offset 48.
+const STAT_BYTES: usize = 144;
+const STAT_SIZE_OFFSET: usize = 48;
+
+/// `st_size` of a received descriptor, or `None` for a zero-length file
+/// (X04 rejects a zero-size backing with `BadValue`).
+fn fd_size(fd: i32) -> Option<usize> {
+    let mut stat = [0u8; STAT_BYTES];
+    // SAFETY: `stat` is writable for the kernel's `struct stat` layout.
+    if unsafe { fstat(fd, stat.as_mut_ptr().cast()) } < 0 {
+        return None;
+    }
+    let size = i64::from_ne_bytes(
+        stat[STAT_SIZE_OFFSET..STAT_SIZE_OFFSET + 8]
+            .try_into()
+            .expect("st_size field"),
+    );
+    usize::try_from(size).ok().filter(|size| *size > 0)
+}
+
+/// Bind the backing against shrinking for the mapping's lifetime.  A mapping
+/// of a file that may be truncated later faults with `SIGBUS` on the removed
+/// range, so a received or generated segment is only admitted once
+/// `F_SEAL_SHRINK` holds; the seal is added when the memfd still allows it
+/// (X04 MIT-SHM backing lifetime).
+fn seal_against_shrink(fd: i32) -> bool {
+    // SAFETY: `fcntl` with one integer argument.
+    let seals = unsafe { fcntl(fd, F_GET_SEALS) };
+    if seals >= 0 && seals & F_SEAL_SHRINK != 0 {
+        return true;
+    }
+    // SAFETY: same call shape; the seal is additive.
+    (unsafe { fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) }) >= 0
+}
+
+/// Whether the descriptor was opened for writing, so the server may map it
+/// writable (X04).
+fn fd_writable(fd: i32) -> bool {
+    // SAFETY: `fcntl` with no pointer argument.
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    flags >= 0 && flags & O_ACCMODE != O_RDONLY
+}
+
+/// Map one descriptor read-only or read-write and close the descriptor: the
+/// mapping stays valid after the close (X04).
+fn map_fd(fd: i32, len: usize, read_only: bool) -> Option<Segment> {
+    let prot = if read_only {
+        PROT_READ
+    } else {
+        PROT_READ | PROT_WRITE
+    };
+    // SAFETY: `fd` is live for this call; the mapping is owned by the Segment.
+    let addr = unsafe { mmap(std::ptr::null_mut(), len, prot, MAP_SHARED, fd, 0) };
+    // SAFETY: the descriptor was received for this request and is closed once.
+    unsafe { close(fd) };
+    if addr.is_null() || addr as isize == -1 {
+        return None;
+    }
+    Some(Segment::mapped(addr.cast(), len))
 }
 
 /// The server's effective UID, also reported by `QueryVersion` (C-129).
@@ -293,6 +420,13 @@ impl Server {
         minor: u16,
         frame: &[u8],
     ) {
+        // The FD minors exist only on a `shm_fd` instance; the SysV set
+        // keeps answering `BadRequest` for them (C-129, X04).
+        let fd_tier = self.profiles & crate::profile::PROFILE_SHM_FD != 0;
+        if (!fd_tier && (minor == 6 || minor == 7)) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+            return;
+        }
         match minor {
             0 => self.shm_query_version(id, order, sequence, opcode, minor, frame),
             1 => self.shm_attach(id, order, sequence, opcode, minor, frame),
@@ -300,7 +434,9 @@ impl Server {
             3 => self.shm_put_image(id, order, sequence, opcode, minor, frame),
             4 => self.shm_get_image(id, order, sequence, opcode, minor, frame),
             5 => self.shm_create_pixmap(id, order, sequence, opcode, minor, frame),
-            // `AttachFd`, `CreateSegment` and unknown minors (C-129).
+            // X04 adds the two FD minors; unknown minors stay `BadRequest`.
+            6 => self.shm_attach_fd(id, order, sequence, opcode, minor, frame),
+            7 => self.shm_create_segment(id, order, sequence, opcode, minor, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
         }
     }
@@ -391,10 +527,210 @@ impl Server {
                     segment,
                     read_only,
                     bytes,
+                    fd_backed: false,
                 },
             );
         }
         self.consume_grant(id, request.shmseg);
+    }
+
+    /// `AttachFd` (X04): the descriptor arrived as `SCM_RIGHTS` with this
+    /// request's first byte.  A failed validation closes it and binds no
+    /// `ShmSeg`.
+    fn shm_attach_fd(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_attach_fd_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.close_request_fd();
+                self.send_wire_error(id, order, sequence, opcode, minor, error);
+                return;
+            }
+        };
+        let Some(fd) = self.take_request_fd() else {
+            self.send_error(id, ERROR_VALUE, sequence, 0, opcode, minor);
+            return;
+        };
+        // The SysV tier's authority rule applies unchanged to a descriptor.
+        if self.peer_uid(id) != Some(effective_uid()) {
+            // SAFETY: the received descriptor is ours to close.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_ACCESS, sequence, request.shmseg, opcode, minor);
+            return;
+        }
+        let eligible = self
+            .clients
+            .get(&id)
+            .map(|client| owns_xid(client, request.shmseg) && !self.resource_used(request.shmseg))
+            .unwrap_or(false);
+        if !eligible {
+            // SAFETY: same as above.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.shmseg, opcode, minor);
+            return;
+        }
+        if !request.read_only && !fd_writable(fd) {
+            // SAFETY: same as above.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_VALUE, sequence, request.shmseg, opcode, minor);
+            return;
+        }
+        // Seal before sizing: only a backing that cannot shrink has a length the
+        // mapping may trust, so the size is read after the seal and that same
+        // length is what admission and `mmap` use (X04).
+        if !seal_against_shrink(fd) {
+            // A backing that can still shrink would fault the mapping the
+            // server keeps past this request (X04).
+            // SAFETY: the received descriptor is closed once on rejection.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_VALUE, sequence, request.shmseg, opcode, minor);
+            return;
+        }
+        let Some(len) = fd_size(fd) else {
+            // SAFETY: same as above.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_VALUE, sequence, request.shmseg, opcode, minor);
+            return;
+        };
+        if self.fd_attachment_room(len).is_err() {
+            // SAFETY: same as above.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
+            return;
+        }
+        let Some(segment) = map_fd(fd, len, request.read_only) else {
+            self.send_error(id, ERROR_VALUE, sequence, request.shmseg, opcode, minor);
+            return;
+        };
+        self.retained_bytes_used += len;
+        self.fd_attachments += 1;
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.shm.attachments.insert(
+                request.shmseg,
+                ShmAttachment {
+                    segment: Rc::new(segment),
+                    read_only: request.read_only,
+                    bytes: len,
+                    fd_backed: true,
+                },
+            );
+        }
+        self.consume_grant(id, request.shmseg);
+    }
+
+    /// `CreateSegment` (X04): the server allocates a `memfd` of `size`, maps
+    /// it and returns the descriptor with the reply.
+    fn shm_create_segment(
+        &mut self,
+        id: ClientId,
+        order: ByteOrder,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        frame: &[u8],
+    ) {
+        let request = match decode_create_segment_request(order, frame) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_wire_error(id, order, sequence, opcode, minor, error);
+                return;
+            }
+        };
+        let eligible = self
+            .clients
+            .get(&id)
+            .map(|client| owns_xid(client, request.shmseg) && !self.resource_used(request.shmseg))
+            .unwrap_or(false);
+        if !eligible {
+            self.send_error(id, ERROR_IDCHOICE, sequence, request.shmseg, opcode, minor);
+            return;
+        }
+        if request.size == 0 || self.fd_attachment_room(request.size as usize).is_err() {
+            self.send_error(id, ERROR_VALUE, sequence, request.size, opcode, minor);
+            return;
+        }
+        // SAFETY: a plain `memfd` syscall with a static name and no borrowed
+        // memory after the call.
+        let fd =
+            unsafe { memfd_create(c"libxserver-shm".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+        if fd < 0 {
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
+            return;
+        }
+        // SAFETY: `fd` is a descriptor created just above; `ftruncate` sets
+        // the backing length the client will map.
+        if unsafe { ftruncate(fd, request.size as i64) } < 0 {
+            // SAFETY: same descriptor, released once.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
+            return;
+        }
+        if !seal_against_shrink(fd) {
+            // The descriptor is handed to the client, so the mapping must
+            // survive a later truncate attempt (X04).
+            // SAFETY: the descriptor is released once on this failure path.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
+            return;
+        }
+        let Some(len) = fd_size(fd) else {
+            // SAFETY: the descriptor is released once on this failure path.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
+            return;
+        };
+        let prot = if request.read_only {
+            PROT_READ
+        } else {
+            PROT_READ | PROT_WRITE
+        };
+        // SAFETY: `fd` is live and the mapping is owned by the Segment.
+        let addr = unsafe { mmap(std::ptr::null_mut(), len, prot, MAP_SHARED, fd, 0) };
+        if addr.is_null() || addr as isize == -1 {
+            // SAFETY: the descriptor is released once on the failure path.
+            unsafe { close(fd) };
+            self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
+            return;
+        }
+        self.retained_bytes_used += len;
+        self.fd_attachments += 1;
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.shm.attachments.insert(
+                request.shmseg,
+                ShmAttachment {
+                    segment: Rc::new(Segment::mapped(addr.cast(), len)),
+                    read_only: request.read_only,
+                    bytes: len,
+                    fd_backed: true,
+                },
+            );
+        }
+        self.consume_grant(id, request.shmseg);
+        let reply = encode_create_segment_reply(order, sequence);
+        self.queue_reply_with_fd(id, reply, fd);
+    }
+
+    /// The instance's descriptor-backed segment quota and byte budget (X04).
+    fn fd_attachment_room(&self, len: usize) -> Result<(), ()> {
+        if self.fd_attachments >= self.host.limits.max_fds {
+            return Err(());
+        }
+        let budget_left = self
+            .host
+            .limits
+            .max_pixmap_bytes
+            .saturating_sub(self.retained_bytes_used);
+        if len > budget_left {
+            return Err(());
+        }
+        Ok(())
     }
 
     /// Map one SysV segment only for a same-UID Unix peer with an owned
@@ -439,10 +775,15 @@ impl Server {
         let Some(client) = self.clients.get_mut(&id) else {
             return;
         };
+        let mut fd_backed = 0usize;
         for attachment in std::mem::take(&mut client.shm.attachments).into_values() {
             // A shared pixmap keeps its own mapping reference (C-131).
             self.retained_bytes_used = self.retained_bytes_used.saturating_sub(attachment.bytes);
+            if attachment.fd_backed {
+                fd_backed += 1;
+            }
         }
+        self.fd_attachments = self.fd_attachments.saturating_sub(fd_backed);
     }
 
     fn shm_detach(
