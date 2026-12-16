@@ -165,6 +165,8 @@ per-case report lines and the comments are where the design number stays.
 | TC-345 | AC-68 | render_extension.rs::gradient_trapezoids__sample_registration_transform_filter_and_repeat | unit |  |
 | TC-346 | AC-69 | render_extension.rs::gradient_filters_and_attributes__follow_the_picture_matrix | unit |  |
 | TC-347 | AC-72 | render_extension.rs::gradient_errors__preserve_state_and_allow_id_reuse | unit |  |
+| TC-348 | AC-66 | render_extension.rs::gradient_composites__register_absolute_destination_pixels_and_clip | unit |  |
+| TC-349 | AC-72 | render_extension.rs::gradient_composites__reject_forbidden_roles_masks_and_operators_in_order | unit |  |
 
 ## G8: XFIXES Regions and DAMAGE 1.1
 

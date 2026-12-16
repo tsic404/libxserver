@@ -843,6 +843,25 @@ impl Server {
         self.damage_drawable(drawable, &region, Some((id, sequence)));
     }
 
+    /// The drawable extent a write may reach, or `None` when the picture
+    /// cannot receive one at all (C-67, C-71).
+    fn destination_extent(&self, picture: &Picture) -> Option<(i32, i32)> {
+        match picture.source {
+            PictureSource::Window(window) => {
+                if !self.window_viewable(window) {
+                    return None;
+                }
+                self.windows
+                    .get(&window)
+                    .map(|record| (record.width as i32, record.height as i32))
+            }
+            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => self
+                .picture_pixmap(source)
+                .map(|pixmap| (pixmap.width as i32, pixmap.height as i32)),
+            PictureSource::Solid(_) | PictureSource::Gradient => None,
+        }
+    }
+
     /// Pixels a RENDER request commits: its rectangle inside the drawable and
     /// the destination clip, whether or not the composited values differ from
     /// the pixels already stored.  A repeated identical fill still writes
@@ -856,23 +875,8 @@ impl Server {
     where
         F: Fn(i32, i32) -> bool,
     {
-        let (width, height) = match destination.source {
-            PictureSource::Window(window) => {
-                if !self.window_viewable(window) {
-                    return Vec::new();
-                }
-                match self.windows.get(&window) {
-                    Some(record) => (record.width as i32, record.height as i32),
-                    None => return Vec::new(),
-                }
-            }
-            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
-                match self.picture_pixmap(source) {
-                    Some(pixmap) => (pixmap.width as i32, pixmap.height as i32),
-                    None => return Vec::new(),
-                }
-            }
-            PictureSource::Solid(_) | PictureSource::Gradient => return Vec::new(),
+        let Some((width, height)) = self.destination_extent(destination) else {
+            return Vec::new();
         };
         let (dst_x, dst_y, request_width, request_height) = destination_rect;
         let mut spans = Vec::new();
@@ -1874,6 +1878,24 @@ impl Server {
     }
 
     fn composite(&mut self, id: ClientId, sequence: u16, opcode: u8, request: &CompositeRequest) {
+        // An undefined operator is `PictOp` before any operand (C-70).
+        if !operator_defined(request.op) {
+            self.render_error(
+                id,
+                sequence,
+                PICT_OP_OFFSET,
+                u32::from(request.op),
+                opcode,
+                8,
+            );
+            return;
+        }
+        // A gradient in any role selects C-70's ordered operand, role and
+        // operator checks; every other request keeps the earlier admission.
+        if self.composite_names_gradient(request) {
+            self.composite_gradient(id, sequence, opcode, request);
+            return;
+        }
         let Some(op) = self.validate_operator(id, sequence, opcode, 8, request.op, true) else {
             return;
         };
@@ -1895,10 +1917,6 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
             return;
         }
-        if src.source == PictureSource::Gradient {
-            self.send_error(id, ERROR_MATCH, sequence, request.src, opcode, 8);
-            return;
-        }
         if mask
             .as_ref()
             .is_some_and(|picture| picture.source == PictureSource::Gradient)
@@ -1910,6 +1928,97 @@ impl Server {
             self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
             return;
         }
+        self.composite_draw(id, sequence, opcode, op, &src, mask.as_ref(), &dst, request);
+    }
+
+    /// Whether the request names a gradient Picture in any role, which selects
+    /// C-70's ordered gradient checks (ADR-019).
+    fn composite_names_gradient(&self, request: &CompositeRequest) -> bool {
+        let names_gradient = |picture: u32| {
+            self.pictures
+                .get(&picture)
+                .is_some_and(|record| record.source == PictureSource::Gradient)
+        };
+        names_gradient(request.src)
+            || (request.mask != 0 && names_gradient(request.mask))
+            || names_gradient(request.dst)
+    }
+
+    /// C-70 orders a gradient `Composite` as: undefined operator, operand
+    /// resolution in source, mask, destination order, role checks, then
+    /// operator admission (C-64, ADR-019).
+    fn composite_gradient(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &CompositeRequest,
+    ) {
+        let Some(src) = self.owned_picture(id, sequence, opcode, 8, request.src) else {
+            return;
+        };
+        let mask = if request.mask == 0 {
+            None
+        } else {
+            match self.owned_picture(id, sequence, opcode, 8, request.mask) {
+                Some(picture) => Some(picture),
+                None => return,
+            }
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, 8, request.dst) else {
+            return;
+        };
+        // A gradient is a source only, and its admitted form has no mask and a
+        // drawable-backed destination (C-64).
+        if matches!(
+            dst.source,
+            PictureSource::Solid(_) | PictureSource::Gradient
+        ) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
+            return;
+        }
+        if mask.is_some() {
+            self.send_error(id, ERROR_MATCH, sequence, request.mask, opcode, 8);
+            return;
+        }
+        // `Src` and `Over` are the admitted operators; `Clear` and `Saturate`
+        // are `BadMatch` and the other defined operators stay
+        // `BadImplementation` (C-70).
+        let op = match request.op {
+            OP_SRC | OP_OVER => request.op,
+            OP_CLEAR | OP_SATURATE => {
+                self.send_error(id, ERROR_MATCH, sequence, u32::from(request.op), opcode, 8);
+                return;
+            }
+            _ => {
+                self.send_error(
+                    id,
+                    ERROR_IMPLEMENTATION,
+                    sequence,
+                    u32::from(request.op),
+                    opcode,
+                    8,
+                );
+                return;
+            }
+        };
+        self.composite_draw(id, sequence, opcode, op, &src, None, &dst, request);
+    }
+
+    /// Shared `Composite` write path: snapshot the source and mask, compose
+    /// into the destination and report the committed spans (C-67, C-71).
+    #[allow(clippy::too_many_arguments)]
+    fn composite_draw(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        op: u8,
+        src: &Picture,
+        mask: Option<&Picture>,
+        dst: &Picture,
+        request: &CompositeRequest,
+    ) {
         if request.width == 0 || request.height == 0 {
             return;
         }
@@ -1917,46 +2026,74 @@ impl Server {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 8);
             return;
         }
-        let clip = self.destination_clip(&dst);
-        let written = self.render_write_spans(
-            &dst,
-            (
-                request.dst_x as i32,
-                request.dst_y as i32,
-                request.width,
-                request.height,
-            ),
-            &clip,
-        );
-        let samples = self.snapshot_source(
-            &src,
-            request.src_x as i32,
-            request.src_y as i32,
+        let rect = (
+            request.dst_x as i32,
+            request.dst_y as i32,
             request.width,
             request.height,
         );
+        let clip = self.destination_clip(dst);
+        let written = self.render_write_spans(dst, rect, &clip);
+        let samples = if src.source == PictureSource::Gradient {
+            self.gradient_composite_samples(src, dst, &clip, request)
+        } else {
+            self.snapshot_source(
+                src,
+                request.src_x as i32,
+                request.src_y as i32,
+                request.width,
+                request.height,
+            )
+        };
         let mask_alphas = self.snapshot_mask(
-            mask.as_ref(),
+            mask,
             request.mask_x as i32,
             request.mask_y as i32,
             request.width,
             request.height,
         );
-        let _ = self.composite_into(
-            &dst,
-            dst.format,
-            (
-                request.dst_x as i32,
-                request.dst_y as i32,
-                request.width,
-                request.height,
-            ),
-            op,
-            &samples,
-            &mask_alphas,
-            &clip,
-        );
-        self.report_render_damage(id, sequence, &dst, written);
+        let _ = self.composite_into(dst, dst.format, rect, op, &samples, &mask_alphas, &clip);
+        self.report_render_damage(id, sequence, dst, written);
+    }
+
+    /// Gradient samples for an admitted `Composite`: only the destination
+    /// pixels that survive the drawable bounds and the destination clip are
+    /// sampled, and every other slot stays suppressed so the write path skips
+    /// it (C-67, C-71).
+    fn gradient_composite_samples<F>(
+        &self,
+        src: &Picture,
+        dst: &Picture,
+        clip: &F,
+        request: &CompositeRequest,
+    ) -> Vec<Option<Sample>>
+    where
+        F: Fn(i32, i32) -> bool,
+    {
+        let extent = self.destination_extent(dst);
+        let mut samples = Vec::with_capacity(request.width as usize * request.height as usize);
+        for y in 0..request.height as i32 {
+            for x in 0..request.width as i32 {
+                let px = i32::from(request.dst_x) + x;
+                let py = i32::from(request.dst_y) + y;
+                let retained = px >= 0
+                    && py >= 0
+                    && extent.is_some_and(|(width, height)| px < width && py < height)
+                    && clip(px, py);
+                // C-67 registers the sample point at the center of virtual
+                // pixel `src-x + (ix - dst-x)`; the loop index is
+                // `ix - dst-x`, so the request origins and the absolute
+                // destination index survive clipping.
+                samples.push(retained.then(|| {
+                    self.sample_gradient(
+                        src,
+                        i32::from(request.src_x) + x,
+                        i32::from(request.src_y) + y,
+                    )
+                }));
+            }
+        }
+        samples
     }
 
     fn render_fill_rectangles(

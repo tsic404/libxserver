@@ -1,6 +1,6 @@
 //! RENDER bounded Picture transforms and the two-stop gradient source
 //! (C-62, C-64–C-71, C-204; AC-63, AC-66, AC-68, AC-69, AC-72;
-//! TC-106, TC-116, TC-343–TC-347).
+//! TC-106, TC-116, TC-343–TC-349).
 //!
 //! Expected pixels are computed in this module from the frozen clauses, never
 //! from the renderer: coordinates are exact 16.16 integers and channels are
@@ -8,6 +8,7 @@
 
 use xserver_core::{Server, ENABLED_RENDER, ENABLED_XFIXES_DAMAGE};
 
+use crate::core_wire;
 use crate::ensure;
 use crate::glyph_wire;
 use crate::render_protocol::{attach, create_pixmap, fill, pixel, pixmap_picture, render_server};
@@ -2074,26 +2075,9 @@ pub fn gradient_errors__preserve_state_and_allow_reuse() -> Result<(), String> {
         let before =
             crate::render_protocol::image(&mut client, &mut server, pixmap, 0, 0, 2, 1, u32::MAX);
         // Forbidden gradient roles.
-        let forbidden: [(&str, Vec<u8>); 8] = [
-            (
-                "Composite source",
-                render::composite(
-                    order,
-                    major,
-                    render::OP_SRC,
-                    gradient,
-                    0,
-                    destination,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    2,
-                    1,
-                ),
-            ),
+        // ADR-019 admits the no-mask gradient source; every other gradient
+        // role stays forbidden.
+        let forbidden: [(&str, Vec<u8>); 7] = [
             (
                 "Composite mask",
                 render::composite(
@@ -2287,5 +2271,1179 @@ pub fn gradient_errors__preserve_state_and_allow_reuse() -> Result<(), String> {
             "{order:?} the connection did not answer after gradient errors"
         );
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ADR-019: the gradient `Composite` source. Expectations below are derived from
+// C-64/C-67/C-69 with exact rational arithmetic, never from the renderer.
+// ---------------------------------------------------------------------------
+
+/// Floor a raw 16.16 coordinate to its pixel index, without wrapping.
+fn sample_index(value: i128) -> i64 {
+    i64::try_from(value.div_euclid(65_536)).expect("sample index fits i64")
+}
+
+/// Premultiplied 16-bit sample at the center of virtual pixel `(i, j)`, under
+/// `Repeat` (C-69).
+fn gradient_tap(
+    stops: &[(i32, Color)],
+    p1: (i32, i32),
+    p2: (i32, i32),
+    i: i64,
+    j: i64,
+    pad: bool,
+) -> [i128; 4] {
+    let qx = i128::from(i) * 65_536 + 32_768;
+    let qy = i128::from(j) * 65_536 + 32_768;
+    let dx = i128::from(p2.0) - i128::from(p1.0);
+    let dy = i128::from(p2.1) - i128::from(p1.1);
+    let denominator = dx * dx + dy * dy;
+    let parameter = ((qx - i128::from(p1.0)) * dx + (qy - i128::from(p1.1)) * dy) * 65_536;
+    let first = i128::from(stops[0].0);
+    let last = i128::from(stops[1].0);
+    let clamped = if parameter < first * denominator {
+        if !pad {
+            return [0; 4];
+        }
+        first * denominator
+    } else if parameter > last * denominator {
+        if !pad {
+            return [0; 4];
+        }
+        last * denominator
+    } else {
+        parameter
+    };
+    let span_num = clamped - first * denominator;
+    let span_den = (last - first) * denominator;
+    let interpolate = |low: u16, high: u16| -> i128 {
+        (i128::from(low) * (span_den - span_num) + i128::from(high) * span_num + span_den / 2)
+            / span_den
+    };
+    let alpha = interpolate(stops[0].1.alpha, stops[1].1.alpha);
+    let premultiply = |channel: i128| (channel * alpha + 32_767) / 65_535;
+    [
+        premultiply(interpolate(stops[0].1.red, stops[1].1.red)),
+        premultiply(interpolate(stops[0].1.green, stops[1].1.green)),
+        premultiply(interpolate(stops[0].1.blue, stops[1].1.blue)),
+        alpha,
+    ]
+}
+
+/// One destination pixel of an admitted gradient `Composite`: C-67 rectangle
+/// registration, the C-65 transform once, then the C-69 tap rule.
+#[allow(clippy::too_many_arguments)]
+fn gradient_composite_sample(
+    stops: &[(i32, Color)],
+    p1: (i32, i32),
+    p2: (i32, i32),
+    picture: [i32; 9],
+    src: (i16, i16),
+    dst: (i16, i16),
+    ix: i32,
+    iy: i32,
+    bilinear: bool,
+    pad: bool,
+) -> [i128; 4] {
+    let ux = (i128::from(src.0) + i128::from(ix) - i128::from(dst.0)) * 65_536 + 32_768;
+    let uy = (i128::from(src.1) + i128::from(iy) - i128::from(dst.1)) * 65_536 + 32_768;
+    // C-65 stores the matrix in 16.16: the admitted scale is `±65536` for `±1`.
+    let x = i128::from(picture[0]) / 65_536 * ux + i128::from(picture[2]);
+    let y = i128::from(picture[4]) / 65_536 * uy + i128::from(picture[5]);
+    if !bilinear {
+        return gradient_tap(stops, p1, p2, sample_index(x), sample_index(y), pad);
+    }
+    let u = x - 32_768;
+    let v = y - 32_768;
+    let i = sample_index(u);
+    let j = sample_index(v);
+    let fx = u - i128::from(i) * 65_536;
+    let fy = v - i128::from(j) * 65_536;
+    let taps = [
+        (
+            gradient_tap(stops, p1, p2, i, j, pad),
+            (65_536 - fx) * (65_536 - fy),
+        ),
+        (
+            gradient_tap(stops, p1, p2, i + 1, j, pad),
+            fx * (65_536 - fy),
+        ),
+        (
+            gradient_tap(stops, p1, p2, i, j + 1, pad),
+            (65_536 - fx) * fy,
+        ),
+        (gradient_tap(stops, p1, p2, i + 1, j + 1, pad), fx * fy),
+    ];
+    let weight_denominator = 65_536i128 * 65_536;
+    let channel = |slot: usize| -> i128 {
+        let sum: i128 = taps.iter().map(|(tap, weight)| tap[slot] * weight).sum();
+        (sum + weight_denominator / 2) / weight_denominator
+    };
+    [channel(0), channel(1), channel(2), channel(3)]
+}
+
+/// The XRGB24 code of `Src` or `Over` for a premultiplied 16-bit sample on an
+/// opaque sentinel, rounded once to the destination code (C-67).
+fn gradient_composite_code(sample: [i128; 4], op: u8, background: [u8; 3]) -> u32 {
+    let denominator = 65_535i128.pow(3);
+    let mut code = [0u32; 3];
+    for (slot, channel) in sample[..3].iter().enumerate() {
+        let destination = i128::from(background[slot]) * 257;
+        // The composed channel is scaled to `65535^3`: `Src` keeps the
+        // premultiplied source at full destination scale, `Over` adds the
+        // destination scaled by one minus the source alpha.
+        let composed = if op == render::OP_SRC {
+            channel * 65_535 * 65_535
+        } else {
+            (channel * 65_535 + destination * (65_535 - sample[3])) * 65_535
+        };
+        code[slot] = u32::try_from((composed * 255 + denominator / 2) / denominator)
+            .expect("in-range code")
+            .min(255);
+    }
+    (code[0] << 16) | (code[1] << 8) | code[2]
+}
+
+/// TC-348 / AC-66: a no-mask gradient source registers at the absolute
+/// destination pixel, applies the transform once and follows the filter and
+/// `Repeat` tap rules in both byte orders (C-64, C-67, C-69, C-204; ADR-019).
+pub fn gradient_composite__samples_rectangle_registration_and_clip() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = render_server();
+        let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major, 11);
+        let stops = [(0, red()), (ONE, blue())];
+        let sentinel = [0u8, 0xFF, 0u8];
+        let green_code = rgb(0, 0xFF, 0);
+
+        // Vertical registration: endpoints (0,0.5)-(0,2.5), src (2,1), dst
+        // (4,3), a 1x2 rectangle and transform (1,-1,0,3.5).
+        let pixmap = client.xid(1);
+        let destination = client.xid(2);
+        create_pixmap(&mut client, &mut server, 24, pixmap, 5, 5);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            pixmap,
+            destination,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let vertical = client.xid(3);
+        let vertical_p1 = (0, HALF);
+        let vertical_p2 = (0, 5 * HALF);
+        create_gradient(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            vertical,
+            vertical_p1,
+            vertical_p2,
+            &stops,
+        );
+        let vertical_matrix = matrix(ONE, -ONE, 0, 7 * HALF);
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            vertical,
+            vertical_matrix,
+        );
+        let vertical_src = (2i16, 1i16);
+        let vertical_dst = (4i16, 3i16);
+        for bilinear in [false, true] {
+            let filter: &[u8] = if bilinear { b"bilinear" } else { b"nearest" };
+            client.send_and_pump(
+                &mut server,
+                &set_filter_request(order, major, vertical, filter, &[]),
+            );
+            ensure!(!client.has_pending(), "{order:?} gradient filter answered");
+            // TC-348's table for pixels (4,3) then (4,4); the source is opaque,
+            // so `Src` and `Over` agree.
+            let table = if bilinear {
+                [rgb(64, 0, 191), rgb(191, 0, 64)]
+            } else {
+                [rgb(0, 0, 255), rgb(128, 0, 128)]
+            };
+            for pad in [false, true] {
+                client.send_and_pump(
+                    &mut server,
+                    &render::change_picture(
+                        order,
+                        major,
+                        vertical,
+                        render::CP_REPEAT,
+                        &[render::Attribute {
+                            bit: render::CP_REPEAT,
+                            value: if pad {
+                                render::REPEAT_PAD
+                            } else {
+                                render::REPEAT_NONE
+                            },
+                        }],
+                    ),
+                );
+                ensure!(!client.has_pending(), "{order:?} Repeat answered");
+                for op in [render::OP_SRC, render::OP_OVER] {
+                    let oracle: Vec<u32> = (0..2)
+                        .map(|row| {
+                            gradient_composite_code(
+                                gradient_composite_sample(
+                                    &stops,
+                                    vertical_p1,
+                                    vertical_p2,
+                                    vertical_matrix,
+                                    vertical_src,
+                                    vertical_dst,
+                                    4,
+                                    3 + row,
+                                    bilinear,
+                                    pad,
+                                ),
+                                op,
+                                sentinel,
+                            )
+                        })
+                        .collect();
+                    ensure!(
+                        oracle == table,
+                        "{order:?} the vertical oracle disagrees with TC-348: {oracle:?}"
+                    );
+                    fill(
+                        &mut client,
+                        &mut server,
+                        major,
+                        destination,
+                        green(),
+                        &[(0, 0, 5, 5)],
+                    );
+                    client.send_and_pump(
+                        &mut server,
+                        &render::composite(
+                            order,
+                            major,
+                            op,
+                            vertical,
+                            0,
+                            destination,
+                            vertical_src.0,
+                            vertical_src.1,
+                            0,
+                            0,
+                            vertical_dst.0,
+                            vertical_dst.1,
+                            1,
+                            2,
+                        ),
+                    );
+                    ensure!(
+                        !client.has_pending(),
+                        "{order:?} gradient Composite answered"
+                    );
+                    for row in 0..2 {
+                        let actual = pixel(&mut client, &mut server, pixmap, 4, (3 + row) as u16);
+                        ensure!(
+                            actual == table[row as usize],
+                            "{order:?} vertical {bilinear}/{pad}/{op} row {row} read {actual:#010x}"
+                        );
+                    }
+                    ensure!(
+                        pixel(&mut client, &mut server, pixmap, 0, 0) == green_code,
+                        "{order:?} a gradient Composite wrote outside its rectangle"
+                    );
+                }
+            }
+        }
+
+        // The same bilinear / None / Src trial with a destination Picture clip
+        // that keeps only pixel (4,4).
+        client.send_and_pump(
+            &mut server,
+            &set_filter_request(order, major, vertical, b"bilinear", &[]),
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::change_picture(
+                order,
+                major,
+                vertical,
+                render::CP_REPEAT,
+                &[render::Attribute {
+                    bit: render::CP_REPEAT,
+                    value: render::REPEAT_NONE,
+                }],
+            ),
+        );
+        // The clip also limits the flood fill, so repaint before installing it.
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination,
+            green(),
+            &[(0, 0, 5, 5)],
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(order, major, destination, 0, 0, &[(4, 4, 1, 1)]),
+        );
+        ensure!(!client.has_pending(), "{order:?} destination clip answered");
+        client.send_and_pump(
+            &mut server,
+            &render::composite(
+                order,
+                major,
+                render::OP_SRC,
+                vertical,
+                0,
+                destination,
+                vertical_src.0,
+                vertical_src.1,
+                0,
+                0,
+                vertical_dst.0,
+                vertical_dst.1,
+                1,
+                2,
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} clipped gradient Composite answered"
+        );
+        ensure!(
+            pixel(&mut client, &mut server, pixmap, 4, 3) == green_code,
+            "{order:?} the destination clip did not keep pixel (4,3)"
+        );
+        ensure!(
+            pixel(&mut client, &mut server, pixmap, 4, 4) == rgb(191, 0, 64),
+            "{order:?} the clipped pixel read {:#010x}",
+            pixel(&mut client, &mut server, pixmap, 4, 4)
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::change_picture(
+                order,
+                major,
+                destination,
+                render::CP_CLIP_MASK,
+                &[render::Attribute {
+                    bit: render::CP_CLIP_MASK,
+                    value: 0,
+                }],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} removing the clip answered"
+        );
+
+        // Vertical stop boundary: the same endpoints, a 5x1 sentinel, src
+        // (2,0), dst (4,0), a 1x1 rectangle and transform (1,1,0,-0.5).
+        let boundary_pixmap = client.xid(4);
+        let boundary = client.xid(5);
+        create_pixmap(&mut client, &mut server, 24, boundary_pixmap, 5, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            boundary_pixmap,
+            boundary,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let boundary_gradient = client.xid(6);
+        create_gradient(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            boundary_gradient,
+            vertical_p1,
+            vertical_p2,
+            &stops,
+        );
+        let boundary_matrix = matrix(ONE, ONE, 0, -HALF);
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            boundary_gradient,
+            boundary_matrix,
+        );
+        for bilinear in [false, true] {
+            let filter: &[u8] = if bilinear { b"bilinear" } else { b"nearest" };
+            client.send_and_pump(
+                &mut server,
+                &set_filter_request(order, major, boundary_gradient, filter, &[]),
+            );
+            for pad in [false, true] {
+                client.send_and_pump(
+                    &mut server,
+                    &render::change_picture(
+                        order,
+                        major,
+                        boundary_gradient,
+                        render::CP_REPEAT,
+                        &[render::Attribute {
+                            bit: render::CP_REPEAT,
+                            value: if pad {
+                                render::REPEAT_PAD
+                            } else {
+                                render::REPEAT_NONE
+                            },
+                        }],
+                    ),
+                );
+                // TC-348's boundary table; `Over` differs only when the tap
+                // outside the stops stays transparent.
+                let table = match (bilinear, pad) {
+                    (true, false) => [rgb(128, 0, 0), rgb(128, 127, 0)],
+                    _ => [rgb(255, 0, 0), rgb(255, 0, 0)],
+                };
+                for (op, expected) in [(render::OP_SRC, table[0]), (render::OP_OVER, table[1])] {
+                    let oracle = gradient_composite_code(
+                        gradient_composite_sample(
+                            &stops,
+                            vertical_p1,
+                            vertical_p2,
+                            boundary_matrix,
+                            (2, 0),
+                            (4, 0),
+                            4,
+                            0,
+                            bilinear,
+                            pad,
+                        ),
+                        op,
+                        sentinel,
+                    );
+                    ensure!(
+                        oracle == expected,
+                        "{order:?} the boundary oracle disagrees with TC-348: {oracle:#010x}"
+                    );
+                    fill(
+                        &mut client,
+                        &mut server,
+                        major,
+                        boundary,
+                        green(),
+                        &[(0, 0, 5, 1)],
+                    );
+                    client.send_and_pump(
+                        &mut server,
+                        &render::composite(
+                            order,
+                            major,
+                            op,
+                            boundary_gradient,
+                            0,
+                            boundary,
+                            2,
+                            0,
+                            0,
+                            0,
+                            4,
+                            0,
+                            1,
+                            1,
+                        ),
+                    );
+                    ensure!(
+                        !client.has_pending(),
+                        "{order:?} boundary Composite answered"
+                    );
+                    let actual = pixel(&mut client, &mut server, boundary_pixmap, 4, 0);
+                    ensure!(
+                        actual == expected,
+                        "{order:?} boundary {bilinear}/{pad}/{op} read {actual:#010x}"
+                    );
+                }
+            }
+        }
+
+        // Horizontal registration: endpoints (0.5,0.5)-(2.5,0.5), a 5x1
+        // sentinel, src (0,0), dst (2,0), a 3x1 rectangle, transform
+        // (1,1,0.5,0) and Repeat=None.
+        let horizontal_pixmap = client.xid(7);
+        let horizontal = client.xid(8);
+        create_pixmap(&mut client, &mut server, 24, horizontal_pixmap, 5, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            horizontal_pixmap,
+            horizontal,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let horizontal_gradient = client.xid(9);
+        let horizontal_p1 = (HALF, HALF);
+        let horizontal_p2 = (5 * HALF, HALF);
+        create_gradient(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            horizontal_gradient,
+            horizontal_p1,
+            horizontal_p2,
+            &stops,
+        );
+        let horizontal_matrix = matrix(ONE, ONE, HALF, 0);
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            horizontal_gradient,
+            horizontal_matrix,
+        );
+        for bilinear in [false, true] {
+            let filter: &[u8] = if bilinear { b"bilinear" } else { b"nearest" };
+            client.send_and_pump(
+                &mut server,
+                &set_filter_request(order, major, horizontal_gradient, filter, &[]),
+            );
+            let table = if bilinear {
+                [rgb(191, 0, 64), rgb(64, 0, 191), rgb(0, 0, 128)]
+            } else {
+                [rgb(128, 0, 128), rgb(0, 0, 255), rgb(0, 0, 0)]
+            };
+            let oracle: Vec<u32> = (0..3)
+                .map(|column| {
+                    gradient_composite_code(
+                        gradient_composite_sample(
+                            &stops,
+                            horizontal_p1,
+                            horizontal_p2,
+                            horizontal_matrix,
+                            (0, 0),
+                            (2, 0),
+                            2 + column,
+                            0,
+                            bilinear,
+                            false,
+                        ),
+                        render::OP_SRC,
+                        sentinel,
+                    )
+                })
+                .collect();
+            ensure!(
+                oracle == table,
+                "{order:?} the horizontal oracle disagrees with TC-348: {oracle:?}"
+            );
+            fill(
+                &mut client,
+                &mut server,
+                major,
+                horizontal,
+                green(),
+                &[(0, 0, 5, 1)],
+            );
+            client.send_and_pump(
+                &mut server,
+                &render::composite(
+                    order,
+                    major,
+                    render::OP_SRC,
+                    horizontal_gradient,
+                    0,
+                    horizontal,
+                    0,
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    3,
+                    1,
+                ),
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} horizontal Composite answered"
+            );
+            for column in 0..3 {
+                let actual = pixel(
+                    &mut client,
+                    &mut server,
+                    horizontal_pixmap,
+                    2 + column as u16,
+                    0,
+                );
+                ensure!(
+                    actual == table[column as usize],
+                    "{order:?} horizontal {bilinear} column {column} read {actual:#010x}"
+                );
+            }
+            ensure!(
+                pixel(&mut client, &mut server, horizontal_pixmap, 0, 0) == green_code,
+                "{order:?} a horizontal gradient Composite wrote outside its rectangle"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// TC-349 / AC-72: the admitted gradient `Composite` form rejects every other
+/// role, mask and operator in C-70's order, without writes or damage, and
+/// accepted draws stay available on the same connection (C-64, C-66, C-70,
+/// C-71; ADR-019).
+pub fn gradient_composite__rejects_forbidden_forms_in_order() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = server_with_extensions(ENABLED_RENDER | ENABLED_XFIXES_DAMAGE);
+        let (mut client, major, base) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major, 11);
+        let stops = [(0, red()), (ONE, blue())];
+        let accepted = [rgb(0, 0, 255), rgb(128, 0, 128)];
+        // The unclipped vertical registration fixture of TC-348.
+        let pixmap = client.xid(1);
+        let destination = client.xid(2);
+        create_pixmap(&mut client, &mut server, 24, pixmap, 5, 5);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            pixmap,
+            destination,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let gradient = client.xid(3);
+        let p1 = (0, HALF);
+        let p2 = (0, 5 * HALF);
+        create_gradient(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            gradient,
+            p1,
+            p2,
+            &stops,
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            gradient,
+            matrix(ONE, -ONE, 0, 7 * HALF),
+        );
+        let monitor = client.xid(4);
+        let damage_event = damage_monitor(&mut server, &mut client, order, pixmap, monitor);
+        let solid = client.xid(5);
+        client.send_and_pump(
+            &mut server,
+            &render::create_solid_fill(order, major, solid, red()),
+        );
+        ensure!(!client.has_pending(), "{order:?} solid fill answered");
+        let a1_pixmap = client.xid(6);
+        let a1 = client.xid(7);
+        create_pixmap(&mut client, &mut server, 1, a1_pixmap, 1, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            a1_pixmap,
+            a1,
+            render::FORMAT_A1,
+            0,
+            &[],
+        );
+        let a8_pixmap = client.xid(8);
+        let a8 = client.xid(9);
+        create_pixmap(&mut client, &mut server, 8, a8_pixmap, 1, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            a8_pixmap,
+            a8,
+            render::FORMAT_A8,
+            0,
+            &[],
+        );
+        // A live mask Picture owned by another connection is `Picture`.
+        let mut foreign_client = Client::connect(&mut server, order);
+        let (foreign_major, _, _) =
+            extension_identity(&mut foreign_client, &mut server, order, b"RENDER")
+                .expect("RENDER is discoverable on the second connection");
+        negotiate(&mut foreign_client, &mut server, order, foreign_major, 11);
+        let foreign_pixmap = foreign_client.xid(1);
+        let foreign_mask = foreign_client.xid(2);
+        create_pixmap(&mut foreign_client, &mut server, 8, foreign_pixmap, 1, 1);
+        pixmap_picture(
+            &mut foreign_client,
+            &mut server,
+            foreign_major,
+            foreign_pixmap,
+            foreign_mask,
+            render::FORMAT_A8,
+            0,
+            &[],
+        );
+        let absent = client.xid(60);
+
+        // The accepted form first, so every rejection has state to preserve.
+        expect_gradient_composite_accepted(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            gradient,
+            destination,
+            pixmap,
+            damage_event,
+        )?;
+
+        let request = |op: u8, src: u32, mask: u32, dst: u32| {
+            render::composite(order, major, op, src, mask, dst, 2, 1, 0, 0, 4, 3, 1, 2)
+        };
+        let cases: [(&str, Vec<u8>, u8, u32); 10] = [
+            (
+                "live A1 mask",
+                request(render::OP_SRC, gradient, a1, destination),
+                ERROR_BAD_MATCH,
+                a1,
+            ),
+            (
+                "live A8 mask",
+                request(render::OP_SRC, gradient, a8, destination),
+                ERROR_BAD_MATCH,
+                a8,
+            ),
+            (
+                "gradient mask",
+                request(render::OP_SRC, solid, gradient, destination),
+                ERROR_BAD_MATCH,
+                gradient,
+            ),
+            (
+                "gradient destination",
+                request(render::OP_SRC, solid, 0, gradient),
+                ERROR_BAD_MATCH,
+                gradient,
+            ),
+            (
+                "Clear",
+                request(render::OP_CLEAR, gradient, 0, destination),
+                ERROR_BAD_MATCH,
+                u32::from(render::OP_CLEAR),
+            ),
+            (
+                "Saturate",
+                request(render::OP_SATURATE, gradient, 0, destination),
+                ERROR_BAD_MATCH,
+                u32::from(render::OP_SATURATE),
+            ),
+            (
+                "Add",
+                request(render::OP_ADD, gradient, 0, destination),
+                ERROR_BAD_IMPLEMENTATION,
+                u32::from(render::OP_ADD),
+            ),
+            (
+                "undefined operator",
+                request(255, gradient, 0, destination),
+                base + 2,
+                255,
+            ),
+            (
+                "absent mask",
+                request(render::OP_SRC, gradient, absent, destination),
+                base + 1,
+                absent,
+            ),
+            (
+                "foreign mask",
+                request(render::OP_SRC, gradient, foreign_mask, destination),
+                base + 1,
+                foreign_mask,
+            ),
+        ];
+        for (name, bytes, code, bad_value) in cases {
+            expect_gradient_composite_rejection(
+                &mut client,
+                &mut server,
+                order,
+                name,
+                &bytes,
+                code,
+                bad_value,
+                damage_event,
+                pixmap,
+                accepted,
+            )?;
+            expect_gradient_composite_accepted(
+                &mut client,
+                &mut server,
+                order,
+                major,
+                gradient,
+                destination,
+                pixmap,
+                damage_event,
+            )?;
+        }
+
+        // A complete but short frame is `BadLength` before operand checks.
+        let short = Raw::new()
+            .u8(major)
+            .u8(8)
+            .u16(order, 8)
+            .u8(render::OP_SRC)
+            .pad(3)
+            .u32(order, absent)
+            .u32(order, 0)
+            .u32(order, destination)
+            .i16(order, 2)
+            .i16(order, 1)
+            .i16(order, 0)
+            .i16(order, 0)
+            .i16(order, 4)
+            .i16(order, 3)
+            .done();
+        let error = expect_error(&mut client, &mut server, &short);
+        ensure!(
+            error.code == ERROR_BAD_LENGTH,
+            "{order:?} a short frame answered {}/{}",
+            error.code,
+            error.bad_value
+        );
+        ensure!(
+            drain_damage(&mut client, damage_event).is_empty(),
+            "{order:?} a short frame reported damage"
+        );
+
+        // A freed gradient source is `Picture` with its XID; recreating it with
+        // the same XID restores the accepted draw.
+        client.send_and_pump(&mut server, &render::free_picture(order, major, gradient));
+        ensure!(!client.has_pending(), "{order:?} FreePicture answered");
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &request(render::OP_SRC, gradient, 0, destination),
+        );
+        ensure!(
+            error.code == base + 1 && error.bad_value == gradient,
+            "{order:?} a freed gradient source answered {}/{}",
+            error.code,
+            error.bad_value
+        );
+        ensure!(
+            drain_damage(&mut client, damage_event).is_empty(),
+            "{order:?} a freed gradient source reported damage"
+        );
+        create_gradient(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            gradient,
+            p1,
+            p2,
+            &stops,
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            gradient,
+            matrix(ONE, -ONE, 0, 7 * HALF),
+        );
+        expect_gradient_composite_accepted(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            gradient,
+            destination,
+            pixmap,
+            damage_event,
+        )?;
+
+        // A zero extent and a fully clipped region are void no-ops.
+        for (width, height) in [(0u16, 2u16), (1, 0)] {
+            client.send_and_pump(
+                &mut server,
+                &render::composite(
+                    order,
+                    major,
+                    render::OP_SRC,
+                    gradient,
+                    0,
+                    destination,
+                    2,
+                    1,
+                    0,
+                    0,
+                    4,
+                    3,
+                    width,
+                    height,
+                ),
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} a {width}x{height} gradient Composite answered with output"
+            );
+        }
+        ensure!(
+            drain_damage(&mut client, damage_event).is_empty(),
+            "{order:?} a void rectangle reported damage"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(order, major, destination, 0, 0, &[]),
+        );
+        client.send_and_pump(
+            &mut server,
+            &request(render::OP_SRC, gradient, 0, destination),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} a fully clipped gradient Composite answered with output"
+        );
+        ensure!(
+            drain_damage(&mut client, damage_event).is_empty(),
+            "{order:?} a fully clipped draw reported damage"
+        );
+        ensure!(
+            [
+                pixel(&mut client, &mut server, pixmap, 4, 3),
+                pixel(&mut client, &mut server, pixmap, 4, 4),
+            ] == accepted,
+            "{order:?} a fully clipped draw changed the pixels"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::change_picture(
+                order,
+                major,
+                destination,
+                render::CP_CLIP_MASK,
+                &[render::Attribute {
+                    bit: render::CP_CLIP_MASK,
+                    value: 0,
+                }],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} removing the clip answered"
+        );
+
+        // Damage evidence on a mapped XRGB24 window: a rejection creates none,
+        // the accepted draw reports C-71 damage.
+        let window = client.xid(10);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_window(
+                order,
+                window,
+                client.root,
+                0,
+                0,
+                5,
+                5,
+                0,
+                core_wire::INPUT_OUTPUT,
+                &core_wire::WindowAttributes::default(),
+            ),
+        );
+        client.send_and_pump(&mut server, &core_wire::map_window(order, window));
+        let window_picture = client.xid(11);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            window,
+            window_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let window_monitor = client.xid(12);
+        // A viewable window starts with its interior reported as damage (C-79),
+        // so this monitor is non-empty as soon as it is created.
+        let (xfixes_major, _, _) =
+            extension_identity(&mut client, &mut server, order, b"XFIXES").expect("XFIXES");
+        let (damage_major, window_damage, _) =
+            extension_identity(&mut client, &mut server, order, b"DAMAGE").expect("DAMAGE");
+        client.roundtrip(
+            &mut server,
+            &xfixes_damage_wire::query_version(order, xfixes_major, 0, 2, 0),
+        );
+        client.roundtrip(
+            &mut server,
+            &xfixes_damage_wire::damage_query_version(order, damage_major, 1, 1),
+        );
+        client.send_and_pump(
+            &mut server,
+            &xfixes_damage_wire::damage_create(order, damage_major, window_monitor, window, 0),
+        );
+        let _ = drain_damage(&mut client, window_damage);
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            window_picture,
+            green(),
+            &[(0, 0, 5, 5)],
+        );
+        let _ = drain_damage(&mut client, window_damage);
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render::composite(
+                order,
+                major,
+                render::OP_ADD,
+                gradient,
+                0,
+                window_picture,
+                2,
+                1,
+                0,
+                0,
+                4,
+                3,
+                1,
+                2,
+            ),
+        );
+        ensure!(
+            error.code == ERROR_BAD_IMPLEMENTATION,
+            "{order:?} a window rejection answered {}",
+            error.code
+        );
+        ensure!(
+            drain_damage(&mut client, window_damage).is_empty(),
+            "{order:?} a rejected window draw reported damage"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::composite(
+                order,
+                major,
+                render::OP_SRC,
+                gradient,
+                0,
+                window_picture,
+                2,
+                1,
+                0,
+                0,
+                4,
+                3,
+                1,
+                2,
+            ),
+        );
+        let written = drain_damage(&mut client, window_damage);
+        ensure!(
+            written
+                .iter()
+                .any(|event| event.drawable == window && event.damage == window_monitor),
+            "{order:?} an accepted window draw reported no damage: {written:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The accepted TC-349 form: a no-mask gradient `Src` writes the fixture
+/// pixels and reports C-71 damage.
+#[allow(clippy::too_many_arguments)]
+fn expect_gradient_composite_accepted(
+    client: &mut Client,
+    server: &mut Server,
+    order: Order,
+    major: u8,
+    gradient: u32,
+    destination: u32,
+    pixmap: u32,
+    damage_event: u8,
+) -> Result<(), String> {
+    client.send_and_pump(
+        server,
+        &render::composite(
+            order,
+            major,
+            render::OP_SRC,
+            gradient,
+            0,
+            destination,
+            2,
+            1,
+            0,
+            0,
+            4,
+            3,
+            1,
+            2,
+        ),
+    );
+    // The committed draw queues its DAMAGE event, so drain before reading.
+    ensure!(
+        !drain_damage(client, damage_event).is_empty(),
+        "{order:?} an accepted gradient Composite reported no damage"
+    );
+    let actual = [
+        pixel(client, server, pixmap, 4, 3),
+        pixel(client, server, pixmap, 4, 4),
+    ];
+    ensure!(
+        actual == [rgb(0, 0, 255), rgb(128, 0, 128)],
+        "{order:?} an accepted gradient Composite read {actual:?}"
+    );
+    Ok(())
+}
+
+/// One TC-349 rejection: the ordered error, unchanged pixels, no damage.
+#[allow(clippy::too_many_arguments)]
+fn expect_gradient_composite_rejection(
+    client: &mut Client,
+    server: &mut Server,
+    order: Order,
+    name: &str,
+    request: &[u8],
+    code: u8,
+    bad_value: u32,
+    damage_event: u8,
+    pixmap: u32,
+    pixels: [u32; 2],
+) -> Result<(), String> {
+    let error = expect_error(client, server, request);
+    ensure!(
+        error.code == code && error.bad_value == bad_value,
+        "{order:?} {name} answered {}/{}",
+        error.code,
+        error.bad_value
+    );
+    ensure!(
+        drain_damage(client, damage_event).is_empty(),
+        "{order:?} {name} reported damage"
+    );
+    let actual = [
+        pixel(client, server, pixmap, 4, 3),
+        pixel(client, server, pixmap, 4, 4),
+    ];
+    ensure!(
+        actual == pixels,
+        "{order:?} {name} changed the pixels to {actual:?}"
+    );
     Ok(())
 }
