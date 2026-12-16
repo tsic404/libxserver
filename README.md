@@ -336,6 +336,19 @@ tests/acceptance/delayed-presentation-recovery/run.sh
 
 See `example/README.md` for the architecture and the pinned upstream inputs.
 
+## Packaging
+
+`PKGBUILD` builds the installable `xserver-abi` Arch Linux package (shared
+library and public C header) with `makepkg` from the same release build;
+`scripts/build-package.sh` builds it with a signed provenance record and
+`scripts/build-signed-repo.sh` publishes the signed repository with release
+metadata. The release version comes from `crates/xserver-abi/Cargo.toml`, and
+`PKGBUILD` refuses to build while the two disagree. Building, signing,
+installing from the repository, in-place upgrade from the 0.1.0 compatibility
+base and rollback are described in [`docs/packaging.md`](docs/packaging.md);
+the X01/X02/X04 D host fixture lives in
+[`verification/x11-modern-d-host/`](verification/x11-modern-d-host/).
+
 ## Regenerating the codecs
 
 `crates/xserver-wire/src/generated/` is checked in so consumers do not need the
