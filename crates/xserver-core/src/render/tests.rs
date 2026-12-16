@@ -496,3 +496,105 @@ fn damage_rows__keep_bounds_beyond_i16() {
     push_row_damage(&mut damage, &[]);
     assert!(damage.is_empty(), "no changed rows produced damage");
 }
+
+/// An opaque red gradient plane: every sample yields the same premultiplied
+/// value, so this test asserts which pixels get sampled, not what they contain.
+fn red_gradient_picture(owner: ClientId) -> Picture {
+    Picture {
+        owner,
+        format: RenderFormat::Argb32,
+        source: PictureSource::Gradient,
+        repeat_normal: false,
+        clip: None,
+        poly_smooth: false,
+        transform: PictureTransform::identity(),
+        gradient: Some(Rc::new(Gradient {
+            // Wide enough that every sample of the test rectangles stays
+            // inside the stop interval under `Repeat=None`.
+            p1: (0, 0),
+            p2: (16 * FIXED_ONE as i32, 0),
+            stops: [
+                GradientStop {
+                    position: 0,
+                    red: 0xFFFF,
+                    green: 0,
+                    blue: 0,
+                    alpha: 0xFFFF,
+                },
+                GradientStop {
+                    position: FIXED_ONE as i32,
+                    red: 0xFFFF,
+                    green: 0,
+                    blue: 0,
+                    alpha: 0xFFFF,
+                },
+            ],
+        })),
+        bilinear: false,
+        repeat_pad: false,
+    }
+}
+
+#[test]
+fn gradient_composite_samples__skip_pixels_the_destination_drops() {
+    let (mut server, client, _source, destination, _root) = cursor_server();
+    // `cursor_server` installs a 2x2 ARGB32 pixmap Picture; clip it to (1,1).
+    server
+        .pictures
+        .get_mut(&destination)
+        .expect("destination picture")
+        .clip = Some(PictureClip {
+        rects: vec![RegionRect::new(1, 1, 1, 1)],
+        origin_x: 0,
+        origin_y: 0,
+    });
+    let destination = server.pictures[&destination].clone();
+    let gradient = red_gradient_picture(client);
+    let request = CompositeRequest {
+        op: OP_SRC,
+        src: 0,
+        mask: 0,
+        dst: 0,
+        src_x: 2,
+        src_y: 1,
+        mask_x: 0,
+        mask_y: 0,
+        dst_x: 0,
+        dst_y: 0,
+        width: 2,
+        height: 2,
+    };
+    let clip = server.destination_clip(&destination);
+    let samples = server.gradient_composite_samples(&gradient, &destination, &clip, &request);
+    let retained: Vec<bool> = samples.iter().map(|sample| sample.is_some()).collect();
+    assert_eq!(
+        retained,
+        [false, false, false, true],
+        "only the clipped-in pixel may be sampled"
+    );
+    assert_eq!(
+        samples[3],
+        Some(Sample {
+            red: 0xFFFF,
+            green: 0,
+            blue: 0,
+            alpha: 0xFFFF,
+        }),
+        "the retained pixel keeps its registered sample"
+    );
+
+    // A rectangle wider than the drawable drops the pixels beyond its bounds,
+    // whatever the clip admits.
+    let request = CompositeRequest {
+        width: 3,
+        height: 3,
+        ..request
+    };
+    let samples = server.gradient_composite_samples(&gradient, &destination, &clip, &request);
+    let retained: Vec<bool> = samples.iter().map(|sample| sample.is_some()).collect();
+    assert_eq!(
+        retained,
+        [false, false, false, false, true, false, false, false, false],
+        "pixels outside the drawable are never sampled"
+    );
+}

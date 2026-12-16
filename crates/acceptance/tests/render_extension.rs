@@ -178,3 +178,16 @@ fn gradient_errors__preserve_state_and_allow_id_reuse() -> Result<(), String> {
     // TC-347 / AC-72.
     acceptance::render_gradient::gradient_errors__preserve_state_and_allow_reuse()
 }
+
+#[test]
+fn gradient_composites__register_absolute_destination_pixels_and_clip() -> Result<(), String> {
+    // TC-348 / AC-66.
+    acceptance::render_gradient::gradient_composite__samples_rectangle_registration_and_clip()
+}
+
+#[test]
+fn gradient_composites__reject_forbidden_roles_masks_and_operators_in_order() -> Result<(), String>
+{
+    // TC-349 / AC-72.
+    acceptance::render_gradient::gradient_composite__rejects_forbidden_forms_in_order()
+}

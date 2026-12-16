@@ -484,9 +484,18 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   A malformed frame is `BadLength`, an occupied XID `BadIDChoice`, a
   zero-length vector and out-of-range or non-increasing stops `BadValue`, and
   another stop count `BadImplementation`, all without creating a Picture. The
-  Picture is a valid source only for `Trapezoids`; any other source,
-  destination or mask role, and `SetPictureClipRectangles`, is `BadMatch`
-  (C-64, C-66, C-70, C-209).
+  Picture is a valid source for `Trapezoids` and, with `Src` or `Over`,
+  `mask=None` and a live caller-owned drawable-backed destination, for
+  `Composite` (ADR-019, C-64, C-67, C-70). A `Composite` with a gradient in
+  any role follows C-70's ordered checks: undefined operator `PictOp`, then
+  source, mask and destination resolution `Picture`, then the role rules
+  (gradient as mask or destination, or a nonzero mask with a gradient
+  source `BadMatch`), then the operator (`Src`/`Over` admitted, `Clear` and
+  `Saturate` `BadMatch`, other defined operators `BadImplementation`). Its
+  sampling registers the destination pixel at `src-x + ix - dst-x` plus one
+  half before the Picture transform, reuses the `Trapezoids` sampler, and
+  writes only the part of the rectangle inside the destination clip (C-64,
+  C-66, C-67, C-69, C-71, C-209).
 - `CreateCursor` (27) claims a core `CURSOR` ID from a caller-owned ARGB32
   pixmap Picture, capturing its premultiplied pixels and an in-bounds hotspot;
   the captured image survives `FreePixmap` and repainting, a solid source or an
