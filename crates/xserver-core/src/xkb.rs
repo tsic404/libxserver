@@ -20,6 +20,7 @@ use xserver_wire::generated::extension::{
 };
 use xserver_wire::{ByteOrder, Cursor, WireError};
 
+use crate::host_input::X05KeymapData;
 use crate::input::button_mask;
 use crate::server::{ClientId, Server};
 
@@ -57,6 +58,11 @@ const STATE_LOOKUP_MODS: u16 = 1 << 11;
 const STATE_COMPAT_LOOKUP_MODS: u16 = 1 << 12;
 const STATE_POINTER_BUTTONS: u16 = 1 << 13;
 const STATE_PARTS: u16 = 0x3FFF;
+const STATE_MODIFIER_LATCH: u16 = 1 << 2;
+const STATE_MODIFIER_LOCK: u16 = 1 << 3;
+const STATE_GROUP_STATE: u16 = 1 << 4;
+const STATE_GROUP_LATCH: u16 = 1 << 6;
+const STATE_GROUP_LOCK: u16 = 1 << 7;
 /// Every modifier-bearing state field mirrors the depressed mask (C-94), so
 /// one modifier change reports all of them as changed.
 const CHANGED_MODIFIERS: u16 = STATE_MODIFIER_STATE
@@ -123,14 +129,21 @@ pub(crate) struct XkbClientState {
     pub(crate) state_details: u16,
     /// Selected `MapNotify` details; the fixed keyboard never emits it.
     pub(crate) map_details: u16,
+    /// Selected `NamesNotify` detail bits.
+    pub(crate) names_details: u32,
     pub(crate) detectable_autorepeat: bool,
 }
 
-/// The committed modifier and core-button state C-94 reports.
+/// The committed modifier, button and group state C-94 reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct XkbSnapshot {
     pub(crate) mods: u8,
     pub(crate) buttons: u16,
+    pub(crate) group: u8,
+    pub(crate) latched_group: u8,
+    pub(crate) locked_group: u8,
+    pub(crate) latched_mods: u8,
+    pub(crate) locked_mods: u8,
 }
 
 /// One canonical key type in wire order (C-92).
@@ -436,13 +449,33 @@ impl Server {
     pub(crate) fn xkb_snapshot(&self) -> XkbSnapshot {
         let mut mods = 0u8;
         for keycode in &self.host.seat.keys {
-            mods |= crate::input::modifier_mask(*keycode) as u8;
+            mods |= self.host_input_modifier_mask(*keycode) as u8;
         }
         let mut buttons = 0u16;
         for button in &self.host.seat.buttons {
             buttons |= button_mask(*button);
         }
-        XkbSnapshot { mods, buttons }
+        let (group, latched_group, locked_group) = if self.host_input_enabled() {
+            let groups = u16::from(self.x05.keymap.num_groups.max(1));
+            let effective =
+                (u16::from(self.x05.locked_group) + u16::from(self.x05.latched_group)) % groups;
+            (
+                effective as u8,
+                self.x05.latched_group,
+                self.x05.locked_group,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        XkbSnapshot {
+            mods,
+            buttons,
+            group,
+            latched_group,
+            locked_group,
+            latched_mods: 0,
+            locked_mods: 0,
+        }
     }
 
     /// Emit one `StateNotify` to every selection that watches a changed field
@@ -455,6 +488,21 @@ impl Server {
         }
         if current.buttons != previous.buttons {
             changed |= STATE_POINTER_BUTTONS;
+        }
+        if current.latched_mods != previous.latched_mods {
+            changed |= STATE_MODIFIER_LATCH;
+        }
+        if current.locked_mods != previous.locked_mods {
+            changed |= STATE_MODIFIER_LOCK;
+        }
+        if current.group != previous.group {
+            changed |= STATE_GROUP_STATE;
+        }
+        if current.latched_group != previous.latched_group {
+            changed |= STATE_GROUP_LATCH;
+        }
+        if current.locked_group != previous.locked_group {
+            changed |= STATE_GROUP_LOCK;
         }
         if changed == 0 {
             return;
@@ -477,15 +525,7 @@ impl Server {
         for target in targets {
             self.send_event(target, None, |order, sequence| {
                 state_notify(
-                    order,
-                    sequence,
-                    event_base,
-                    time,
-                    current.mods,
-                    current.buttons,
-                    changed,
-                    keycode,
-                    event_type,
+                    order, sequence, event_base, time, &current, changed, keycode, event_type,
                 )
             });
         }
@@ -579,6 +619,26 @@ impl Server {
         let group_lock = frame[9];
         let affect_mod_latches = frame[10];
         let latch_group = frame[13];
+        if self.host_input_enabled() {
+            let noop = affect_mod_locks == 0
+                && affect_mod_latches == 0
+                && lock_group == 0
+                && latch_group == 0;
+            if noop {
+                return;
+            }
+            let fixed_group = lock_group == 1
+                && group_lock == 0
+                && affect_mod_locks == 0
+                && affect_mod_latches == 0
+                && latch_group == 0;
+            let already_zero = self.x05.locked_group == 0 && self.x05.latched_group == 0;
+            if fixed_group && already_zero {
+                return;
+            }
+            self.send_error(id, ERROR_ACCESS, sequence, 0, opcode, minor);
+            return;
+        }
         let offending = if lock_group != 1 {
             Some(u32::from(lock_group))
         } else if group_lock != 0 {
@@ -656,12 +716,12 @@ impl Server {
             deviceID: DEVICE_ID,
             mods: snapshot.mods,
             baseMods: snapshot.mods,
-            latchedMods: 0,
-            lockedMods: 0,
-            group: 0,
-            lockedGroup: 0,
+            latchedMods: snapshot.latched_mods,
+            lockedMods: snapshot.locked_mods,
+            group: snapshot.group,
+            lockedGroup: snapshot.locked_group,
             baseGroup: 0,
-            latchedGroup: 0,
+            latchedGroup: i16::from(snapshot.latched_group),
             compatState: snapshot.mods,
             grabMods: snapshot.mods,
             compatGrabMods: snapshot.mods,
@@ -699,7 +759,11 @@ impl Server {
         let reply = GetControlsReply {
             deviceID: DEVICE_ID,
             mouseKeysDfltBtn: 1,
-            numGroups: 1,
+            numGroups: if self.host_input_enabled() {
+                self.x05.keymap.num_groups
+            } else {
+                1
+            },
             groupsWrap: 0,
             perKeyRepeat: vec![0; 32],
             ..GetControlsReply::default()
@@ -961,8 +1025,7 @@ fn state_notify(
     sequence: u16,
     event_base: u8,
     time: u32,
-    mods: u8,
-    buttons: u16,
+    snapshot: &XkbSnapshot,
     changed: u16,
     keycode: u8,
     event_type: u8,
@@ -973,17 +1036,20 @@ fn state_notify(
     bytes[2..4].copy_from_slice(&order.put_u16(sequence));
     bytes[4..8].copy_from_slice(&order.put_u32(time));
     bytes[8] = DEVICE_ID;
-    bytes[9] = mods;
-    bytes[10] = mods;
-    // latchedMods (11) and lockedMods (12) stay zero.
-    // group (13), baseGroup (14-15), latchedGroup (16-17), lockedGroup (18)
-    // stay zero.
-    bytes[19] = mods;
-    bytes[20] = mods;
-    bytes[21] = mods;
-    bytes[22] = mods;
-    bytes[23] = mods;
-    bytes[24..26].copy_from_slice(&order.put_u16(buttons));
+    bytes[9] = snapshot.mods;
+    bytes[10] = snapshot.mods;
+    bytes[11] = snapshot.latched_mods;
+    bytes[12] = snapshot.locked_mods;
+    bytes[13] = snapshot.group;
+    bytes[14..16].copy_from_slice(&order.put_u16(0));
+    bytes[16..18].copy_from_slice(&order.put_u16(u16::from(snapshot.latched_group)));
+    bytes[18] = snapshot.locked_group;
+    bytes[19] = snapshot.mods;
+    bytes[20] = snapshot.mods;
+    bytes[21] = snapshot.mods;
+    bytes[22] = snapshot.mods;
+    bytes[23] = snapshot.mods;
+    bytes[24..26].copy_from_slice(&order.put_u16(snapshot.buttons));
     bytes[26..28].copy_from_slice(&order.put_u16(changed));
     bytes[28] = keycode;
     bytes[29] = event_type;
@@ -1337,7 +1403,8 @@ impl Server {
                 return;
             }
         };
-        let bytes = encode_get_map_reply(order, sequence, &plan);
+        let keymap = self.host_input_enabled().then_some(&self.x05.keymap);
+        let bytes = encode_get_map_reply(order, sequence, &plan, keymap);
         self.queue(id, bytes);
     }
 
@@ -1389,7 +1456,12 @@ fn encode_key_type(out: &mut Vec<u8>, order: ByteOrder, key_type: &KeyType) {
     }
 }
 
-fn encode_get_map_reply(order: ByteOrder, sequence: u16, plan: &MapPlan) -> Vec<u8> {
+fn encode_get_map_reply(
+    order: ByteOrder,
+    sequence: u16,
+    plan: &MapPlan,
+    host_input_keymap: Option<&X05KeymapData>,
+) -> Vec<u8> {
     let type_slice = plan.types.unwrap_or((0, 0));
     let sym_slice = plan.syms.unwrap_or((0, 0));
     let action_slice = plan.actions.unwrap_or((0, 0));
@@ -1409,7 +1481,11 @@ fn encode_get_map_reply(order: ByteOrder, sequence: u16, plan: &MapPlan) -> Vec<
             ..=u8::try_from(u16::from(sym_slice.0) + u16::from(sym_slice.1) - 1)
                 .expect("validated slice")
         {
-            if let Some((symbols, _)) = key_symbols(keycode) {
+            if let Some(keymap) = host_input_keymap {
+                if keymap.mapped(keycode) {
+                    total_syms += u16::from(keymap.num_groups) * 2;
+                }
+            } else if let Some((symbols, _)) = key_symbols(keycode) {
                 total_syms += symbols.len() as u16;
             }
         }
@@ -1419,7 +1495,9 @@ fn encode_get_map_reply(order: ByteOrder, sequence: u16, plan: &MapPlan) -> Vec<
             ..=u8::try_from(u16::from(modmap_slice.0) + u16::from(modmap_slice.1) - 1)
                 .expect("validated slice"))
             .filter_map(|keycode| {
-                let mods = crate::input::modifier_mask(keycode) as u8;
+                let mods = host_input_keymap
+                    .map(|keymap| keymap.real_mods(keycode))
+                    .unwrap_or_else(|| crate::input::modifier_mask(keycode) as u8);
                 (mods != 0).then_some((keycode, mods))
             })
             .collect()
@@ -1468,6 +1546,29 @@ fn encode_get_map_reply(order: ByteOrder, sequence: u16, plan: &MapPlan) -> Vec<
             ..=u8::try_from(u16::from(sym_slice.0) + u16::from(sym_slice.1) - 1)
                 .expect("validated slice")
         {
+            if let Some(keymap) = host_input_keymap {
+                let Some(key) = keymap.key(keycode) else {
+                    out.extend_from_slice(&[0u8; 8]);
+                    continue;
+                };
+                let groups = usize::from(keymap.num_groups);
+                let mut symbols = Vec::with_capacity(groups * 2);
+                let mut types = [0u8; 4];
+                for group in 0..groups {
+                    let entry = key.groups[group];
+                    types[group] = entry.kind;
+                    symbols.push(entry.symbols[0]);
+                    symbols.push(if entry.kind == 0 { 0 } else { entry.symbols[1] });
+                }
+                out.extend_from_slice(&types);
+                out.push((2 << 4) | keymap.num_groups);
+                out.push(2);
+                push_u16(&mut out, order, symbols.len() as u16);
+                for symbol in symbols {
+                    push_u32(&mut out, order, symbol);
+                }
+                continue;
+            }
             let Some((symbols, type_index)) = key_symbols(keycode) else {
                 out.extend_from_slice(&[0u8; 8]);
                 continue;
@@ -1477,9 +1578,6 @@ fn encode_get_map_reply(order: ByteOrder, sequence: u16, plan: &MapPlan) -> Vec<
             push_u8(&mut out, 0);
             push_u8(&mut out, 0);
             push_u8(&mut out, 0);
-            // group_info's low nibble counts the groups this entry covers;
-            // libX11 derives the symbol count as width * groups, so a key with
-            // symbols has to report one group rather than an unset byte.
             push_u8(&mut out, 1);
             push_u8(&mut out, width);
             push_u16(&mut out, order, symbols.len() as u16);
@@ -1588,6 +1686,18 @@ impl Server {
                 .find(|(event_type, _, _)| *event_type == AFFECT_STATE)
             {
                 state.state_details = (state.state_details & !(*affects as u16)) | (*values as u16);
+            }
+        }
+        if request.affect_which & AFFECT_NAMES != 0 {
+            if request.clear & AFFECT_NAMES != 0 {
+                state.names_details = 0;
+            } else if request.select_all & AFFECT_NAMES != 0 {
+                state.names_details = NAME_DETAILS;
+            } else if let Some((_, affects, values)) = details
+                .iter()
+                .find(|(event_type, _, _)| *event_type == AFFECT_NAMES)
+            {
+                state.names_details = (state.names_details & !(*affects as u32)) | (*values as u32);
             }
         }
         client.xkb = state;
@@ -1742,6 +1852,11 @@ impl Server {
         let level_names = present & NAME_KT_LEVEL_NAMES != 0;
         let group_names = present & NAME_GROUP_NAMES != 0;
         let key_names = present & NAME_KEY_NAMES != 0;
+        let group_count = if self.host_input_enabled() {
+            self.x05.keymap.num_groups
+        } else {
+            1
+        };
         let key_count = if key_names {
             (MAX_KEYCODE - MIN_KEYCODE + 1) as usize
         } else {
@@ -1781,12 +1896,25 @@ impl Server {
             }
         }
         if group_names {
-            let atom = self.atoms.intern(b"English (US)", false).unwrap_or(0);
-            push_u32(&mut payload, order, atom);
+            for group in 0..group_count {
+                let atom = if self.host_input_enabled() {
+                    self.atoms
+                        .intern(self.x05.keymap.group_name(group), false)
+                        .unwrap_or(0)
+                } else {
+                    self.atoms.intern(b"English (US)", false).unwrap_or(0)
+                };
+                push_u32(&mut payload, order, atom);
+            }
         }
         if key_names {
             for keycode in MIN_KEYCODE..=MAX_KEYCODE {
-                if key_symbols(keycode).is_some() {
+                let mapped = if self.host_input_enabled() {
+                    self.x05.keymap.mapped(keycode)
+                } else {
+                    key_symbols(keycode).is_some()
+                };
+                if mapped {
                     payload.extend_from_slice(format!("K{keycode:03}").as_bytes());
                 } else {
                     payload.extend_from_slice(&[0u8; 4]);
@@ -1802,7 +1930,7 @@ impl Server {
         } else {
             0
         };
-        out[15] = if group_names { 1 } else { 0 };
+        out[15] = if group_names { group_count } else { 0 };
         // virtualMods (16-17) stays zero.
         out[18] = if key_names { MIN_KEYCODE } else { 0 };
         out[19] = key_count as u8;

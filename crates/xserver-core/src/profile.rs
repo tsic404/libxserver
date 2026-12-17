@@ -38,7 +38,8 @@ pub const PROFILE_SUPPORTED: u64 = PROFILE_CORE_MODERN
     | PROFILE_XWM_ICCCM_EWMH
     | PROFILE_RENDER_ARGB
     | PROFILE_RANDR_LOGICAL
-    | PROFILE_SHM_FD;
+    | PROFILE_SHM_FD
+    | PROFILE_XI2_MODERN;
 
 /// Admission for an ABI major 2 `enabled_profiles` selection.  Reserved bits
 /// and dependency gaps refuse the whole selection; no profile is implied.

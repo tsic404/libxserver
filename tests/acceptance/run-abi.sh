@@ -21,6 +21,7 @@ for script in \
     tests/acceptance/deactivation-period-isolation/run.sh \
     tests/acceptance/bounded-resources/run.sh \
     tests/acceptance/extension-selection/run.sh \
+    tests/acceptance/pairing-xcb/run.sh \
     tests/acceptance/shape-demo/run.sh \
     tests/acceptance/render-demo/run.sh \
     tests/acceptance/xfixes-damage-uat/run.sh \

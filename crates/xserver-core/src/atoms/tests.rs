@@ -22,3 +22,13 @@ fn interned_names__share_one_id_until_the_instance_ends() {
     assert_eq!(atoms.intern(b"WM_DELETE_WINDOW", false), Ok(first));
     assert!(atoms.is_defined(first));
 }
+
+#[test]
+fn atomic_intern__leaves_the_table_unchanged_on_exhaustion() {
+    let mut atoms = Atoms::new();
+    atoms.next = u32::MAX;
+    let next_before = atoms.next;
+    assert!(atoms.intern_many_atomic(&[b"first", b"second"]).is_err());
+    assert_eq!(atoms.id(b"first"), None);
+    assert_eq!(atoms.next, next_before);
+}

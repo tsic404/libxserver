@@ -15,7 +15,11 @@ pub const MINOR_QUERY_VERSION: u8 = 47;
 pub const MINOR_QUERY_DEVICE: u8 = 48;
 pub const MINOR_GRAB_DEVICE: u8 = 51;
 pub const MINOR_UNGRAB_DEVICE: u8 = 52;
+pub const MINOR_ALLOW_EVENTS: u8 = 53;
+pub const MINOR_PASSIVE_GRAB_DEVICE: u8 = 54;
+pub const MINOR_PASSIVE_UNGRAB_DEVICE: u8 = 55;
 pub const MINOR_GET_PROPERTY: u8 = 59;
+pub const MINOR_GET_SELECTED_EVENTS: u8 = 60;
 
 /// `XIAllDevices`.
 pub const ALL_DEVICES: u16 = 0;
@@ -33,6 +37,10 @@ pub const EVTYPE_ENTER: u16 = 7;
 pub const EVTYPE_LEAVE: u16 = 8;
 pub const EVTYPE_FOCUS_IN: u16 = 9;
 pub const EVTYPE_FOCUS_OUT: u16 = 10;
+pub const EVTYPE_TOUCH_BEGIN: u16 = 18;
+pub const EVTYPE_TOUCH_UPDATE: u16 = 19;
+pub const EVTYPE_TOUCH_END: u16 = 20;
+pub const EVTYPE_TOUCH_OWNERSHIP: u16 = 21;
 
 /// One `EVENTMASK` entry for `XISelectEvents`.
 #[derive(Clone, Debug)]
@@ -159,6 +167,44 @@ pub fn grab_device(
     owner_events: bool,
     masks: &[u32],
 ) -> Vec<u8> {
+    grab_device_with_modes(order, major, window, deviceid, owner_events, 1, 1, masks)
+}
+
+pub fn grab_device_with_modes(
+    order: Order,
+    major: u8,
+    window: u32,
+    deviceid: u16,
+    owner_events: bool,
+    mode: u8,
+    paired_mode: u8,
+    masks: &[u32],
+) -> Vec<u8> {
+    grab_device_with_modes_at_time(
+        order,
+        major,
+        window,
+        deviceid,
+        owner_events,
+        mode,
+        paired_mode,
+        0,
+        masks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn grab_device_with_modes_at_time(
+    order: Order,
+    major: u8,
+    window: u32,
+    deviceid: u16,
+    owner_events: bool,
+    mode: u8,
+    paired_mode: u8,
+    time: u32,
+    masks: &[u32],
+) -> Vec<u8> {
     // Header 4 + window/time/cursor 12 + device/modes/owner/pad 6 +
     // mask_len 2 = 24 bytes before the mask words.
     let units = (24 + masks.len() * 4) / 4;
@@ -167,11 +213,11 @@ pub fn grab_device(
         .u8(MINOR_GRAB_DEVICE)
         .u16(order, units as u16)
         .u32(order, window)
-        .u32(order, 0)
+        .u32(order, time)
         .u32(order, 0)
         .u16(order, deviceid)
-        .u8(1)
-        .u8(1)
+        .u8(mode)
+        .u8(paired_mode)
         .u8(u8::from(owner_events))
         .pad(1)
         .u16(order, masks.len() as u16);
@@ -204,6 +250,109 @@ pub fn get_property(order: Order, major: u8, deviceid: u16, property: u32) -> Ve
         .u32(order, 0)
         .u32(order, 0)
         .u32(order, 0)
+        .done()
+}
+
+/// `XIAllowEvents` request (X05).
+pub fn allow_events(
+    order: Order,
+    major: u8,
+    time: u32,
+    deviceid: u16,
+    event_mode: u8,
+    touchid: u32,
+    grab_window: u32,
+) -> Vec<u8> {
+    Raw::new()
+        .u8(major)
+        .u8(MINOR_ALLOW_EVENTS)
+        .u16(order, 5)
+        .u32(order, time)
+        .u16(order, deviceid)
+        .u8(event_mode)
+        .pad(1)
+        .u32(order, touchid)
+        .u32(order, grab_window)
+        .done()
+}
+
+/// `XIPassiveGrabDevice` request (X05).
+#[allow(clippy::too_many_arguments)]
+pub fn passive_grab_device(
+    order: Order,
+    major: u8,
+    time: u32,
+    grab_window: u32,
+    cursor: u32,
+    detail: u32,
+    deviceid: u16,
+    grab_type: u8,
+    grab_mode: u8,
+    paired_mode: u8,
+    owner_events: bool,
+    mask: &[u32],
+    modifiers: &[u32],
+) -> Vec<u8> {
+    let units = 8 + mask.len() + modifiers.len();
+    let mut raw = Raw::new()
+        .u8(major)
+        .u8(MINOR_PASSIVE_GRAB_DEVICE)
+        .u16(order, units as u16)
+        .u32(order, time)
+        .u32(order, grab_window)
+        .u32(order, cursor)
+        .u32(order, detail)
+        .u16(order, deviceid)
+        .u16(order, modifiers.len() as u16)
+        .u16(order, mask.len() as u16)
+        .u8(grab_type)
+        .u8(grab_mode)
+        .u8(paired_mode)
+        .u8(u8::from(owner_events))
+        .pad(2);
+    for word in mask {
+        raw = raw.u32(order, *word);
+    }
+    for modifier in modifiers {
+        raw = raw.u32(order, *modifier);
+    }
+    raw.done()
+}
+
+/// `XIPassiveUngrabDevice` request (X05).
+pub fn passive_ungrab_device(
+    order: Order,
+    major: u8,
+    grab_window: u32,
+    detail: u32,
+    deviceid: u16,
+    grab_type: u8,
+    modifiers: &[u32],
+) -> Vec<u8> {
+    let units = 5 + modifiers.len();
+    let mut raw = Raw::new()
+        .u8(major)
+        .u8(MINOR_PASSIVE_UNGRAB_DEVICE)
+        .u16(order, units as u16)
+        .u32(order, grab_window)
+        .u32(order, detail)
+        .u16(order, deviceid)
+        .u16(order, modifiers.len() as u16)
+        .u8(grab_type)
+        .pad(3);
+    for modifier in modifiers {
+        raw = raw.u32(order, *modifier);
+    }
+    raw.done()
+}
+
+/// `XIGetSelectedEvents` request (X05).
+pub fn get_selected_events(order: Order, major: u8, window: u32) -> Vec<u8> {
+    Raw::new()
+        .u8(major)
+        .u8(MINOR_GET_SELECTED_EVENTS)
+        .u16(order, 2)
+        .u32(order, window)
         .done()
 }
 
@@ -374,6 +523,9 @@ pub fn parse_record(order: Order, bytes: &[u8]) -> Result<Record, String> {
             | EVTYPE_BUTTON_PRESS
             | EVTYPE_BUTTON_RELEASE
             | EVTYPE_MOTION
+            | EVTYPE_TOUCH_BEGIN
+            | EVTYPE_TOUCH_UPDATE
+            | EVTYPE_TOUCH_END
     );
     let (sourceid, detail, event, root, mode, notify_detail, buttons_len, valuators_len) =
         if is_device {

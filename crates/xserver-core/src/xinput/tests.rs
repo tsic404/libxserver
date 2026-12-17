@@ -69,7 +69,7 @@ fn free_cursor_request(cursor: u32) -> Vec<u8> {
 }
 
 #[test]
-fn xi2_change_cursor__shares_one_override_per_window_and_master() {
+fn xi2_change_cursor_shares_one_override_per_window_and_master() {
     let mut server =
         Server::new(ServerConfig::new(b"xi2 cursor".to_vec())).expect("core profile starts");
     let (_peer_a, stream_a) = UnixStream::pair().expect("local stream pair");
@@ -189,7 +189,7 @@ fn xi2_change_cursor__shares_one_override_per_window_and_master() {
     assert_eq!(server.retained_bytes_used, before);
 }
 #[test]
-fn xi2_override__survives_image_owner_disconnect_until_cleared() {
+fn xi2_override_survives_image_owner_disconnect_until_cleared() {
     let mut server =
         Server::new(ServerConfig::new(b"xi2 disconnect".to_vec())).expect("core profile");
     let (peer_a, stream_a) = UnixStream::pair().expect("local stream pair");
@@ -254,4 +254,314 @@ fn xi2_override__survives_image_owner_disconnect_until_cleared() {
     );
     assert!(server.xi2_cursors.is_empty());
     assert_eq!(server.retained_bytes_used, base);
+}
+
+#[test]
+fn passive_xi2_grab_matches_only_viewable_ancestry_and_retires() {
+    let mut server =
+        Server::new(ServerConfig::new(b"xi2 passive scope".to_vec())).expect("server starts");
+    let (_peer, stream) = UnixStream::pair().expect("local stream pair");
+    let owner = server.adopt(stream).expect("adopt owner");
+    {
+        let client = server.clients.get_mut(&owner).expect("owner");
+        client.order = Some(ByteOrder::Little);
+        client.state = crate::server::ClientState::Active;
+    }
+    let root = server.root;
+    let parent = 0x0200_0010;
+    let child = 0x0200_0011;
+    let sibling = 0x0200_0012;
+    server.windows.insert(parent, window(root, parent, owner));
+    server.windows.insert(child, window(parent, child, owner));
+    server.windows.insert(sibling, window(root, sibling, owner));
+    server.xi2_passive_grabs.push(Xi2PassiveGrab {
+        owner,
+        window: parent,
+        device: MASTER_KEYBOARD,
+        detail: 38,
+        mask: vec![1u32 << KEY_PRESS],
+        modifiers: vec![0],
+        grab_type: 1,
+        mode: 1,
+        paired_mode: 1,
+        owner_events: false,
+        generation: 1,
+    });
+    assert!(
+        server
+            .matching_xi2_passive_grab(MASTER_KEYBOARD, KEY_PRESS, 38, child)
+            .is_some(),
+        "a grab on an ancestor must match a viewable descendant"
+    );
+    assert!(
+        server
+            .matching_xi2_passive_grab(MASTER_KEYBOARD, KEY_PRESS, 38, sibling)
+            .is_none(),
+        "a grab must not match an unrelated window"
+    );
+    assert!(
+        server
+            .matching_xi2_passive_grab(MASTER_KEYBOARD, KEY_PRESS, 39, child)
+            .is_none(),
+        "a grab with detail 38 must not match detail 39"
+    );
+    server.windows.get_mut(&parent).expect("parent").mapped = false;
+    assert!(
+        server
+            .matching_xi2_passive_grab(MASTER_KEYBOARD, KEY_PRESS, 38, child)
+            .is_none(),
+        "an unviewable parent must not activate a passive grab"
+    );
+    server.windows.get_mut(&parent).expect("parent").mapped = true;
+    server.clients.get_mut(&owner).expect("owner").state =
+        crate::server::ClientState::AwaitingSetup;
+    assert!(
+        server
+            .matching_xi2_passive_grab(MASTER_KEYBOARD, KEY_PRESS, 38, child)
+            .is_none(),
+        "an inactive owner must not activate a passive grab"
+    );
+    server.clients.get_mut(&owner).expect("owner").state = crate::server::ClientState::Active;
+    server.xi2_client_gone(owner);
+    assert!(
+        server.xi2_passive_grabs.is_empty(),
+        "disconnect left a passive registration behind"
+    );
+    server.xi2_passive_grabs.push(Xi2PassiveGrab {
+        owner,
+        window: parent,
+        device: MASTER_KEYBOARD,
+        detail: 38,
+        mask: vec![1u32 << KEY_PRESS],
+        modifiers: vec![0],
+        grab_type: 1,
+        mode: 1,
+        paired_mode: 1,
+        owner_events: false,
+        generation: 2,
+    });
+    server.xi2_window_destroyed(parent);
+    assert!(
+        server.xi2_passive_grabs.is_empty(),
+        "window destruction left a passive registration behind"
+    );
+}
+
+#[test]
+fn xi2_grab_routing_and_passive_finish_use_actual_scope() {
+    let mut server =
+        Server::new(ServerConfig::new(b"xi2 grab route".to_vec())).expect("server starts");
+    let (_peer, stream) = UnixStream::pair().expect("local stream pair");
+    let owner = server.adopt(stream).expect("adopt owner");
+    server.clients.get_mut(&owner).expect("owner").order = Some(ByteOrder::Little);
+    let root = server.root;
+    let parent = 0x0200_0020;
+    let child = 0x0200_0021;
+    server.windows.insert(parent, window(root, parent, owner));
+    server.windows.insert(child, window(parent, child, owner));
+    server.install_xi2_grab(Xi2Grab {
+        owner,
+        window: parent,
+        device: MASTER_POINTER,
+        mask: vec![1u32 << BUTTON_RELEASE],
+        generation: 11,
+        owner_events: true,
+        mode: 1,
+        paired_mode: 1,
+        grab_time: 1,
+        passive_trigger: None,
+        trigger_source: None,
+        freeze_event: None,
+        thawed: false,
+        paired_thawed: false,
+        allow_one: false,
+    });
+    server
+        .clients
+        .get_mut(&owner)
+        .expect("owner")
+        .xi2
+        .selections
+        .insert((child, MASTER_POINTER), vec![1u32 << BUTTON_RELEASE]);
+    assert_eq!(
+        server.xi2_route_targets(MASTER_POINTER, BUTTON_RELEASE, child),
+        [(owner, child)].into_iter().collect(),
+        "owner_events must route the selected record to the actual target"
+    );
+    server
+        .clients
+        .get_mut(&owner)
+        .expect("owner")
+        .xi2
+        .selections
+        .clear();
+    assert_eq!(
+        server.xi2_route_targets(MASTER_POINTER, BUTTON_RELEASE, child),
+        [(owner, parent)].into_iter().collect(),
+        "an unselected target must fall back to the grab window"
+    );
+    assert!(
+        server
+            .xi2_route_targets(MASTER_POINTER, KEY_PRESS, child)
+            .is_empty(),
+        "a record outside the grab mask must be discarded"
+    );
+    server.install_xi2_grab(Xi2Grab {
+        owner,
+        window: parent,
+        device: MASTER_KEYBOARD,
+        mask: vec![1u32 << KEY_PRESS],
+        generation: 12,
+        owner_events: false,
+        mode: 0,
+        paired_mode: 1,
+        grab_time: 2,
+        passive_trigger: Some((KEY_PRESS, 38)),
+        trigger_source: None,
+        freeze_event: None,
+        thawed: false,
+        paired_thawed: false,
+        allow_one: false,
+    });
+    server.xi2_end_passive_control_up(MASTER_KEYBOARD, false, 39);
+    assert!(
+        server.xi2_grabs.contains_key(&MASTER_KEYBOARD),
+        "an unrelated control release ended the passive grab"
+    );
+    server.xi2_end_passive_control_up(MASTER_KEYBOARD, false, 38);
+    assert!(
+        !server.xi2_grabs.contains_key(&MASTER_KEYBOARD),
+        "the triggering control release kept the passive grab"
+    );
+    server.install_xi2_grab(Xi2Grab {
+        owner,
+        window: parent,
+        device: MASTER_KEYBOARD,
+        mask: vec![1u32 << KEY_PRESS],
+        generation: 13,
+        owner_events: false,
+        mode: 1,
+        paired_mode: 1,
+        grab_time: 3,
+        passive_trigger: None,
+        trigger_source: None,
+        freeze_event: None,
+        thawed: false,
+        paired_thawed: false,
+        allow_one: false,
+    });
+    server.xi2_end_passive_control_up(MASTER_KEYBOARD, false, 38);
+    assert!(
+        server.xi2_grabs.contains_key(&MASTER_KEYBOARD),
+        "finish cleanup ended an explicit grab"
+    );
+}
+
+#[test]
+fn modern_extension_does_not_advertise_selected_events_request() {
+    let descriptor = crate::registry::xinput_modern_extension();
+    assert!(
+        !descriptor.request_minors.contains(&60),
+        "minor 60 is outside the frozen X05 request set"
+    );
+}
+
+#[test]
+fn passive_grabs_prefer_root_to_target_order() {
+    let mut server =
+        Server::new(ServerConfig::new(b"xi2 passive order".to_vec())).expect("server starts");
+    let (_peer, stream) = UnixStream::pair().expect("local stream pair");
+    let owner = server.adopt(stream).expect("adopt owner");
+    {
+        let client = server.clients.get_mut(&owner).expect("owner");
+        client.order = Some(ByteOrder::Little);
+        client.state = crate::server::ClientState::Active;
+    }
+    let root = server.root;
+    let parent = 0x0200_0030;
+    let child = 0x0200_0031;
+    server.windows.insert(parent, window(root, parent, owner));
+    server.windows.insert(child, window(parent, child, owner));
+    for (window_id, detail) in [(root, 0u32), (child, 0u32)] {
+        server.xi2_passive_grabs.push(Xi2PassiveGrab {
+            owner,
+            window: window_id,
+            device: MASTER_KEYBOARD,
+            detail,
+            mask: vec![1u32 << KEY_PRESS],
+            modifiers: vec![0],
+            grab_type: 1,
+            mode: 1,
+            paired_mode: 1,
+            owner_events: false,
+            generation: 3,
+        });
+    }
+    let matched = server
+        .matching_xi2_passive_grab(MASTER_KEYBOARD, KEY_PRESS, 38, child)
+        .expect("root passive grab matches");
+    assert_eq!(matched.window, root, "root-to-target order must win");
+}
+
+#[test]
+fn device_grabs_route_independently_per_device() {
+    let mut server =
+        Server::new(ServerConfig::new(b"xi2 device grabs".to_vec())).expect("server starts");
+    let (_peer_a, stream_a) = UnixStream::pair().expect("local stream pair");
+    let owner_a = server.adopt(stream_a).expect("adopt owner A");
+    let (_peer_b, stream_b) = UnixStream::pair().expect("local stream pair");
+    let owner_b = server.adopt(stream_b).expect("adopt owner B");
+    for owner in [owner_a, owner_b] {
+        let client = server.clients.get_mut(&owner).expect("client");
+        client.order = Some(ByteOrder::Little);
+        client.state = crate::server::ClientState::Active;
+    }
+    let root = server.root;
+    let window_id = 0x0200_0032;
+    server
+        .windows
+        .insert(window_id, window(root, window_id, owner_a));
+    server.install_xi2_grab(Xi2Grab {
+        owner: owner_a,
+        window: window_id,
+        device: MASTER_POINTER,
+        mask: vec![1u32 << BUTTON_PRESS],
+        generation: 21,
+        owner_events: false,
+        mode: 1,
+        paired_mode: 1,
+        grab_time: 1,
+        passive_trigger: None,
+        trigger_source: None,
+        freeze_event: None,
+        thawed: false,
+        paired_thawed: false,
+        allow_one: false,
+    });
+    server.install_xi2_grab(Xi2Grab {
+        owner: owner_b,
+        window: window_id,
+        device: MASTER_KEYBOARD,
+        mask: vec![1u32 << KEY_PRESS],
+        generation: 22,
+        owner_events: false,
+        mode: 1,
+        paired_mode: 1,
+        grab_time: 2,
+        passive_trigger: None,
+        trigger_source: None,
+        freeze_event: None,
+        thawed: false,
+        paired_thawed: false,
+        allow_one: false,
+    });
+    assert_eq!(
+        server.xi2_route_targets(MASTER_POINTER, BUTTON_PRESS, window_id),
+        [(owner_a, window_id)].into_iter().collect()
+    );
+    assert_eq!(
+        server.xi2_route_targets(MASTER_KEYBOARD, KEY_PRESS, window_id),
+        [(owner_b, window_id)].into_iter().collect()
+    );
+    assert!(server.xi2_grabs.len() == 2);
 }
