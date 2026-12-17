@@ -209,15 +209,10 @@ fn drain_damage(client: &mut Client, event_base: u8) -> Vec<xfixes_damage_wire::
     let mut events = Vec::new();
     while client.has_pending() {
         let bytes = client.event();
-        if bytes[0] == 0 {
-            panic!(
-                "unexpected X error while draining damage: code {}",
-                bytes[1]
-            );
+        if bytes[0] != event_base {
+            panic!("unexpected packet while draining damage: type {}", bytes[0]);
         }
-        if bytes[0] == event_base {
-            events.push(xfixes_damage_wire::parse_damage_event(order, &bytes));
-        }
+        events.push(xfixes_damage_wire::parse_damage_event(order, &bytes));
     }
     events
 }
@@ -3820,7 +3815,7 @@ pub fn gradient_composite__rejects_forbidden_forms_in_order() -> Result<(), Stri
         let request = |op: u8, src: u32, mask: u32, dst: u32| {
             render::composite(order, major, op, src, mask, dst, 2, 1, 0, 0, 4, 3, 1, 2)
         };
-        let cases: [(&str, Vec<u8>, u8, u32); 10] = [
+        let cases = [
             (
                 "live A1 mask",
                 request(render::OP_SRC, gradient, a1, destination),
@@ -3830,6 +3825,18 @@ pub fn gradient_composite__rejects_forbidden_forms_in_order() -> Result<(), Stri
             (
                 "live A8 mask",
                 request(render::OP_SRC, gradient, a8, destination),
+                ERROR_BAD_MATCH,
+                a8,
+            ),
+            (
+                "live A8 mask with OutReverse",
+                request(render::OP_OUT_REVERSE, gradient, a8, destination),
+                ERROR_BAD_MATCH,
+                a8,
+            ),
+            (
+                "live A8 mask with Add",
+                request(render::OP_ADD, gradient, a8, destination),
                 ERROR_BAD_MATCH,
                 a8,
             ),
@@ -3858,10 +3865,22 @@ pub fn gradient_composite__rejects_forbidden_forms_in_order() -> Result<(), Stri
                 u32::from(render::OP_SATURATE),
             ),
             (
+                "OutReverse",
+                request(render::OP_OUT_REVERSE, gradient, 0, destination),
+                ERROR_BAD_IMPLEMENTATION,
+                u32::from(render::OP_OUT_REVERSE),
+            ),
+            (
                 "Add",
                 request(render::OP_ADD, gradient, 0, destination),
                 ERROR_BAD_IMPLEMENTATION,
                 u32::from(render::OP_ADD),
+            ),
+            (
+                "In",
+                request(render::OP_IN, gradient, 0, destination),
+                ERROR_BAD_IMPLEMENTATION,
+                u32::from(render::OP_IN),
             ),
             (
                 "undefined operator",
@@ -4231,7 +4250,7 @@ fn expect_gradient_composite_rejection(
     request: &[u8],
     code: u8,
     bad_value: u32,
-    damage_event: u8,
+    _damage_event: u8,
     pixmap: u32,
     pixels: [u32; 2],
 ) -> Result<(), String> {
@@ -4243,8 +4262,8 @@ fn expect_gradient_composite_rejection(
         error.bad_value
     );
     ensure!(
-        drain_damage(client, damage_event).is_empty(),
-        "{order:?} {name} reported damage"
+        !client.has_pending(),
+        "{order:?} {name} left an unexpected packet"
     );
     let actual = [
         pixel(client, server, pixmap, 4, 3),

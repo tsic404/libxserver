@@ -41,6 +41,8 @@ pub(crate) const PICT_OP_OFFSET: u8 = 2;
 const OP_CLEAR: u8 = 0;
 const OP_SRC: u8 = 1;
 pub(crate) const OP_OVER: u8 = 3;
+const OP_OUT_REVERSE: u8 = 8;
+const OP_ADD: u8 = 12;
 const OP_SATURATE: u8 = 13;
 
 const REPEAT_NONE: u32 = 0;
@@ -348,6 +350,26 @@ fn compose(op: u8, source: Sample, mask: u64, destination: Sample) -> Wide {
                 blue: destination_term(2) + source_term(2),
                 alpha: destination_term(3) + source_term(3),
                 denominator: 65535 * source_alpha_code,
+            }
+        }
+        OP_OUT_REVERSE => Wide {
+            red: destination[0] * inverse,
+            green: destination[1] * inverse,
+            blue: destination[2] * inverse,
+            alpha: destination[3] * inverse,
+            denominator: WIDE_DENOMINATOR,
+        },
+        OP_ADD => {
+            let sum = |channel: usize| {
+                (destination[channel] * squared * scale_squared + wide(source[channel]))
+                    .min(WIDE_DENOMINATOR)
+            };
+            Wide {
+                red: sum(0),
+                green: sum(1),
+                blue: sum(2),
+                alpha: sum(3),
+                denominator: WIDE_DENOMINATOR,
             }
         }
         _ => Wide {
@@ -996,6 +1018,51 @@ impl Server {
     where
         F: Fn(i32, i32) -> bool,
     {
+        self.write_spans(
+            destination,
+            destination_rect,
+            clip,
+            |_px: i32, _py: i32, _slot: usize| true,
+        )
+    }
+
+    /// Pixels a `Composite` commits: the destination bounds and clip plus a
+    /// surviving source and mask sample.  A suppressed sample means no write
+    /// and no damage; a write with unchanged values still reports damage
+    /// (C-67, C-71, C-79).
+    pub(crate) fn composite_write_spans<F>(
+        &self,
+        destination: &Picture,
+        destination_rect: (i32, i32, u16, u16),
+        clip: &F,
+        samples: &[Option<Sample>],
+        mask_alphas: &[Option<u64>],
+    ) -> Vec<RegionRect>
+    where
+        F: Fn(i32, i32) -> bool,
+    {
+        self.write_spans(
+            destination,
+            destination_rect,
+            clip,
+            |_px: i32, _py: i32, slot: usize| {
+                matches!(samples.get(slot), Some(Some(_)))
+                    && matches!(mask_alphas.get(slot), Some(Some(_)))
+            },
+        )
+    }
+
+    fn write_spans<F, W>(
+        &self,
+        destination: &Picture,
+        destination_rect: (i32, i32, u16, u16),
+        clip: &F,
+        writable: W,
+    ) -> Vec<RegionRect>
+    where
+        F: Fn(i32, i32) -> bool,
+        W: Fn(i32, i32, usize) -> bool,
+    {
         let Some((width, height)) = self.destination_extent(destination) else {
             return Vec::new();
         };
@@ -1006,10 +1073,12 @@ impl Server {
             if py < 0 || py >= height {
                 continue;
             }
+            let slot = y as usize * request_width as usize;
             let mut run: Option<i32> = None;
             for x in 0..request_width as i32 {
                 let px = dst_x + x;
-                if px >= 0 && px < width && clip(px, py) {
+                let index = slot + x as usize;
+                if px >= 0 && px < width && clip(px, py) && writable(px, py, index) {
                     if run.is_none() {
                         run = Some(px);
                     }
@@ -1986,6 +2055,11 @@ impl Server {
                 return;
             }
         };
+        // C-70 checks the complete 36-byte frame before prior negotiation.
+        if !self.render_negotiated(id) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 8);
+            return;
+        }
         self.composite(id, sequence, opcode, &request);
     }
 
@@ -2006,6 +2080,10 @@ impl Server {
         // operator checks; every other request keeps the earlier admission.
         if self.composite_names_gradient(request) {
             self.composite_gradient(id, sequence, opcode, request);
+            return;
+        }
+        if matches!(request.op, OP_OUT_REVERSE | OP_ADD) {
+            self.composite_drawable_operator(id, sequence, opcode, request);
             return;
         }
         let Some(op) = self.validate_operator(id, sequence, opcode, 8, request.op, true) else {
@@ -2041,6 +2119,67 @@ impl Server {
             return;
         }
         self.composite_draw(id, sequence, opcode, op, &src, mask.as_ref(), &dst, request);
+    }
+
+    fn drawable_backed(picture: &Picture) -> bool {
+        matches!(
+            picture.source,
+            PictureSource::Window(_)
+                | PictureSource::LivePixmap(_)
+                | PictureSource::RetiredPixmap(_)
+        )
+    }
+
+    /// C-70 step 5 for drawable-backed `OutReverse` and `Add`: resolve source,
+    /// mask and destination in order, then require a drawable destination,
+    /// source and explicit drawable A1/A8 mask (C-169).
+    fn composite_drawable_operator(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &CompositeRequest,
+    ) {
+        let Some(src) = self.owned_picture(id, sequence, opcode, 8, request.src) else {
+            return;
+        };
+        let mask = if request.mask == 0 {
+            None
+        } else {
+            match self.owned_picture(id, sequence, opcode, 8, request.mask) {
+                Some(picture) => Some(picture),
+                None => return,
+            }
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, 8, request.dst) else {
+            return;
+        };
+        if !Self::drawable_backed(&dst) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
+            return;
+        }
+        if !Self::drawable_backed(&src) {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.src, opcode, 8);
+            return;
+        }
+        if let Some(mask) = mask.as_ref() {
+            if !Self::drawable_backed(mask)
+                || !matches!(mask.format, RenderFormat::A1 | RenderFormat::A8)
+            {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.mask, opcode, 8);
+                return;
+            }
+        }
+        self.composite_draw(
+            id,
+            sequence,
+            opcode,
+            request.op,
+            &src,
+            mask.as_ref(),
+            &dst,
+            request,
+        );
     }
 
     /// Whether the request names a gradient Picture in any role, which selects
@@ -2146,7 +2285,6 @@ impl Server {
             request.height,
         );
         let clip = self.destination_clip(dst);
-        let written = self.render_write_spans(dst, rect, &clip);
         let samples = if src.source == PictureSource::Gradient {
             self.gradient_composite_samples(src, dst, &clip, request)
         } else {
@@ -2165,6 +2303,7 @@ impl Server {
             request.width,
             request.height,
         );
+        let written = self.composite_write_spans(&dst, rect, &clip, &samples, &mask_alphas);
         let _ = self.composite_into(dst, dst.format, rect, op, &samples, &mask_alphas, &clip);
         self.report_render_damage(id, sequence, dst, written);
     }

@@ -166,7 +166,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-346 | AC-69 | render_extension.rs::gradient_filters_and_attributes__follow_the_picture_matrix | unit |  |
 | TC-347 | AC-72 | render_extension.rs::gradient_errors__preserve_state_and_allow_id_reuse | unit |  |
 | TC-348 | AC-66 | render_extension.rs::gradient_composites__register_absolute_destination_pixels_and_clip | unit |  |
-| TC-349 | AC-72 | render_extension.rs::gradient_composites__reject_forbidden_roles_masks_and_operators_in_order | unit |  |
+| TC-349 | AC-72 | render_extension.rs::gradient_composites__reject_forbidden_roles_masks_and_operators_in_order; render_extension.rs::composite_operands__reject_invalid_forms_in_order_and_recover | unit |  |
 
 ## G8: XFIXES Regions and DAMAGE 1.1
 
@@ -350,6 +350,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-277 | AC-171 | query_tree.rs::query_tree__includes_unmapped_and_input_only_children; query_tree.rs::query_tree__rejects_non_windows_and_malformed_frames_without_changing_the_tree; query_tree.rs::query_tree__reports_parent_and_bottom_to_top_children_across_map_restack_and_destroy | unit |  |
 | TC-278 | AC-171 | pointer_mapping.rs::pointer_mapping__leaves_session_state_unchanged; pointer_mapping.rs::pointer_mapping__reports_the_identity_buttons; pointer_mapping.rs::pointer_mapping__survives_focus_and_pointer_activity | unit |  |
 | TC-279 | AC-172 | render_extension.rs::saturate__scales_the_source_by_destination_alpha; render_extension.rs::saturate__stays_out_of_fill_rectangles | unit |  |
+| TC-350 | AC-172 | render_extension.rs::composite_out_reverse_and_add__compose_premultiplied_channels | unit |  |
 | TC-280 | AC-173 | tests/acceptance/host-window-operations/run.sh (independent C host) | contract |  |
 | TC-281 | AC-174 | xinput_extension.rs::change_cursor__accepts_none_and_refuses_a_cursor_resource; xinput_extension.rs::crossing_and_focus__use_the_xi2_record_shapes; xinput_extension.rs::delivery__reaches_only_matching_clients_in_both_byte_orders; xinput_extension.rs::device_pair__reports_one_logical_pointer_and_keyboard; xinput_extension.rs::discovery__reports_2_0_and_a_contiguous_error_base_in_both_byte_orders; xinput_extension.rs::grabs__retire_with_the_window_and_not_with_its_reused_id; xinput_extension.rs::grabs__route_only_their_own_device_and_discard_unselected_records; xinput_extension.rs::host_events__produce_no_xi2_records; xinput_extension.rs::producers__dispatch_on_their_own_opcodes_on_one_connection; xinput_extension.rs::profile_bits__select_xi2_alone_and_share_one_generic_event_registration; xinput_extension.rs::query_pointer__reports_the_committed_seat_position; xinput_extension.rs::seat_cancellation__stops_delivery_and_retires_grabs; xinput_extension.rs::subscriptions__replace_clear_and_retire_with_the_window; xinput_extension.rs::ungrab_device__needs_the_owner_and_the_held_device | unit |  |
 | TC-294 | AC-187 | no implementation at the tested head | gap | no implementation at the tested head |

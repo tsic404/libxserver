@@ -456,9 +456,12 @@ and `CreateLinearGradient` (34); other well-framed minors are `BadRequest`.
 and `SetPictureTransform` (28) require at least 0.6; `CreateLinearGradient`
 (34) requires at least 0.11, an intentional narrowing of upstream RENDER,
 which defines that request at 0.10. Without the required version they answer
-`BadRequest`, as on a connection that never negotiated. The glyph requests
-need prior negotiation at any supported version, and `FreeGlyphs` (22) needs
-at least 0.3.
+`BadRequest`, as on a connection that never negotiated. `Composite` (8)
+requires prior negotiation at any supported version; on the selected RENDER
+major its complete 36-byte frame is checked first (`BadLength`), then prior
+negotiation (`BadRequest`), before operator or operand checks (C-70). The
+glyph requests need prior negotiation at any supported version, and
+`FreeGlyphs` (22) needs at least 0.3.
 
 - `SetPictureFilter` (30) accepts the exact names `nearest` and `bilinear`
   with no parameters on a live caller-owned drawable Picture or the admitted
@@ -517,14 +520,26 @@ at least 0.3.
   share drawable pixels while keeping separate attributes. `FreePixmap` keeps
   the pixels charged until the last picture of that pixmap is gone; destroying
   a window retires all its pictures. `Clear`, `Src`, `Over` and, for
-  `Composite` only, `Saturate` are supported; `Clear` zeroes every stored
-  channel including alpha and ignores source and fill colors, while
-  `Src`/`Over` use premultiplied 16-bit channels masked by the mask picture's
-  alpha with one rounding to the destination code. `Saturate` adds the masked
-  source scaled by `min(1, (1 - Ad) / As)` to the destination, keeps the
-  destination when the masked source alpha is zero, and leaves an opaque
-  destination unchanged. Source and mask reads snapshot before the destination
-  changes.
+  `Composite` only, `OutReverse`, `Add` and `Saturate` are supported (C-70).
+  `Clear` zeroes every stored channel including alpha and ignores source and
+  fill colors, while `Src`/`Over` use premultiplied 16-bit channels masked by
+  the mask picture's alpha with one rounding to the destination code.
+  `OutReverse` and `Add` require a live caller-owned drawable-backed source
+  and destination Picture in a C-63 format and either `mask=None` or a live
+  caller-owned drawable-backed A1/A8 Picture. With `S' = m x S` and
+  `As' = S'.alpha` over premultiplied channels including alpha, `OutReverse`
+  computes `D x (1 - As')` and `Add` computes `min(1, D + S')` independently
+  per channel (C-169). A1/A8 masks contribute scalar alpha with RGB zero,
+  XRGB24 has implicit opaque alpha, bilinear source and mask tap weights carry
+  into composition with one ties-up rounding to the destination code, and a
+  clipped source or mask tap suppresses both the write and its damage.
+  Operand validation resolves source, mask and destination in that order,
+  then checks destination (`BadMatch` if non-drawable), source and explicit
+  mask (`BadImplementation` if not drawable or not A1/A8), and applies C-25
+  limits before any write (C-70). `Saturate` adds the masked source scaled by
+  `min(1, (1 - Ad) / As)` to the destination, keeps the destination when the
+  masked source alpha is zero, and leaves an opaque destination unchanged.
+  Source and mask reads snapshot before the destination changes.
 - Picture clips are the rectangle union at their origin; `ChangePicture` can
   move the origin or remove the clip with `ClipMask=None`. `Repeat=None` and
   `Normal` are accepted on drawable pictures: window pictures sample `Normal`

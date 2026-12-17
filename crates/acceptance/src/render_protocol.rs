@@ -45,6 +45,10 @@ pub(crate) fn attach(server: &mut Server, order: Order) -> (Client, u8, u8) {
     (client, major, error)
 }
 
+fn negotiate(client: &mut Client, server: &mut Server, order: Order, major: u8) {
+    client.roundtrip(server, &render::query_version(order, major, 0, 11));
+}
+
 fn sync(client: &mut Client, server: &mut Server) {
     let _ = client.roundtrip(server, &core_wire::get_geometry(client.order, client.root));
 }
@@ -795,6 +799,7 @@ pub fn picture_ids_follow_owner_and_pixmap_lifetime() -> Result<(), String> {
         let picture_b = b.xid(2);
         let scratch = b.xid(3);
         let scratch_picture = b.xid(4);
+        negotiate(&mut b, &mut server, order, major);
         create_pixmap(&mut a, &mut server, 24, pixmap, 2, 2);
         create_pixmap(&mut b, &mut server, 24, scratch, 1, 1);
         pixmap_picture(
@@ -1314,6 +1319,7 @@ pub fn clipped_source_tiles_with_normal_repeat() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let source = client.xid(1);
         let source_picture = client.xid(2);
         let destination = client.xid(3);
@@ -1474,6 +1480,7 @@ pub fn masked_over_uses_premultiplied_channels() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let destination = client.xid(1);
         let destination_picture = client.xid(2);
         let solid = client.xid(3);
@@ -1615,6 +1622,7 @@ pub fn src_reads_pre_request_pixels_and_writes_black_past_bounds() -> Result<(),
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let pixmap = client.xid(1);
         let picture = client.xid(2);
         create_pixmap(&mut client, &mut server, 24, pixmap, 2, 2);
@@ -2705,6 +2713,7 @@ pub fn picture_credit_and_raster_limit_are_recoverable() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let pixmap = client.xid(1);
         create_pixmap(&mut client, &mut server, 24, pixmap, 1, 1);
         let refused = client.xid(64 * 1024 - 1);
@@ -2788,6 +2797,7 @@ pub fn operand_failures_are_classified() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let pixmap = client.xid(1);
         let picture = client.xid(2);
         let input_only = client.xid(3);
@@ -2877,7 +2887,7 @@ pub fn operand_failures_are_classified() -> Result<(), String> {
                 render::composite(
                     order,
                     major,
-                    render::OP_ADD,
+                    render::OP_IN,
                     0,
                     0,
                     picture,
@@ -3194,6 +3204,7 @@ pub fn saturate_scales_the_source_by_destination_alpha() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let destination = client.xid(1);
         let destination_picture = client.xid(2);
         let source = client.xid(3);
@@ -3537,6 +3548,7 @@ pub fn saturate_stays_out_of_fill_rectangles() -> Result<(), String> {
     for order in [Order::Le, Order::Be] {
         let mut server = render_server();
         let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major);
         let pixmap = client.xid(1);
         let picture = client.xid(2);
         create_pixmap(&mut client, &mut server, 24, pixmap, 1, 1);
@@ -3598,7 +3610,7 @@ pub fn saturate_stays_out_of_fill_rectangles() -> Result<(), String> {
             &render::composite(
                 order,
                 major,
-                render::OP_ADD,
+                render::OP_IN,
                 picture,
                 0,
                 picture,
