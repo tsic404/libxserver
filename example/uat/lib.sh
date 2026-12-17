@@ -143,9 +143,34 @@ start_native() {
     wait_for_line "$WORK/native.out" 'NATIVE_READY'
 }
 
+# A native toplevel with explicit size, colour or move behaviour (X04
+# transparency: the blue background and the covering window).
+start_native_window() {
+    START_LOG=$1
+    START_MS=$2
+    shift 2
+    XDG_RUNTIME_DIR="$RUNTIME" WAYLAND_DISPLAY=xsv-example \
+        "$EXDIR/native-app" --log "$WORK/$START_LOG.jsonl" \
+        --exit-after-ms "$START_MS" "$@" >"$WORK/$START_LOG.out" 2>&1 &
+    native_pid=$!
+    pids="$pids $native_pid"
+    wait_for_line "$WORK/$START_LOG.jsonl" '"event":"configure"'
+}
+
 start_x11() {
     XDG_RUNTIME_DIR="$RUNTIME" "$EXDIR/x11-app" --socket "$X_SOCKET" --cookie "$COOKIE" \
         --log "$WORK/x11.jsonl" "$@" >"$WORK/x11.out" 2>&1 &
+    x11_pid=$!
+    pids="$pids $x11_pid"
+}
+
+# A second X11 connection with its own log (the X04 replacement window).
+start_x11_log() {
+    START_LOG=$1
+    shift
+    XDG_RUNTIME_DIR="$RUNTIME" "$EXDIR/x11-app" --socket "$X_SOCKET" \
+        --cookie "$COOKIE" --log "$WORK/$START_LOG.jsonl" "$@" \
+        >"$WORK/$START_LOG.out" 2>&1 &
     x11_pid=$!
     pids="$pids $x11_pid"
 }

@@ -38,6 +38,17 @@ struct app {
     int height;
     int configured;
     uint32_t keyboard_serial;
+    /* UAT carriers: a flat colour without the white border, and a drag that
+     * asks the compositor for an interactive move (xdg_toplevel.move). */
+    bool solid;
+    uint32_t color;
+    bool move_on_press;
+    uint32_t pointer_serial;
+    uint32_t last_press_serial;
+    bool have_press_serial;
+    bool probe_bad_move;
+    bool probe_stale_move;
+    bool bad_move_sent;
 };
 
 static uint64_t now_ms(void) {
@@ -71,12 +82,15 @@ static int create_shm_file(size_t size) {
     return fd;
 }
 
-/* Solid green field with a white border so frame captures are unambiguous. */
+/* Default: a solid green field with a white border so frame captures are
+ * unambiguous.  `--color` selects a flat colour instead (the transparency UAT
+ * uses it for the blue background and the cover window). */
 static void fill_buffer(struct app *app, uint32_t *pixels) {
     for (int y = 0; y < app->height; y++) {
         for (int x = 0; x < app->width; x++) {
-            uint32_t value = 0xff1f7a1f; /* XRGB: green */
-            if (x < 6 || y < 6 || x >= app->width - 6 || y >= app->height - 6) {
+            uint32_t value = app->solid ? app->color : 0xff1f7a1f; /* XRGB */
+            if (!app->solid &&
+                (x < 6 || y < 6 || x >= app->width - 6 || y >= app->height - 6)) {
                 value = 0xffffffff;
             }
             pixels[y * app->width + x] = value;
@@ -140,6 +154,13 @@ static void xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
     app->configured = 1;
     log_event(app, "\"event\":\"configure\"");
     draw(app);
+    if (app->probe_bad_move && !app->bad_move_sent && app->seat != NULL &&
+        app->toplevel != NULL) {
+        /* A move request outside any pointer grab must be refused. */
+        app->bad_move_sent = true;
+        xdg_toplevel_move(app->toplevel, app->seat, 0);
+        log_event(app, "\"event\":\"invalid_move_request\"");
+    }
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {
@@ -261,12 +282,12 @@ static const struct wl_keyboard_listener keyboard_listener = {
 
 static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
                           struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)data;
+    struct app *app = data;
     (void)pointer;
-    (void)serial;
     (void)surface;
     (void)sx;
     (void)sy;
+    app->pointer_serial = serial;
 }
 
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial,
@@ -289,11 +310,30 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial,
                            uint32_t time, uint32_t button, uint32_t state) {
     (void)pointer;
-    (void)serial;
     (void)time;
     struct app *app = data;
+    app->pointer_serial = serial;
     log_event(app, "\"event\":\"pointer_button\",\"button\":%u,\"state\":%u", button,
               state);
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        app->last_press_serial = serial;
+        app->have_press_serial = true;
+    }
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED && button == 1 &&
+        app->move_on_press && app->seat != NULL && app->toplevel != NULL) {
+        /* A client-initiated move on the press, like a titlebar drag; the
+         * compositor keeps the pointer until the button is released. */
+        xdg_toplevel_move(app->toplevel, app->seat, serial);
+        log_event(app, "\"event\":\"move_request\"");
+    }
+    if (state == WL_POINTER_BUTTON_STATE_RELEASED && button == 1 &&
+        app->probe_stale_move && app->have_press_serial && app->seat != NULL &&
+        app->toplevel != NULL) {
+        /* Replay the press serial after its button ended: no live grab. */
+        app->have_press_serial = false;
+        xdg_toplevel_move(app->toplevel, app->seat, app->last_press_serial);
+        log_event(app, "\"event\":\"stale_move_request\"");
+    }
 }
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
@@ -409,6 +449,12 @@ int main(int argc, char *argv[]) {
     static const struct option options[] = {
         {"log", required_argument, NULL, 'l'},
         {"exit-after-ms", required_argument, NULL, 'e'},
+        {"width", required_argument, NULL, 'w'},
+        {"height", required_argument, NULL, 'h'},
+        {"color", required_argument, NULL, 'c'},
+        {"move-on-press", no_argument, NULL, 'm'},
+        {"probe-bad-move", no_argument, NULL, 'B'},
+        {"probe-stale-move", no_argument, NULL, 'S'},
         {NULL, 0, NULL, 0},
     };
     int option = 0;
@@ -416,6 +462,21 @@ int main(int argc, char *argv[]) {
         switch (option) {
         case 'l': log_path = optarg; break;
         case 'e': exit_after_ms = atoi(optarg); break;
+        case 'w': app.width = atoi(optarg); break;
+        case 'h': app.height = atoi(optarg); break;
+        case 'c': {
+            unsigned int value = 0;
+            if (sscanf(optarg, "%6x", &value) != 1) {
+                fprintf(stderr, "native-app: --color wants RRGGBB\n");
+                return 2;
+            }
+            app.color = 0xff000000u | value;
+            app.solid = true;
+            break;
+        }
+        case 'm': app.move_on_press = true; break;
+        case 'B': app.probe_bad_move = true; break;
+        case 'S': app.probe_stale_move = true; break;
         default: return 2;
         }
     }
