@@ -40,6 +40,7 @@ pub mod grant_isolation;
 pub mod grant_reply_limits;
 pub mod granted_ids;
 pub mod harness;
+pub mod host_input_pairing;
 pub mod host_window_operations;
 pub mod host_xsettings;
 pub mod include_inferiors;

@@ -7,3 +7,6 @@ description = "Minimal X11 core sessions and explicit extension registration for
 
 [dependencies]
 xserver-wire = { path = "../xserver-wire" }
+
+[features]
+test-hooks = []

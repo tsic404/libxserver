@@ -12,3 +12,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 xserver-core = { path = "../xserver-core" }
 xserver-wire = { path = "../xserver-wire" }
+
+[dev-dependencies]
+xserver-core = { path = "../xserver-core", features = ["test-hooks"] }

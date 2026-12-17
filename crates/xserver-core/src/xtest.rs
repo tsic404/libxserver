@@ -115,6 +115,10 @@ impl Server {
             return;
         }
         let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        // C-185: XTEST stamps new input with the current server time; thawed
+        // records keep their original wire timestamp.
+        let host_time_ms = self.host.seat.host_time_ms;
+        let time = host_time_ms as u32;
         let record = match request.type_ {
             KEY_PRESS | KEY_RELEASE => {
                 if !(MIN_KEYCODE..=MAX_KEYCODE).contains(&request.detail) {
@@ -127,12 +131,16 @@ impl Server {
                         keycode,
                         x: pointer.0,
                         y: pointer.1,
+                        time,
+                        host_time_ms,
                     }
                 } else {
                     InputRecord::KeyRelease {
                         keycode,
                         x: pointer.0,
                         y: pointer.1,
+                        time,
+                        host_time_ms,
                     }
                 }
             }
@@ -147,12 +155,16 @@ impl Server {
                         button,
                         x: pointer.0,
                         y: pointer.1,
+                        time,
+                        host_time_ms,
                     }
                 } else {
                     InputRecord::ButtonRelease {
                         button,
                         x: pointer.0,
                         y: pointer.1,
+                        time,
+                        host_time_ms,
                     }
                 }
             }
@@ -182,6 +194,8 @@ impl Server {
                 InputRecord::Motion {
                     x: x.clamp(0, i32::from(self.root_width.saturating_sub(1))),
                     y: y.clamp(0, i32::from(self.root_height.saturating_sub(1))),
+                    time,
+                    host_time_ms,
                 }
             }
             // Device events and every other type are outside 2.1 (C-183).
@@ -195,15 +209,12 @@ impl Server {
             self.xtest_bad_value(id, sequence, request.time, opcode, minor);
             return;
         }
-        if self.host.seat.queue.len() >= self.host.limits.max_queued_input {
+        if self.host_input_queue_full() {
             // Refuse before any state changes rather than dropping input
             // (C-12, C-25).
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
             return;
         }
-        // The X server clock timestamps XTEST input; the request carries no
-        // usable time (C-185).
-        self.host.seat.time_ms = self.now;
         match record {
             // A repeated press and an unmatched release stay no-ops (C-185).
             InputRecord::KeyPress { keycode, .. } if self.host.seat.keys.contains(&keycode) => {}

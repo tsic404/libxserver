@@ -136,6 +136,35 @@ impl Atoms {
         self.by_id.insert(atom, owned);
         Ok(atom)
     }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn leave_one_atom_for_test(&mut self) {
+        self.next = u32::MAX - 1;
+    }
+
+    /// Intern all names as one transaction: every ID is reserved before the
+    /// table changes, so an exhausted table leaves no partial atoms.
+    pub(crate) fn intern_many_atomic(&mut self, names: &[&[u8]]) -> Result<Vec<u32>, ()> {
+        let mut next = self.next;
+        let mut ids = Vec::with_capacity(names.len());
+        let mut additions = Vec::new();
+        for name in names {
+            if let Some(atom) = self.id(name) {
+                ids.push(atom);
+                continue;
+            }
+            let atom = next;
+            next = next.checked_add(1).ok_or(())?;
+            ids.push(atom);
+            additions.push((name.to_vec(), atom));
+        }
+        self.next = next;
+        for (name, atom) in additions {
+            self.by_name.insert(name.clone(), atom);
+            self.by_id.insert(atom, name);
+        }
+        Ok(ids)
+    }
 }
 
 #[cfg(test)]

@@ -6,10 +6,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::ensure;
 use crate::harness::{repo_root, reset_dir};
+
+/// Fixed previous ABI v2 revision used to build the real old library and
+/// compile the old-header host.
+const LEGACY_V2_REVISION: &str = "676c577b6e0086c5ec4df98e546cc0c12c2fbb9a";
 
 fn target_dir(root: &Path) -> PathBuf {
     root.join("target/debug")
@@ -278,4 +282,247 @@ pub fn run_render_demo() -> Result<(), String> {
     );
     print!("{stdout}");
     Ok(())
+}
+
+/// Build and run the shared-library pairing host with an independently
+/// compiled XCB client over the adopted client socket.
+pub fn run_pairing_xcb() -> Result<(), String> {
+    let root = repo_root();
+    let case = "pairing-xcb";
+    let lib = library_path(&root);
+    ensure!(
+        lib.is_file(),
+        "{case}: {} is missing; build `-p xserver-abi` first",
+        lib.display()
+    );
+    let work = case_dir(&root, case);
+    reset_dir(&work);
+    fs::copy(&lib, work.join("libxserver.so"))
+        .map_err(|error| format!("{case}: install library: {error}"))?;
+    let client = work.join("xcb_pairing_client");
+    let client_build = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "cc -std=c11 -Wall -Wextra -o '{}' '{}' $(pkg-config --cflags --libs xcb)",
+            client.display(),
+            root.join("tests/c/xcb_pairing_client.c").display()
+        ))
+        .current_dir(&work)
+        .output()
+        .map_err(|error| format!("{case}: compile XCB client: {error}"))?;
+    ensure!(
+        client_build.status.success(),
+        "{case}: XCB client failed to build: {}",
+        String::from_utf8_lossy(&client_build.stderr)
+    );
+    let host = work.join("xsv_pairing_host");
+    let host_build = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-I"])
+        .arg(root.join("include"))
+        .arg(root.join("tests/c/xsv_pairing_host.c"))
+        .args(["-L"])
+        .arg(&work)
+        .args(["-lxserver", "-ldl", "-Wl,-rpath,$ORIGIN", "-o"])
+        .arg(&host)
+        .current_dir(&root)
+        .output()
+        .map_err(|error| format!("{case}: compile C host: {error}"))?;
+    ensure!(
+        host_build.status.success(),
+        "{case}: C host failed to build: {}",
+        String::from_utf8_lossy(&host_build.stderr)
+    );
+    let legacy_source = work.join("legacy-src");
+    fs::create_dir_all(&legacy_source)
+        .map_err(|error| format!("{case}: create legacy source dir: {error}"))?;
+    extract_legacy_source(&root, &legacy_source)?;
+    let legacy_lib = build_legacy_library(&legacy_source)?;
+    let legacy_include = legacy_source.join("include");
+    let legacy_dir = work.join("legacy");
+    let candidate_dir = work.join("candidate");
+    fs::create_dir_all(&legacy_dir)
+        .map_err(|error| format!("{case}: create legacy dir: {error}"))?;
+    fs::create_dir_all(&candidate_dir)
+        .map_err(|error| format!("{case}: create candidate dir: {error}"))?;
+    fs::copy(&legacy_lib, legacy_dir.join("libxserver.so"))
+        .map_err(|error| format!("{case}: install legacy library: {error}"))?;
+    fs::copy(&lib, candidate_dir.join("libxserver.so"))
+        .map_err(|error| format!("{case}: install candidate library: {error}"))?;
+    for dir in [&legacy_dir, &candidate_dir] {
+        let legacy_host = dir.join("legacy_v2_host");
+        let build = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-I"])
+            .arg(&legacy_include)
+            .arg(root.join("tests/c/legacy_v2_host.c"))
+            .arg("-L")
+            .arg(dir)
+            .args(["-lxserver", "-ldl", "-Wl,-rpath,$ORIGIN", "-o"])
+            .arg(&legacy_host)
+            .current_dir(&root)
+            .output()
+            .map_err(|error| format!("{case}: compile legacy host: {error}"))?;
+        ensure!(
+            build.status.success(),
+            "{case}: legacy host failed to build: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+    for (dir, expectation, label) in [
+        (&legacy_dir, "absent", "old library"),
+        (&candidate_dir, "present", "candidate library"),
+    ] {
+        let legacy_host = dir.join("legacy_v2_host");
+        let output = Command::new(&legacy_host)
+            .arg(&client)
+            .arg(dir.join("libxserver.so"))
+            .arg(expectation)
+            .current_dir(dir)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env("XDG_RUNTIME_DIR", work.join("runtime"))
+            .output()
+            .map_err(|error| format!("{case}: run legacy host on {label}: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.success(),
+            "{case}: legacy v2 entry failed on {label}: {stdout}{stderr}"
+        );
+        ensure!(
+            stdout.contains(&format!("PASS legacy-v2-host {expectation}")),
+            "{case}: legacy host did not report a pass on {label}: {stdout}{stderr}"
+        );
+        print!("{stdout}");
+    }
+    let output = Command::new(&host)
+        .arg(&client)
+        .current_dir(&work)
+        .env("LD_LIBRARY_PATH", &work)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_RUNTIME_DIR", work.join("runtime"))
+        .output()
+        .map_err(|error| format!("{case}: run host: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success(),
+        "{case}: C host failed: {stdout}{stderr}"
+    );
+    ensure!(
+        stdout.contains("PASS pairing-xcb"),
+        "{case}: host did not report a pass: {stdout}{stderr}"
+    );
+    print!("{stdout}");
+    Ok(())
+}
+
+fn extract_legacy_source(root: &Path, dest: &Path) -> Result<(), String> {
+    let case = "pairing-xcb";
+    ensure_legacy_revision(root)?;
+    let mut git = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["archive", LEGACY_V2_REVISION])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{case}: git archive: {error}"))?;
+    let stdout = git
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{case}: git archive produced no stdout"))?;
+    let tar_status = Command::new("tar")
+        .arg("-x")
+        .arg("-C")
+        .arg(dest)
+        .stdin(Stdio::from(stdout))
+        .status()
+        .map_err(|error| format!("{case}: tar extract: {error}"))?;
+    let git_status = git
+        .wait()
+        .map_err(|error| format!("{case}: wait git archive: {error}"))?;
+    ensure!(
+        git_status.success(),
+        "{case}: git archive {LEGACY_V2_REVISION} failed"
+    );
+    ensure!(tar_status.success(), "{case}: tar extract failed");
+    Ok(())
+}
+
+fn ensure_legacy_revision(root: &Path) -> Result<(), String> {
+    let case = "pairing-xcb";
+    let present = |root: &Path| -> Result<bool, String> {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "cat-file",
+                "-e",
+                &format!("{LEGACY_V2_REVISION}^{{commit}}"),
+            ])
+            .status()
+            .map(|status| status.success())
+            .map_err(|error| format!("{case}: check legacy revision: {error}"))
+    };
+    if present(root)? {
+        return Ok(());
+    }
+    // Shallow CI checkouts do not carry the fixed previous revision, so fetch
+    // it (or the branch that contains it) before archiving the old tree.
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "fetch",
+            "--no-tags",
+            "--depth=1",
+            "origin",
+            LEGACY_V2_REVISION,
+        ])
+        .output();
+    if present(root)? {
+        return Ok(());
+    }
+    let fetch = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "fetch",
+            "--no-tags",
+            "--depth=2",
+            "origin",
+            "multica/TSI-5336",
+        ])
+        .output()
+        .map_err(|error| format!("{case}: fetch legacy revision: {error}"))?;
+    ensure!(
+        fetch.status.success() && present(root)?,
+        "{case}: cannot fetch fixed legacy revision {LEGACY_V2_REVISION}: {}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    Ok(())
+}
+
+fn build_legacy_library(source: &Path) -> Result<PathBuf, String> {
+    let case = "pairing-xcb";
+    let target = source.join("target");
+    let build = Command::new("cargo")
+        .args(["build", "--offline", "--locked", "-p", "xserver-abi"])
+        .current_dir(source)
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .map_err(|error| format!("{case}: build legacy library: {error}"))?;
+    ensure!(
+        build.status.success(),
+        "{case}: legacy library build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let lib = target.join("debug/libxserver.so");
+    ensure!(
+        lib.is_file(),
+        "{case}: legacy build did not produce {}",
+        lib.display()
+    );
+    Ok(lib)
 }

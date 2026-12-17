@@ -94,11 +94,13 @@ impl ExtensionKind {
                 declared.sort_unstable();
                 declared == [0, 1, 2, 3, 4, 5] || declared == [0, 1, 2, 3, 4, 5, 6, 7]
             }
-            // The XI2 subset declares exactly its admitted minors (C-173).
+            // The XI2 subset declares exactly its admitted minors (C-173);
+            // the modern X05 profile adds the grab and allow-event requests.
             Self::XInput => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [1, 40, 42, 45, 46, 47, 48, 51, 52, 59]
+                    || declared == [1, 40, 42, 45, 46, 47, 48, 51, 52, 53, 54, 55, 59]
             }
             // XTEST declares exactly its two admitted requests (C-181, C-182).
             Self::XTest => {
@@ -371,6 +373,22 @@ pub fn xinput_extension() -> ExtensionDescriptor {
     );
     descriptor.major_version = 2;
     descriptor.minor_version = 0;
+    descriptor.event_range = 0;
+    descriptor.error_range = 5;
+    descriptor
+}
+
+/// The XInput 2.3 cooked-input subset for the ABI v2 `xi2_modern` profile.
+/// X05 adds the touch/scroll classes, passive grabs and `XIAllowEvents`;
+/// Raw event masks remain refused.
+pub fn xinput_modern_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "XInputExtension",
+        &[1, 40, 42, 45, 46, 47, 48, 51, 52, 53, 54, 55, 59],
+        ExtensionKind::XInput,
+    );
+    descriptor.major_version = 2;
+    descriptor.minor_version = 3;
     descriptor.event_range = 0;
     descriptor.error_range = 5;
     descriptor
