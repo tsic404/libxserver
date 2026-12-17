@@ -855,7 +855,7 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
     let order = Order::Le;
 
     let mut a_windows = Vec::new();
-    for index in 0..6u32 {
+    for index in [1u32, 3, 5, 0, 2, 4] {
         let window = a.xid(0x10 + index);
         a_windows.push(window);
         a.request(
@@ -890,15 +890,7 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
             &WindowAttributes::default(),
         ),
     )?;
-    let a_map_order = [
-        a_windows[1],
-        a_windows[3],
-        a_windows[5],
-        a_windows[0],
-        a_windows[2],
-        a_windows[4],
-    ];
-    for window in a_map_order.iter().chain(std::iter::once(&b_window)) {
+    for window in a_windows.iter().chain(std::iter::once(&b_window)) {
         a.send(&core_wire::map_window(order, *window));
     }
     b.send(&core_wire::map_window(order, b_window));
