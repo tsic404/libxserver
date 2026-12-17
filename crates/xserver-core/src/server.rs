@@ -1120,7 +1120,7 @@ impl Server {
                 if self.client_complete_frame(id) {
                     let room = self.lifecycle_request_room(id, &frame, order);
                     let open =
-                        self.lifecycle_room_open(room, &self.lifecycle_surfaces(&frame, order));
+                        self.lifecycle_room_open(room, &self.lifecycle_surfaces(id, &frame, order));
                     if !open && !self.lifecycle_request_rejected(id, order, &frame) {
                         if let Some(client) = self.clients.get_mut(&id) {
                             client.paused = true;
@@ -1513,15 +1513,23 @@ impl Server {
                 match self.lifecycle_request_room(id, frame, order) {
                     crate::wm::LifecycleRoom::None => self.handle_request_now(id, frame),
                     room => {
-                        let affected = self.lifecycle_surfaces(frame, order);
+                        let affected = self.lifecycle_surfaces(id, frame, order);
                         if !self.lifecycle_room_open(room, &affected) {
                             return;
                         }
-                        if room == crate::wm::LifecycleRoom::Lifecycle {
+                        let commits_lifecycle = matches!(
+                            room,
+                            crate::wm::LifecycleRoom::Lifecycle
+                                | crate::wm::LifecycleRoom::Policy {
+                                    lifecycle: true,
+                                    ..
+                                }
+                        );
+                        if commits_lifecycle {
                             self.begin_lifecycle_transaction(&affected);
                         }
                         self.handle_request_now(id, frame);
-                        if room == crate::wm::LifecycleRoom::Lifecycle {
+                        if commits_lifecycle {
                             self.commit_lifecycle_transaction();
                         }
                     }
@@ -10451,6 +10459,171 @@ mod tests {
         assert!(
             server.pop_v2_event().is_some() && server.peek_v2_event().is_none(),
             "no second policy event was queued"
+        );
+    }
+
+    /// `MapSubwindows(root)` maps only unmapped children.  A mapped managed
+    /// child's queued frame is not room for the policy WINDOW_REQUEST of an
+    /// unmapped managed child: at a full queue the request waits, keeps its
+    /// input and the original frame, and after that frame drains raises only
+    /// the new child's policy event.
+    #[test]
+    fn lifecycle_entry__map_subwindows_waits_for_policy_room_without_counting_mapped_frames() {
+        use std::io::Write;
+        let mut config = ServerConfig::new(b"lifecycle-entry".to_vec());
+        config.abi_major = 2;
+        config.embedded = true;
+        config.limits.max_pending_events = 1;
+        config.max_windows = 8;
+        config.profiles =
+            crate::profile::PROFILE_CORE_MODERN | crate::profile::PROFILE_XWM_ICCCM_EWMH;
+        let mut server = Server::new(config).expect("v2 instance");
+        let (_xwm_id, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let mapped = base | 2;
+        map_managed_via_decision(&mut server, id, mapped);
+        // A second managed root child stays unmapped for the batch.
+        let pending = base | 3;
+        server.handle_request(id, &create_window_frame(order, pending, root));
+        drain_queue(&mut server);
+
+        // A host-accepted resize announces the mapped child; with one slot the
+        // UPSERT is read and the mapped child's frame backfills into the queue.
+        server.handle_request(id, &configure_size_frame(order, mapped, 16));
+        let request = match server.pop_v2_event().expect("policy request").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        let result = crate::wm::ResolveWindow {
+            decision: 1,
+            state_mask: 0,
+            instance_generation: request.instance_generation,
+            request_id: request.request_id,
+            window_generation: request.window_generation,
+            xid: request.xid,
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+            state: 0,
+            focus: 0,
+        };
+        assert_eq!(
+            server.resolve_window_v2(&result),
+            crate::wm::V2_OK,
+            "the host decision commits the resize"
+        );
+        assert!(
+            matches!(
+                server.pop_v2_event().expect("the resize UPSERT").event,
+                V2Event::SurfaceUpsert { .. }
+            ),
+            "the resize announced its Surface"
+        );
+        let queued = server.peek_v2_event().expect("the mapped child's frame");
+        let (frame_sequence, frame_token) = match &queued.event {
+            V2Event::Frame(frame) => (queued.sequence, frame.token),
+            other => panic!("expected the mapped child's queued FRAME, got {other:?}"),
+        };
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the mapped child's frame fills the only slot"
+        );
+
+        // MapSubwindows(root) must wait for a real empty slot for the unmapped
+        // managed child; the mapped child's frame is not room.
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        peer.write_all(&window_frame(order, 9, root))
+            .expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(
+            !server.process_one(id),
+            "MapSubwindows with an unmapped managed child waits for a real slot"
+        );
+        assert!(
+            server.clients.get(&id).is_some_and(|client| client.paused),
+            "the held MapSubwindows keeps its input order"
+        );
+        assert!(
+            server.client_complete_frame(id),
+            "the held MapSubwindows stays buffered"
+        );
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "the held MapSubwindows answers no BadAlloc"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the held MapSubwindows changes nothing"
+        );
+        assert_eq!(
+            server.windows.get(&mapped).map(|window| window.mapped),
+            Some(true),
+            "the mapped child is still mapped"
+        );
+        assert_eq!(
+            server.windows.get(&pending).map(|window| window.mapped),
+            Some(false),
+            "the deferred child is still unmapped"
+        );
+        let still = server.peek_v2_event().expect("the original frame survives");
+        assert_eq!(
+            still.sequence, frame_sequence,
+            "the mapped child's frame is the same queued event"
+        );
+        assert!(
+            matches!(still.event, V2Event::Frame(frame) if frame.token == frame_token),
+            "the mapped child's frame survived the held MapSubwindows"
+        );
+
+        // Draining the original frame releases the batch: the original frame
+        // is delivered intact and only then the unmapped child's unique policy
+        // event is queued, with no re-notification of the mapped child.
+        let popped = server.pop_v2_event().expect("the original frame");
+        assert!(
+            matches!(popped.event, V2Event::Frame(frame) if frame.token == frame_token),
+            "the original frame was delivered intact"
+        );
+        assert_eq!(
+            server.finish_lease_v2(frame_token, -1),
+            crate::wm::V2_OK,
+            "the original frame settles"
+        );
+        assert!(server.process_one(id), "the held MapSubwindows proceeds");
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "the admitted MapSubwindows answers no error"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "only the new child's policy event is queued"
+        );
+        let policy = server.peek_v2_event().expect("the WINDOW_REQUEST");
+        assert!(
+            matches!(&policy.event, V2Event::WindowRequest(request) if request.xid == pending),
+            "the unique event is the unmapped child's policy request: {:?}",
+            policy.event
+        );
+        assert_eq!(
+            server.windows.get(&mapped).map(|window| window.mapped),
+            Some(true),
+            "the mapped child stayed mapped"
+        );
+        assert_eq!(
+            server.windows.get(&pending).map(|window| window.mapped),
+            Some(false),
+            "the policy request leaves the child unmapped until the host decides"
+        );
+        assert!(
+            server.pop_v2_event().is_some() && server.peek_v2_event().is_none(),
+            "the mapped child was not re-notified and no second policy event exists"
         );
     }
 

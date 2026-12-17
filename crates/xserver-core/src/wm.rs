@@ -158,10 +158,11 @@ pub enum V2Event {
 pub(crate) enum LifecycleRoom {
     /// No lifecycle notification and no queue room.
     None,
-    /// One host policy event (`WINDOW_REQUEST`) is pushed straight into the
-    /// queue; the queued frames of the request's Surfaces stay valid until the
-    /// host decides, so only a genuinely empty slot admits it.
-    PolicySlot,
+    /// `slots` host policy events (`WINDOW_REQUEST`) push straight into the
+    /// queue and need that many genuinely empty slots; their affected frames
+    /// stay valid until the host decides.  `lifecycle` marks that the same
+    /// request also commits lifecycle notifications in a transaction.
+    Policy { slots: usize, lifecycle: bool },
     /// Lifecycle notifications commit; queued frames of the notified Surfaces
     /// are dropped by that commit and count as room.
     Lifecycle,
@@ -468,7 +469,12 @@ impl Server {
 
     /// Surfaces a window-tree request may notify before it runs.  A frame of
     /// any other Surface is not capacity this transaction frees.
-    pub(crate) fn lifecycle_surfaces(&self, frame: &[u8], order: ByteOrder) -> Vec<u64> {
+    pub(crate) fn lifecycle_surfaces(
+        &self,
+        id: ClientId,
+        frame: &[u8],
+        order: ByteOrder,
+    ) -> Vec<u64> {
         let word = |offset: usize| -> Option<u32> {
             let bytes = frame.get(offset..offset + 4)?;
             Some(match order {
@@ -487,9 +493,8 @@ impl Server {
                     self.subtree_surfaces(xid, &mut out);
                 }
             }
-            // DestroySubwindows / MapSubwindows / UnmapSubwindows: the
-            // children's subtrees.
-            5 | 9 | 11 => {
+            // DestroySubwindows / UnmapSubwindows: every child's subtree.
+            5 | 11 => {
                 if let Some(xid) = word(4) {
                     for child in self
                         .windows
@@ -497,6 +502,30 @@ impl Server {
                         .map(|window| window.children.clone())
                         .unwrap_or_default()
                     {
+                        self.subtree_surfaces(child, &mut out);
+                    }
+                }
+            }
+            // MapSubwindows visits only unmapped children; mapped children are
+            // skipped and their queued frames are not affected.  Unmapped
+            // managed children from a non-XWM client become policy events only.
+            9 => {
+                if let Some(parent) = word(4) {
+                    for child in self
+                        .windows
+                        .get(&parent)
+                        .map(|window| window.children.clone())
+                        .unwrap_or_default()
+                    {
+                        let Some(window) = self.windows.get(&child) else {
+                            continue;
+                        };
+                        if window.mapped {
+                            continue;
+                        }
+                        if self.managed_window(child) && !self.is_xwm_client(id) {
+                            continue;
+                        }
                         self.subtree_surfaces(child, &mut out);
                     }
                 }
@@ -670,30 +699,50 @@ impl Server {
                     return LifecycleRoom::None;
                 }
                 if self.managed_window(xid) && !self.is_xwm_client(id) {
-                    LifecycleRoom::PolicySlot
+                    LifecycleRoom::Policy {
+                        slots: 1,
+                        lifecycle: false,
+                    }
                 } else {
                     LifecycleRoom::Lifecycle
                 }
             }
-            // MapSubwindows maps immediate children; only root children export.
+            // MapSubwindows maps only unmapped immediate children, top-down.
+            // A managed root child from a non-XWM client becomes one host
+            // policy event each; a non-managed InputOutput root child exports
+            // through a lifecycle transaction.  Mapped children are skipped and
+            // their queued frames are not room.
             9 => {
                 let Some(parent) = word(4) else {
                     return LifecycleRoom::None;
                 };
-                let is_root = parent == self.root;
-                if is_root
-                    && self
-                        .windows
-                        .get(&parent)
-                        .map(|parent| {
-                            parent.children.iter().any(|child| {
-                                self.windows
-                                    .get(child)
-                                    .is_some_and(|window| !window.mapped && !window.input_only)
-                            })
-                        })
-                        .unwrap_or(false)
-                {
+                if parent != self.root {
+                    return LifecycleRoom::None;
+                }
+                let Some(parent_window) = self.windows.get(&parent) else {
+                    return LifecycleRoom::None;
+                };
+                let mut policy_slots = 0usize;
+                let mut has_lifecycle = false;
+                for child in &parent_window.children {
+                    let Some(window) = self.windows.get(child) else {
+                        continue;
+                    };
+                    if window.mapped {
+                        continue;
+                    }
+                    if self.managed_window(*child) && !self.is_xwm_client(id) {
+                        policy_slots += 1;
+                    } else if !window.input_only {
+                        has_lifecycle = true;
+                    }
+                }
+                if policy_slots > 0 {
+                    LifecycleRoom::Policy {
+                        slots: policy_slots,
+                        lifecycle: has_lifecycle,
+                    }
+                } else if has_lifecycle {
                     LifecycleRoom::Lifecycle
                 } else {
                     LifecycleRoom::None
@@ -770,7 +819,10 @@ impl Server {
                     && self.managed_window(request.window)
                     && !self.is_xwm_client(id)
                 {
-                    return LifecycleRoom::PolicySlot;
+                    return LifecycleRoom::Policy {
+                        slots: 1,
+                        lifecycle: false,
+                    };
                 }
                 if !window.mapped || window.parent != self.root || window.input_only {
                     return LifecycleRoom::None;
@@ -835,6 +887,18 @@ impl Server {
         self.lifecycle_admission_open_for(&[])
     }
 
+    /// Queued `FRAME` events whose Surface is one of `affected`.
+    fn queued_frames_for(&self, affected: &[u64]) -> usize {
+        self.wm
+            .events
+            .iter()
+            .filter(|queued| match &queued.event {
+                V2Event::Frame(frame) => affected.contains(&frame.surface),
+                _ => false,
+            })
+            .count()
+    }
+
     /// Admission against one transaction's affected Surfaces: queued frames of
     /// those identities are freed by the commit itself, so they count as room;
     /// a frame of any other Surface does not.
@@ -842,25 +906,22 @@ impl Server {
         if !self.wm.backlog.is_empty() || self.wm.transaction.is_some() {
             return false;
         }
-        let freed = self
-            .wm
-            .events
-            .iter()
-            .filter(|queued| match &queued.event {
-                V2Event::Frame(frame) => affected.contains(&frame.surface),
-                _ => false,
-            })
-            .count();
+        let freed = self.queued_frames_for(affected);
         self.wm.events.len().saturating_sub(freed) < self.host.limits.max_pending_events
     }
 
-    /// Whether the host queue admits this request's room kind.  A policy slot
-    /// needs a genuinely empty queue (its affected frames stay valid); a
-    /// lifecycle commit may count the affected frames it drops itself.
+    /// Whether the host queue admits this request's room kind.  Policy events
+    /// need genuinely empty queue slots because their affected frames stay
+    /// valid; a lifecycle commit may count the affected frames it drops itself.
     pub(crate) fn lifecycle_room_open(&self, room: LifecycleRoom, affected: &[u64]) -> bool {
         match room {
             LifecycleRoom::None => true,
-            LifecycleRoom::PolicySlot => self.lifecycle_admission_open(),
+            LifecycleRoom::Policy { slots, .. } => {
+                if !self.wm.backlog.is_empty() || self.wm.transaction.is_some() {
+                    return false;
+                }
+                self.wm.events.len().saturating_add(slots) <= self.host.limits.max_pending_events
+            }
             LifecycleRoom::Lifecycle => self.lifecycle_admission_open_for(affected),
         }
     }
