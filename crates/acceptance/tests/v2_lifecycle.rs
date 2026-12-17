@@ -13,6 +13,11 @@ fn backlog_does_not_accumulate_and_buffered_work_wakes() {
 }
 
 #[test]
+fn zero_budget_probe_is_a_control() {
+    lifecycle::backlog__zero_budget_probe_is_a_control().expect("zero-budget control");
+}
+
+#[test]
 fn decision_retries_under_lifecycle_back_pressure() {
     lifecycle::decision__retries_under_lifecycle_back_pressure().expect("retry");
 }

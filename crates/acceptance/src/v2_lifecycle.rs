@@ -589,13 +589,15 @@ pub fn batch__destroy_subwindows_is_atomic_and_ordered() -> Result<(), String> {
 }
 
 /// A held-back request keeps the later requests of the same connection in
-/// input order.  Two branches are distinguished with a fresh readiness check
-/// (a zero-budget dispatch drains the previous wake, so a readable descriptor
-/// afterwards must be newly armed):
+/// input order.  Two branches are distinguished with a direct readiness check
+/// immediately after the dequeue, and that first readiness drives one working
+/// dispatch (no zero-budget probe in between):
 /// - complete requests already buffered inside the library behind the held
 ///   one (one write before the pause), and
 /// - a request that arrives in the socket while the connection's read interest
 ///   is withdrawn (written after the pause, unread until the queue drains).
+/// The zero-budget probe is exercised separately in
+/// `backlog__zero_budget_probe_is_a_control`.
 pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), String> {
     let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
     let mut app = App::adopt(&mut world);
@@ -643,17 +645,10 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     if !world.poll_readable() {
         return Err("dequeue left the readiness fd unreadable (direct poll)".into());
     }
-    // Then drain the previous wake without processing anything: a descriptor
-    // still readable afterwards must be armed again for the buffered request,
-    // not left over from an earlier wake.
-    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
-    if !world.poll_readable() {
-        return Err("the resumed buffered work left the readiness fd unreadable".into());
-    }
-    // One readiness-driven dispatch resumes the buffered requests until the
-    // batch fills the queue again: the six-notification batch commits, the
-    // notification-free CreateWindow finishes at once, and the buffered map
-    // waits for the drain.
+    // One working dispatch straight from that first readiness observation:
+    // no zero-budget probe in between may repair the readiness state.  The
+    // batch commits, the notification-free CreateWindow finishes at once, and
+    // the buffered map waits for the drain.
     assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
     let mut destroyed = 0;
     loop {
@@ -681,15 +676,12 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     }
     // Still no reply to the query that follows the buffered map.
     app.expect_silent()?;
-    // Direct readiness first, then the fresh wake after draining the old one.
+    // Direct readiness first; the first readiness observation drives the
+    // working dispatch with no zero-budget probe in between.
     if !world.poll_readable() {
         return Err(
             "dequeue left the readiness fd unreadable after the batch (direct poll)".into(),
         );
-    }
-    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
-    if !world.poll_readable() {
-        return Err("the drained connection left the readiness fd unreadable".into());
     }
     // One readiness-driven dispatch resumes the buffered requests: the late
     // window is mapped and the following query is answered.
@@ -756,12 +748,9 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     if !world.poll_readable() {
         return Err("dequeue left the readiness fd unreadable in the read-interest phase".into());
     }
-    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
-    if !world.poll_readable() {
-        return Err("the resumed read interest left the readiness fd unreadable".into());
-    }
-    // One dispatch processes the held request, reads the socket request that
-    // waited under the withdrawn read interest, and answers it.
+    // One readiness-driven dispatch processes the held request, reads the
+    // socket request that waited under the withdrawn read interest, and
+    // answers it.
     assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
     let event = world.event(size_of::<XsvEventV2>())?;
     if event.header.tag != TAG_UPSERT || event.header.xid != phase_b {
@@ -775,6 +764,77 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
         return Err(format!(
             "the request written under withdrawn read interest got packet type {}",
             packet[0]
+        ));
+    }
+    Ok(())
+}
+
+/// Control for the zero-budget probe: draining readiness with `dispatch(0)`
+/// neither processes the held work nor proves progress; the direct readiness
+/// check and one working dispatch are what
+/// `backlog__does_not_accumulate_and_buffered_work_wakes` relies on.
+pub fn backlog__zero_budget_probe_is_a_control() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
+    let mut app = App::adopt(&mut world);
+    let stacked = map_six_stacked(&mut app, &mut world)?;
+    let late = app.xid(0x20);
+    app.pump_send(&mut world, &configure_size(Order::Le, stacked[0], 16, 16));
+    let mut batch = destroy_subwindows(Order::Le, app.root);
+    batch.extend_from_slice(&core_wire::create_window(
+        Order::Le,
+        late,
+        app.root,
+        0,
+        0,
+        8,
+        8,
+        0,
+        1,
+        &WindowAttributes::default(),
+    ));
+    batch.extend_from_slice(&core_wire::map_window(Order::Le, late));
+    batch.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    app.send(&batch);
+    world.pump();
+    let head = world.event(size_of::<XsvEventV2>())?;
+    if head.header.tag != TAG_UPSERT {
+        return Err(format!(
+            "the control did not open with the queued UPSERT: tag {}",
+            head.header.tag
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the control opened with a second event".into());
+    }
+    app.expect_silent()?;
+    if !world.poll_readable() {
+        return Err("the control's dequeue left the readiness fd unreadable".into());
+    }
+    // A zero-budget probe drains the wake and re-synchronises interest, but
+    // processes nothing: the held batch and later requests stay uncommitted.
+    assert_eq!(xsv_dispatch(world.instance, 0), OK, "zero-budget probe");
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the zero-budget probe processed held work".into());
+    }
+    app.expect_silent()?;
+    // The probe re-armed the descriptor; the working dispatch still advances.
+    if !world.poll_readable() {
+        return Err("the control left the readiness fd unreadable after the probe".into());
+    }
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    let mut destroyed = 0;
+    loop {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            break;
+        }
+        if event.header.tag == TAG_DESTROY {
+            destroyed += 1;
+        }
+    }
+    if destroyed != 6 {
+        return Err(format!(
+            "the control's working dispatch delivered {destroyed} DESTROY notifications"
         ));
     }
     Ok(())
@@ -830,12 +890,34 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
             &WindowAttributes::default(),
         ),
     )?;
-    for window in a_windows.iter().chain(std::iter::once(&b_window)) {
+    let a_map_order = [
+        a_windows[1],
+        a_windows[3],
+        a_windows[5],
+        a_windows[0],
+        a_windows[2],
+        a_windows[4],
+    ];
+    for window in a_map_order.iter().chain(std::iter::once(&b_window)) {
         a.send(&core_wire::map_window(order, *window));
     }
     b.send(&core_wire::map_window(order, b_window));
     world.pump();
     // Every managed map needs a host decision before it commits.
+    let mut surfaces: Vec<(u32, u64)> = Vec::new();
+    let mut record_upsert = |event: &XsvEventV2| {
+        if event.header.tag != TAG_UPSERT {
+            return;
+        }
+        if let Some(slot) = surfaces
+            .iter_mut()
+            .find(|(xid, _)| *xid == event.header.xid)
+        {
+            slot.1 = event.header.object_id;
+        } else {
+            surfaces.push((event.header.xid, event.header.object_id));
+        }
+    };
     let mut maps = 0;
     let mut idle = 0;
     while maps < 7 && idle < 8 {
@@ -873,14 +955,19 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
                 maps += 1;
             }
             TAG_FRAME => world.settle(&event)?,
+            TAG_UPSERT => record_upsert(&event),
             _ => {}
         }
     }
     if maps != 7 {
         return Err(format!("seven maps needed a decision, got {maps}"));
     }
-    // The decision pass left notifications behind.
-    let _ = drain_all(&mut world)?;
+    // The decision pass left notifications behind; record each mapped XID's
+    // Surface identity for the later DESTROY check.
+    let drained = drain_all(&mut world)?;
+    for event in &drained {
+        record_upsert(event);
+    }
 
     // B's configure request occupies the single queue slot, and the host event
     // is not read yet: the disconnect below must stay held back while the slot
@@ -897,6 +984,17 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
     if children.len() != 7 || a_windows.iter().any(|window| !children.contains(window)) {
         return Err(format!(
             "A's held-back cleanup committed under the full queue: {children:?}"
+        ));
+    }
+    let expected_destroy_order: Vec<u32> = children
+        .iter()
+        .copied()
+        .filter(|xid| a_windows.contains(xid))
+        .collect();
+    if expected_destroy_order.len() != 6 {
+        return Err(format!(
+            "the root QueryTree lists {} of A's windows: {children:?}",
+            expected_destroy_order.len()
         ));
     }
     let request = world.event(size_of::<XsvEventV2>())?;
@@ -934,13 +1032,6 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
     if !world.poll_readable() {
         return Err("dequeue left the readiness fd unreadable in the decision round".into());
     }
-    // Then drain the previous wake without processing anything: a readable
-    // descriptor afterwards must come from the held-back cleanup becoming
-    // runnable, not from an earlier wake.
-    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
-    if !world.poll_readable() {
-        return Err("the held-back cleanup left the readiness fd unreadable".into());
-    }
     // One readiness-driven dispatch commits the held-back cleanup: one DESTROY
     // goes to the queue and the rest to the batch remainder (Q=1, S=5).
     assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
@@ -955,7 +1046,9 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
         ));
     }
     // The cleanup batch drains without a dispatch call: six consecutive DESTROY
-    // reads (one queued plus five backfilled remainder slots) and then AGAIN.
+    // reads (one queued plus five backfilled remainder slots), each matching
+    // the independent QueryTree order and Surface identity captured before the
+    // policy event was read, then AGAIN.
     let mut destroys: Vec<u32> = Vec::new();
     for step in 0..6usize {
         let (code, event) = world.next(size_of::<XsvEventV2>());
@@ -965,15 +1058,30 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
                 event.header.tag
             ));
         }
+        let want_xid = expected_destroy_order[step];
+        let Some(want_surface) = surfaces
+            .iter()
+            .find(|(xid, _)| *xid == want_xid)
+            .map(|(_, surface)| *surface)
+        else {
+            return Err(format!(
+                "the batch identity check has no Surface for {want_xid:#x}"
+            ));
+        };
+        if event.header.xid != want_xid || event.header.object_id != want_surface {
+            return Err(format!(
+                "batch step {step} delivered DESTROY xid {:#x} surface {} instead of xid {:#x} surface {}",
+                event.header.xid, event.header.object_id, want_xid, want_surface
+            ));
+        }
         destroys.push(event.header.xid);
     }
     if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
         return Err("the cleanup batch did not drain to AGAIN".into());
     }
-    if destroys.len() != 6 {
+    if destroys != expected_destroy_order {
         return Err(format!(
-            "A's disconnect committed {} DESTROY notifications",
-            destroys.len()
+            "A's disconnect delivered {destroys:?} instead of the QueryTree order {expected_destroy_order:?}"
         ));
     }
     if xsv_resolve_window_v2(world.instance, &result) != OK {

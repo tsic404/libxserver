@@ -152,6 +152,21 @@ pub enum V2Event {
     Frame(SoftwareFrame),
 }
 
+/// What a window-tree request needs from the v2 event queue before it runs
+/// (C-V2-LIFECYCLE admission).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleRoom {
+    /// No lifecycle notification and no queue room.
+    None,
+    /// One host policy event (`WINDOW_REQUEST`) is pushed straight into the
+    /// queue; the queued frames of the request's Surfaces stay valid until the
+    /// host decides, so only a genuinely empty slot admits it.
+    PolicySlot,
+    /// Lifecycle notifications commit; queued frames of the notified Surfaces
+    /// are dropped by that commit and count as room.
+    Lifecycle,
+}
+
 /// One lifecycle notification collected by an open transaction, with the
 /// ordering key the batch needs: `HIDE`/`DESTROY` first in pre-commit stacking
 /// order, then `UPSERT` in post-commit stacking order, ties by XID
@@ -573,19 +588,17 @@ impl Server {
             .any(|child| self.subtree_has_surface(*child))
     }
 
-    /// Whether executing this window-tree request needs the lifecycle
-    /// admission at a full queue (C-V2-LIFECYCLE).  That covers both a
-    /// request that emits lifecycle notifications and a managed-window
-    /// ConfigureWindow whose geometry becomes a host `WINDOW_REQUEST` event
-    /// needing queue room.  A request that does neither must not be held
-    /// back; the answer mirrors the handlers' own policy, geometry and
-    /// stacking conditions through the same helpers they use.
-    pub(crate) fn lifecycle_request_requires_room(
+    /// The room this window-tree request needs at admission time
+    /// (C-V2-LIFECYCLE).  The answer mirrors the handlers' own policy, geometry
+    /// and stacking conditions through the same helpers they use, and separates a
+    /// policy event that takes an empty slot from a notification commit whose
+    /// affected frames are invalidated by the commit itself.
+    pub(crate) fn lifecycle_request_room(
         &self,
         id: ClientId,
         frame: &[u8],
         order: ByteOrder,
-    ) -> bool {
+    ) -> LifecycleRoom {
         let word = |offset: usize| -> Option<u32> {
             let bytes = frame.get(offset..offset + 4)?;
             Some(match order {
@@ -608,42 +621,67 @@ impl Server {
         match opcode {
             // CreateWindow only adds an unmapped window record: nothing is
             // exported, hidden or retired until a MapWindow commit.
-            1 => false,
+            1 => LifecycleRoom::None,
             // DestroyWindow / DestroySubwindows retire the descendants that
             // already own a Surface.
-            4 => word(4).is_some_and(|xid| self.subtree_has_surface(xid)),
-            5 => word(4).is_some_and(has_exported_child),
+            4 => {
+                if word(4).is_some_and(|xid| self.subtree_has_surface(xid)) {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
+            }
+            5 => {
+                if word(4).is_some_and(has_exported_child) {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
+            }
             // ReparentWindow announces a moved mapped window only under the
             // root, and retires its Surface when it leaves the root.
             7 => {
                 let (Some(window_xid), Some(parent_xid)) = (word(4), word(8)) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let Some(window) = self.windows.get(&window_xid) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let to_root = window.mapped && parent_xid == self.root && !window.input_only;
                 let off_root = window.parent == self.root
                     && parent_xid != self.root
                     && window.surface.is_some();
-                to_root || off_root
+                if to_root || off_root {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
             }
-            // MapWindow exports a root-child InputOutput window; the deferred
-            // managed-window path is itself a root child, so it stays with the
-            // budget as before.
+            // MapWindow exports a root-child InputOutput window; a managed window
+            // defers to its host policy event instead.
             8 => {
-                let Some(window) = word(4).and_then(|xid| self.windows.get(&xid)) else {
-                    return false;
+                let Some(xid) = word(4) else {
+                    return LifecycleRoom::None;
                 };
-                !window.mapped && window.parent == self.root && !window.input_only
+                let Some(window) = self.windows.get(&xid) else {
+                    return LifecycleRoom::None;
+                };
+                if window.mapped || window.parent != self.root || window.input_only {
+                    return LifecycleRoom::None;
+                }
+                if self.managed_window(xid) && !self.is_xwm_client(id) {
+                    LifecycleRoom::PolicySlot
+                } else {
+                    LifecycleRoom::Lifecycle
+                }
             }
             // MapSubwindows maps immediate children; only root children export.
             9 => {
                 let Some(parent) = word(4) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let is_root = parent == self.root;
-                is_root
+                if is_root
                     && self
                         .windows
                         .get(&parent)
@@ -655,50 +693,67 @@ impl Server {
                             })
                         })
                         .unwrap_or(false)
+                {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
             }
             // UnmapWindow / UnmapSubwindows hide a mapped window that owns a
             // Surface; a window without one only damages its ancestor.
-            10 => word(4).is_some_and(|xid| {
-                self.windows
-                    .get(&xid)
-                    .is_some_and(|window| window.mapped && window.surface.is_some())
-            }),
-            11 => word(4).is_some_and(|parent| {
-                self.windows
-                    .get(&parent)
-                    .map(|window| {
-                        window.children.iter().any(|child| {
-                            self.windows
-                                .get(child)
-                                .is_some_and(|window| window.mapped && window.surface.is_some())
+            10 => {
+                if word(4).is_some_and(|xid| {
+                    self.windows
+                        .get(&xid)
+                        .is_some_and(|window| window.mapped && window.surface.is_some())
+                }) {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
+            }
+            11 => {
+                if word(4).is_some_and(|parent| {
+                    self.windows
+                        .get(&parent)
+                        .map(|window| {
+                            window.children.iter().any(|child| {
+                                self.windows
+                                    .get(child)
+                                    .is_some_and(|window| window.mapped && window.surface.is_some())
+                            })
                         })
-                    })
-                    .unwrap_or(false)
-            }),
-            // ConfigureWindow: the decision mirrors the handler's own checks
-            // and helpers.  A managed root-child geometry request becomes a
-            // host policy event and needs queue room; otherwise only a real
+                        .unwrap_or(false)
+                }) {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
+            }
+            // ConfigureWindow: the decision mirrors the handler's own checks and
+            // helpers.  A managed root-child geometry request becomes a host
+            // policy event needing a real empty slot; otherwise only a real
             // geometry or stacking change of a visible root child notifies.
             12 => {
                 let Ok(request) = decode_configure_window_request(order, frame) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let value_mask = u32::from(request.value_mask);
                 if value_mask & !CONFIG_WINDOW_MASK_DEFINED != 0 {
-                    return false;
+                    return LifecycleRoom::None;
                 }
                 let values = &request.value_list;
                 if values.width == Some(0) || values.height == Some(0) {
-                    return false;
+                    return LifecycleRoom::None;
                 }
                 if values.stack_mode.is_some_and(|mode| mode > 4) {
-                    return false;
+                    return LifecycleRoom::None;
                 }
                 if request.window == self.root {
-                    return false;
+                    return LifecycleRoom::None;
                 }
                 let Some(window) = self.windows.get(&request.window) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let sibling = values.sibling.unwrap_or(0);
                 if sibling != 0 {
@@ -708,17 +763,17 @@ impl Server {
                             .get(&sibling)
                             .is_some_and(|sibling| sibling.parent == window.parent);
                     if !valid || values.stack_mode.is_none() {
-                        return false;
+                        return LifecycleRoom::None;
                     }
                 }
                 if Server::configure_defers_geometry(values)
                     && self.managed_window(request.window)
                     && !self.is_xwm_client(id)
                 {
-                    return true;
+                    return LifecycleRoom::PolicySlot;
                 }
                 if !window.mapped || window.parent != self.root || window.input_only {
-                    return false;
+                    return LifecycleRoom::None;
                 }
                 let old = (
                     window.x,
@@ -732,36 +787,44 @@ impl Server {
                 let stacking_changed = values
                     .stack_mode
                     .is_some_and(|mode| self.restack_plan(request.window, sibling, mode).is_some());
-                geometry_changed || stacking_changed
+                if geometry_changed || stacking_changed {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
             }
             // CirculateWindow notifies only when an exported root surface's
             // stacking index really moves.
             13 => {
                 let Some(parent) = word(4) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let direction = u32::from(frame.get(1).copied().unwrap_or(0));
                 if direction > 1 || parent != self.root {
-                    return false;
+                    return LifecycleRoom::None;
                 }
                 let Some((_, _, order)) = self.circulate_plan(parent, direction) else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
                 let Some(old) = self
                     .windows
                     .get(&parent)
                     .map(|window| window.children.clone())
                 else {
-                    return false;
+                    return LifecycleRoom::None;
                 };
-                old.iter().enumerate().any(|(old_index, child)| {
+                if old.iter().enumerate().any(|(old_index, child)| {
                     order.iter().position(|candidate| candidate == child) != Some(old_index)
                         && self.windows.get(child).is_some_and(|window| {
                             window.mapped && !window.input_only && window.surface.is_some()
                         })
-                })
+                }) {
+                    LifecycleRoom::Lifecycle
+                } else {
+                    LifecycleRoom::None
+                }
             }
-            _ => false,
+            _ => LifecycleRoom::None,
         }
     }
 
@@ -789,6 +852,17 @@ impl Server {
             })
             .count();
         self.wm.events.len().saturating_sub(freed) < self.host.limits.max_pending_events
+    }
+
+    /// Whether the host queue admits this request's room kind.  A policy slot
+    /// needs a genuinely empty queue (its affected frames stay valid); a
+    /// lifecycle commit may count the affected frames it drops itself.
+    pub(crate) fn lifecycle_room_open(&self, room: LifecycleRoom, affected: &[u64]) -> bool {
+        match room {
+            LifecycleRoom::None => true,
+            LifecycleRoom::PolicySlot => self.lifecycle_admission_open(),
+            LifecycleRoom::Lifecycle => self.lifecycle_admission_open_for(affected),
+        }
     }
 
     /// Open one window-tree transaction.  The caller validates the request

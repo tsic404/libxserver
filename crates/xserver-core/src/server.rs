@@ -1117,15 +1117,16 @@ impl Server {
                 .filter(|client| client.decoder.pending_bytes() >= total)
                 .map(|client| client.decoder.peek(total).to_vec())
             {
-                if self.client_complete_frame(id)
-                    && self.lifecycle_request_requires_room(id, &frame, order)
-                    && !self.lifecycle_admission_open_for(&self.lifecycle_surfaces(&frame, order))
-                    && !self.lifecycle_request_rejected(id, order, &frame)
-                {
-                    if let Some(client) = self.clients.get_mut(&id) {
-                        client.paused = true;
+                if self.client_complete_frame(id) {
+                    let room = self.lifecycle_request_room(id, &frame, order);
+                    let open =
+                        self.lifecycle_room_open(room, &self.lifecycle_surfaces(&frame, order));
+                    if !open && !self.lifecycle_request_rejected(id, order, &frame) {
+                        if let Some(client) = self.clients.get_mut(&id) {
+                            client.paused = true;
+                        }
+                        return false;
                     }
-                    return false;
                 }
             }
         }
@@ -1508,15 +1509,22 @@ impl Server {
                 // A request that fails its validation returns its error at
                 // once: it produces no notification and changes no state.
                 self.handle_request_now(id, frame);
-            } else if !self.lifecycle_request_requires_room(id, frame, order) {
-                // A request that needs no lifecycle room commits even while
-                // the queue is full.
-                self.handle_request_now(id, frame);
             } else {
-                let affected = self.lifecycle_surfaces(frame, order);
-                if self.begin_lifecycle_transaction(&affected) {
-                    self.handle_request_now(id, frame);
-                    self.commit_lifecycle_transaction();
+                match self.lifecycle_request_room(id, frame, order) {
+                    crate::wm::LifecycleRoom::None => self.handle_request_now(id, frame),
+                    room => {
+                        let affected = self.lifecycle_surfaces(frame, order);
+                        if !self.lifecycle_room_open(room, &affected) {
+                            return;
+                        }
+                        if room == crate::wm::LifecycleRoom::Lifecycle {
+                            self.begin_lifecycle_transaction(&affected);
+                        }
+                        self.handle_request_now(id, frame);
+                        if room == crate::wm::LifecycleRoom::Lifecycle {
+                            self.commit_lifecycle_transaction();
+                        }
+                    }
                 }
             }
         } else {
@@ -9852,6 +9860,23 @@ mod tests {
         out
     }
 
+    /// Issue a real `QueryTree` on the client and parse the reply's children in
+    /// bottom-to-top stacking order.
+    fn query_tree_children(server: &mut Server, id: ClientId) -> Vec<u32> {
+        let order = ByteOrder::Little;
+        let mut frame = vec![0u8; 8];
+        frame[0] = 15;
+        frame[2..4].copy_from_slice(&order.put_u16(2));
+        frame[4..8].copy_from_slice(&order.put_u32(server.root));
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        server.handle_request(id, &frame);
+        let output = &server.clients.get(&id).expect("client").output;
+        let reply =
+            xserver_wire::generated::core::decode_query_tree_reply(order, &output[baseline..])
+                .expect("QueryTree reply");
+        reply.children
+    }
+
     /// Six mapped top levels whose stacking order differs from their XID order.
     fn six_stacked(server: &mut Server, id: ClientId, base: u32) -> Vec<u32> {
         six_stacked_with(server, id, base, ByteOrder::Little)
@@ -10283,6 +10308,152 @@ mod tests {
         );
     }
 
+    /// A managed window's geometry ConfigureWindow becomes a host policy
+    /// event that needs a genuinely empty queue slot: the window's own queued
+    /// frame stays valid and is not admission room, the held request answers no
+    /// error and keeps its input order, and draining that frame releases the
+    /// unique WINDOW_REQUEST.
+    #[test]
+    fn lifecycle_entry__policy_configure_waits_for_a_real_empty_slot() {
+        use std::io::Write;
+        let mut config = ServerConfig::new(b"lifecycle-entry".to_vec());
+        config.abi_major = 2;
+        config.embedded = true;
+        config.limits.max_pending_events = 1;
+        config.max_windows = 8;
+        config.profiles =
+            crate::profile::PROFILE_CORE_MODERN | crate::profile::PROFILE_XWM_ICCCM_EWMH;
+        let mut server = Server::new(config).expect("v2 instance");
+        let (_xwm_id, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let window = base | 2;
+        map_managed_via_decision(&mut server, id, window);
+
+        // A host-accepted resize announces the window; with one slot the UPSERT
+        // is read and the window's frame backfills into the queue.
+        server.handle_request(id, &configure_size_frame(order, window, 16));
+        let request = match server.pop_v2_event().expect("policy request").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        let result = crate::wm::ResolveWindow {
+            decision: 1,
+            state_mask: 0,
+            instance_generation: request.instance_generation,
+            request_id: request.request_id,
+            window_generation: request.window_generation,
+            xid: request.xid,
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+            state: 0,
+            focus: 0,
+        };
+        assert_eq!(
+            server.resolve_window_v2(&result),
+            crate::wm::V2_OK,
+            "the host decision commits the resize"
+        );
+        assert!(
+            matches!(
+                server.pop_v2_event().expect("the resize UPSERT").event,
+                V2Event::SurfaceUpsert { .. }
+            ),
+            "the resize announced its Surface"
+        );
+        let queued = server.peek_v2_event().expect("the window's queued frame");
+        let (frame_sequence, frame_token) = match &queued.event {
+            V2Event::Frame(frame) => (queued.sequence, frame.token),
+            other => panic!("expected the window's queued FRAME, got {other:?}"),
+        };
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the window's frame fills the only slot"
+        );
+
+        // The next geometry ConfigureWindow is a policy request: it must wait
+        // for a real empty slot, not count its own still-valid frame.
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        peer.write_all(&configure_size_frame(order, window, 24))
+            .expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(
+            !server.process_one(id),
+            "a policy ConfigureWindow waits behind a real slot"
+        );
+        assert!(
+            server.clients.get(&id).is_some_and(|client| client.paused),
+            "the policy request keeps its input order"
+        );
+        assert!(
+            server.client_complete_frame(id),
+            "the held policy request stays buffered"
+        );
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "the held policy request answers no BadAlloc"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the held policy request changes nothing"
+        );
+        assert_eq!(
+            server.windows.get(&window).map(|window| window.width),
+            Some(16),
+            "the held geometry did not apply"
+        );
+        let still = server.peek_v2_event().expect("the queued frame survives");
+        assert_eq!(
+            still.sequence, frame_sequence,
+            "the original frame is the same queued event"
+        );
+        assert!(
+            matches!(still.event, V2Event::Frame(frame) if frame.token == frame_token),
+            "the original frame survived the held policy request"
+        );
+
+        // Draining the original frame releases the request: the frame is
+        // delivered first, and only then the unique policy event is queued.
+        let popped = server.pop_v2_event().expect("the original frame");
+        assert!(
+            matches!(popped.event, V2Event::Frame(frame) if frame.token == frame_token),
+            "the original frame was delivered intact"
+        );
+        assert_eq!(
+            server.finish_lease_v2(frame_token, -1),
+            crate::wm::V2_OK,
+            "the original frame settles"
+        );
+        assert!(server.process_one(id), "the policy request proceeds");
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "the admitted policy request answers no error"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "exactly one policy event takes the freed slot"
+        );
+        let policy = server.peek_v2_event().expect("the WINDOW_REQUEST");
+        assert!(
+            matches!(&policy.event, V2Event::WindowRequest(request) if request.xid == window
+                && request.width == 24
+                && request.height == 24),
+            "the unique event is the policy ConfigureWindow: {:?}",
+            policy.event
+        );
+        assert!(
+            server.pop_v2_event().is_some() && server.peek_v2_event().is_none(),
+            "no second policy event was queued"
+        );
+    }
+
     /// CirculateWindow only notifies when an exported root surface's stacking
     /// index really moves: a single mapped child is no-op, while a real
     /// reorder still waits for the slot.
@@ -10484,8 +10655,16 @@ mod tests {
         let (b_id, b_base, _b_peer) = active_client(&mut server);
         let order = ByteOrder::Little;
         let a_windows: Vec<u32> = (0..6u32).map(|index| a_base | 0x10 + index).collect();
-        for xid in &a_windows {
-            map_managed_via_decision(&mut server, a_id, *xid);
+        let map_order = [
+            a_windows[1],
+            a_windows[3],
+            a_windows[5],
+            a_windows[0],
+            a_windows[2],
+            a_windows[4],
+        ];
+        for xid in map_order {
+            map_managed_via_decision(&mut server, a_id, xid);
         }
         let b_window = b_base | 0x20;
         map_managed_via_decision(&mut server, b_id, b_window);
@@ -10514,6 +10693,29 @@ mod tests {
             a_windows.iter().all(|xid| server.windows.contains_key(xid)),
             "the deferred cleanup left A's six windows in the tree"
         );
+        // The independent QueryTree order and Surface identities captured
+        // before reading B are the DESTROY sequence the batch must match.
+        let children = query_tree_children(&mut server, b_id);
+        assert_eq!(
+            children.len(),
+            7,
+            "the root still holds A's six windows and B: {children:?}"
+        );
+        let expected: Vec<(u32, u64)> = children
+            .iter()
+            .copied()
+            .filter(|xid| a_windows.contains(xid))
+            .map(|xid| {
+                let surface = server
+                    .windows
+                    .get(&xid)
+                    .and_then(|window| window.surface)
+                    .map(|surface| surface.0)
+                    .expect("A's window owns a Surface");
+                (xid, surface)
+            })
+            .collect();
+        assert_eq!(expected.len(), 6, "QueryTree lists A's six windows");
         // Dequeue B's request: Q=0/S=0, and no cleanup commits before dispatch.
         let queued = server.pop_v2_event().expect("B's policy event");
         let request = match queued.event {
@@ -10568,13 +10770,19 @@ mod tests {
             "the LIMIT decision changed neither the queue nor the remainder"
         );
         // Each dequeue backfills one remainder slot: Q stays 1 and S counts
-        // down to 0.
+        // down to 0; every DESTROY matches the QueryTree identity and order.
         for step in 0..6usize {
             let event = server.pop_v2_event().expect("a batch notification");
-            assert!(
-                matches!(event.event, V2Event::SurfaceDestroy { .. }),
-                "step {step} delivered a non-DESTROY notification"
-            );
+            match event.event {
+                V2Event::SurfaceDestroy { surface, xid, .. } => {
+                    assert_eq!(
+                        (xid, surface),
+                        expected[step],
+                        "step {step} DESTROY identity/order"
+                    );
+                }
+                other => panic!("step {step} delivered a non-DESTROY notification: {other:?}"),
+            }
             if step < 5 {
                 assert_eq!(
                     (server.dequeueable_events(), server.backlog_events()),
