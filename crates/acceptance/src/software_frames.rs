@@ -1546,6 +1546,11 @@ pub fn lease__holding_survives_destroy_and_retires_once() -> Result<(), String> 
     if host.buffer_done(token, 1, -1) != V2_NOT_FOUND {
         return Err("a settled token is not found again".into());
     }
+    // A retired settlement frees its own slot only: it must not repaint or
+    // queue anything for the replacement surface.
+    if host.next(size_of::<XsvEventV2>()).0 != V2_AGAIN {
+        return Err("returning the retired ticket queued a replacement event".into());
+    }
     // Returning the retired ticket must not alter the replacement's already
     // delivered pixels: the same pointer still holds the same bytes, with no
     // repaint in between.
