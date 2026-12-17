@@ -41,15 +41,15 @@ use xserver_wire::generated::core::{
     encode_get_window_attributes_reply, encode_intern_atom_reply,
     encode_list_fonts_with_info_reply, encode_query_best_size_reply, encode_query_colors_reply,
     encode_query_extension_reply, encode_query_font_reply, encode_query_tree_reply,
-    encode_translate_coordinates_reply, GetAtomNameReply, GetGeometryReply, GetImageReply,
-    GetPropertyReply, GetSelectionOwnerReply, GetWindowAttributesReply, InternAtomReply,
-    ListFontsWithInfoReply, QueryBestSizeReply, QueryColorsReply, QueryExtensionReply,
-    QueryFontReply, QueryTreeReply, TranslateCoordinatesReply, CHARINFO,
-    CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP, CW_BIT_GRAVITY, CW_BORDER_PIXEL,
-    CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED, CW_OVERRIDE_REDIRECT, CW_SAVE_UNDER,
-    ERROR_ACCESS, ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP, ERROR_CURSOR, ERROR_DRAWABLE,
-    ERROR_FONT, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_LENGTH, ERROR_MATCH,
-    ERROR_NAME, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
+    encode_translate_coordinates_reply, ConfigureWindowValueList, GetAtomNameReply,
+    GetGeometryReply, GetImageReply, GetPropertyReply, GetSelectionOwnerReply,
+    GetWindowAttributesReply, InternAtomReply, ListFontsWithInfoReply, QueryBestSizeReply,
+    QueryColorsReply, QueryExtensionReply, QueryFontReply, QueryTreeReply,
+    TranslateCoordinatesReply, CHARINFO, CONFIG_WINDOW_MASK_DEFINED, CW_BACK_PIXEL, CW_BACK_PIXMAP,
+    CW_BIT_GRAVITY, CW_BORDER_PIXEL, CW_COLORMAP, CW_CURSOR, CW_EVENT_MASK, CW_MASK_DEFINED,
+    CW_OVERRIDE_REDIRECT, CW_SAVE_UNDER, ERROR_ACCESS, ERROR_ALLOC, ERROR_ATOM, ERROR_COLORMAP,
+    ERROR_CURSOR, ERROR_DRAWABLE, ERROR_FONT, ERROR_GCONTEXT, ERROR_IDCHOICE, ERROR_IMPLEMENTATION,
+    ERROR_LENGTH, ERROR_MATCH, ERROR_NAME, ERROR_PIXMAP, ERROR_REQUEST, ERROR_VALUE, ERROR_WINDOW,
     EVENT_MASK_COLOR_MAP_CHANGE, EVENT_MASK_EXPOSURE, EVENT_MASK_MASK_DEFINED,
     EVENT_MASK_PROPERTY_CHANGE, GC_BACKGROUND, GC_CAP_STYLE, GC_CLIP_MASK, GC_CLIP_ORIGIN_X,
     GC_CLIP_ORIGIN_Y, GC_FILL_STYLE, GC_FONT, GC_FOREGROUND, GC_FUNCTION, GC_GRAPHICS_EXPOSURES,
@@ -1118,7 +1118,7 @@ impl Server {
                 .map(|client| client.decoder.peek(total).to_vec())
             {
                 if self.client_complete_frame(id)
-                    && self.lifecycle_request_notifies(id, &frame, order)
+                    && self.lifecycle_request_requires_room(id, &frame, order)
                     && !self.lifecycle_admission_open_for(&self.lifecycle_surfaces(&frame, order))
                     && !self.lifecycle_request_rejected(id, order, &frame)
                 {
@@ -1508,9 +1508,9 @@ impl Server {
                 // A request that fails its validation returns its error at
                 // once: it produces no notification and changes no state.
                 self.handle_request_now(id, frame);
-            } else if !self.lifecycle_request_notifies(id, frame, order) {
-                // A request that emits no lifecycle notification needs no
-                // budget: it commits even while the queue is full.
+            } else if !self.lifecycle_request_requires_room(id, frame, order) {
+                // A request that needs no lifecycle room commits even while
+                // the queue is full.
                 self.handle_request_now(id, frame);
             } else {
                 let affected = self.lifecycle_surfaces(frame, order);
@@ -4437,6 +4437,41 @@ impl Server {
         self.host_tree_changed();
     }
 
+    /// Projection of a `ConfigureWindow` request's geometry values: the
+    /// handler and the lifecycle admission check share this rule (C-13,
+    /// C-V2-LIFECYCLE).
+    pub(crate) fn configured_geometry(
+        old: (i16, i16, u16, u16, u16),
+        values: &ConfigureWindowValueList,
+    ) -> (i16, i16, u16, u16, u16) {
+        let mut new = old;
+        if let Some(x) = values.x {
+            new.0 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if let Some(y) = values.y {
+            new.1 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if let Some(width) = values.width {
+            new.2 = width.min(u16::MAX as u32) as u16;
+        }
+        if let Some(height) = values.height {
+            new.3 = height.min(u16::MAX as u32) as u16;
+        }
+        if let Some(border) = values.border_width {
+            new.4 = border.min(u16::MAX as u32) as u16;
+        }
+        new
+    }
+
+    /// Whether the request carries the geometry fields that make a managed
+    /// window configure a host policy decision (a `WINDOW_REQUEST` event).
+    pub(crate) fn configure_defers_geometry(values: &ConfigureWindowValueList) -> bool {
+        values.x.is_some()
+            || values.y.is_some()
+            || values.width.is_some()
+            || values.height.is_some()
+    }
+
     /// Core `ConfigureWindow` for interior geometry and sibling/stack-mode
     /// restacking. Stacking is a real core operation GTK3 uses before draw.
     pub(crate) fn configure_window(
@@ -4504,27 +4539,8 @@ impl Server {
             window.height,
             window.border_width,
         );
-        let mut new = old;
-        if let Some(x) = values.x {
-            new.0 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        }
-        if let Some(y) = values.y {
-            new.1 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        }
-        if let Some(width) = values.width {
-            new.2 = width.min(u16::MAX as u32) as u16;
-        }
-        if let Some(height) = values.height {
-            new.3 = height.min(u16::MAX as u32) as u16;
-        }
-        if let Some(border) = values.border_width {
-            new.4 = border.min(u16::MAX as u32) as u16;
-        }
-        if values.x.is_some()
-            || values.y.is_some()
-            || values.width.is_some()
-            || values.height.is_some()
-        {
+        let new = Server::configured_geometry(old, values);
+        if Server::configure_defers_geometry(values) {
             match self.defer_configure_window(
                 id,
                 sequence,
@@ -4677,18 +4693,23 @@ impl Server {
         self.host_tree_changed();
     }
 
-    /// Move one window within its parent's bottom-to-top child order.
-    fn restack_window(&mut self, window_id: u32, sibling: u32, mode: u32) -> bool {
-        let Some(window) = self.windows.get(&window_id) else {
-            return false;
-        };
+    /// The child order a `ConfigureWindow` stack-mode change would produce,
+    /// or `None` when it leaves the stacking order unchanged.  The handler
+    /// applies this plan and the lifecycle admission check asks the same
+    /// question, so both agree on whether the restack changes state.
+    pub(crate) fn restack_plan(
+        &self,
+        window_id: u32,
+        sibling: u32,
+        mode: u32,
+    ) -> Option<(u32, Vec<u32>)> {
+        let window = self.windows.get(&window_id)?;
         let parent_id = window.parent;
-        let Some(parent) = self.windows.get(&parent_id) else {
-            return false;
-        };
-        let Some(index) = parent.children.iter().position(|child| *child == window_id) else {
-            return false;
-        };
+        let parent = self.windows.get(&parent_id)?;
+        let index = parent
+            .children
+            .iter()
+            .position(|child| *child == window_id)?;
         let sibling_index = if sibling == 0 {
             None
         } else {
@@ -4709,7 +4730,7 @@ impl Server {
             2 => {
                 if sibling == 0 {
                     if !self.any_sibling_occludes(window_id, true) {
-                        return false;
+                        return None;
                     }
                     order.len()
                 } else if sibling_index
@@ -4719,13 +4740,13 @@ impl Server {
                 {
                     order.len()
                 } else {
-                    return false;
+                    return None;
                 }
             }
             3 => {
                 if sibling == 0 {
                     if !self.any_sibling_occludes(window_id, false) {
-                        return false;
+                        return None;
                     }
                     0
                 } else if sibling_index
@@ -4735,7 +4756,7 @@ impl Server {
                 {
                     0
                 } else {
-                    return false;
+                    return None;
                 }
             }
             4 => {
@@ -4745,7 +4766,7 @@ impl Server {
                     } else if self.any_sibling_occludes(window_id, false) {
                         0
                     } else {
-                        return false;
+                        return None;
                     }
                 } else {
                     match sibling_index {
@@ -4761,16 +4782,24 @@ impl Server {
                         {
                             0
                         }
-                        _ => return false,
+                        _ => return None,
                     }
                 }
             }
-            _ => return false,
+            _ => return None,
         };
         if target == index {
-            return false;
+            return None;
         }
         order.insert(target, window_id);
+        Some((parent_id, order))
+    }
+
+    /// Move one window within its parent's bottom-to-top child order.
+    fn restack_window(&mut self, window_id: u32, sibling: u32, mode: u32) -> bool {
+        let Some((parent_id, order)) = self.restack_plan(window_id, sibling, mode) else {
+            return false;
+        };
         if let Some(parent) = self.windows.get_mut(&parent_id) {
             parent.children = order;
         }
@@ -10067,6 +10096,509 @@ mod tests {
             server.windows.get(&stacked[1]).map(|window| window.width),
             Some(20),
             "the committed resize applied"
+        );
+    }
+
+    /// Adopt the unique XWM role connection (no Setup handshake needed for
+    /// the entry tests): host decisions commit as the window manager's.
+    fn xwm_client(server: &mut Server) -> (ClientId, UnixStream) {
+        let (server_end, client_end) = UnixStream::pair().expect("socketpair");
+        let id = server
+            .try_adopt_role(server_end, ClientRole::Xwm)
+            .expect("adopt the XWM role");
+        let client = server.clients.get_mut(&id).expect("client");
+        client.state = ClientState::Active;
+        client.order = Some(ByteOrder::Little);
+        (id, client_end)
+    }
+
+    /// Map a managed root child through the host decision: the deferred
+    /// `WINDOW_REQUEST` is read, accepted and drained before the next window.
+    fn map_managed_via_decision(server: &mut Server, id: ClientId, xid: u32) {
+        let order = ByteOrder::Little;
+        server.handle_request(id, &create_window_frame(order, xid, server.root));
+        drain_and_settle(server);
+        server.handle_request(id, &window_frame(order, 8, xid));
+        assert_eq!(
+            server.dequeueable_events(),
+            1,
+            "a managed map raises its policy event"
+        );
+        let queued = server.pop_v2_event().expect("WINDOW_REQUEST");
+        let request = match queued.event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        let result = crate::wm::ResolveWindow {
+            decision: 1,
+            state_mask: 0,
+            instance_generation: request.instance_generation,
+            request_id: request.request_id,
+            window_generation: request.window_generation,
+            xid: request.xid,
+            x: 0,
+            y: 0,
+            width: request.width,
+            height: request.height,
+            state: 0,
+            focus: 0,
+        };
+        assert_eq!(
+            server.resolve_window_v2(&result),
+            crate::wm::V2_OK,
+            "the host decision commits the map"
+        );
+        drain_and_settle(server);
+    }
+
+    /// A managed unmapped root child's geometry ConfigureWindow becomes a
+    /// host policy event; at a full queue it waits for room instead of
+    /// answering `BadAlloc`, while a visible root child with no geometry or
+    /// stacking change commits at once without pausing its connection.
+    #[test]
+    fn lifecycle_entry__configure_admission_matches_policy_and_effect() {
+        use std::io::Write;
+        let mut config = ServerConfig::new(b"lifecycle-entry".to_vec());
+        config.abi_major = 2;
+        config.embedded = true;
+        config.limits.max_pending_events = 1;
+        config.max_windows = 8;
+        config.profiles =
+            crate::profile::PROFILE_CORE_MODERN | crate::profile::PROFILE_XWM_ICCCM_EWMH;
+        let mut server = Server::new(config).expect("v2 instance");
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        // A mapped, exported window fills the only slot.
+        let visible = base | 2;
+        server.handle_request(id, &create_window_frame(order, visible, root));
+        drain_queue(&mut server);
+        server.handle_request(id, &window_frame(order, 8, visible));
+        drain_queue(&mut server);
+        // An unmapped managed root child owns no Surface yet.
+        let managed = base | 3;
+        server.handle_request(id, &create_window_frame(order, managed, root));
+        drain_queue(&mut server);
+        server.handle_request(id, &configure_size_frame(order, visible, 16));
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the queue is full"
+        );
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        // The geometry request for the managed window waits for room.
+        peer.write_all(&configure_size_frame(order, managed, 24))
+            .expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(
+            !server.process_one(id),
+            "a policy ConfigureWindow waits for queue room"
+        );
+        assert!(
+            server.clients.get(&id).is_some_and(|client| client.paused),
+            "the policy request keeps its input order"
+        );
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "no BadAlloc while the request is held back"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the held request changed neither the queue nor the remainder"
+        );
+        assert_eq!(
+            server.windows.get(&managed).map(|window| window.width),
+            Some(8),
+            "the held geometry did not apply"
+        );
+        // After the drain the request raises its policy event, not an error.
+        drain_queue(&mut server);
+        assert!(server.process_one(id), "the policy request proceeds");
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "an admitted policy request answers no error"
+        );
+        assert_eq!(
+            server.windows.get(&managed).map(|window| window.width),
+            Some(8),
+            "the policy geometry is still pending the host decision"
+        );
+        let events = drain_queue(&mut server);
+        assert!(
+            matches!(events.first(), Some(V2Event::WindowRequest(_))),
+            "the policy request is queued as a WINDOW_REQUEST: {events:?}"
+        );
+
+        // On a second instance a no-change ConfigureWindow does not notify.
+        let mut server = v2_entry_server(1, 8);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let stacked = six_stacked(&mut server, id, base);
+        server.handle_request(id, &configure_size_frame(order, stacked[0], 16));
+        assert_eq!(server.dequeueable_events(), 1, "the queue is full");
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        // Width/height equal the committed geometry: no notification follows.
+        peer.write_all(&configure_size_frame(order, stacked[1], 8))
+            .expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(
+            server.process_one(id),
+            "a no-change ConfigureWindow commits at once"
+        );
+        assert!(
+            !server.clients.get(&id).is_some_and(|client| client.paused),
+            "a no-change ConfigureWindow is never parked"
+        );
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "a no-change ConfigureWindow answers no error"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "a no-change ConfigureWindow changes neither the queue nor the remainder"
+        );
+        // A stack-mode that cannot move the top window is likewise no-op.
+        let top = stacked[5];
+        let before = server.windows.get(&server.root).map(|w| w.children.clone());
+        peer.write_all(&configure_stack_frame(order, top))
+            .expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(
+            server.process_one(id),
+            "a stack-mode with no movement commits at once"
+        );
+        assert!(
+            !server.clients.get(&id).is_some_and(|client| client.paused),
+            "a no-movement restack is never parked"
+        );
+        assert_eq!(
+            server.windows.get(&server.root).map(|w| w.children.clone()),
+            before,
+            "a no-movement restack changes nothing"
+        );
+    }
+
+    /// CirculateWindow only notifies when an exported root surface's stacking
+    /// index really moves: a single mapped child is no-op, while a real
+    /// reorder still waits for the slot.
+    #[test]
+    fn lifecycle_entry__circulate_admission_matches_actual_stacking() {
+        use std::io::Write;
+        // One mapped child: raising or lowering it changes no stacking index.
+        let mut server = v2_entry_server(1, 8);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let only = base | 2;
+        server.handle_request(id, &create_window_frame(order, only, root));
+        drain_queue(&mut server);
+        server.handle_request(id, &window_frame(order, 8, only));
+        drain_queue(&mut server);
+        server.handle_request(id, &configure_size_frame(order, only, 16));
+        assert_eq!(server.dequeueable_events(), 1, "the queue is full");
+        let before = server.windows.get(&root).map(|w| w.children.clone());
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        let mut raise = window_frame(order, 13, root);
+        raise[1] = 0;
+        peer.write_all(&raise).expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(
+            server.process_one(id),
+            "a no-change circulate commits at once"
+        );
+        assert!(
+            !server.clients.get(&id).is_some_and(|client| client.paused),
+            "a no-change circulate is never parked"
+        );
+        assert_eq!(
+            server.windows.get(&root).map(|w| w.children.clone()),
+            before,
+            "a no-change circulate reorders nothing"
+        );
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "a no-change circulate answers no error"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "a no-change circulate changes neither the queue nor the remainder"
+        );
+
+        // Two mapped children: lowering the top one really reorders them.
+        let mut server = v2_entry_server(1, 8);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let low = base | 2;
+        let high = base | 3;
+        for xid in [low, high] {
+            server.handle_request(id, &create_window_frame(order, xid, root));
+            drain_queue(&mut server);
+            server.handle_request(id, &window_frame(order, 8, xid));
+            drain_queue(&mut server);
+        }
+        assert_eq!(
+            server.windows.get(&root).map(|w| w.children.clone()),
+            Some(vec![low, high])
+        );
+        server.handle_request(id, &configure_size_frame(order, low, 16));
+        assert_eq!(server.dequeueable_events(), 1, "the queue is full");
+        let mut lower = window_frame(order, 13, root);
+        lower[1] = 1;
+        peer.write_all(&lower).expect("write request");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(!server.process_one(id), "a real restack waits for the slot");
+        assert!(
+            server.clients.get(&id).is_some_and(|client| client.paused),
+            "the restack keeps its input order"
+        );
+        assert_eq!(
+            server.windows.get(&root).map(|w| w.children.clone()),
+            Some(vec![low, high]),
+            "the parked restack changed nothing"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the parked restack started no batch"
+        );
+        drain_queue(&mut server);
+        assert!(
+            server.process_one(id),
+            "the restack commits after the drain"
+        );
+        assert_eq!(
+            server.windows.get(&root).map(|w| w.children.clone()),
+            Some(vec![high, low]),
+            "the committed restack lowered the top child"
+        );
+        let events = drain_queue(&mut server);
+        let announced: Vec<u32> = events
+            .iter()
+            .filter_map(|event| match event {
+                V2Event::SurfaceUpsert { xid, .. } => Some(*xid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            vec![high, low],
+            "the moved root surfaces are re-announced: {events:?}"
+        );
+    }
+
+    /// At a full queue the connection that is parked on a lifecycle request
+    /// has withdrawn its read interest and still holds the complete following
+    /// request in its decoder; dequeuing the head event restores both without
+    /// a dispatch call.
+    #[test]
+    fn lifecycle_entry__paused_connection_state_and_dequeue_resumption() {
+        use std::io::Write;
+        let mut server = v2_entry_server(1, 8);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let window = base | 2;
+        server.handle_request(id, &create_window_frame(order, window, root));
+        drain_queue(&mut server);
+        server.handle_request(id, &window_frame(order, 8, window));
+        drain_queue(&mut server);
+        server.handle_request(id, &configure_size_frame(order, window, 16));
+        assert_eq!(server.dequeueable_events(), 1, "the queue is full");
+        // One lifecycle request and one complete request behind it, in one
+        // write.
+        let held = configure_size_frame(order, window, 24);
+        let held_len = held.len();
+        let mut wire = held;
+        wire.extend_from_slice(&window_frame(order, 15, root));
+        peer.write_all(&wire).expect("write requests");
+        assert_eq!(server.dispatch(4096), crate::host::Status::Ok, "dispatch");
+        let client = server.clients.get(&id).expect("client");
+        assert!(client.paused, "the lifecycle request is held back");
+        assert!(
+            !client.wants_read,
+            "a paused connection must withdraw its read interest"
+        );
+        assert_eq!(
+            client.decoder.pending_bytes(),
+            held_len + 8,
+            "the complete follow-up request stays buffered in the decoder"
+        );
+        assert!(
+            server.client_complete_frame(id),
+            "a complete frame is buffered"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the held request started no batch"
+        );
+        // The host reads the head event directly: the connection is released
+        // and its read interest returns at once.
+        server.pop_v2_event().expect("the queued event");
+        let client = server.clients.get(&id).expect("client");
+        assert!(!client.paused, "dequeue releases the paused connection");
+        assert!(client.wants_read, "dequeue restores the read interest");
+        assert_eq!(
+            client.decoder.pending_bytes(),
+            held_len + 8,
+            "the buffered request survives the dequeue"
+        );
+        // One dispatch carries the buffered requests to their end.
+        assert_eq!(server.dispatch(4096), crate::host::Status::Ok, "dispatch");
+        assert_eq!(
+            server.windows.get(&window).map(|window| window.width),
+            Some(24),
+            "the held geometry applies after the resume"
+        );
+        assert!(
+            !server.clients.get(&id).is_some_and(|client| client.paused),
+            "the resumed connection is no longer parked"
+        );
+    }
+
+    /// The decision round reports Q/S at each step: the held disconnect waits
+    /// while a policy event takes the slot, the cleanup commits one
+    /// notification to the queue and the rest to the remainder, the decision
+    /// answers LIMIT while that holds, and the identical decision commits once
+    /// the batch has drained.
+    #[test]
+    fn lifecycle_entry__decision_round_reports_q_s_at_each_step() {
+        let mut config = ServerConfig::new(b"lifecycle-entry".to_vec());
+        config.abi_major = 2;
+        config.embedded = true;
+        config.limits.max_pending_events = 1;
+        config.max_windows = 8;
+        config.profiles =
+            crate::profile::PROFILE_CORE_MODERN | crate::profile::PROFILE_XWM_ICCCM_EWMH;
+        let mut server = Server::new(config).expect("v2 instance");
+        let (_xwm_id, _xwm_peer) = xwm_client(&mut server);
+        let (a_id, a_base, _a_peer) = active_client(&mut server);
+        let (b_id, b_base, _b_peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let a_windows: Vec<u32> = (0..6u32).map(|index| a_base | 0x10 + index).collect();
+        for xid in &a_windows {
+            map_managed_via_decision(&mut server, a_id, *xid);
+        }
+        let b_window = b_base | 0x20;
+        map_managed_via_decision(&mut server, b_id, b_window);
+        // B's configure request takes the single slot.
+        server.handle_request(b_id, &configure_size_frame(order, b_window, 40));
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the policy event takes the slot"
+        );
+        // A's disconnect cannot commit while the slot is taken.
+        server.drop_client(a_id);
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 0),
+            "the cleanup holds back"
+        );
+        assert!(
+            server
+                .clients
+                .get(&a_id)
+                .is_some_and(|client| client.pending_cleanup),
+            "A's cleanup is deferred"
+        );
+        assert!(
+            a_windows.iter().all(|xid| server.windows.contains_key(xid)),
+            "the deferred cleanup left A's six windows in the tree"
+        );
+        // Dequeue B's request: Q=0/S=0, and no cleanup commits before dispatch.
+        let queued = server.pop_v2_event().expect("B's policy event");
+        let request = match queued.event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (0, 0),
+            "dequeuing the policy event committed nothing"
+        );
+        assert!(
+            a_windows.iter().all(|xid| server.windows.contains_key(xid)),
+            "the cleanup still waits for the dispatch"
+        );
+        // One dispatch commits the held cleanup.
+        assert_eq!(server.dispatch(4096), crate::host::Status::Ok, "dispatch");
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 5),
+            "one DESTROY takes the queue and the rest wait"
+        );
+        assert!(
+            a_windows
+                .iter()
+                .all(|xid| !server.windows.contains_key(xid)),
+            "the committed cleanup removed A's windows"
+        );
+        // The decision answers LIMIT while the batch holds, keeping Q/S.
+        let result = crate::wm::ResolveWindow {
+            decision: 1,
+            state_mask: 0,
+            instance_generation: request.instance_generation,
+            request_id: request.request_id,
+            window_generation: request.window_generation,
+            xid: request.xid,
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 40,
+            state: 0,
+            focus: 0,
+        };
+        assert_eq!(
+            server.resolve_window_v2(&result),
+            crate::wm::V2_LIMIT,
+            "the decision waits for the batch"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            (1, 5),
+            "the LIMIT decision changed neither the queue nor the remainder"
+        );
+        // Each dequeue backfills one remainder slot: Q stays 1 and S counts
+        // down to 0.
+        for step in 0..6usize {
+            let event = server.pop_v2_event().expect("a batch notification");
+            assert!(
+                matches!(event.event, V2Event::SurfaceDestroy { .. }),
+                "step {step} delivered a non-DESTROY notification"
+            );
+            if step < 5 {
+                assert_eq!(
+                    (server.dequeueable_events(), server.backlog_events()),
+                    (1, 4 - step),
+                    "step {step} Q/S"
+                );
+            } else {
+                assert_eq!(
+                    (server.dequeueable_events(), server.backlog_events()),
+                    (0, 0),
+                    "step {step} drained the batch"
+                );
+            }
+        }
+        // The identical decision commits once the batch drained.
+        assert_eq!(
+            server.resolve_window_v2(&result),
+            crate::wm::V2_OK,
+            "the retried decision commits"
+        );
+        assert_eq!(
+            server.windows.get(&b_window).map(|w| (w.width, w.height)),
+            Some((40, 40)),
+            "the accepted geometry applied"
         );
     }
 

@@ -277,6 +277,45 @@ impl crate::server::Server {
         }
     }
 
+    /// The reordering a `CirculateWindow` request would apply: the moved
+    /// child, whether it lands on top, and the parent's resulting child
+    /// order.  `None` when no mapped child qualifies.  The handler applies
+    /// this plan and the admission check shares it, so both agree on whether
+    /// any exported root surface changes its stacking index.
+    pub(crate) fn circulate_plan(
+        &self,
+        parent_id: u32,
+        direction: u32,
+    ) -> Option<(u32, bool, Vec<u32>)> {
+        let parent = self.windows.get(&parent_id)?;
+        let mapped: Vec<u32> = parent
+            .children
+            .iter()
+            .copied()
+            .filter(|child| {
+                self.windows
+                    .get(child)
+                    .map(|window| window.mapped)
+                    .unwrap_or(false)
+            })
+            .collect();
+        let (target, top) = if direction == 0 {
+            (*mapped.first()?, true)
+        } else if direction == 1 {
+            (*mapped.last()?, false)
+        } else {
+            return None;
+        };
+        let mut order = parent.children.clone();
+        order.retain(|child| *child != target);
+        if top {
+            order.push(target);
+        } else {
+            order.insert(0, target);
+        }
+        Some((target, top, order))
+    }
+
     /// `CirculateWindow` (13): raise the lowest mapped child or lower the
     /// highest mapped child, then report `CirculateNotify`.
     pub(crate) fn circulate_window(
@@ -297,40 +336,19 @@ impl crate::server::Server {
             self.send_error(id, ERROR_VALUE, sequence, request.direction as u32, 13, 0);
             return;
         }
-        let Some(parent) = self.windows.get(&request.window) else {
+        if !self.windows.contains_key(&request.window) {
             self.send_error(id, ERROR_WINDOW, sequence, request.window, 13, 0);
             return;
-        };
-        let mapped: Vec<u32> = parent
-            .children
-            .iter()
-            .copied()
-            .filter(|child| {
-                self.windows
-                    .get(child)
-                    .map(|window| window.mapped)
-                    .unwrap_or(false)
-            })
-            .collect();
-        let (target, place) = if request.direction == 0 {
-            match mapped.first().copied() {
-                Some(target) => (target, PLACE_TOP),
-                None => return,
-            }
-        } else {
-            match mapped.last().copied() {
-                Some(target) => (target, PLACE_BOTTOM),
-                None => return,
-            }
+        }
+        let Some((target, top, order)) =
+            self.circulate_plan(request.window, u32::from(request.direction))
+        else {
+            return;
         };
         if let Some(parent) = self.windows.get_mut(&request.window) {
-            parent.children.retain(|child| *child != target);
-            if place == PLACE_TOP {
-                parent.children.push(target);
-            } else {
-                parent.children.insert(0, target);
-            }
+            parent.children = order;
         }
+        let place = if top { PLACE_TOP } else { PLACE_BOTTOM };
         self.emit_structure_event(target, request.window, id, sequence, |order, seq, event| {
             circulate_notify(order, seq, event, target, place)
         });

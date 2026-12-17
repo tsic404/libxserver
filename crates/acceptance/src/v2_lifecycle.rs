@@ -638,9 +638,14 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     }
     // No UPSERT for the late window and no reply to the trailing query yet.
     app.expect_silent()?;
-    // Drain the previous wake without processing anything: a readable
-    // descriptor now can only come from the restored readiness (the complete
-    // buffered request is runnable again).
+    // First observe readiness directly after the dequeue, before any dispatch
+    // call: the host's poll -> dispatch loop must find the descriptor ready.
+    if !world.poll_readable() {
+        return Err("dequeue left the readiness fd unreadable (direct poll)".into());
+    }
+    // Then drain the previous wake without processing anything: a descriptor
+    // still readable afterwards must be armed again for the buffered request,
+    // not left over from an earlier wake.
     assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
     if !world.poll_readable() {
         return Err("the resumed buffered work left the readiness fd unreadable".into());
@@ -676,8 +681,12 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     }
     // Still no reply to the query that follows the buffered map.
     app.expect_silent()?;
-    // Fresh readiness again: the map behind the query is still buffered and
-    // now fits again; the zero-budget dispatch drained the earlier wake.
+    // Direct readiness first, then the fresh wake after draining the old one.
+    if !world.poll_readable() {
+        return Err(
+            "dequeue left the readiness fd unreadable after the batch (direct poll)".into(),
+        );
+    }
     assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
     if !world.poll_readable() {
         return Err("the drained connection left the readiness fd unreadable".into());
@@ -702,7 +711,8 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
 
     // Withdrawn read interest: a lifecycle request is held while the queue is
     // full, then a second request is written to the paused connection.  It
-    // stays unread until the queue drains; no reply can appear while paused.
+    // stays unread until the queue drains (the withdrawal of the read interest
+    // itself is asserted directly in the core entry test).
     let phase_a = app.xid(0x30);
     let phase_b = app.xid(0x31);
     for window in [phase_a, phase_b] {
@@ -741,6 +751,10 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     }
     if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
         return Err("the withdrawn-read phase queued an event before dispatch".into());
+    }
+    // Direct readiness right after the dequeue, before any dispatch call.
+    if !world.poll_readable() {
+        return Err("dequeue left the readiness fd unreadable in the read-interest phase".into());
     }
     assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
     if !world.poll_readable() {
@@ -915,9 +929,14 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
     if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
         return Err("A's cleanup committed before the dispatch".into());
     }
-    // Readiness returns before any dispatch: the zero-budget call drains the
-    // previous wake, so a readable descriptor must come from the held-back
-    // cleanup becoming runnable.
+    // Direct readiness first: immediately after the dequeue, with no dispatch
+    // call, the host must find the descriptor ready.
+    if !world.poll_readable() {
+        return Err("dequeue left the readiness fd unreadable in the decision round".into());
+    }
+    // Then drain the previous wake without processing anything: a readable
+    // descriptor afterwards must come from the held-back cleanup becoming
+    // runnable, not from an earlier wake.
     assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
     if !world.poll_readable() {
         return Err("the held-back cleanup left the readiness fd unreadable".into());
@@ -935,13 +954,22 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
             geometry.0, geometry.1
         ));
     }
-    world.pump();
-    let destroyed = drain_all(&mut world)?;
-    let destroys: Vec<u32> = destroyed
-        .iter()
-        .filter(|event| event.header.tag == TAG_DESTROY)
-        .map(|event| event.header.xid)
-        .collect();
+    // The cleanup batch drains without a dispatch call: six consecutive DESTROY
+    // reads (one queued plus five backfilled remainder slots) and then AGAIN.
+    let mut destroys: Vec<u32> = Vec::new();
+    for step in 0..6usize {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK || event.header.tag != TAG_DESTROY {
+            return Err(format!(
+                "batch step {step} delivered code {code} tag {}",
+                event.header.tag
+            ));
+        }
+        destroys.push(event.header.xid);
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the cleanup batch did not drain to AGAIN".into());
+    }
     if destroys.len() != 6 {
         return Err(format!(
             "A's disconnect committed {} DESTROY notifications",

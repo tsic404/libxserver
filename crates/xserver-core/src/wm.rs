@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use xserver_wire::generated::core::{decode_configure_window_request, CONFIG_WINDOW_MASK_DEFINED};
 use xserver_wire::ByteOrder;
 
 use crate::server::{configure_notify, ClientId, ClientRole, Server};
@@ -521,16 +522,34 @@ impl Server {
                     }
                 }
             }
-            // CirculateWindow reorders the window's children.
+            // CirculateWindow reorders the root's children only when the
+            // chosen mapped child moves to another stacking index; the
+            // handler notifies exactly the exported root surfaces whose
+            // index changed.
             13 => {
-                if let Some(xid) = word(4) {
-                    for child in self
-                        .windows
-                        .get(&xid)
-                        .map(|window| window.children.clone())
-                        .unwrap_or_default()
-                    {
-                        self.subtree_surfaces(child, &mut out);
+                let Some(parent) = word(4) else {
+                    return out;
+                };
+                let direction = u32::from(frame.get(1).copied().unwrap_or(0));
+                if parent != self.root || direction > 1 {
+                    return out;
+                }
+                let Some((_, _, order)) = self.circulate_plan(parent, direction) else {
+                    return out;
+                };
+                let old = self
+                    .windows
+                    .get(&parent)
+                    .map(|window| window.children.clone())
+                    .unwrap_or_default();
+                for (old_index, child) in old.iter().enumerate() {
+                    if order.iter().position(|candidate| candidate == child) == Some(old_index) {
+                        continue;
+                    }
+                    if let Some(window) = self.windows.get(child) {
+                        if window.mapped && !window.input_only && window.surface.is_some() {
+                            self.subtree_surfaces(*child, &mut out);
+                        }
                     }
                 }
             }
@@ -554,13 +573,14 @@ impl Server {
             .any(|child| self.subtree_has_surface(*child))
     }
 
-    /// Whether executing this window-tree request emits at least one lifecycle
-    /// notification (C-V2-LIFECYCLE).  A request that emits none must not be
-    /// held back by the lifecycle budget or pause its connection at a full
-    /// queue; the answer mirrors the handlers' own notification conditions:
-    /// whether a root-child Surface is created, re-announced, hidden or
-    /// retired.
-    pub(crate) fn lifecycle_request_notifies(
+    /// Whether executing this window-tree request needs the lifecycle
+    /// admission at a full queue (C-V2-LIFECYCLE).  That covers both a
+    /// request that emits lifecycle notifications and a managed-window
+    /// ConfigureWindow whose geometry becomes a host `WINDOW_REQUEST` event
+    /// needing queue room.  A request that does neither must not be held
+    /// back; the answer mirrors the handlers' own policy, geometry and
+    /// stacking conditions through the same helpers they use.
+    pub(crate) fn lifecycle_request_requires_room(
         &self,
         id: ClientId,
         frame: &[u8],
@@ -655,30 +675,91 @@ impl Server {
                     })
                     .unwrap_or(false)
             }),
-            // ConfigureWindow re-announces a visible root-child Surface (and
-            // its restacked siblings through the same path); a hidden or
-            // interior window only damages its ancestor.
-            12 => word(4).is_some_and(|xid| {
-                self.windows.get(&xid).is_some_and(|window| {
-                    window.mapped && window.parent == self.root && !window.input_only
-                })
-            }),
-            // CirculateWindow reorders the root's children and re-announces
-            // the root surfaces whose stacking index moved.
+            // ConfigureWindow: the decision mirrors the handler's own checks
+            // and helpers.  A managed root-child geometry request becomes a
+            // host policy event and needs queue room; otherwise only a real
+            // geometry or stacking change of a visible root child notifies.
+            12 => {
+                let Ok(request) = decode_configure_window_request(order, frame) else {
+                    return false;
+                };
+                let value_mask = u32::from(request.value_mask);
+                if value_mask & !CONFIG_WINDOW_MASK_DEFINED != 0 {
+                    return false;
+                }
+                let values = &request.value_list;
+                if values.width == Some(0) || values.height == Some(0) {
+                    return false;
+                }
+                if values.stack_mode.is_some_and(|mode| mode > 4) {
+                    return false;
+                }
+                if request.window == self.root {
+                    return false;
+                }
+                let Some(window) = self.windows.get(&request.window) else {
+                    return false;
+                };
+                let sibling = values.sibling.unwrap_or(0);
+                if sibling != 0 {
+                    let valid = sibling != request.window
+                        && self
+                            .windows
+                            .get(&sibling)
+                            .is_some_and(|sibling| sibling.parent == window.parent);
+                    if !valid || values.stack_mode.is_none() {
+                        return false;
+                    }
+                }
+                if Server::configure_defers_geometry(values)
+                    && self.managed_window(request.window)
+                    && !self.is_xwm_client(id)
+                {
+                    return true;
+                }
+                if !window.mapped || window.parent != self.root || window.input_only {
+                    return false;
+                }
+                let old = (
+                    window.x,
+                    window.y,
+                    window.width,
+                    window.height,
+                    window.border_width,
+                );
+                let new = Server::configured_geometry(old, values);
+                let geometry_changed = new != old;
+                let stacking_changed = values
+                    .stack_mode
+                    .is_some_and(|mode| self.restack_plan(request.window, sibling, mode).is_some());
+                geometry_changed || stacking_changed
+            }
+            // CirculateWindow notifies only when an exported root surface's
+            // stacking index really moves.
             13 => {
                 let Some(parent) = word(4) else {
                     return false;
                 };
-                parent == self.root
-                    && self
-                        .windows
-                        .get(&parent)
-                        .map(|window| {
-                            window.children.iter().any(|child| {
-                                self.windows.get(child).is_some_and(|window| window.mapped)
-                            })
+                let direction = u32::from(frame.get(1).copied().unwrap_or(0));
+                if direction > 1 || parent != self.root {
+                    return false;
+                }
+                let Some((_, _, order)) = self.circulate_plan(parent, direction) else {
+                    return false;
+                };
+                let Some(old) = self
+                    .windows
+                    .get(&parent)
+                    .map(|window| window.children.clone())
+                else {
+                    return false;
+                };
+                old.iter().enumerate().any(|(old_index, child)| {
+                    order.iter().position(|candidate| candidate == child) != Some(old_index)
+                        && self.windows.get(child).is_some_and(|window| {
+                            window.mapped && !window.input_only && window.surface.is_some()
                         })
-                        .unwrap_or(false)
+                })
             }
             _ => false,
         }
