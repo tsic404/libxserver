@@ -168,6 +168,18 @@ fn drawable_transforms__sample_sources_and_masks_with_exact_mapping() -> Result<
 }
 
 #[test]
+fn drawable_bilinear_filters__sample_four_centered_taps() -> Result<(), String> {
+    // TC-344, TC-322 / AC-207.
+    acceptance::render_gradient::drawable_bilinear__samples_four_centered_taps()
+}
+
+#[test]
+fn drawable_bilinear__clips_the_original_tap() -> Result<(), String> {
+    // TC-344 / C-65–C-69.
+    acceptance::render_gradient::drawable_bilinear__clips_the_original_tap()
+}
+
+#[test]
 fn gradient_filters_and_attributes__follow_the_picture_matrix() -> Result<(), String> {
     // TC-346 / AC-69.
     acceptance::render_gradient::gradient_filters_and_attributes__follow_the_gradient_matrix()

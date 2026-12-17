@@ -574,12 +574,7 @@ fn gradient_composite_samples__skip_pixels_the_destination_drops() {
     );
     assert_eq!(
         samples[3],
-        Some(Sample {
-            red: 0xFFFF,
-            green: 0,
-            blue: 0,
-            alpha: 0xFFFF,
-        }),
+        Some(Sample::exact(0xFFFF, 0, 0, 0xFFFF)),
         "the retained pixel keeps its registered sample"
     );
 

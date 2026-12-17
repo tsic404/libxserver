@@ -1635,6 +1635,814 @@ pub fn drawable_transform__reflects_translates_and_clips_samples() -> Result<(),
     Ok(())
 }
 
+/// TC-344 drawable subcase: the bounded transform moves the centered sample
+/// point once, `bilinear` blends the four centered taps with clip and repeat
+/// applied per tap, and the same rule filters an A8 mask (C-67, C-69, C-204).
+pub fn drawable_bilinear__samples_four_centered_taps() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = render_server();
+        let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major, 11);
+
+        let source = client.xid(1);
+        let source_picture = client.xid(2);
+        create_pixmap(&mut client, &mut server, 24, source, 3, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            source,
+            source_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            source_picture,
+            red(),
+            &[(0, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            source_picture,
+            green(),
+            &[(1, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            source_picture,
+            blue(),
+            &[(2, 0, 1, 1)],
+        );
+
+        let destination = client.xid(3);
+        let destination_picture = client.xid(4);
+        create_pixmap(&mut client, &mut server, 24, destination, 1, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            destination,
+            destination_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let composite =
+            |client: &mut Client, server: &mut Server, op: u8, src: u32, mask: u32, dst: u32| {
+                client.send_and_pump(
+                    server,
+                    &render::composite(order, major, op, src, mask, dst, 0, 0, 0, 0, 0, 0, 1, 1),
+                );
+                assert!(
+                    !client.has_pending(),
+                    "{order:?} Composite answered with output"
+                );
+            };
+        let expect = |client: &mut Client,
+                      server: &mut Server,
+                      expected: u32,
+                      context: &str|
+         -> Result<(), String> {
+            let actual = pixel(client, server, destination, 0, 0);
+            ensure!(
+                actual == expected,
+                "{order:?} {context} gave {actual:#010x}"
+            );
+            Ok(())
+        };
+        let set_filter = |client: &mut Client, server: &mut Server, picture: u32, name: &[u8]| {
+            client.send_and_pump(
+                server,
+                &set_filter_request(order, major, picture, name, &[]),
+            );
+            assert!(
+                !client.has_pending(),
+                "{order:?} SetPictureFilter({name:?}) answered with output"
+            );
+        };
+
+        // Identity registration and default `nearest` select the center (0,0).
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            green(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(&mut client, &mut server, rgb(0xFF, 0, 0), "default nearest")?;
+        // `bilinear` with identity keeps the (0,0) tap weight at one.
+        set_filter(&mut client, &mut server, source_picture, b"bilinear");
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            blue(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0xFF, 0, 0),
+            "bilinear at identity",
+        )?;
+
+        // tx=0.5 moves the transformed sample point to (1.0,0.5).
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            source_picture,
+            matrix(ONE, ONE, HALF, 0),
+        );
+        set_filter(&mut client, &mut server, source_picture, b"nearest");
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0, 0xFF, 0),
+            "tx=0.5 nearest selects (1,0)",
+        )?;
+        set_filter(&mut client, &mut server, source_picture, b"bilinear");
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(quantize(0x8000), quantize(0x8000), 0),
+            "tx=0.5 bilinear blends (0,0) and (1,0)",
+        )?;
+
+        // tx=2.5 moves the sample point to (3.0,0.5): taps (2,0) and (3,0).
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            source_picture,
+            matrix(ONE, ONE, 5 * HALF, 0),
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0, 0, quantize(0x8000)),
+            "tx=2.5 bilinear with Repeat=None",
+        )?;
+        client.send_and_pump(
+            &mut server,
+            &render::change_picture(
+                order,
+                major,
+                source_picture,
+                render::CP_REPEAT,
+                &[render::Attribute {
+                    bit: render::CP_REPEAT,
+                    value: render::REPEAT_NORMAL,
+                }],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} source Repeat=Normal answered"
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(quantize(0x8000), 0, quantize(0x8000)),
+            "tx=2.5 bilinear with Repeat=Normal wraps tap (3,0)",
+        )?;
+        client.send_and_pump(
+            &mut server,
+            &render::change_picture(
+                order,
+                major,
+                source_picture,
+                render::CP_REPEAT,
+                &[render::Attribute {
+                    bit: render::CP_REPEAT,
+                    value: render::REPEAT_NONE,
+                }],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} source Repeat=None answered"
+        );
+
+        // A source clip that excludes tap (1,0) suppresses the whole write.
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            source_picture,
+            matrix(ONE, ONE, HALF, 0),
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(
+                order,
+                major,
+                source_picture,
+                0,
+                0,
+                &[(0, 0, 1, 1)],
+            ),
+        );
+        ensure!(!client.has_pending(), "{order:?} source clip answered");
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            green(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0, 0xFF, 0),
+            "a clipped bilinear tap suppresses the write",
+        )?;
+
+        // A window source treats Repeat=Normal as None.
+        let window = client.xid(9);
+        let window_picture = client.xid(10);
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_window(
+                order,
+                window,
+                client.root,
+                0,
+                0,
+                3,
+                1,
+                0,
+                core_wire::INPUT_OUTPUT,
+                &core_wire::WindowAttributes::default(),
+            ),
+        );
+        ensure!(!client.has_pending(), "{order:?} CreateWindow answered");
+        client.send_and_pump(&mut server, &core_wire::map_window(order, window));
+        ensure!(!client.has_pending(), "{order:?} MapWindow answered");
+        for (index, value) in [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF]
+            .into_iter()
+            .enumerate()
+        {
+            let gc = client.xid(16 + index as u32);
+            client.send_and_pump(
+                &mut server,
+                &core_wire::create_gc(order, gc, window, core_wire::GC_FOREGROUND, &[value]),
+            );
+            ensure!(!client.has_pending(), "{order:?} window GC answered");
+            client.send_and_pump(
+                &mut server,
+                &core_wire::poly_fill_rectangles(order, window, gc, &[(index as i16, 0, 1, 1)]),
+            );
+            ensure!(!client.has_pending(), "{order:?} window fill answered");
+        }
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            window,
+            window_picture,
+            render::FORMAT_XRGB24,
+            render::CP_REPEAT,
+            &[render::Attribute {
+                bit: render::CP_REPEAT,
+                value: render::REPEAT_NORMAL,
+            }],
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            window_picture,
+            matrix(ONE, ONE, 5 * HALF, 0),
+        );
+        set_filter(&mut client, &mut server, window_picture, b"bilinear");
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            green(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            window_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0, 0, quantize(0x8000)),
+            "a window source does not tile under Repeat=Normal",
+        )?;
+
+        // Mask sampling uses the same four-tap rule and filter state.
+        let mask_source = client.xid(30);
+        let mask_source_picture = client.xid(31);
+        create_pixmap(&mut client, &mut server, 24, mask_source, 2, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            mask_source,
+            mask_source_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            mask_source_picture,
+            red(),
+            &[(0, 0, 2, 1)],
+        );
+        let mask = client.xid(32);
+        let mask_picture = client.xid(33);
+        create_pixmap(&mut client, &mut server, 8, mask, 2, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            mask,
+            mask_picture,
+            render::FORMAT_A8,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            mask_picture,
+            Color {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 0xFFFF,
+            },
+            &[(0, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            mask_picture,
+            Color {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 0x8080,
+            },
+            &[(1, 0, 1, 1)],
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            mask_picture,
+            matrix(ONE, ONE, HALF, 0),
+        );
+        for (filter, expected) in [(b"nearest".as_slice(), 128u8), (b"bilinear", 192)] {
+            set_filter(&mut client, &mut server, mask_picture, filter);
+            fill(
+                &mut client,
+                &mut server,
+                major,
+                destination_picture,
+                black(),
+                &[(0, 0, 1, 1)],
+            );
+            composite(
+                &mut client,
+                &mut server,
+                render::OP_OVER,
+                mask_source_picture,
+                mask_picture,
+                destination_picture,
+            );
+            expect(
+                &mut client,
+                &mut server,
+                rgb(expected, 0, 0),
+                "mask sampling",
+            )?;
+        }
+
+        // Nonzero vertical weights on both rows; dropping the bottom row
+        // would leave blue at zero.
+        let four = client.xid(40);
+        let four_picture = client.xid(41);
+        create_pixmap(&mut client, &mut server, 24, four, 2, 2);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            four,
+            four_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            four_picture,
+            red(),
+            &[(0, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            four_picture,
+            green(),
+            &[(1, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            four_picture,
+            blue(),
+            &[(0, 1, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            four_picture,
+            white(),
+            &[(1, 1, 1, 1)],
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            four_picture,
+            matrix(ONE, ONE, HALF, HALF),
+        );
+        set_filter(&mut client, &mut server, four_picture, b"bilinear");
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            green(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            four_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(128, 128, 128),
+            "four-tap bilinear blends both rows and columns",
+        )?;
+        // A clip that excludes a non-primary tap suppresses the write even
+        // when tap (1,1) survives.
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(order, major, four_picture, 0, 0, &[(1, 1, 1, 1)]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the non-primary clip answered"
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            green(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            four_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0, 0xFF, 0),
+            "a clip excluding a non-primary bilinear tap suppresses the write",
+        )?;
+
+        // The four-tap sum reaches the destination code in one rounding: a
+        // red tap at code 1 weighted by 32898/65536 under an A8 mask of code
+        // 254 rounds to 1, where rounding the 16-bit sample first gives 0.
+        let single = client.xid(42);
+        let single_picture = client.xid(43);
+        create_pixmap(&mut client, &mut server, 24, single, 2, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            single,
+            single_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            single_picture,
+            black(),
+            &[(0, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            single_picture,
+            opaque(0x0101, 0, 0),
+            &[(1, 0, 1, 1)],
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            single_picture,
+            matrix(ONE, ONE, 32898, 0),
+        );
+        set_filter(&mut client, &mut server, single_picture, b"bilinear");
+        let mask2 = client.xid(44);
+        let mask2_picture = client.xid(45);
+        create_pixmap(&mut client, &mut server, 8, mask2, 2, 2);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            mask2,
+            mask2_picture,
+            render::FORMAT_A8,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            mask2_picture,
+            Color {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 65278,
+            },
+            &[(0, 0, 2, 2)],
+        );
+        set_filter(&mut client, &mut server, mask2_picture, b"bilinear");
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            black(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            single_picture,
+            mask2_picture,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(1, 0, 0),
+            "the bilinear sum rounds once into the destination code",
+        )?;
+    }
+    Ok(())
+}
+
+/// TC-344 drawable subcase: a bilinear tap is clipped at its original source
+/// coordinate before Repeat; wrapping cannot move it into the clip
+/// (C-65–C-69).
+pub fn drawable_bilinear__clips_the_original_tap() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = render_server();
+        let (mut client, major, _) = attach(&mut server, order);
+        negotiate(&mut client, &mut server, order, major, 11);
+        let destination = client.xid(1);
+        let destination_picture = client.xid(2);
+        create_pixmap(&mut client, &mut server, 24, destination, 1, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            destination,
+            destination_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        let composite =
+            |client: &mut Client, server: &mut Server, op: u8, src: u32, mask: u32, dst: u32| {
+                client.send_and_pump(
+                    server,
+                    &render::composite(order, major, op, src, mask, dst, 0, 0, 0, 0, 0, 0, 1, 1),
+                );
+                assert!(!client.has_pending(), "{order:?} Composite answered");
+            };
+        let expect = |client: &mut Client,
+                      server: &mut Server,
+                      expected: u32,
+                      context: &str|
+         -> Result<(), String> {
+            let actual = pixel(client, server, destination, 0, 0);
+            ensure!(
+                actual == expected,
+                "{order:?} {context} gave {actual:#010x}"
+            );
+            Ok(())
+        };
+        // Clip is evaluated at the original tap coordinates before Repeat:
+        // tap x=2 is outside the clip but would wrap to x=0 inside it.
+        let wrap_source = client.xid(50);
+        let wrap_picture = client.xid(51);
+        create_pixmap(&mut client, &mut server, 24, wrap_source, 2, 1);
+        pixmap_picture(
+            &mut client,
+            &mut server,
+            major,
+            wrap_source,
+            wrap_picture,
+            render::FORMAT_XRGB24,
+            0,
+            &[],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            wrap_picture,
+            red(),
+            &[(0, 0, 1, 1)],
+        );
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            wrap_picture,
+            green(),
+            &[(1, 0, 1, 1)],
+        );
+        set_transform(
+            &mut client,
+            &mut server,
+            order,
+            major,
+            wrap_picture,
+            matrix(ONE, ONE, 3 * HALF, 0),
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::change_picture(
+                order,
+                major,
+                wrap_picture,
+                render::CP_REPEAT,
+                &[render::Attribute {
+                    bit: render::CP_REPEAT,
+                    value: render::REPEAT_NORMAL,
+                }],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the wrap source Repeat=Normal answered"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(order, major, wrap_picture, 0, 0, &[(0, 0, 2, 1)]),
+        );
+        ensure!(!client.has_pending(), "{order:?} the wrap clip answered");
+        client.send_and_pump(
+            &mut server,
+            &set_filter_request(order, major, wrap_picture, b"bilinear", &[]),
+        );
+        assert!(!client.has_pending(), "{order:?} the wrap filter answered");
+        fill(
+            &mut client,
+            &mut server,
+            major,
+            destination_picture,
+            blue(),
+            &[(0, 0, 1, 1)],
+        );
+        composite(
+            &mut client,
+            &mut server,
+            render::OP_SRC,
+            wrap_picture,
+            0,
+            destination_picture,
+        );
+        expect(
+            &mut client,
+            &mut server,
+            rgb(0, 0, 0xFF),
+            "a wrapped tap outside the original source clip suppresses the write",
+        )?;
+    }
+    Ok(())
+}
+
 /// TC-346: gradient filters, ChangePicture masks and the same-Picture request
 /// order (AC-69).
 pub fn gradient_filters_and_attributes__follow_the_gradient_matrix() -> Result<(), String> {
@@ -1678,7 +2486,7 @@ pub fn gradient_filters_and_attributes__follow_the_gradient_matrix() -> Result<(
         // Filter matrix.
         for (picture, name, values, expected) in [
             (drawable, b"nearest".as_slice(), vec![], 0u8),
-            (drawable, b"bilinear".as_slice(), vec![], ERROR_BAD_MATCH),
+            (drawable, b"bilinear".as_slice(), vec![], 0),
             (drawable, b"linear".as_slice(), vec![], ERROR_BAD_MATCH),
             (drawable, b"nearest".as_slice(), vec![1], ERROR_BAD_MATCH),
             (gradient, b"nearest".as_slice(), vec![], 0),
@@ -1686,6 +2494,7 @@ pub fn gradient_filters_and_attributes__follow_the_gradient_matrix() -> Result<(
             (gradient, b"linear".as_slice(), vec![], ERROR_BAD_MATCH),
             (gradient, b"bilinear".as_slice(), vec![1], ERROR_BAD_MATCH),
             (solid, b"nearest".as_slice(), vec![], ERROR_BAD_MATCH),
+            (solid, b"bilinear".as_slice(), vec![], ERROR_BAD_MATCH),
         ] {
             let request = set_filter_request(order, major, picture, name, &values);
             if expected == 0 {

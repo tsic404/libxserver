@@ -89,6 +89,12 @@ fn nearest_filter__keeps_the_default_sampler() -> Result<(), String> {
 }
 
 #[test]
+fn picture_filter_framing__precedes_the_version_gate() -> Result<(), String> {
+    // TC-346 / AC-207.
+    acceptance::drawing_requests::picture_filter_framing__precedes_the_version_gate()
+}
+
+#[test]
 fn render_cursor__outlives_source_and_retires_its_id() -> Result<(), String> {
     // TC-323 / AC-208.
     acceptance::drawing_requests::render_cursor__outlives_source_and_retires_its_id()
@@ -116,4 +122,10 @@ fn bitmap_cursor__accepts_depth_one_sources_with_either_mask_form() -> Result<()
 fn bitmap_cursor__rejects_bad_operands_and_recovers_the_budget() -> Result<(), String> {
     // TC-341 / AC-221.
     acceptance::drawing_requests::bitmap_cursor__rejects_bad_operands_and_recovers_the_budget()
+}
+
+#[test]
+fn render_scratch_budget__refuses_before_writing() -> Result<(), String> {
+    // TC-322 / AC-72, C-25.
+    acceptance::drawing_requests::render_scratch_budget__refuses_before_writing()
 }

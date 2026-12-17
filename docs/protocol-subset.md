@@ -456,16 +456,16 @@ and `CreateLinearGradient` (34); other well-framed minors are `BadRequest`.
 and `SetPictureTransform` (28) require at least 0.6; `CreateLinearGradient`
 (34) requires at least 0.11, an intentional narrowing of upstream RENDER,
 which defines that request at 0.10. Without the required version they answer
-`BadRequest`, as they do on a connection that never negotiated. The glyph
-requests need prior negotiation at any supported version, and `FreeGlyphs`
-(22) needs at least 0.3.
+`BadRequest`, as on a connection that never negotiated. The glyph requests
+need prior negotiation at any supported version, and `FreeGlyphs` (22) needs
+at least 0.3.
 
-- `SetPictureFilter` (30) accepts the exact name `nearest` with no parameters
-  on a drawable Picture and explicitly selects the default sampler. On the
-  admitted gradient Picture it accepts `nearest` or `bilinear` with no
-  parameters; `bilinear` on any other Picture, a different name, extra
-  parameters or a solid Picture is `BadMatch`, and a missing, foreign or
-  wrong-type Picture uses the RENDER `Picture` error offset (C-204).
+- `SetPictureFilter` (30) accepts the exact names `nearest` and `bilinear`
+  with no parameters on a live caller-owned drawable Picture or the admitted
+  gradient Picture; `nearest` is the drawable default. Framing is `BadLength`
+  before the 0.6 gate, and a complete frame below 0.6 is `BadRequest`. Another
+  name, extra parameters or a solid Picture is `BadMatch`, and a missing,
+  foreign or wrong-type Picture uses the RENDER `Picture` error offset (C-204).
 - `SetPictureTransform` (28) replaces only the named Picture's transform with
   `[[sx, 0, tx], [0, sy, ty], [0, 0, 1]]`, where each scale is exactly `+1`
   or `-1` in 16.16 and both translations are any signed 16.16 value. It checks
@@ -475,9 +475,11 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   then the bounded subset (`BadRequest`). Identity is the default; `ChangePicture`
   and `SetPictureFilter` do not reset it, and freeing the Picture or its owner
   disconnecting discards it. Sampling maps each untransformed source sample
-  center through the matrix with exact signed fixed-point arithmetic and floors
-  the result; a source-clipped sample suppresses the destination write
-  (C-64–C-70).
+  center through the matrix once with exact signed fixed-point arithmetic;
+  `nearest` floors the mapped coordinate to select one source pixel, while
+  `bilinear` derives the four centered taps from the mapped point. Each tap is
+  checked against the source clip before `Repeat` and drawable bounds, and a
+  clipped tap suppresses the destination write (C-64–C-70).
 - `CreateLinearGradient` (34) claims a free XID for a source-only Picture with
   no drawable. It admits exactly two stops whose 16.16 positions lie in
   `[0,1]` and increase strictly; stop colors are four straight 16-bit channels.

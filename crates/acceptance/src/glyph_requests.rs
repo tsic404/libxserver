@@ -2248,6 +2248,7 @@ pub fn glyph_work_budget__refuses_before_the_first_write() -> Result<(), String>
         for (mask, copies, label) in [
             (render::FORMAT_A8, 100u8, "A8 work"),
             (0, 25u8, "None samples plus coverage"),
+            (0, 3u8, "None live arrays"),
         ] {
             let before = rig.image(&mut server, window, 8, 8);
             let heavy = glyph::composite_glyphs(
@@ -2297,7 +2298,7 @@ pub fn glyph_work_budget__refuses_before_the_first_write() -> Result<(), String>
         }
 
         // Within the bound the same requests paint and report.
-        for (mask, copies, label) in [(render::FORMAT_A8, 20u8, "A8"), (0, 20u8, "None")] {
+        for (mask, copies, label) in [(render::FORMAT_A8, 20u8, "A8"), (0, 2u8, "None")] {
             rig.draw_with(
                 &mut server,
                 23,
