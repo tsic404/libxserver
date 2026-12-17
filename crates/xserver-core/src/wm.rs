@@ -541,6 +541,149 @@ impl Server {
         out
     }
 
+    fn subtree_has_surface(&self, xid: u32) -> bool {
+        let Some(window) = self.windows.get(&xid) else {
+            return false;
+        };
+        if window.surface.is_some() {
+            return true;
+        }
+        window
+            .children
+            .iter()
+            .any(|child| self.subtree_has_surface(*child))
+    }
+
+    /// Whether executing this window-tree request emits at least one lifecycle
+    /// notification (C-V2-LIFECYCLE).  A request that emits none must not be
+    /// held back by the lifecycle budget or pause its connection at a full
+    /// queue; the answer mirrors the handlers' own notification conditions:
+    /// whether a root-child Surface is created, re-announced, hidden or
+    /// retired.
+    pub(crate) fn lifecycle_request_notifies(
+        &self,
+        id: ClientId,
+        frame: &[u8],
+        order: ByteOrder,
+    ) -> bool {
+        let word = |offset: usize| -> Option<u32> {
+            let bytes = frame.get(offset..offset + 4)?;
+            Some(match order {
+                ByteOrder::Little => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                ByteOrder::Big => u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            })
+        };
+        let opcode = frame.first().copied().unwrap_or(0);
+        let has_exported_child = |parent: u32| {
+            self.windows
+                .get(&parent)
+                .map(|window| {
+                    window
+                        .children
+                        .iter()
+                        .any(|child| self.subtree_has_surface(*child))
+                })
+                .unwrap_or(false)
+        };
+        match opcode {
+            // CreateWindow only adds an unmapped window record: nothing is
+            // exported, hidden or retired until a MapWindow commit.
+            1 => false,
+            // DestroyWindow / DestroySubwindows retire the descendants that
+            // already own a Surface.
+            4 => word(4).is_some_and(|xid| self.subtree_has_surface(xid)),
+            5 => word(4).is_some_and(has_exported_child),
+            // ReparentWindow announces a moved mapped window only under the
+            // root, and retires its Surface when it leaves the root.
+            7 => {
+                let (Some(window_xid), Some(parent_xid)) = (word(4), word(8)) else {
+                    return false;
+                };
+                let Some(window) = self.windows.get(&window_xid) else {
+                    return false;
+                };
+                let to_root = window.mapped && parent_xid == self.root && !window.input_only;
+                let off_root = window.parent == self.root
+                    && parent_xid != self.root
+                    && window.surface.is_some();
+                to_root || off_root
+            }
+            // MapWindow exports a root-child InputOutput window; the deferred
+            // managed-window path is itself a root child, so it stays with the
+            // budget as before.
+            8 => {
+                let Some(window) = word(4).and_then(|xid| self.windows.get(&xid)) else {
+                    return false;
+                };
+                !window.mapped && window.parent == self.root && !window.input_only
+            }
+            // MapSubwindows maps immediate children; only root children export.
+            9 => {
+                let Some(parent) = word(4) else {
+                    return false;
+                };
+                let is_root = parent == self.root;
+                is_root
+                    && self
+                        .windows
+                        .get(&parent)
+                        .map(|parent| {
+                            parent.children.iter().any(|child| {
+                                self.windows
+                                    .get(child)
+                                    .is_some_and(|window| !window.mapped && !window.input_only)
+                            })
+                        })
+                        .unwrap_or(false)
+            }
+            // UnmapWindow / UnmapSubwindows hide a mapped window that owns a
+            // Surface; a window without one only damages its ancestor.
+            10 => word(4).is_some_and(|xid| {
+                self.windows
+                    .get(&xid)
+                    .is_some_and(|window| window.mapped && window.surface.is_some())
+            }),
+            11 => word(4).is_some_and(|parent| {
+                self.windows
+                    .get(&parent)
+                    .map(|window| {
+                        window.children.iter().any(|child| {
+                            self.windows
+                                .get(child)
+                                .is_some_and(|window| window.mapped && window.surface.is_some())
+                        })
+                    })
+                    .unwrap_or(false)
+            }),
+            // ConfigureWindow re-announces a visible root-child Surface (and
+            // its restacked siblings through the same path); a hidden or
+            // interior window only damages its ancestor.
+            12 => word(4).is_some_and(|xid| {
+                self.windows.get(&xid).is_some_and(|window| {
+                    window.mapped && window.parent == self.root && !window.input_only
+                })
+            }),
+            // CirculateWindow reorders the root's children and re-announces
+            // the root surfaces whose stacking index moved.
+            13 => {
+                let Some(parent) = word(4) else {
+                    return false;
+                };
+                parent == self.root
+                    && self
+                        .windows
+                        .get(&parent)
+                        .map(|window| {
+                            window.children.iter().any(|child| {
+                                self.windows.get(child).is_some_and(|window| window.mapped)
+                            })
+                        })
+                        .unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a lifecycle-producing transaction may commit.  One batch's
     /// remainder may wait at a time, so a new lifecycle transaction is held
     /// back until the host has drained it (C-V2-LIFECYCLE back-pressure).

@@ -321,21 +321,6 @@ fn frame_of(event: &XsvEventV2) -> Frame {
     }
 }
 
-/// The caller's record must survive a rejected read untouched: only the
-/// `size`/`abi_version` prefix it supplied is allowed to differ from zero.
-fn record_is_pristine(event: &XsvEventV2, capacity: usize) -> bool {
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            event as *const XsvEventV2 as *const u8,
-            size_of::<XsvEventV2>(),
-        )
-    };
-    let mut expected = vec![0u8; size_of::<XsvEventV2>()];
-    expected[0..4].copy_from_slice(&(capacity as u32).to_le_bytes());
-    expected[4..8].copy_from_slice(&2u32.to_le_bytes());
-    bytes == expected.as_slice()
-}
-
 fn upsert_of(event: &XsvEventV2) -> Upsert {
     Upsert {
         sequence: event.header.sequence,
@@ -845,19 +830,30 @@ pub fn capacity__rejected_reads_add_no_lease_and_the_retry_does() -> Result<(), 
         // Consume the mapping notification, leaving the frame at the head.
         skip_until(&mut host, TAG_UPSERT)?;
 
-        let (code, record) = host.next(H - 1);
+        // Every rejected read keeps the caller's whole aligned, known-byte
+        // record: the storage is prefilled with 0xA5, not zeros, so a clearing
+        // or partial write on the rejection path is visible.
+        let mut short = AlignedRecord([0xA5u8; RECORD_BYTES + 32]);
+        short.0[0..4].copy_from_slice(&((H - 1) as u32).to_le_bytes());
+        short.0[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let short_before = short.0;
+        let code = xsv_next_event_v2(host.instance, short.0.as_mut_ptr().cast::<XsvEventV2>());
         if code != V2_INVALID {
             return Err(format!("a record below H must be INVALID, got {code}"));
         }
-        if !record_is_pristine(&record, H - 1) {
-            return Err("a rejected read changed the caller record".into());
+        if short.0 != short_before {
+            return Err("a record below H changed the caller record".into());
         }
-        let (code, record) = host.next(M - 1);
+        let mut capped = AlignedRecord([0xA5u8; RECORD_BYTES + 32]);
+        capped.0[0..4].copy_from_slice(&((M - 1) as u32).to_le_bytes());
+        capped.0[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let capped_before = capped.0;
+        let code = xsv_next_event_v2(host.instance, capped.0.as_mut_ptr().cast::<XsvEventV2>());
         if code != V2_LIMIT {
             return Err(format!("a capacity below M must be LIMIT, got {code}"));
         }
-        if !record_is_pristine(&record, M - 1) {
-            return Err("a rejected read changed the caller record".into());
+        if capped.0 != capped_before {
+            return Err("a capacity below M changed the caller record".into());
         }
         let v1 = xsv_next_event(host.instance, std::ptr::null_mut());
         if v1 != V1_INVALID {
@@ -866,24 +862,33 @@ pub fn capacity__rejected_reads_add_no_lease_and_the_retry_does() -> Result<(), 
             ));
         }
         // A valid v1 record is rejected the same way: the version gate is what
-        // answers, not the shape of the caller's storage.
-        let mut v1_storage = vec![0u8; size_of::<xserver::XsvEvent>()];
-        v1_storage[0..4].copy_from_slice(&(size_of::<xserver::XsvEvent>() as u32).to_le_bytes());
-        v1_storage[4..8].copy_from_slice(&1u32.to_le_bytes());
-        let v1_record = v1_storage.as_mut_ptr() as *mut xserver::XsvEvent;
+        // answers, not the shape of the caller's storage.  The carrier hands a
+        // naturally aligned record and compares every byte across the call.
+        let mut v1_storage = AlignedRecord([0xA5u8; RECORD_BYTES + 32]);
+        v1_storage.0[0..4].copy_from_slice(&(size_of::<xserver::XsvEvent>() as u32).to_le_bytes());
+        v1_storage.0[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let v1_before = v1_storage.0;
+        let v1_record = v1_storage.0.as_mut_ptr() as *mut xserver::XsvEvent;
         if xsv_next_event(host.instance, v1_record) != V1_INVALID {
             return Err("a valid v1 record is still INVALID on a v2 instance".into());
         }
+        if v1_storage.0 != v1_before {
+            return Err("the v1 rejection changed the caller record".into());
+        }
         // An unaligned v2 record is rejected before any field is read.  The
         // prefix is written bytewise so the carrier itself never performs an
-        // unaligned store.
-        let mut storage = vec![0u8; size_of::<XsvEventV2>() + 8];
+        // unaligned store, and the bytes are compared across the call.
+        let mut storage = vec![0xA5u8; size_of::<XsvEventV2>() + 8];
         let start = 1;
         storage[start..start + 4].copy_from_slice(&(size_of::<XsvEventV2>() as u32).to_le_bytes());
         storage[start + 4..start + 8].copy_from_slice(&2u32.to_le_bytes());
+        let unaligned_before = storage.clone();
         let misaligned = unsafe { storage.as_mut_ptr().add(start) as *mut XsvEventV2 };
         if xsv_next_event_v2(host.instance, misaligned) != V2_INVALID {
             return Err("an unaligned record must be INVALID".into());
+        }
+        if storage != unaligned_before {
+            return Err("an unaligned read changed the caller record".into());
         }
         // A non-owner thread is rejected and consumes nothing.
         let instance = host.instance as usize;
@@ -898,31 +903,6 @@ pub fn capacity__rejected_reads_add_no_lease_and_the_retry_does() -> Result<(), 
         .expect("cross-thread call");
         if crossed != V2_INVALID {
             return Err("a non-owner-thread read must be INVALID".into());
-        }
-        // The settle and resolve entries reject a non-owner thread the same
-        // way, without consuming the queue or a ticket.
-        let instance = host.instance as usize;
-        let crossed = std::thread::spawn(move || {
-            let instance = instance as *mut XsvInstance;
-            let mut result = vec![0u64; 8];
-            let bytes = result.as_mut_ptr().cast::<u8>();
-            // SAFETY: the buffer is at least eight bytes long.
-            unsafe {
-                (bytes as *mut u32).write_unaligned(64);
-                (bytes.add(4) as *mut u32).write_unaligned(2);
-            }
-            (
-                xsv_buffer_done_v2(instance, 7, 1, -1),
-                xsv_resolve_window_v2(instance, result.as_mut_ptr().cast()),
-            )
-        })
-        .join()
-        .expect("cross-thread calls");
-        if crossed.0 != V2_INVALID || crossed.1 != V2_INVALID {
-            return Err(format!(
-                "non-owner-thread settle/resolve must be INVALID, got {}/{}",
-                crossed.0, crossed.1
-            ));
         }
 
         if stage == 0 {
@@ -964,8 +944,84 @@ pub fn capacity__rejected_reads_add_no_lease_and_the_retry_does() -> Result<(), 
             return Err("the out-of-record damage array is missing or empty".into());
         }
         let token = unsafe { record.payload.frame.token };
+        // The owner thread holds the only ticket.  A wrong-thread settle and a
+        // wrong-thread resolve with a full, field-valid record reach the owner
+        // gate and return INVALID without consuming the ticket, changing the
+        // queue, or closing the caller's descriptor; the owner then rejects
+        // invalid parameters and settles the very same ticket with valid ones.
+        let (caller_fd, _peer) = UnixStream::pair().expect("socketpair");
+        let raw_fd = caller_fd.into_raw_fd();
+        let mut resolve_record: XsvWindowResultV2 = unsafe { std::mem::zeroed() };
+        resolve_record.size = size_of::<XsvWindowResultV2>() as u32;
+        resolve_record.abi_version = 2;
+        resolve_record.decision = 0;
+        resolve_record.request_id = 1;
+        let resolve_before = unsafe {
+            std::slice::from_raw_parts(
+                (&resolve_record as *const XsvWindowResultV2).cast::<u8>(),
+                size_of::<XsvWindowResultV2>(),
+            )
+        }
+        .to_vec();
+        let instance = host.instance as usize;
+        let crossed = std::thread::spawn(move || {
+            let instance = instance as *mut XsvInstance;
+            let settle = xsv_buffer_done_v2(instance, token, 1, -1);
+            let settle_with_fd = xsv_buffer_done_v2(instance, token, 1, raw_fd);
+            let invalid_outcome = xsv_buffer_done_v2(instance, token, 9, -1);
+            let resolve = xsv_resolve_window_v2(instance, &resolve_record);
+            let after = unsafe {
+                std::slice::from_raw_parts(
+                    (&resolve_record as *const XsvWindowResultV2).cast::<u8>(),
+                    size_of::<XsvWindowResultV2>(),
+                )
+            }
+            .to_vec();
+            (settle, settle_with_fd, invalid_outcome, resolve, after)
+        })
+        .join()
+        .expect("cross-thread calls");
+        if crossed.0 != V2_INVALID || crossed.1 != V2_INVALID || crossed.3 != V2_INVALID {
+            return Err(format!(
+                "non-owner-thread settle/resolve must be INVALID, got {}/{}/{}",
+                crossed.0, crossed.1, crossed.3
+            ));
+        }
+        if crossed.4 != resolve_before {
+            return Err("a rejected wrong-thread resolve changed the record".into());
+        }
+        // The full record passes every pre-owner check: a rejected owner call
+        // is not INVALID, so the wrong-thread INVALID above came from the
+        // owner gate.
+        let owner_probe = xsv_resolve_window_v2(host.instance, &resolve_record);
+        if owner_probe == V2_INVALID {
+            return Err(format!(
+                "the owner gate record was rejected earlier: {owner_probe}"
+            ));
+        }
+        // The caller's descriptor survived every rejected call.
+        let probe = caller_fd_from_raw(raw_fd);
+        probe
+            .set_nonblocking(true)
+            .map_err(|e| format!("the caller's descriptor was consumed: {e}"))?;
+        probe
+            .set_nonblocking(false)
+            .map_err(|e| format!("the caller's descriptor was consumed: {e}"))?;
+        let raw_fd = probe.into_raw_fd();
+        // The owner's own invalid calls keep the ticket and the descriptor.
+        if host.buffer_done(token, 9, -1) != V2_INVALID {
+            return Err("an invalid outcome must be INVALID and keep the lease".into());
+        }
+        if host.buffer_done(token, 1, raw_fd) != V2_INVALID {
+            return Err("a FRAME settle carrying a descriptor must be INVALID".into());
+        }
+        let probe = caller_fd_from_raw(raw_fd);
+        probe
+            .set_nonblocking(true)
+            .map_err(|e| format!("the rejected settle consumed the descriptor: {e}"))?;
+        let _ = caller_fd_from_raw(probe.into_raw_fd());
         if host.next(size_of::<XsvEventV2>()).0 != V2_AGAIN {
-            return Err("the retry returned more than one frame".into());
+            return Err("a rejected settle or resolve changed the stream".into());
         }
         // A record of exactly `M` is written completely and never past it: the
         // caller's storage beyond the inline payload keeps its sentinel.
@@ -1419,8 +1475,34 @@ pub fn lease__holding_survives_destroy_and_retires_once() -> Result<(), String> 
     paint_patch(&mut host, window, (0, 0), 24, 24, 0xFF12_3456, 24)?;
     map(&mut host, window)?;
     host.pump();
-    let (frames, upserts) = drain_settled(&mut host);
-    let frame = frames.first().ok_or("the replacement delivered no frame")?;
+    // Read the replacement's UPSERT and its FRAME without settling the lease:
+    // the delivered pixel pointer stays valid until that token returns.
+    let mut replacement = None;
+    let mut upserts = Vec::new();
+    loop {
+        let (code, event) = host.next(size_of::<XsvEventV2>());
+        if code != V2_OK {
+            break;
+        }
+        match event.header.tag {
+            TAG_UPSERT => upserts.push(upsert_of(&event)),
+            TAG_FRAME => {
+                replacement = Some(event);
+                break;
+            }
+            TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+            _ => {}
+        }
+    }
+    let replacement = replacement.ok_or("the replacement delivered no frame")?;
+    let frame = frame_of(&replacement);
+    let replacement_token = unsafe { replacement.payload.frame.token };
+    let (replacement_ptr, replacement_len) = unsafe {
+        (
+            replacement.payload.frame.pixels,
+            replacement.payload.frame.byte_len as usize,
+        )
+    };
     let upsert = upserts
         .first()
         .ok_or("the replacement delivered no upsert")?;
@@ -1440,19 +1522,41 @@ pub fn lease__holding_survives_destroy_and_retires_once() -> Result<(), String> 
     if frame.pixels == sample_pixels {
         return Err("the replacement frame reuses the retired snapshot's pixels".into());
     }
-    if pixel(frame, 1, 1) != [0x56, 0x34, 0x12, 0x00] {
+    if pixel(&frame, 1, 1) != [0x56, 0x34, 0x12, 0x00] {
         return Err(format!(
             "the replacement frame does not show its own patch: {:?}",
-            pixel(frame, 1, 1)
+            pixel(&frame, 1, 1)
         ));
     }
     let _ = sample_sequence;
+    // The replacement's own bytes before anything returns: the observation
+    // below compares against this delivered sample, so a repaint cannot mask a
+    // change made while the retired ticket settles.
+    let replacement_before = frame.pixels.clone();
+    let read_replacement = || -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(replacement_ptr, replacement_len) }.to_vec()
+    };
+    if read_replacement() != replacement_before {
+        return Err("the replacement lease pointer disagrees with its frame".into());
+    }
     // The old ticket was held across the replacement and only now settles.
     if host.buffer_done(token, 1, -1) != V2_STALE {
         return Err("a retired frame settles as STALE".into());
     }
     if host.buffer_done(token, 1, -1) != V2_NOT_FOUND {
         return Err("a settled token is not found again".into());
+    }
+    // Returning the retired ticket must not alter the replacement's already
+    // delivered pixels: the same pointer still holds the same bytes, with no
+    // repaint in between.
+    if read_replacement() != replacement_before {
+        return Err(
+            "returning the retired ticket changed the replacement's delivered pixels".into(),
+        );
+    }
+    // The replacement lease is still active after the retired return.
+    if host.buffer_done(replacement_token, 1, -1) != V2_OK {
+        return Err("the replacement ticket did not survive the retired return".into());
     }
     // The replacement is still renderable after the retired ticket returned:
     // a fresh read of its own window shows its own patch.

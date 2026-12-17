@@ -1096,12 +1096,12 @@ impl Server {
         if header.len() < 4 {
             return false;
         }
-        // A lifecycle-producing request that cannot commit stays in this
-        // connection's input order; only this connection pauses, its
-        // non-lifecycle peers keep working (C-V2-LIFECYCLE back-pressure).
-        // A request whose XID validation already fails carries an immediate
-        // error and changes nothing, so it is never parked: validation comes
-        // before the budget.
+        // A request that cannot commit stays in this connection's input order;
+        // only this connection pauses, its peers keep working
+        // (C-V2-LIFECYCLE back-pressure).  A request whose validation already
+        // fails carries an immediate error and changes nothing, and a request
+        // that emits no lifecycle notification needs no budget: both run at
+        // once instead of waiting behind a full queue.
         // The whole request decides admission and rejection: a 32-bit value
         // mask and long value lists live past the first words, so a truncated
         // peek would misjudge a legal request as an error.
@@ -1118,6 +1118,7 @@ impl Server {
                 .map(|client| client.decoder.peek(total).to_vec())
             {
                 if self.client_complete_frame(id)
+                    && self.lifecycle_request_notifies(id, &frame, order)
                     && !self.lifecycle_admission_open_for(&self.lifecycle_surfaces(&frame, order))
                     && !self.lifecycle_request_rejected(id, order, &frame)
                 {
@@ -1127,12 +1128,6 @@ impl Server {
                     return false;
                 }
             }
-        }
-        if false {
-            if let Some(client) = self.clients.get_mut(&id) {
-                client.paused = true;
-            }
-            return false;
         }
         let polled: Result<Option<Vec<u8>>, xserver_wire::WireError> = {
             let client = self.clients.get_mut(&id).expect("client exists");
@@ -1509,14 +1504,20 @@ impl Server {
                 .get(&id)
                 .and_then(|client| client.order)
                 .unwrap_or(ByteOrder::Little);
-            let affected = self.lifecycle_surfaces(frame, order);
-            if self.begin_lifecycle_transaction(&affected) {
-                self.handle_request_now(id, frame);
-                self.commit_lifecycle_transaction();
-            } else if self.lifecycle_request_rejected(id, order, frame) {
+            if self.lifecycle_request_rejected(id, order, frame) {
                 // A request that fails its validation returns its error at
                 // once: it produces no notification and changes no state.
                 self.handle_request_now(id, frame);
+            } else if !self.lifecycle_request_notifies(id, frame, order) {
+                // A request that emits no lifecycle notification needs no
+                // budget: it commits even while the queue is full.
+                self.handle_request_now(id, frame);
+            } else {
+                let affected = self.lifecycle_surfaces(frame, order);
+                if self.begin_lifecycle_transaction(&affected) {
+                    self.handle_request_now(id, frame);
+                    self.commit_lifecycle_transaction();
+                }
             }
         } else {
             self.handle_request_now(id, frame);
@@ -10009,6 +10010,66 @@ mod tests {
         );
     }
 
+    /// A legal `CreateWindow` whose transaction emits no lifecycle
+    /// notification commits at once even at a full queue: it is not parked,
+    /// returns no error and leaves `Q`/`S` untouched.  A lifecycle request
+    /// behind it in the same write still waits for the slot.
+    #[test]
+    fn lifecycle_entry__notification_free_create_commits_under_full_queue() {
+        use std::io::Write;
+        let mut server = v2_entry_server(1, 8);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let stacked = six_stacked(&mut server, id, base);
+        server.handle_request(id, &configure_size_frame(order, stacked[0], 16));
+        let before = (server.dequeueable_events(), server.backlog_events());
+        assert_eq!(before, (1, 0), "the queue is full");
+        let baseline = server.clients.get(&id).expect("client").output.len();
+        let fresh = base | 0x40;
+        // CreateWindow, then a legal lifecycle request in one write.
+        let mut wire = create_window_frame(order, fresh, server.root);
+        wire.extend_from_slice(&configure_size_frame(order, stacked[1], 20));
+        peer.write_all(&wire).expect("write requests");
+        assert!(server.read_chunk(id), "read the stream");
+        assert!(server.process_one(id), "the create commits at once");
+        assert!(
+            server.windows.contains_key(&fresh),
+            "the notification-free CreateWindow committed"
+        );
+        assert_eq!(
+            (server.dequeueable_events(), server.backlog_events()),
+            before,
+            "the create changes neither the queue nor the remainder"
+        );
+        assert_eq!(
+            server.clients.get(&id).map(|client| client.output.len()),
+            Some(baseline),
+            "the create produced no error packet"
+        );
+        assert!(
+            !server.clients.get(&id).is_some_and(|client| client.paused),
+            "a notification-free request is never parked"
+        );
+        // The lifecycle request behind it is held back as usual.
+        assert!(!server.process_one(id), "the resize behind it waits");
+        assert!(
+            server.clients.get(&id).is_some_and(|client| client.paused),
+            "the lifecycle request keeps its input order"
+        );
+        assert_eq!(
+            server.windows.get(&stacked[1]).map(|window| window.width),
+            Some(8),
+            "the parked resize changed nothing"
+        );
+        drain_queue(&mut server);
+        assert!(server.process_one(id), "the parked resize commits");
+        assert_eq!(
+            server.windows.get(&stacked[1]).map(|window| window.width),
+            Some(20),
+            "the committed resize applied"
+        );
+    }
+
     /// `ReparentWindow` decides every pre-commit rejection before the budget:
     /// an unknown moved window, an unknown new parent and the root as target
     /// are answered at once even with the queue full, while a legal reparent
@@ -10049,6 +10110,9 @@ mod tests {
         let mut wire = reparent_frame(order, unknown, host);
         wire.extend_from_slice(&reparent_frame(order, moved, unknown));
         wire.extend_from_slice(&reparent_frame(order, server.root, host));
+        // A self-parent is a BadMatch the handler decides before any tree
+        // change, so it must answer at once too.
+        wire.extend_from_slice(&reparent_frame(order, host, host));
         peer.write_all(&wire).expect("write requests");
         assert!(server.read_chunk(id), "read the stream");
         for _ in 0..8 {
@@ -10057,7 +10121,7 @@ mod tests {
             }
         }
         let output = server.clients.get(&id).expect("client").output.clone();
-        // Each rejection is decided on its own, so the three answers are
+        // Each rejection is decided on its own, so the four answers are
         // checked as a set: a missing branch fails here.
         let mut packets: Vec<(u8, u32)> = output[baseline..]
             .chunks(32)
@@ -10075,9 +10139,10 @@ mod tests {
             (BAD_WINDOW, unknown),
             (BAD_WINDOW, unknown),
             (BAD_MATCH, server.root),
+            (BAD_MATCH, host),
         ];
         expected.sort_unstable();
-        assert_eq!(packets, expected, "all three rejections are answered now");
+        assert_eq!(packets, expected, "all four rejections are answered now");
         assert_eq!(server.dequeueable_events(), 1, "the head keeps its slot");
         assert_eq!(server.backlog_events(), 0, "no batch was committed");
         assert!(
@@ -10105,7 +10170,7 @@ mod tests {
         );
         assert_eq!(
             server.clients.get(&id).map(|client| client.output.len()),
-            Some(baseline + 3 * 32),
+            Some(baseline + 4 * 32),
             "the parked request produced no error"
         );
         assert_eq!(
@@ -10146,7 +10211,7 @@ mod tests {
         );
         assert_eq!(
             server.clients.get(&id).map(|client| client.output.len()),
-            Some(baseline + 3 * 32),
+            Some(baseline + 4 * 32),
             "the committed reparent added no error response"
         );
         // Leaving the root retires the moved window's own Surface: the commit
@@ -10207,6 +10272,50 @@ mod tests {
                 V2Event::SurfaceUpsert { surface, .. } if *surface == moved_surface
             )),
             "the moved Surface is not re-announced instead of retired"
+        );
+        // The core-only surface answers ReparentWindow with BadRequest before
+        // the window-tree handler runs, even at a full queue.
+        let mut config = ServerConfig::new(b"lifecycle-entry".to_vec());
+        config.abi_major = 2;
+        config.embedded = true;
+        config.limits.max_pending_events = 1;
+        config.max_windows = 8;
+        let mut bare = Server::new(config).expect("v2 core-only instance");
+        let (bare_id, bare_base, mut bare_peer) = active_client(&mut bare);
+        let bare_window = bare_base | 2;
+        bare.handle_request(bare_id, &create_window_frame(order, bare_window, bare.root));
+        drain_queue(&mut bare);
+        // Mapping the only window fills the single slot with its UPSERT.
+        bare.handle_request(bare_id, &window_frame(order, 8, bare_window));
+        assert_eq!(bare.dequeueable_events(), 1);
+        assert_eq!(bare.backlog_events(), 0);
+        let bare_baseline = bare.clients.get(&bare_id).expect("client").output.len();
+        bare_peer
+            .write_all(&reparent_frame(order, bare_window, bare.root))
+            .expect("write request");
+        assert!(bare.read_chunk(bare_id), "read the stream");
+        for _ in 0..8 {
+            if !bare.process_one(bare_id) {
+                break;
+            }
+        }
+        let output = bare.clients.get(&bare_id).expect("client").output.clone();
+        let packet = &output[bare_baseline..];
+        assert_eq!(packet.len(), 32, "the core-only reparent answers at once");
+        assert_eq!(packet[0], 0, "an error packet");
+        assert_eq!(packet[1], 1, "BadRequest");
+        assert_eq!(packet[10], 7, "ReparentWindow's error");
+        assert_eq!(
+            (bare.dequeueable_events(), bare.backlog_events()),
+            (1, 0),
+            "the rejection changes neither the queue nor the remainder"
+        );
+        assert!(
+            !bare
+                .clients
+                .get(&bare_id)
+                .is_some_and(|client| client.paused),
+            "the core-only rejection is never parked"
         );
     }
 

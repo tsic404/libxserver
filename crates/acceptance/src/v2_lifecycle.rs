@@ -588,9 +588,14 @@ pub fn batch__destroy_subwindows_is_atomic_and_ordered() -> Result<(), String> {
     Ok(())
 }
 
-/// A held-back request keeps the later buffered requests in the same
-/// connection's input order: they neither commit nor answer until the batch
-/// drains, and the readiness-driven dispatch resumes them without a new write.
+/// A held-back request keeps the later requests of the same connection in
+/// input order.  Two branches are distinguished with a fresh readiness check
+/// (a zero-budget dispatch drains the previous wake, so a readable descriptor
+/// afterwards must be newly armed):
+/// - complete requests already buffered inside the library behind the held
+///   one (one write before the pause), and
+/// - a request that arrives in the socket while the connection's read interest
+///   is withdrawn (written after the pause, unread until the queue drains).
 pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), String> {
     let mut world = World::create(PROFILE_CORE_MODERN, 1, 8);
     let mut app = App::adopt(&mut world);
@@ -598,7 +603,8 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     let late = app.xid(0x20);
 
     app.pump_send(&mut world, &configure_size(Order::Le, stacked[0], 16, 16));
-    // One write carries the batch and the requests that follow it.
+    // One write carries the batch and the complete requests that follow it;
+    // the library reads them into its decoder before the head request pauses.
     let mut batch = destroy_subwindows(Order::Le, app.root);
     batch.extend_from_slice(&core_wire::create_window(
         Order::Le,
@@ -625,14 +631,25 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
             head.header.tag
         ));
     }
+    // Nothing else is queued: Q=1 before the read, Q=0/S=0 after it, so no
+    // notification of the held batch was committed early.
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the held-back batch committed a notification early".into());
+    }
     // No UPSERT for the late window and no reply to the trailing query yet.
     app.expect_silent()?;
+    // Drain the previous wake without processing anything: a readable
+    // descriptor now can only come from the restored readiness (the complete
+    // buffered request is runnable again).
+    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
     if !world.poll_readable() {
-        return Err("the paused connection left the readiness fd unreadable".into());
+        return Err("the resumed buffered work left the readiness fd unreadable".into());
     }
-    world.pump();
-    // The held-back batch commits; its six DESTROY notifications arrive
-    // without any new request from the connection.
+    // One readiness-driven dispatch resumes the buffered requests until the
+    // batch fills the queue again: the six-notification batch commits, the
+    // notification-free CreateWindow finishes at once, and the buffered map
+    // waits for the drain.
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
     let mut destroyed = 0;
     loop {
         let (code, event) = world.next(size_of::<XsvEventV2>());
@@ -659,6 +676,9 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     }
     // Still no reply to the query that follows the buffered map.
     app.expect_silent()?;
+    // Fresh readiness again: the map behind the query is still buffered and
+    // now fits again; the zero-budget dispatch drained the earlier wake.
+    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
     if !world.poll_readable() {
         return Err("the drained connection left the readiness fd unreadable".into());
     }
@@ -676,6 +696,70 @@ pub fn backlog__does_not_accumulate_and_buffered_work_wakes() -> Result<(), Stri
     if packet[0] != 1 {
         return Err(format!(
             "the buffered GetInputFocus got packet type {}",
+            packet[0]
+        ));
+    }
+
+    // Withdrawn read interest: a lifecycle request is held while the queue is
+    // full, then a second request is written to the paused connection.  It
+    // stays unread until the queue drains; no reply can appear while paused.
+    let phase_a = app.xid(0x30);
+    let phase_b = app.xid(0x31);
+    for window in [phase_a, phase_b] {
+        app.request(
+            &mut world,
+            &core_wire::create_window(
+                Order::Le,
+                window,
+                app.root,
+                0,
+                0,
+                8,
+                8,
+                0,
+                1,
+                &WindowAttributes::default(),
+            ),
+        )?;
+        let _ = drain_all(&mut world)?;
+        app.request(&mut world, &core_wire::map_window(Order::Le, window))?;
+        let _ = drain_all(&mut world)?;
+    }
+    app.pump_send(&mut world, &configure_size(Order::Le, phase_a, 14, 14));
+    app.send(&configure_size(Order::Le, phase_b, 18, 18));
+    world.pump();
+    app.send(&core_wire::get_input_focus(Order::Le));
+    world.pump();
+    app.expect_silent()?;
+    // The head UPSERT frees one slot and the connection is resumed.
+    let head = world.event(size_of::<XsvEventV2>())?;
+    if head.header.tag != TAG_UPSERT || head.header.xid != phase_a {
+        return Err(format!(
+            "the read-interest phase did not open with the queued UPSERT: tag {} xid {:#x}",
+            head.header.tag, head.header.xid
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the withdrawn-read phase queued an event before dispatch".into());
+    }
+    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
+    if !world.poll_readable() {
+        return Err("the resumed read interest left the readiness fd unreadable".into());
+    }
+    // One dispatch processes the held request, reads the socket request that
+    // waited under the withdrawn read interest, and answers it.
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    let event = world.event(size_of::<XsvEventV2>())?;
+    if event.header.tag != TAG_UPSERT || event.header.xid != phase_b {
+        return Err(format!(
+            "the held request did not commit after the drain: tag {} xid {:#x}",
+            event.header.tag, event.header.xid
+        ));
+    }
+    let packet = read_packet(&mut app.stream)?;
+    if packet[0] != 1 {
+        return Err(format!(
+            "the request written under withdrawn read interest got packet type {}",
             packet[0]
         ));
     }
@@ -793,6 +877,14 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     drop(a);
     world.pump();
+    // While B's WINDOW_REQUEST occupies the only slot, A's disconnect stays
+    // held back: the whole six-window tree is still in the root (Q=1, S=0).
+    let children = b.query_tree(&mut world)?;
+    if children.len() != 7 || a_windows.iter().any(|window| !children.contains(window)) {
+        return Err(format!(
+            "A's held-back cleanup committed under the full queue: {children:?}"
+        ));
+    }
     let request = world.event(size_of::<XsvEventV2>())?;
     if request.header.tag != TAG_WINDOW_REQUEST {
         return Err(format!(
@@ -818,9 +910,21 @@ pub fn decision__retries_under_lifecycle_back_pressure() -> Result<(), String> {
         focus: 0,
         reserved: 0,
     };
-    // Readiness-driven dispatch commits the held-back cleanup: one DESTROY
+    // Dequeuing B's request left the queue empty and no batch remainder: the
+    // next read is AGAIN, so A's cleanup committed nothing early.
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("A's cleanup committed before the dispatch".into());
+    }
+    // Readiness returns before any dispatch: the zero-budget call drains the
+    // previous wake, so a readable descriptor must come from the held-back
+    // cleanup becoming runnable.
+    assert_eq!(xsv_dispatch(world.instance, 0), OK, "drain readiness");
+    if !world.poll_readable() {
+        return Err("the held-back cleanup left the readiness fd unreadable".into());
+    }
+    // One readiness-driven dispatch commits the held-back cleanup: one DESTROY
     // goes to the queue and the rest to the batch remainder (Q=1, S=5).
-    world.pump();
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
     if xsv_resolve_window_v2(world.instance, &result) != LIMIT {
         return Err("a decision that would commit the batch must answer LIMIT".into());
     }
