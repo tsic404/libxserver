@@ -1,1 +1,6 @@
 /target/
+/src/
+/pkg/
+/*.pkg.tar.zst*
+/verification/x11-modern-d-host/v1
+/verification/x11-modern-d-host/v2
