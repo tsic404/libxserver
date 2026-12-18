@@ -68,6 +68,10 @@ declared at
 `tsic/lume-design@7ff8c5087000f929881d2f9226ebbb386cb130e3`
 (ADR-012; C-62, C-70, C-208–C-215; AC-210–AC-215, TC-326–TC-333).
 
+`CompositeGlyphs32` (minor 25) is declared at
+`tsic/lume-design@ece671e89cce59d5c3c5e3961ef5830f1779cd87`
+(ADR-020; C-62, C-208–C-210; AC-211–AC-212; TC-327–TC-329).
+
 The bounded RENDER Picture transform and two-stop gradient source are declared
 at `tsic/lume-design@026637b54fcd691fe75b479fc1cbe579964a04b3`
 (ADR-016, ADR-017; C-62, C-64–C-71, C-204; AC-63, AC-66, AC-68, AC-69,
@@ -523,7 +527,8 @@ ordinary events. The subset covers
 `ChangePicture` (5), `SetPictureClipRectangles` (6), `FreePicture` (7),
 `Composite` (8), `Trapezoids` (10), `CreateGlyphSet` (17), `FreeGlyphSet` (19),
 `AddGlyphs` (20), `FreeGlyphs` (22), `CompositeGlyphs8` (23),
-`CompositeGlyphs16` (24), `FillRectangles` (26), `CreateCursor` (27),
+`CompositeGlyphs16` (24), `CompositeGlyphs32` (25), `FillRectangles` (26),
+`CreateCursor` (27),
 `SetPictureTransform` (28), `SetPictureFilter` (30), `CreateSolidFill` (33)
 and `CreateLinearGradient` (34); other well-framed minors are `BadRequest`.
 
@@ -628,13 +633,13 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   exist, `FreeGlyphSet` (19) retires the set, and disconnect retires every set
   its owner held; a reused set XID starts empty. Entries, padded pixels and
   sets are charged against the instance storage bound (C-208).
-- `CompositeGlyphs8` and `CompositeGlyphs16` (23, 24) draw the glyph-element
-  stream with `Over` only, from a supported Picture including a solid fill, to
-  a live XRGB24 or ARGB32 Picture. A gradient Picture is not a supported
-  source or destination and gives `BadMatch`. The pen starts at the drawable
-  origin, each element's signed deltas apply before drawing, a glyph is placed
-  at the pen minus its bearings, and its signed advances move the pen without
-  wrapping.
+- `CompositeGlyphs8`, `CompositeGlyphs16` and `CompositeGlyphs32` (23, 24, 25)
+  draw the glyph-element stream with `Over` only, from a supported Picture
+  including a solid fill, to a live XRGB24 or ARGB32 Picture. A gradient
+  Picture is not a supported source or destination and gives `BadMatch`. The
+  pen starts at the drawable origin, each element's signed deltas apply before
+  drawing, a glyph is placed at the pen minus its bearings, and its signed
+  advances move the pen without wrapping.
   `src-x`/`src-y` align to the pen after the first element's deltas and stay
   aligned through later elements. The source is sampled for every glyph before
   the first write, so a source that aliases the destination still returns
@@ -642,14 +647,24 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   coordinate is narrowed. With mask format `None` each glyph's coverage
   composites in list order; with advertised A8 the coverage saturates and
   composites once. A fully clipped source writes nothing and reports no damage.
-  A glyph-set switch is `BadImplementation` whatever set it names, as are a
-  known non-A8 glyph or mask format and a defined but unsupported operator;
-  unknown formats, pictures, operators or glyphs use the RENDER error offsets,
-  a solid destination or a missing `FreeGlyphs` ID is `BadMatch`, an invalid
-  new set ID is `BadIDChoice`, a malformed frame is `BadLength` and exhausted
-  storage or drawing work is `BadAlloc`. A rejection creates, replaces, removes
-  or draws nothing and reports no damage; a later valid request stays usable
-  (C-209, C-210).
+  Minor 25 uses the same 28-byte header and 8-byte element prefixes with
+  `CARD32` IDs in connection order. A zero-count element moves the pen without
+  drawing, a complete `0xff` switch is excluded, and a truncated element,
+  switch or ID list is `BadLength`. Its ordered checks are framing
+  (`BadLength`), negotiation (`BadRequest`), undefined operator (`PictOp`),
+  source then destination (`Picture`), unknown mask format (`PictFormat`),
+  header glyph set (`GlyphSet`), forbidden gradient or solid destination
+  (`BadMatch`), other unsupported Picture form, defined non-`Over` operator,
+  known non-A8 mask format or complete switch (`BadImplementation`), first
+  missing full-width glyph (`Glyph`), then storage, scratch or work exhaustion
+  (`BadAlloc`). For minors 23/24 a glyph-set switch is `BadImplementation`
+  whatever set it names, as are a known non-A8 glyph or mask format and a
+  defined but unsupported operator; unknown formats, pictures, operators or
+  glyphs use the RENDER error offsets, a solid destination or a missing
+  `FreeGlyphs` ID is `BadMatch`, an invalid new set ID is `BadIDChoice`, a
+  malformed frame is `BadLength` and exhausted storage or drawing work is
+  `BadAlloc`. A rejection creates, replaces, removes or draws nothing and
+  reports no damage; a later valid request stays usable (C-209, C-210).
 - Window pictures respect visibility, stacking, and the SHAPE clip. Writes
   commit before read-back and contribute damage to a later host frame.
 

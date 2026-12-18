@@ -20,6 +20,8 @@ const ERROR_BAD_ALLOC: u8 = 11;
 const ERROR_BAD_ID_CHOICE: u8 = 14;
 const ERROR_BAD_LENGTH: u8 = 16;
 const ERROR_BAD_IMPLEMENTATION: u8 = 17;
+const ERROR_BAD_DRAWABLE: u8 = 9;
+const OP_OUT_REVERSE: u8 = 8;
 
 const PICT_FORMAT_OFFSET: u8 = 0;
 const PICTURE_OFFSET: u8 = 1;
@@ -177,6 +179,36 @@ impl Rig {
         assert!(
             !self.client.has_pending(),
             "{order:?} CreateSolidFill answered"
+        );
+    }
+
+    fn gradient(&mut self, server: &mut Server, picture: u32) {
+        let order = self.client.order;
+        self.client.send_and_pump(
+            server,
+            &render::create_linear_gradient(
+                order,
+                self.major,
+                picture,
+                (0, 0),
+                (1 << 16, 0),
+                &[
+                    (0, RED),
+                    (
+                        1 << 16,
+                        Color {
+                            red: 0,
+                            green: 0,
+                            blue: 0xFFFF,
+                            alpha: 0xFFFF,
+                        },
+                    ),
+                ],
+            ),
+        );
+        assert!(
+            !self.client.has_pending(),
+            "{order:?} CreateLinearGradient answered"
         );
     }
 
@@ -719,6 +751,117 @@ pub fn glyph_sets__upload_draw_replace_and_retire() -> Result<(), String> {
             }],
         );
         rig.render_error(&mut server, &request, GLYPH_OFFSET, 23);
+
+        // A full-width key is its own set entry: a zero-coverage low-16-bit
+        // alias cannot stand in for it, replacement changes the drawn glyph,
+        // and `FreeGlyphs` removes only the full key (C-208, TC-326/TC-328).
+        let full_width = 0x0800_010a;
+        let transparent = glyph::padded_image(1, 1, &[0], 0);
+        rig.add(
+            &mut server,
+            set,
+            &[
+                Upload {
+                    id: full_width,
+                    metrics: dot,
+                    image: &dot_image,
+                },
+                Upload {
+                    id: 0x0000_010a,
+                    metrics: dot,
+                    image: &transparent,
+                },
+            ],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the full-width upload was refused"
+        );
+        rig.draw_with(
+            &mut server,
+            25,
+            set,
+            src,
+            dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 9,
+                dy: 0,
+                ids: vec![full_width],
+            }],
+        );
+        ensure!(
+            rig.rgb(&mut server, window, 9, 0) == (255, 0, 0),
+            "{order:?} the full-width glyph did not draw"
+        );
+        let block = Metrics {
+            width: 2,
+            height: 2,
+            ..Metrics::default()
+        };
+        let covered = glyph::padded_image(2, 2, &[0xFF; 4], 0);
+        rig.add(
+            &mut server,
+            set,
+            &[Upload {
+                id: full_width,
+                metrics: block,
+                image: &covered,
+            }],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the full-width replacement was refused"
+        );
+        rig.draw_with(
+            &mut server,
+            25,
+            set,
+            src,
+            dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 6,
+                dy: 4,
+                ids: vec![full_width],
+            }],
+        );
+        for (x, y) in [(6, 4), (7, 4), (6, 5), (7, 5)] {
+            ensure!(
+                rig.rgb(&mut server, window, x, y) == (255, 0, 0),
+                "{order:?} the replaced full-width glyph missed ({x},{y})"
+            );
+        }
+        rig.client.send_and_pump(
+            &mut server,
+            &glyph::free_glyphs(order, rig.major, set, &[full_width]),
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} FreeGlyphs of the full key answered"
+        );
+        let request = glyph::composite_glyphs(
+            order,
+            rig.major,
+            25,
+            glyph::OP_OVER,
+            src,
+            dst,
+            0,
+            set,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 9,
+                dy: 1,
+                ids: vec![full_width],
+            }],
+        );
+        rig.render_error(&mut server, &request, GLYPH_OFFSET, 25);
     }
     Ok(())
 }
@@ -970,6 +1113,22 @@ pub fn glyph_minors__follow_negotiation_and_report_bad_request() -> Result<(), S
                     &[],
                 ),
             ),
+            (
+                25,
+                glyph::composite_glyphs(
+                    order,
+                    rig.major,
+                    25,
+                    glyph::OP_OVER,
+                    src,
+                    dst,
+                    0,
+                    set,
+                    0,
+                    0,
+                    &[],
+                ),
+            ),
         ];
         for (minor, request) in unnegotiated {
             let error = rig.error(&mut server, &request);
@@ -1125,12 +1284,45 @@ pub fn glyph_minors__follow_negotiation_and_report_bad_request() -> Result<(), S
         );
         rig.render_error(&mut server, &request, GLYPH_OFFSET, 24);
 
+        // 0.11 admits the 32-bit width as well; both version gates leave the
+        // same full-width key drawable.
+        rig.negotiate(&mut server, 11);
+        let full_width = 0x0800_010a;
+        rig.add(
+            &mut server,
+            wide_set,
+            &[Upload {
+                id: full_width,
+                metrics: dot,
+                image: &dot_image,
+            }],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the 32-bit upload was refused"
+        );
+        rig.draw_with(
+            &mut server,
+            25,
+            wide_set,
+            src,
+            dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 1,
+                dy: 1,
+                ids: vec![full_width],
+            }],
+        );
+        let painted = rig.rgb(&mut server, window, 1, 1);
+        ensure!(
+            painted == (255, 0, 0),
+            "{order:?} the 0.11 32-bit draw left {painted:?}"
+        );
         // Well-framed excluded glyph minors stay outside the request set.
-        for (minor, body) in [
-            (18u16, vec![0u8; 8]),
-            (21, vec![0u8; 8]),
-            (25, vec![0u8; 24]),
-        ] {
+        for (minor, body) in [(18u16, vec![0u8; 8]), (21, vec![0u8; 8])] {
             let request = glyph::frame(order, rig.major, minor as u8, &body);
             let error = rig.error(&mut server, &request);
             ensure!(
@@ -1143,15 +1335,18 @@ pub fn glyph_minors__follow_negotiation_and_report_bad_request() -> Result<(), S
     }
 
     for order in ORDERS {
-        combined_profile__serves_both_minor_23_requests(order)?;
+        combined_profile__serves_glyph_composition_and_cursor_requests(order)?;
     }
     incomplete_render_sets__are_refused()?;
     Ok(())
 }
 
 /// TC-327: one `render,xfixes_damage` instance discovers exactly its names
-/// and serves both minor 23 requests; dropping `render` hides RENDER.
-fn combined_profile__serves_both_minor_23_requests(order: Order) -> Result<(), String> {
+/// and serves glyph composition and cursor naming; dropping `render` hides
+/// RENDER.
+fn combined_profile__serves_glyph_composition_and_cursor_requests(
+    order: Order,
+) -> Result<(), String> {
     let mut server = server_with_extensions(ENABLED_RENDER | ENABLED_XFIXES_DAMAGE);
     let mut client = Client::connect(&mut server, order);
     // The selected names appear in bytewise order, exactly.
@@ -1271,6 +1466,41 @@ fn combined_profile__serves_both_minor_23_requests(order: Order) -> Result<(), S
         "{order:?} the combined profile drew {:?}",
         render::rgb(pixel)
     );
+    // RENDER 25 composes full-width glyph IDs on the same instance.
+    client.send_and_pump(
+        &mut server,
+        &glyph::composite_glyphs(
+            order,
+            render_major,
+            25,
+            glyph::OP_OVER,
+            src,
+            dst,
+            0,
+            set,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 2,
+                dy: 1,
+                ids: vec![1],
+            }],
+        ),
+    );
+    ensure!(
+        !client.has_pending(),
+        "{order:?} the combined profile refused a 32-bit glyph draw"
+    );
+    let pixel = client.roundtrip(
+        &mut server,
+        &core_wire::get_image(order, 2, window, 2, 1, 1, 1, u32::MAX),
+    );
+    let pixel = render::zpixmap_pixel(&core_wire::parse_image(order, &pixel), 1, 0, 0);
+    ensure!(
+        render::rgb(pixel) == (255, 0, 0),
+        "{order:?} the combined profile drew 32-bit {:?}",
+        render::rgb(pixel)
+    );
 
     // XFIXES 23 names a live cursor on the same instance.
     let (xfixes_major, _event, _error) =
@@ -1331,7 +1561,7 @@ fn combined_profile__serves_both_minor_23_requests(order: Order) -> Result<(), S
 /// TC-327: a RENDER set missing one glyph handler is incomplete, so the
 /// selection produces no instance (C-33).
 fn incomplete_render_sets__are_refused() -> Result<(), String> {
-    for minor in [17u8, 19, 20, 22, 23, 24] {
+    for minor in [17u8, 19, 20, 22, 23, 24, 25] {
         // Start from the product selection, drop one glyph handler and take
         // the same creation path the ABI uses: registry then instance.
         let mut descriptors = xserver_core::profile::select(ENABLED_RENDER)
@@ -2176,6 +2406,376 @@ pub fn glyph_composition__aligns_the_pen_and_clips() -> Result<(), String> {
                 event[0]
             );
         }
+
+        // `CompositeGlyphs32` keeps the 28-byte header and the 8-byte element
+        // prefix. Two elements hold two and five CARD32 IDs; with advances
+        // (1,0) and both deltas (1,0) the seven glyphs sit at x 1,2 and 4..8.
+        // Source alignment stays on the first delta, so x=2,4,6,8 sample the
+        // odd (blue) source pixels and x=5,7 sample the even (red) ones. The
+        // zero-coverage alias 0x0000010a catches a truncated high key.
+        let oracle_pixmap = rig.client.xid(130);
+        let oracle_gc = rig.client.xid(131);
+        rig.pixmap(&mut server, 24, oracle_pixmap, 10, 1);
+        let alternating: Vec<u32> = (0..10)
+            .map(|x| if x % 2 == 0 { 0x00FF_0000 } else { 0x0000_00FF })
+            .collect();
+        rig.fill_pixmap(&mut server, oracle_pixmap, oracle_gc, 10, 1, &alternating);
+        let oracle_src = rig.client.xid(132);
+        rig.picture(
+            &mut server,
+            oracle_src,
+            oracle_pixmap,
+            render::FORMAT_XRGB24,
+        );
+        let wide_set = rig.client.xid(133);
+        rig.create_set(&mut server, wide_set, glyph::FORMAT_A8);
+        let one_pixel = Metrics {
+            width: 1,
+            height: 1,
+            x_off: 1,
+            ..Metrics::default()
+        };
+        let opaque32 = glyph::padded_image(1, 1, &[0xFF], 0);
+        let zero32 = glyph::padded_image(1, 1, &[0], 0);
+        let full_width = 0x0800_010a;
+        let first = [0x0800_0001u32, 0x0800_0002];
+        let second = [
+            0x0800_0003u32,
+            full_width,
+            0x0800_0004,
+            0x0800_0005,
+            0x0800_0006,
+        ];
+        let mut uploads: Vec<Upload<'_>> = Vec::new();
+        for id in first.iter().chain(second.iter()) {
+            uploads.push(Upload {
+                id: *id,
+                metrics: one_pixel,
+                image: &opaque32,
+            });
+        }
+        uploads.push(Upload {
+            id: 0x0000_010a,
+            metrics: one_pixel,
+            image: &zero32,
+        });
+        let overlap = Metrics {
+            width: 1,
+            height: 1,
+            ..Metrics::default()
+        };
+        let faint32 = glyph::padded_image(1, 1, &[0x80], 0);
+        uploads.push(Upload {
+            id: 0x0800_0080,
+            metrics: overlap,
+            image: &faint32,
+        });
+        rig.add(&mut server, wide_set, &uploads);
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the 32-bit composition upload was refused"
+        );
+
+        let oracle_window = rig.window(&mut server, 10, 1, 137);
+        let oracle_dst = rig.client.xid(138);
+        rig.picture(
+            &mut server,
+            oracle_dst,
+            oracle_window,
+            render::FORMAT_XRGB24,
+        );
+        let oracle_monitor = rig.client.xid(142);
+        rig.client.send_and_pump(
+            &mut server,
+            &crate::xfixes_damage_wire::damage_create(
+                order,
+                damage_major,
+                oracle_monitor,
+                oracle_window,
+                0,
+            ),
+        );
+        rig.drain();
+        rig.frames(&mut server);
+
+        rig.clip(&mut server, oracle_dst, &[(2, 0, 7, 1)]);
+        rig.frames(&mut server);
+        rig.draw_with(
+            &mut server,
+            25,
+            wide_set,
+            oracle_src,
+            oracle_dst,
+            0,
+            0,
+            0,
+            &[
+                Element::Glyphs32 {
+                    dx: 1,
+                    dy: 0,
+                    ids: first.to_vec(),
+                },
+                Element::Glyphs32 {
+                    dx: 1,
+                    dy: 0,
+                    ids: second.to_vec(),
+                },
+            ],
+        );
+        for (x, expected) in [
+            (2, (0, 0, 255)),
+            (3, (0, 0, 0)),
+            (4, (0, 0, 255)),
+            (5, (255, 0, 0)),
+            (6, (0, 0, 255)),
+            (7, (255, 0, 0)),
+            (8, (0, 0, 255)),
+            (9, (0, 0, 0)),
+        ] {
+            let actual = rig.rgb(&mut server, oracle_window, x, 0);
+            ensure!(
+                actual == expected,
+                "{order:?} the 32-bit draw left {actual:?} at x={x}, want {expected:?}"
+            );
+        }
+        ensure!(
+            rig.rgb(&mut server, oracle_window, 0, 0) == (0, 0, 0),
+            "{order:?} the clipped first element wrote at x=0"
+        );
+        ensure!(
+            rig.rgb(&mut server, oracle_window, 1, 0) == (0, 0, 0),
+            "{order:?} the clipped first element wrote at x=1"
+        );
+        let mut reported_damage = false;
+        while rig.client.has_pending() {
+            let event = rig.client.next_event();
+            ensure!(
+                event[0] == damage_event,
+                "{order:?} the 32-bit draw reported type {} not {damage_event}",
+                event[0]
+            );
+            let note = crate::xfixes_damage_wire::parse_damage_event(order, &event);
+            ensure!(
+                note.drawable == oracle_window,
+                "{order:?} the 32-bit draw reported X damage for {:#x}",
+                note.drawable
+            );
+            ensure!(
+                note.area.x as i32 >= 2 && (note.area.x as i32 + note.area.width as i32) <= 9,
+                "{order:?} the clipped 32-bit draw reported X damage outside the clip at {:?}",
+                note.area
+            );
+            reported_damage = true;
+        }
+        ensure!(
+            reported_damage,
+            "{order:?} the 32-bit draw reported no X DAMAGE"
+        );
+        let (frame_width, frame_height, frame_pixels, damage) = rig
+            .live_frame(&mut server)
+            .ok_or_else(|| format!("{order:?} the 32-bit draw published no frame"))?;
+        ensure!(
+            frame_width == 10 && frame_height == 1,
+            "{order:?} the 32-bit live frame is {frame_width}x{frame_height}"
+        );
+        let readback = rig.image(&mut server, oracle_window, 10, 1);
+        ensure!(
+            frame_pixels == readback,
+            "{order:?} the 32-bit live frame differs from the X read-back"
+        );
+        ensure!(
+            damage_covers(&damage, 2, 0)
+                && damage_covers(&damage, 8, 0)
+                && !damage_covers(&damage, 1, 0),
+            "{order:?} the 32-bit frame damage {damage:?} misses a written pixel"
+        );
+
+        // The two mask modes use the same saturated coverage oracle on a
+        // fresh black destination.
+        let overlap_pixmap = rig.client.xid(139);
+        let overlap_gc = rig.client.xid(140);
+        rig.pixmap(&mut server, 24, overlap_pixmap, 10, 5);
+        rig.fill_pixmap(
+            &mut server,
+            overlap_pixmap,
+            overlap_gc,
+            10,
+            5,
+            &vec![0u32; 50],
+        );
+        let overlap_dst = rig.client.xid(141);
+        rig.picture(
+            &mut server,
+            overlap_dst,
+            overlap_pixmap,
+            render::FORMAT_XRGB24,
+        );
+        rig.draw_with(
+            &mut server,
+            25,
+            wide_set,
+            solid,
+            overlap_dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 0,
+                dy: 2,
+                ids: vec![0x0800_0080, 0x0800_0080],
+            }],
+        );
+        let sequential = rig.rgb(&mut server, overlap_pixmap, 0, 2);
+        ensure!(
+            sequential == (192, 0, 0),
+            "{order:?} the 32-bit sequential overlap is {sequential:?}"
+        );
+        rig.draw_with(
+            &mut server,
+            25,
+            wide_set,
+            solid,
+            overlap_dst,
+            render::FORMAT_A8,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 4,
+                dy: 2,
+                ids: vec![0x0800_0080, 0x0800_0080],
+            }],
+        );
+        let saturated = rig.rgb(&mut server, overlap_pixmap, 4, 2);
+        ensure!(
+            saturated == (255, 0, 0),
+            "{order:?} the 32-bit saturated overlap is {saturated:?}"
+        );
+
+        let oracle_monitor = rig.client.xid(142);
+        rig.client.send_and_pump(
+            &mut server,
+            &crate::xfixes_damage_wire::damage_create(
+                order,
+                damage_major,
+                oracle_monitor,
+                oracle_window,
+                0,
+            ),
+        );
+        // A zero-count element advances the request sequence and the pen but
+        // writes nothing and reports nothing.
+        rig.drain();
+        rig.frames(&mut server);
+        let before = rig.image(&mut server, oracle_window, 10, 1);
+        let before_reply = rig
+            .client
+            .roundtrip(&mut server, &get_input_focus_request(order));
+        ensure!(
+            before_reply[0] == 1,
+            "{order:?} the pre-zero-count reply was not a reply"
+        );
+        let before_reply_sequence = order.u16(&before_reply[2..4]);
+        rig.draw_with(
+            &mut server,
+            25,
+            wide_set,
+            solid,
+            oracle_dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 2,
+                dy: 0,
+                ids: Vec::new(),
+            }],
+        );
+        let after_reply = rig
+            .client
+            .roundtrip(&mut server, &get_input_focus_request(order));
+        ensure!(
+            after_reply[0] == 1,
+            "{order:?} the post-zero-count reply was not a reply"
+        );
+        let after_reply_sequence = order.u16(&after_reply[2..4]);
+        ensure!(
+            after_reply_sequence == before_reply_sequence.wrapping_add(2),
+            "{order:?} the server advanced from {before_reply_sequence} to {after_reply_sequence} instead of +2 for the zero-count request"
+        );
+        let after = rig.image(&mut server, oracle_window, 10, 1);
+        ensure!(
+            after == before,
+            "{order:?} the zero-count element wrote pixels"
+        );
+        let reported = rig.frames(&mut server);
+        ensure!(
+            reported.is_empty(),
+            "{order:?} the zero-count element reported host damage {reported:?}"
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the zero-count element reported X DAMAGE"
+        );
+        rig.recovered(&mut server)?;
+
+        // A zero-count element before a one-pixel glyph shifts it exactly two
+        // pixels from the initial pen.
+        let zero_pixmap = rig.client.xid(134);
+        let zero_gc = rig.client.xid(135);
+        rig.pixmap(&mut server, 24, zero_pixmap, 10, 5);
+        rig.fill_pixmap(&mut server, zero_pixmap, zero_gc, 10, 5, &vec![0u32; 50]);
+        let zero_dst = rig.client.xid(136);
+        rig.picture(&mut server, zero_dst, zero_pixmap, render::FORMAT_XRGB24);
+        rig.draw_with(
+            &mut server,
+            25,
+            wide_set,
+            solid,
+            zero_dst,
+            0,
+            0,
+            0,
+            &[
+                Element::Glyphs32 {
+                    dx: 2,
+                    dy: 0,
+                    ids: Vec::new(),
+                },
+                Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![first[0]],
+                },
+            ],
+        );
+        ensure!(
+            rig.rgb(&mut server, zero_pixmap, 2, 0) == (255, 0, 0),
+            "{order:?} the zero-count delta did not move the following glyph"
+        );
+        ensure!(
+            rig.rgb(&mut server, zero_pixmap, 0, 0) == (0, 0, 0),
+            "{order:?} the zero-count element drew at the initial pen"
+        );
+
+        // An empty element stream is a validated no-op.
+        rig.drain();
+        rig.frames(&mut server);
+        let before = rig.image(&mut server, oracle_window, 10, 1);
+        rig.draw_with(&mut server, 25, wide_set, solid, oracle_dst, 0, 0, 0, &[]);
+        let after = rig.image(&mut server, oracle_window, 10, 1);
+        ensure!(
+            after == before,
+            "{order:?} an empty 32-bit stream wrote pixels"
+        );
+        let reported = rig.frames(&mut server);
+        ensure!(
+            reported.is_empty(),
+            "{order:?} an empty 32-bit stream reported damage {reported:?}"
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} an empty 32-bit stream reported X DAMAGE"
+        );
     }
     Ok(())
 }
@@ -2323,6 +2923,250 @@ pub fn glyph_work_budget__refuses_before_the_first_write() -> Result<(), String>
                 event[0] == damage_event,
                 "{order:?} the within-bound {label} retry reported type {}",
                 event[0]
+            );
+        }
+        rig.drain();
+        rig.frames(&mut server);
+
+        // The same refusal and recovery hold for the 32-bit width: work and
+        // scratch are reserved before the first write (C-25, C-210).
+        for (mask, copies, label) in [
+            (render::FORMAT_A8, 100u8, "A8 work 32-bit"),
+            (0, 25u8, "None samples plus coverage 32-bit"),
+        ] {
+            let before = rig.image(&mut server, window, 8, 8);
+            let heavy = glyph::composite_glyphs(
+                order,
+                rig.major,
+                25,
+                glyph::OP_OVER,
+                src,
+                dst,
+                mask,
+                set,
+                0,
+                0,
+                &[Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![1u32; copies as usize],
+                }],
+            );
+            rig.client.send_and_pump(&mut server, &heavy);
+            ensure!(
+                rig.client.has_pending(),
+                "{order:?} the {label} draw was not refused"
+            );
+            let error = rig.take_error();
+            ensure!(
+                error.code == ERROR_BAD_ALLOC && error.minor == 25,
+                "{order:?} the {label} draw answered code {} minor {}",
+                error.code,
+                error.minor
+            );
+            let after = rig.image(&mut server, window, 8, 8);
+            ensure!(
+                after == before,
+                "{order:?} the refused {label} draw wrote pixels"
+            );
+            let reported = rig.frames(&mut server);
+            ensure!(
+                reported.is_empty(),
+                "{order:?} the refused {label} draw reported host damage {reported:?}"
+            );
+            ensure!(
+                !rig.client.has_pending(),
+                "{order:?} the refused {label} draw reported X DAMAGE"
+            );
+            rig.recovered(&mut server)?;
+        }
+
+        for (mask, copies, label) in [
+            (render::FORMAT_A8, 20u8, "A8 32-bit"),
+            (0, 20u8, "None 32-bit"),
+        ] {
+            rig.draw_with(
+                &mut server,
+                25,
+                set,
+                src,
+                dst,
+                mask,
+                0,
+                0,
+                &[Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![1u32; copies as usize],
+                }],
+            );
+            let painted = rig.rgb(&mut server, window, 0, 0);
+            ensure!(
+                painted == (255, 0, 0),
+                "{order:?} the within-bound {label} retry drew {painted:?}"
+            );
+            let event = rig.client.next_event();
+            ensure!(
+                event[0] == damage_event,
+                "{order:?} the within-bound {label} retry reported type {}",
+                event[0]
+            );
+        }
+
+        // C-25 resource pressure: a large glyph consumes the remaining
+        // retained byte bound, so a minor-25 draw is refused `BadAlloc`.
+        // Freeing that glyph returns the credit needed to upload a drawable
+        // glyph, and the same connection then draws and reports DAMAGE.
+        rig.drain();
+        rig.frames(&mut server);
+        let big_id = 0x100u32;
+        let big_metrics = Metrics {
+            width: 64,
+            height: 54,
+            ..Metrics::default()
+        };
+        let big_coverage = vec![0xFFu8; 64 * 54];
+        let big_image = glyph::padded_image(64, 54, &big_coverage, 0);
+        rig.add(
+            &mut server,
+            set,
+            &[Upload {
+                id: big_id,
+                metrics: big_metrics,
+                image: &big_image,
+            }],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the large glyph upload was refused"
+        );
+        for mask in [render::FORMAT_A8, 0] {
+            let before = rig.image(&mut server, window, 8, 8);
+            rig.draw_with(
+                &mut server,
+                25,
+                set,
+                src,
+                dst,
+                mask,
+                0,
+                0,
+                &[Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![big_id],
+                }],
+            );
+            ensure!(
+                rig.client.has_pending(),
+                "{order:?} the large-glyph {mask} draw was not refused"
+            );
+            let error = rig.take_error();
+            ensure!(
+                error.code == ERROR_BAD_ALLOC && error.minor == 25,
+                "{order:?} the large-glyph {mask} draw answered code {} minor {}",
+                error.code,
+                error.minor
+            );
+            let after = rig.image(&mut server, window, 8, 8);
+            ensure!(
+                after == before,
+                "{order:?} the refused large-glyph {mask} draw wrote pixels"
+            );
+            let reported = rig.frames(&mut server);
+            ensure!(
+                reported.is_empty(),
+                "{order:?} the refused large-glyph {mask} draw reported host damage {reported:?}"
+            );
+            ensure!(
+                !rig.client.has_pending(),
+                "{order:?} the refused large-glyph {mask} draw reported X DAMAGE"
+            );
+            rig.recovered(&mut server)?;
+        }
+
+        rig.client.send_and_pump(
+            &mut server,
+            &glyph::free_glyphs(order, rig.major, set, &[big_id]),
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} FreeGlyphs of the large glyph answered"
+        );
+        let medium_id = 0x101u32;
+        let medium_metrics = Metrics {
+            width: 16,
+            height: 8,
+            ..Metrics::default()
+        };
+        let medium_coverage = vec![0xFFu8; 16 * 8];
+        let medium_image = glyph::padded_image(16, 8, &medium_coverage, 0);
+        rig.add(
+            &mut server,
+            set,
+            &[Upload {
+                id: medium_id,
+                metrics: medium_metrics,
+                image: &medium_image,
+            }],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the post-release glyph upload was refused"
+        );
+        for mask in [render::FORMAT_A8, 0] {
+            rig.client.send_and_pump(
+                &mut server,
+                &render::fill_rectangles(
+                    order,
+                    rig.major,
+                    render::OP_SRC,
+                    dst,
+                    BLACK,
+                    &[(0, 0, 8, 8)],
+                ),
+            );
+            rig.drain();
+            rig.frames(&mut server);
+            ensure!(
+                rig.rgb(&mut server, window, 0, 0) == (0, 0, 0),
+                "{order:?} the clear before the {mask} retry did not restore black"
+            );
+            rig.draw_with(
+                &mut server,
+                25,
+                set,
+                src,
+                dst,
+                mask,
+                0,
+                0,
+                &[Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![medium_id],
+                }],
+            );
+            let painted = rig.rgb(&mut server, window, 0, 0);
+            ensure!(
+                painted == (255, 0, 0),
+                "{order:?} the {mask} post-release retry drew {painted:?}"
+            );
+            ensure!(
+                rig.client.has_pending(),
+                "{order:?} the {mask} post-release retry reported no X DAMAGE"
+            );
+            let event = rig.client.next_event();
+            ensure!(
+                event[0] == damage_event,
+                "{order:?} the {mask} post-release retry reported type {}",
+                event[0]
+            );
+            let frames = rig.frames(&mut server);
+            let flat: Vec<_> = frames.into_iter().flatten().collect();
+            ensure!(
+                damage_covers(&flat, 0, 0) && damage_covers(&flat, 7, 7),
+                "{order:?} the {mask} post-release frame damage {flat:?} misses a written pixel"
             );
         }
     }
@@ -2840,6 +3684,774 @@ pub fn glyph_errors__classify_without_state_change() -> Result<(), String> {
         ensure!(
             survived == (255, 0, 0),
             "{order:?} the accepted glyph is {survived:?}"
+        );
+    }
+    Ok(())
+}
+
+/// TC-327 / AC-211: the 32-bit glyph minor follows the same negotiation gate
+/// as 23/24, and full-width keys draw after 0.0 and 0.11.
+pub fn glyphs32__follow_negotiation_and_draw_full_width_keys() -> Result<(), String> {
+    for order in ORDERS {
+        let mut server = glyph_server();
+        let mut rig = Rig::new(&mut server, order);
+        let set = rig.client.xid(150);
+        let src = rig.client.xid(151);
+        let dst = rig.client.xid(152);
+        let request = glyph::composite_glyphs(
+            order,
+            rig.major,
+            25,
+            glyph::OP_OVER,
+            src,
+            dst,
+            0,
+            set,
+            0,
+            0,
+            &[],
+        );
+        let error = rig.error(&mut server, &request);
+        ensure!(
+            error.code == ERROR_BAD_REQUEST && error.minor == 25 && error.major == rig.major,
+            "{order:?} minor 25 before negotiation answered code {} minor {}",
+            error.code,
+            error.minor
+        );
+
+        rig.negotiate(&mut server, 0);
+        let window = rig.window(&mut server, 4, 2, 153);
+        rig.picture(&mut server, dst, window, render::FORMAT_XRGB24);
+        rig.solid(&mut server, src, RED);
+        rig.create_set(&mut server, set, glyph::FORMAT_A8);
+        let dot = Metrics {
+            width: 1,
+            height: 1,
+            ..Metrics::default()
+        };
+        let opaque = glyph::padded_image(1, 1, &[0xFF], 0);
+        let full_width = 0x0800_010a;
+        rig.add(
+            &mut server,
+            set,
+            &[Upload {
+                id: full_width,
+                metrics: dot,
+                image: &opaque,
+            }],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the 32-bit upload was refused"
+        );
+        rig.draw_with(
+            &mut server,
+            25,
+            set,
+            src,
+            dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 1,
+                dy: 0,
+                ids: vec![full_width],
+            }],
+        );
+        let painted = rig.rgb(&mut server, window, 1, 0);
+        ensure!(
+            painted == (255, 0, 0),
+            "{order:?} the 0.0 32-bit draw left {painted:?}"
+        );
+
+        rig.negotiate(&mut server, 11);
+        rig.draw_with(
+            &mut server,
+            25,
+            set,
+            src,
+            dst,
+            0,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 2,
+                dy: 1,
+                ids: vec![full_width],
+            }],
+        );
+        let painted = rig.rgb(&mut server, window, 2, 1);
+        ensure!(
+            painted == (255, 0, 0),
+            "{order:?} the 0.11 32-bit draw left {painted:?}"
+        );
+    }
+    Ok(())
+}
+
+/// One rejected minor-25 request: full envelope, unchanged pixels, damage and
+/// events, recovery reply, then a successful draw and reply on the same
+/// connection (C-6, C-210, TC-329).
+#[allow(clippy::too_many_arguments)]
+fn expect_glyphs32_error(
+    rig: &mut Rig,
+    server: &mut Server,
+    request: &[u8],
+    code: u8,
+    bad_value: Option<u32>,
+    watched: u32,
+    scratch: (u32, u32),
+    solid: u32,
+    set: u32,
+    glyph: u32,
+) -> Result<(), String> {
+    let order = rig.client.order;
+    let before = rig.image(server, watched, 6, 4);
+    rig.frames(server);
+    while rig.client.has_pending() {
+        let _ = rig.client.next_event();
+    }
+    let error = rig.error(server, request);
+    ensure!(
+        error.code == code && error.minor == u16::from(request[1]),
+        "{order:?} minor {} answered code {} not {code}",
+        request[1],
+        error.code
+    );
+    if let Some(value) = bad_value {
+        ensure!(
+            error.bad_value == value,
+            "{order:?} minor {} reported {:#x} not {value:#x}",
+            request[1],
+            error.bad_value
+        );
+    }
+    let after = rig.image(server, watched, 6, 4);
+    ensure!(
+        after == before,
+        "{order:?} the rejected minor {} request wrote pixels",
+        request[1]
+    );
+    let reported = rig.frames(server);
+    ensure!(
+        reported.is_empty(),
+        "{order:?} the rejected minor {} request reported host damage {reported:?}",
+        request[1]
+    );
+    ensure!(
+        !rig.client.has_pending(),
+        "{order:?} the rejected minor {} request reported X DAMAGE",
+        request[1]
+    );
+    // Reset the recovery target so each retry starts from a known black
+    // pixel; the same Picture and glyph then prove this draw changed it
+    // (C-6, C-210).
+    rig.client.send_and_pump(
+        server,
+        &render::fill_rectangles(
+            order,
+            rig.major,
+            render::OP_SRC,
+            scratch.1,
+            BLACK,
+            &[(0, 0, 2, 2)],
+        ),
+    );
+    ensure!(
+        !rig.client.has_pending(),
+        "{order:?} the recovery clear after minor {} answered",
+        request[1]
+    );
+    let cleared = rig.rgb(server, scratch.0, 0, 0);
+    ensure!(
+        cleared == (0, 0, 0),
+        "{order:?} the recovery clear after minor {} left {cleared:?}",
+        request[1]
+    );
+    rig.frames(server);
+    rig.draw_with(
+        server,
+        25,
+        set,
+        solid,
+        scratch.1,
+        0,
+        0,
+        0,
+        &[Element::Glyphs32 {
+            dx: 0,
+            dy: 0,
+            ids: vec![glyph],
+        }],
+    );
+    let painted = rig.rgb(server, scratch.0, 0, 0);
+    ensure!(
+        painted == (255, 0, 0),
+        "{order:?} the recovery draw after minor {} left {painted:?}",
+        request[1]
+    );
+    let frames = rig.frames(server);
+    let flat: Vec<_> = frames.into_iter().flatten().collect();
+    ensure!(
+        damage_covers(&flat, 0, 0),
+        "{order:?} the recovery draw after minor {} reported no damage {flat:?}",
+        request[1]
+    );
+    Ok(())
+}
+
+/// TC-329 / AC-212 (and the TC-349 excluded-operator check): every C-210
+/// ordered rejection for minor 25 keeps state unchanged on the connection.
+pub fn glyphs32__classify_errors_in_order_without_state_change() -> Result<(), String> {
+    for order in ORDERS {
+        let mut server = glyph_server_framed();
+        // Framing is validated before negotiation, so malformed 25 frames are
+        // `BadLength` on a connection that never negotiated.
+        let mut unnegotiated = Rig::new(&mut server, order);
+        let major = unnegotiated.major;
+        let malformed = glyph::frame(order, major, 25, &[0u8; 4]);
+        let error = unnegotiated.error(&mut server, &malformed);
+        ensure!(
+            error.code == ERROR_BAD_LENGTH && error.minor == 25,
+            "{order:?} unnegotiated malformed 25 answered {}",
+            error.code
+        );
+        let id_list = glyph::composite_glyphs(
+            order,
+            major,
+            25,
+            glyph::OP_OVER,
+            1,
+            2,
+            0,
+            3,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 0,
+                dy: 0,
+                ids: vec![1, 2],
+            }],
+        );
+        let short_id = glyph::drop_units(order, &id_list, 1);
+        let error = unnegotiated.error(&mut server, &short_id);
+        ensure!(
+            error.code == ERROR_BAD_LENGTH && error.minor == 25,
+            "{order:?} unnegotiated short final ID answered {}",
+            error.code
+        );
+        let switching = glyph::composite_glyphs(
+            order,
+            major,
+            25,
+            glyph::OP_OVER,
+            1,
+            2,
+            0,
+            3,
+            0,
+            0,
+            &[Element::Switch(0x0800_0020)],
+        );
+        let short_switch = glyph::drop_units(order, &switching, 1);
+        let error = unnegotiated.error(&mut server, &short_switch);
+        ensure!(
+            error.code == ERROR_BAD_LENGTH && error.minor == 25,
+            "{order:?} unnegotiated short switch answered {}",
+            error.code
+        );
+
+        let mut rig = Rig::new(&mut server, order);
+        rig.negotiate(&mut server, 11);
+        let major = rig.major;
+        let base = rig.error_base;
+        let window = rig.window(&mut server, 6, 4, 160);
+        let dst = rig.client.xid(161);
+        rig.picture(&mut server, dst, window, render::FORMAT_XRGB24);
+        let src = rig.client.xid(162);
+        rig.solid(&mut server, src, RED);
+        let solid_dst = rig.client.xid(163);
+        rig.solid(&mut server, solid_dst, BLACK);
+        let set = rig.client.xid(164);
+        rig.create_set(&mut server, set, glyph::FORMAT_A8);
+        let dot = Metrics {
+            width: 1,
+            height: 1,
+            ..Metrics::default()
+        };
+        let opaque = glyph::padded_image(1, 1, &[0xFF], 0);
+        let transparent = glyph::padded_image(1, 1, &[0], 0);
+        rig.add(
+            &mut server,
+            set,
+            &[
+                Upload {
+                    id: 1,
+                    metrics: dot,
+                    image: &opaque,
+                },
+                Upload {
+                    id: 0x0000_010a,
+                    metrics: dot,
+                    image: &transparent,
+                },
+            ],
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the setup upload was refused"
+        );
+        let gradient = rig.client.xid(165);
+        rig.gradient(&mut server, gradient);
+        let scratch_window = rig.window(&mut server, 2, 2, 166);
+        let scratch_dst = rig.client.xid(167);
+        rig.picture(
+            &mut server,
+            scratch_dst,
+            scratch_window,
+            render::FORMAT_XRGB24,
+        );
+        let (damage_major, _damage_event, _error) =
+            crate::session::extension_identity(&mut rig.client, &mut server, order, b"DAMAGE")
+                .ok_or_else(|| format!("{order:?} DAMAGE was not discovered"))?;
+        rig.client.roundtrip(
+            &mut server,
+            &crate::xfixes_damage_wire::damage_query_version(order, damage_major, 1, 1),
+        );
+        let monitor = rig.client.xid(168);
+        rig.client.send_and_pump(
+            &mut server,
+            &crate::xfixes_damage_wire::damage_create(order, damage_major, monitor, window, 0),
+        );
+        rig.drain();
+        rig.frames(&mut server);
+
+        let mut other = Rig::new(&mut server, order);
+        other.negotiate(&mut server, 11);
+        let foreign_set = other.client.xid(20);
+        other.create_set(&mut server, foreign_set, glyph::FORMAT_A8);
+        ensure!(
+            !other.client.has_pending(),
+            "{order:?} the foreign set was refused"
+        );
+        let released = rig.client.xid(169);
+        rig.create_set(&mut server, released, glyph::FORMAT_A8);
+        rig.client
+            .send_and_pump(&mut server, &glyph::free_glyph_set(order, major, released));
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the released set answered"
+        );
+        // A caller-owned Picture over a freed pixmap remains valid, so it
+        // exercises the "other unsupported Picture form" error for minor 25
+        // while minor 23 keeps the historical BadDrawable result.
+        let retired_pixmap = rig.client.xid(171);
+        let retired_gc = rig.client.xid(172);
+        rig.pixmap(&mut server, 24, retired_pixmap, 4, 1);
+        rig.fill_pixmap(
+            &mut server,
+            retired_pixmap,
+            retired_gc,
+            4,
+            1,
+            &[0x0000_00FF; 4],
+        );
+        let retired_dst = rig.client.xid(173);
+        rig.picture(
+            &mut server,
+            retired_dst,
+            retired_pixmap,
+            render::FORMAT_XRGB24,
+        );
+        rig.client
+            .send_and_pump(&mut server, &core_wire::free_pixmap(order, retired_pixmap));
+        ensure!(!rig.client.has_pending(), "{order:?} FreePixmap answered");
+
+        let ghost = rig.client.xid(170);
+        let unknown_mask = 0x7FFF;
+        macro_rules! reject {
+            ($request:expr, $code:expr, $value:expr) => {{
+                expect_glyphs32_error(
+                    &mut rig,
+                    &mut server,
+                    &$request,
+                    $code,
+                    $value,
+                    window,
+                    (scratch_window, scratch_dst),
+                    src,
+                    set,
+                    1,
+                )?;
+            }};
+        }
+
+        // Mirror the retired Picture's retained pixels onto the live scratch
+        // window so the rejection can be checked for pixel preservation.
+        rig.client.send_and_pump(
+            &mut server,
+            &render::composite(
+                order,
+                major,
+                render::OP_SRC,
+                retired_dst,
+                0,
+                scratch_dst,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                2,
+                1,
+            ),
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the retired baseline composite answered"
+        );
+        ensure!(
+            rig.rgb(&mut server, scratch_window, 0, 0) == (0, 0, 255),
+            "{order:?} the retired destination did not start blue"
+        );
+        // Minor 23 keeps its historical BadDrawable result.
+        let legacy = glyph::composite_glyphs(
+            order,
+            major,
+            23,
+            glyph::OP_OVER,
+            src,
+            retired_dst,
+            0,
+            set,
+            0,
+            0,
+            &[Element::Glyphs8 {
+                dx: 0,
+                dy: 0,
+                ids: vec![1],
+            }],
+        );
+        let legacy_error = rig.error(&mut server, &legacy);
+        ensure!(
+            legacy_error.code == ERROR_BAD_DRAWABLE && legacy_error.bad_value == retired_dst,
+            "{order:?} minor 23 on a retired destination answered code {} value {:#x}",
+            legacy_error.code,
+            legacy_error.bad_value
+        );
+        // Minor 25 treats the retired Picture as another unsupported
+        // Picture form after the role checks (C-210).
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                retired_dst,
+                0,
+                set,
+                0,
+                0,
+                &[Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![1],
+                }],
+            ),
+            ERROR_BAD_IMPLEMENTATION,
+            Some(retired_dst)
+        );
+        rig.client.send_and_pump(
+            &mut server,
+            &render::composite(
+                order,
+                major,
+                render::OP_SRC,
+                retired_dst,
+                0,
+                scratch_dst,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                2,
+                1,
+            ),
+        );
+        ensure!(
+            !rig.client.has_pending(),
+            "{order:?} the retired readback composite answered"
+        );
+        ensure!(
+            rig.rgb(&mut server, scratch_window, 0, 0) == (0, 0, 255),
+            "{order:?} the rejected 25 request changed retired destination pixels"
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                99,
+                ghost,
+                ghost,
+                unknown_mask,
+                0,
+                0,
+                0,
+                &[]
+            ),
+            base + PICT_OP_OFFSET,
+            Some(99)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                ghost,
+                unknown_mask,
+                0,
+                0,
+                0,
+                &[]
+            ),
+            base + PICTURE_OFFSET,
+            Some(ghost)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                dst,
+                unknown_mask,
+                0,
+                0,
+                0,
+                &[]
+            ),
+            base + PICT_FORMAT_OFFSET,
+            Some(unknown_mask)
+        );
+        for target in [0, foreign_set, window, released] {
+            reject!(
+                glyph::composite_glyphs(
+                    order,
+                    major,
+                    25,
+                    glyph::OP_OVER,
+                    src,
+                    dst,
+                    0,
+                    target,
+                    0,
+                    0,
+                    &[]
+                ),
+                base + GLYPH_SET_OFFSET,
+                Some(target)
+            );
+        }
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                dst,
+                0,
+                0,
+                0,
+                0,
+                &[Element::Switch(0x0800_0020)]
+            ),
+            base + GLYPH_SET_OFFSET,
+            Some(0)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                gradient,
+                dst,
+                0,
+                set,
+                0,
+                0,
+                &[]
+            ),
+            ERROR_BAD_MATCH,
+            Some(gradient)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                gradient,
+                0,
+                set,
+                0,
+                0,
+                &[]
+            ),
+            ERROR_BAD_MATCH,
+            Some(gradient)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                solid_dst,
+                0,
+                set,
+                0,
+                0,
+                &[]
+            ),
+            ERROR_BAD_MATCH,
+            Some(solid_dst)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_DST,
+                src,
+                solid_dst,
+                render::FORMAT_XRGB24,
+                set,
+                0,
+                0,
+                &[Element::Switch(0x0800_0020)]
+            ),
+            ERROR_BAD_MATCH,
+            Some(solid_dst)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                solid_dst,
+                dst,
+                render::FORMAT_XRGB24,
+                set,
+                0,
+                0,
+                &[]
+            ),
+            ERROR_BAD_IMPLEMENTATION,
+            Some(render::FORMAT_XRGB24)
+        );
+        for op in [glyph::OP_DST, render::OP_ADD, OP_OUT_REVERSE] {
+            reject!(
+                glyph::composite_glyphs(order, major, 25, op, solid_dst, dst, 0, set, 0, 0, &[]),
+                ERROR_BAD_IMPLEMENTATION,
+                Some(u32::from(op))
+            );
+        }
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                solid_dst,
+                dst,
+                0,
+                set,
+                0,
+                0,
+                &[Element::Switch(0x0800_0020)]
+            ),
+            ERROR_BAD_IMPLEMENTATION,
+            Some(0x0800_0020)
+        );
+        reject!(
+            glyph::composite_glyphs(
+                order,
+                major,
+                25,
+                glyph::OP_OVER,
+                src,
+                dst,
+                0,
+                set,
+                0,
+                0,
+                &[Element::Glyphs32 {
+                    dx: 0,
+                    dy: 0,
+                    ids: vec![1, 0x0800_010a],
+                }]
+            ),
+            base + GLYPH_OFFSET,
+            Some(0x0800_010a)
+        );
+        let valid_ids = glyph::composite_glyphs(
+            order,
+            major,
+            25,
+            glyph::OP_OVER,
+            src,
+            dst,
+            0,
+            set,
+            0,
+            0,
+            &[Element::Glyphs32 {
+                dx: 0,
+                dy: 0,
+                ids: vec![1, 2],
+            }],
+        );
+        reject!(
+            glyph::drop_units(order, &valid_ids, 1),
+            ERROR_BAD_LENGTH,
+            None
+        );
+        let valid_switch = glyph::composite_glyphs(
+            order,
+            major,
+            25,
+            glyph::OP_OVER,
+            src,
+            dst,
+            0,
+            set,
+            0,
+            0,
+            &[Element::Switch(0x0800_0020)],
+        );
+        reject!(
+            glyph::drop_units(order, &valid_switch, 1),
+            ERROR_BAD_LENGTH,
+            None
+        );
+        reject!(
+            glyph::frame(order, major, 25, &[0u8; 4]),
+            ERROR_BAD_LENGTH,
+            None
         );
     }
     Ok(())

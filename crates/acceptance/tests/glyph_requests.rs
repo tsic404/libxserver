@@ -39,3 +39,15 @@ fn glyph_work_budget__refuses_before_the_first_write() -> Result<(), String> {
     // TC-329 / AC-212 work bound.
     acceptance::glyph_requests::glyph_work_budget__refuses_before_the_first_write()
 }
+
+#[test]
+fn glyphs32__follow_negotiation_and_draw_full_width_keys() -> Result<(), String> {
+    // TC-327 / AC-211.
+    acceptance::glyph_requests::glyphs32__follow_negotiation_and_draw_full_width_keys()
+}
+
+#[test]
+fn glyphs32__classify_errors_in_order_without_state_change() -> Result<(), String> {
+    // TC-329 / AC-212, TC-349 excluded glyph operators.
+    acceptance::glyph_requests::glyphs32__classify_errors_in_order_without_state_change()
+}

@@ -590,7 +590,7 @@ fn incomplete_glyph_handler__creation_reports_invalid_without_an_instance() {
     // The complete set creates, so each refusal names the stripped handler.
     let instance = create(&cfg).expect("the complete RENDER set creates");
     teardown(instance);
-    for minor in [17u8, 19, 20, 22, 23, 24] {
+    for minor in [17u8, 19, 20, 22, 23, 24, 25] {
         STRIPPED_RENDER_MINOR.with(|cell| cell.set(Some(minor)));
         let mut out = std::ptr::NonNull::<XsvInstance>::dangling().as_ptr();
         let code = xsv_create(&cfg, &mut out);
