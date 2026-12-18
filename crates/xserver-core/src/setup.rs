@@ -9,6 +9,16 @@ use xserver_wire::{ByteOrder, WireError, WireResult};
 pub const ROOT_WINDOW: u32 = 0x0000_0025;
 pub const ROOT_VISUAL: u32 = 0x0000_0021;
 pub const ROOT_COLORMAP: u32 = 0x0000_0020;
+/// The depth-32 TrueColor ARGB `InputOutput` Window Visual (X04): 8-bit
+/// channels with `alphaMask=0xff`, reported only on an `render_argb`
+/// instance.  Root windows keep the depth-24 `ROOT_VISUAL`.
+pub const ARGB_VISUAL: u32 = 0x0000_0022;
+
+/// Channel masks of `ARGB_VISUAL` (X04).
+pub const ARGB_VISUAL_RED_MASK: u32 = 0x00FF_0000;
+pub const ARGB_VISUAL_GREEN_MASK: u32 = 0x0000_FF00;
+pub const ARGB_VISUAL_BLUE_MASK: u32 = 0x0000_00FF;
+pub const ARGB_VISUAL_ALPHA_MASK: u32 = 0xFF00_0000;
 
 const SETUP_HEADER_BYTES: usize = 12;
 
@@ -83,6 +93,7 @@ pub fn success(
     width_mm: u16,
     height_mm: u16,
     max_request_units: u16,
+    argb_visual: bool,
 ) -> Vec<u8> {
     const VENDOR: &[u8] = b"libxserver";
     let mut body = Vec::with_capacity(200);
@@ -143,7 +154,7 @@ pub fn success(
     body.push(0); // backing stores
     body.push(0); // save unders
     body.push(24); // root depth
-    body.push(5); // allowed depths: 24 plus 1, 4, 8, 32 without visuals
+    body.push(5); // allowed depths: 24 plus 1, 4, 8, 32
                   // DEPTH: depth, pad, visuals count, four pad bytes.
     body.push(24);
     body.push(0);
@@ -159,8 +170,27 @@ pub fn success(
     push_u32(&mut body, 0x0000_00FF);
     body.extend_from_slice(&[0; 4]);
     // DEPTH records without visuals for the off-screen pixmap depths.
-    for depth in [1u8, 4, 8, 32] {
+    for depth in [1u8, 4, 8] {
         body.extend_from_slice(&[depth, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    // x11-modern-compatibility X04: depth 32 carries the ARGB Window Visual
+    // only when `render_argb` is selected; otherwise it stays pixmap storage
+    // with no visual.  The trailing word is the visual's alpha mask.
+    if argb_visual {
+        body.push(32);
+        body.push(0);
+        push_u16(&mut body, 1);
+        body.extend_from_slice(&[0; 4]);
+        push_u32(&mut body, ARGB_VISUAL);
+        body.push(4);
+        body.push(8);
+        push_u16(&mut body, 256);
+        push_u32(&mut body, ARGB_VISUAL_RED_MASK);
+        push_u32(&mut body, ARGB_VISUAL_GREEN_MASK);
+        push_u32(&mut body, ARGB_VISUAL_BLUE_MASK);
+        push_u32(&mut body, ARGB_VISUAL_ALPHA_MASK);
+    } else {
+        body.extend_from_slice(&[32, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     let units = (body.len() - 8) / 4;

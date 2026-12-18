@@ -34,7 +34,8 @@ pub const PROFILE_KNOWN: u64 = PROFILE_CORE_MODERN
 
 /// Profiles this artifact implements.  A selection naming any other known bit
 /// is refused instead of advertising an unimplemented capability.
-pub const PROFILE_SUPPORTED: u64 = PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH;
+pub const PROFILE_SUPPORTED: u64 =
+    PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH | PROFILE_RENDER_ARGB | PROFILE_SHM_FD;
 
 /// Admission for an ABI major 2 `enabled_profiles` selection.  Reserved bits
 /// and dependency gaps refuse the whole selection; no profile is implied.
@@ -49,6 +50,37 @@ pub fn admit_profiles(enabled: u64) -> Result<u64, ProfileError> {
         return Err(ProfileError::Unavailable("profile handlers"));
     }
     Ok(enabled)
+}
+
+/// Extensions a selected profile brings with it (X04).  An ABI major 2
+/// instance has no separate `enabled_extensions` field, so the profile itself
+/// admits the request sets it depends on: `render_argb` reuses RENDER, XFIXES,
+/// DAMAGE and SHAPE (C-38–C-45, C-62–C-83), and `shm_fd` adds the MIT-SHM FD
+/// minors to the SysV set.  An incomplete descriptor refuses the whole
+/// selection instead of advertising half of it (C-9, C-33).
+pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, ProfileError> {
+    let mut selected = Vec::new();
+    if profiles & PROFILE_RENDER_ARGB != 0 {
+        for descriptor in [
+            crate::registry::shape_extension(),
+            crate::registry::render_extension_x04(),
+            crate::registry::xfixes_extension(),
+            crate::registry::damage_extension(),
+        ] {
+            if !descriptor.is_complete() {
+                return Err(ProfileError::Unavailable("render_argb"));
+            }
+            selected.push(descriptor);
+        }
+    }
+    if profiles & PROFILE_SHM_FD != 0 {
+        let descriptor = crate::registry::shm_fd_extension();
+        if !descriptor.is_complete() {
+            return Err(ProfileError::Unavailable("shm_fd"));
+        }
+        selected.push(descriptor);
+    }
+    Ok(selected)
 }
 
 /// `enabled_extensions` bit for XC-MISC 1.1 (C-32).
@@ -348,8 +380,10 @@ mod tests {
             admit_profiles(1 << 31),
             Err(ProfileError::UnknownBits(1 << 31))
         );
+        assert!(admit_profiles(PROFILE_RENDER_ARGB).is_ok());
+        assert!(admit_profiles(PROFILE_SHM_FD).is_ok());
         assert_eq!(
-            admit_profiles(PROFILE_RENDER_ARGB),
+            admit_profiles(PROFILE_PRESENT_SOFTWARE),
             Err(ProfileError::Unavailable("profile handlers"))
         );
     }

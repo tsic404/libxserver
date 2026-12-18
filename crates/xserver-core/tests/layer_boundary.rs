@@ -21,7 +21,15 @@ fn capability_host_state__emits_only_host_notification_tags() {
         height: 16,
     };
     let surface = host
-        .register_surface(0x0100_0000, rect, 0, false, None)
+        .register_surface(
+            0x0100_0000,
+            rect,
+            0,
+            false,
+            None,
+            xserver_core::host::FRAME_FORMAT_BGRX8888,
+            1,
+        )
         .expect("surface identity");
 
     host.push_upsert(
@@ -38,7 +46,11 @@ fn capability_host_state__emits_only_host_notification_tags() {
     host.push_hide(surface);
     assert_eq!(host.pop_event().expect("hide").tag(), 1);
 
-    host.push_frame(surface, vec![0; 32 * 16 * 4], Vec::new());
+    host.push_frame(
+        surface,
+        std::sync::Arc::new(vec![0; 32 * 16 * 4]),
+        Vec::new(),
+    );
     assert_eq!(host.pop_event().expect("frame").tag(), 4);
 
     host.push_destroy(surface);

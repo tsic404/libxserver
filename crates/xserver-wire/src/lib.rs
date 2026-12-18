@@ -13,6 +13,7 @@ pub mod present;
 pub mod render_gradient;
 pub mod reply_stream;
 pub mod semantics;
+pub mod shm_fd;
 pub mod writer;
 pub mod xi2;
 

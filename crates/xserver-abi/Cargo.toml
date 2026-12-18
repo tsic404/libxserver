@@ -7,7 +7,7 @@ description = "C ABI for embedding libxserver in a compositor (G3)"
 
 [lib]
 name = "xserver"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 xserver-core = { path = "../xserver-core" }

@@ -415,13 +415,14 @@ pub fn fill_arcs<P, F, A>(
     gc: &Gc,
     arcs: &[A],
     covered: F,
+    mask: u32,
 ) -> usize
 where
     P: PixelStore + ?Sized,
     F: Fn(i32, i32) -> bool,
     A: ArcGeometry,
 {
-    let plane = gc.plane_mask & PIXEL_MASK;
+    let plane = gc.plane_mask & mask;
     let source = gc.foreground & plane;
     let mut written = 0usize;
     for arc in arcs {
@@ -440,12 +441,9 @@ where
                 continue;
             }
             let index = py as usize * drawable_width as usize + px as usize;
-            let destination = pixels.pixel(index) & PIXEL_MASK;
-            let result = gx(gc.function, source, destination) & PIXEL_MASK;
-            pixels.set_pixel(
-                index,
-                (result & plane) | (destination & !plane & PIXEL_MASK),
-            );
+            let destination = pixels.pixel(index) & mask;
+            let result = gx(gc.function, source, destination) & mask;
+            pixels.set_pixel(index, (result & plane) | (destination & !plane & mask));
             written += 1;
         }
     }

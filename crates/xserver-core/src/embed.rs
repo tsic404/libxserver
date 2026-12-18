@@ -5,6 +5,7 @@
 //! machine and G2 session drive unchanged.  The store is inert unless the
 //! instance was created in embedded mode.
 
+use std::sync::Arc;
 use xserver_wire::generated::core::{
     decode_get_input_focus_request, decode_get_keyboard_mapping_request,
     decode_get_modifier_mapping_request, decode_get_pointer_mapping_request,
@@ -17,6 +18,7 @@ use xserver_wire::generated::core::{
     QueryKeymapReply, QueryPointerReply, ERROR_ACCESS, ERROR_IMPLEMENTATION, ERROR_MATCH,
     ERROR_VALUE, ERROR_WINDOW,
 };
+
 use xserver_wire::ByteOrder;
 
 use crate::host::{coalesce_damage, Damage, HostEvent, Status, SurfaceId, SurfaceRect, Upsert};
@@ -27,6 +29,7 @@ use crate::input::{
     NOTIFY_NORMAL, POINTER_MOTION_MASK,
 };
 use crate::server::{ClientId, ClientState, Server};
+use crate::wm::V2Event;
 
 const KEY_PRESS: u8 = 2;
 const KEY_RELEASE: u8 = 3;
@@ -57,19 +60,31 @@ impl Server {
         if !self.host.embedded {
             return;
         }
-        let Some((parent, input_only, x, y, width, height, override_redirect, existing)) =
-            self.windows.get(&xid).map(|window| {
-                (
-                    window.parent,
-                    window.input_only,
-                    window.x,
-                    window.y,
-                    window.width,
-                    window.height,
-                    window.override_redirect,
-                    window.surface,
-                )
-            })
+        let Some((
+            parent,
+            input_only,
+            x,
+            y,
+            width,
+            height,
+            override_redirect,
+            depth,
+            existing,
+            window_generation,
+        )) = self.windows.get(&xid).map(|window| {
+            (
+                window.parent,
+                window.input_only,
+                window.x,
+                window.y,
+                window.width,
+                window.height,
+                window.override_redirect,
+                window.depth,
+                window.surface,
+                window.identity,
+            )
+        })
         else {
             return;
         };
@@ -81,13 +96,25 @@ impl Server {
                 width: width as u32,
                 height: height as u32,
             };
+            // X04: a depth-32 surface exports premultiplied alpha, so the
+            // frame format is fixed by the window's depth.
+            let format = if depth == 32 {
+                crate::host::FRAME_FORMAT_ARGB8888
+            } else {
+                crate::host::FRAME_FORMAT_BGRX8888
+            };
             let surface = match existing {
                 Some(id) => id,
                 None => {
-                    let Some(id) =
-                        self.host
-                            .register_surface(xid, rect, stacking, override_redirect, None)
-                    else {
+                    let Some(id) = self.host.register_surface(
+                        xid,
+                        rect,
+                        stacking,
+                        override_redirect,
+                        None,
+                        format,
+                        window_generation,
+                    ) else {
                         return;
                     };
                     if let Some(window) = self.windows.get_mut(&xid) {
@@ -96,10 +123,23 @@ impl Server {
                     id
                 }
             };
+            let resized = self
+                .host
+                .surfaces
+                .get(&surface)
+                .map(|record| (record.rect.width, record.rect.height) != (rect.width, rect.height))
+                .unwrap_or(false);
+            if resized {
+                // The new UPSERT describes new dimensions, so a queued
+                // old-size snapshot must not outlive it (C-X04-FRAME).
+                self.drop_v2_frames(surface);
+            }
             if let Some(record) = self.host.surfaces.get_mut(&surface) {
                 record.rect = rect;
                 record.stacking = stacking;
                 record.is_override_redirect = override_redirect;
+                record.format = format;
+                record.window_generation = window_generation;
             }
             self.host.push_upsert(
                 surface,
@@ -120,7 +160,8 @@ impl Server {
                     height: rect.height,
                 }];
             }
-            self.refresh_surface(surface);
+            // The v2 stream carries `SURFACE_UPSERT` before the generation's
+            // first `FRAME` (C-X04-FRAME), so the policy event is queued first.
             self.wm_surface_upserted(
                 xid,
                 surface.0,
@@ -131,6 +172,7 @@ impl Server {
                 stacking,
                 override_redirect,
             );
+            self.refresh_surface(surface);
             return;
         }
         self.damage_ancestor_surface(xid);
@@ -141,6 +183,9 @@ impl Server {
             return;
         }
         if let Some(surface) = self.windows.get(&xid).and_then(|window| window.surface) {
+            // Release the undelivered frames before queueing the HIDE: it must
+            // not lose its slot to a frame it is about to discard (C-X04-FRAME).
+            self.drop_v2_frames(surface);
             self.wm_surface_hidden(xid, surface.0);
             self.host.push_hide(surface);
         } else {
@@ -174,6 +219,7 @@ impl Server {
             return;
         }
         if let Some(surface) = surface {
+            self.drop_v2_frames(surface);
             self.host.push_destroy(surface);
             return;
         }
@@ -242,6 +288,12 @@ impl Server {
             .get(&xid)
             .map(|window| window.parent == self.root && !window.input_only)
             .unwrap_or(false);
+        // A hidden top level has no exported surface; a configure of it must
+        // not announce one (C-V2-LIFECYCLE notifications start at visibility).
+        let visible = self.windows.get(&xid).map(|w| w.mapped).unwrap_or(false);
+        if root_child && !visible {
+            return;
+        }
         if root_child {
             self.host_mapped_window(xid);
         } else {
@@ -454,7 +506,7 @@ impl Server {
     }
 
     /// Capture accumulated damage as one CPU frame when credit allows (C-17).
-    fn refresh_surface(&mut self, surface: SurfaceId) {
+    pub(crate) fn refresh_surface(&mut self, surface: SurfaceId) {
         if self
             .host
             .surfaces
@@ -464,15 +516,22 @@ impl Server {
         {
             return;
         }
-        if !self.host.can_accept_frame(surface) {
+        let acceptable = if self.abi_major == 2 {
+            self.host.can_accept_v2_frame(surface)
+        } else {
+            self.host.can_accept_frame(surface)
+        };
+        if !acceptable {
             return;
         }
-        let Some((xid, width, height)) = self
-            .host
-            .surfaces
-            .get(&surface)
-            .map(|record| (record.xid, record.rect.width, record.rect.height))
-        else {
+        let Some((xid, width, height, format)) = self.host.surfaces.get(&surface).map(|record| {
+            (
+                record.xid,
+                record.rect.width,
+                record.rect.height,
+                record.format,
+            )
+        }) else {
             return;
         };
         if width == 0 || height == 0 {
@@ -502,7 +561,12 @@ impl Server {
                 cache.width == width && cache.height == height && cache.pixels.len() == expected
             });
         let mut pixels = match cached {
-            Some(cache) => cache.pixels,
+            // The cache shares its buffer with the queued or delivered frame;
+            // recomposing in place would rewrite pixels the host still reads.
+            Some(cache) => match Arc::try_unwrap(cache.pixels) {
+                Ok(pixels) => pixels,
+                Err(shared) => shared.as_ref().clone(),
+            },
             None => {
                 let mut composed = Vec::with_capacity(expected);
                 for y in 0..height as i32 {
@@ -535,17 +599,150 @@ impl Server {
                 }
             }
         }
-        // One buffer stays the surface cache, the other becomes the queued
-        // frame; the lease handed to the host owns its own copy.
-        let frame = pixels.clone();
+        if format == crate::host::FRAME_FORMAT_ARGB8888 {
+            premultiply_export(&mut pixels);
+        }
+        // The cache, the queued frame and the delivered lease share one
+        // allocation, so the pool charge of the snapshot is also the charge of
+        // every later reader of it (X04 frame storage).
+        let frame = Arc::new(pixels);
         if let Some(record) = self.host.surfaces.get_mut(&surface) {
             record.frame = Some(crate::host::FrameCache {
                 width,
                 height,
-                pixels,
+                pixels: Arc::clone(&frame),
             });
         }
-        self.host.push_frame(surface, frame, damage);
+        if self.abi_major == 2 {
+            self.queue_v2_frame(surface, frame, damage);
+        } else {
+            self.host.push_frame(surface, frame, damage);
+        }
+    }
+
+    /// Queue one software snapshot of `surface` on the v2 stream
+    /// (C-X04-FRAME).  An undelivered frame for the same surface is replaced
+    /// in place, so its bytes are charged once and its sequence is kept.
+    fn queue_v2_frame(&mut self, surface: SurfaceId, pixels: Arc<Vec<u8>>, damage: Vec<Damage>) {
+        let retained = damage.clone();
+        if let Some(index) = self.wm.events.iter().position(
+            |queued| matches!(&queued.event, V2Event::Frame(frame) if frame.surface == surface.0),
+        ) {
+            // A resize between capture and coalescing must replace the whole
+            // descriptor: patching pixels alone would leave the old width,
+            // stride and byte_len describing the new buffer (C-X04-FRAME).
+            let resize = self
+                .host
+                .surfaces
+                .get(&surface)
+                .map(|record| (record.rect.width, record.rect.height, record.format));
+            if let V2Event::Frame(frame) = &mut self.wm.events[index].event {
+                if let Some((width, height, format)) = resize {
+                    frame.width = width;
+                    frame.height = height;
+                    frame.stride = width * 4;
+                    frame.byte_len = pixels.len() as u64;
+                    frame.format = format;
+                }
+                frame.pixels = pixels;
+                frame.damage.extend(damage);
+                crate::host::coalesce_damage(&mut frame.damage, frame.width, frame.height);
+            }
+            if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                record.damage.clear();
+            }
+            return;
+        }
+        let Some((xid, window_generation, width, height, format)) =
+            self.host.surfaces.get(&surface).map(|record| {
+                (
+                    record.xid,
+                    record.window_generation,
+                    record.rect.width,
+                    record.rect.height,
+                    record.format,
+                )
+            })
+        else {
+            return;
+        };
+        if width == 0 || height == 0 {
+            return;
+        }
+        let announced = self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| record.mapped && record.announced)
+            .unwrap_or(false);
+        if !announced {
+            // The generation's UPSERT has not reached the host yet; the frame
+            // is regenerable, its damage is not (C-X04-FRAME).
+            self.restore_damage(surface, retained);
+            return;
+        }
+        let queue_room = self.wm.events.len() < self.host.limits.max_pending_events;
+        let Some((token, frame_sequence, bytes)) = self.host.reserve_v2_frame(surface, queue_room)
+        else {
+            // No credit, queue room or pool space right now: keep the damage so
+            // the next dequeue or lease return delivers it (X04 frame storage).
+            // The freshly composed buffer is not queued and not counted, so it
+            // must not stay resident either.
+            self.host.drop_idle_cache(surface);
+            self.restore_damage(surface, retained);
+            return;
+        };
+        let event = V2Event::Frame(crate::wm::SoftwareFrame {
+            instance_generation: self.wm.instance_generation,
+            surface: surface.0,
+            xid,
+            window_generation,
+            frame_sequence,
+            format,
+            width,
+            height,
+            stride: width * 4,
+            byte_len: pixels.len() as u64,
+            token,
+            pixels,
+            damage,
+        });
+        if !self.push_v2_event(event) {
+            // The queue filled up between the reservation and the push: give
+            // the reservation back and keep the damage for the next attempt
+            // (X04 frame storage).
+            self.host.release_v2_frame(surface, bytes);
+            self.host.drop_idle_cache(surface);
+            self.restore_damage(surface, retained);
+            return;
+        }
+    }
+
+    /// Put retained damage back on a surface whose snapshot could not be
+    /// queued, merging it with anything drawn in the meantime.
+    pub(crate) fn restore_damage(&mut self, surface: SurfaceId, damage: Vec<Damage>) {
+        let Some(record) = self.host.surfaces.get_mut(&surface) else {
+            return;
+        };
+        let (width, height) = (record.rect.width, record.rect.height);
+        record.damage.extend(damage);
+        crate::host::coalesce_damage(&mut record.damage, width, height);
+    }
+
+    /// Discard the undelivered software frames of one surface and release
+    /// their frame-pool charge (`SURFACE_HIDE`/`SURFACE_DESTROY` semantics).
+    pub(crate) fn drop_v2_frames(&mut self, surface: SurfaceId) {
+        let mut dropped: Vec<usize> = Vec::new();
+        self.wm.events.retain(|queued| match &queued.event {
+            V2Event::Frame(frame) if frame.surface == surface.0 => {
+                dropped.push(frame.pixel_bytes());
+                false
+            }
+            _ => true,
+        });
+        for bytes in dropped {
+            self.host.release_v2_frame(surface, bytes);
+        }
     }
 
     // ------------------------------------------------------------ host event reads
@@ -617,9 +814,11 @@ impl Server {
         // disconnects cannot keep a client slot (design :108, :141).
         self.reap();
         self.sync_output_interest();
-        // A full host queue throttles further state changes; the host drains
-        // events before progress resumes, so do not renew readiness for it.
-        if !self.host.events_full() && self.has_runnable_work() {
+        // Readiness is renewed while work can still advance: committed events,
+        // a batch remainder or a released connection (C-V2-LIFECYCLE).
+        if self.has_runnable_work()
+            || self.abi_major == 2 && (!self.wm.events.is_empty() || self.event_work_pending())
+        {
             if let Some(poll) = self.poll.as_mut() {
                 let _ = poll.arm();
             }
@@ -635,12 +834,45 @@ impl Server {
 
     fn dispatch_one_step(&mut self) -> bool {
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
-        // Requests are the only source of host notifications; stop processing
-        // them at the queue bound instead of dropping notifications (C-25).
-        if !self.host.events_full() {
-            for id in &ids {
-                if self.clients.contains_key(id) && self.process_one(*id) {
-                    return true;
+        // ABI v1 keeps the old gate: with the host event queue at the bound,
+        // dispatch stops consuming requests instead of dropping notifications
+        // (C-14, C-25).  ABI v2 keeps reading so non-lifecycle work moves;
+        // lifecycle requests are paused per connection instead
+        // (C-V2-LIFECYCLE).
+        let queue_full = self.abi_major == 1 && self.host.events_full();
+        let admit_requests = !queue_full;
+        // A connection that closed with buffered or paused input cancels its
+        // work here, before a newly freed slot lets that input run.
+        if self.abi_major == 2 && self.prune_disconnected_input() {
+            return true;
+        }
+        if self.abi_major == 2 && self.lifecycle_admission_open() {
+            if let Some(id) = ids.iter().copied().find(|id| {
+                self.clients
+                    .get(id)
+                    .is_some_and(|client| client.pending_cleanup)
+            }) {
+                self.finish_deferred_cleanup(id);
+                return true;
+            }
+        }
+        if admit_requests {
+            let mut ordered = ids.clone();
+            ordered.sort_by_key(|id| {
+                !self
+                    .clients
+                    .get(id)
+                    .is_some_and(|client| client.resumed_priority)
+            });
+            for id in ordered {
+                if self.client_available_for_work(id) {
+                    let progressed = self.process_one(id);
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        client.resumed_priority = false;
+                    }
+                    if progressed {
+                        return true;
+                    }
                 }
             }
         }
@@ -649,9 +881,9 @@ impl Server {
                 return true;
             }
         }
-        if !self.host.events_full() {
+        if admit_requests {
             for id in &ids {
-                if self.read_chunk(*id) {
+                if self.client_available_for_work(*id) && self.read_chunk(*id) {
                     return true;
                 }
             }
@@ -659,15 +891,63 @@ impl Server {
         false
     }
 
+    /// A paused connection keeps its buffered input but stops consuming it; a
+    /// held-back cleanup keeps only its resources.
+    fn client_available_for_work(&self, id: ClientId) -> bool {
+        self.clients
+            .get(&id)
+            .map(|client| !client.paused && !client.pending_cleanup)
+            .unwrap_or(false)
+    }
+
+    /// Whether a connection is holding lifecycle work that a freed queue slot
+    /// can unblock.
+    pub(crate) fn lifecycle_work_waiting(&self) -> bool {
+        self.abi_major == 2
+            && self
+                .clients
+                .values()
+                .any(|client| client.paused || client.pending_cleanup)
+    }
+
+    /// Resume the work a dequeued event unblocks: the batch remainder goes into
+    /// the queue, held-back connections are released and readiness is restored
+    /// without waiting for new writes or a returned lease (C-V2-LIFECYCLE).
+    pub(crate) fn resume_lifecycle_work(&mut self) {
+        if self.lifecycle_admission_open() {
+            for client in self.clients.values_mut() {
+                if client.paused {
+                    client.resumed_priority = true;
+                }
+                client.paused = false;
+            }
+        }
+        if self.poll.is_none() {
+            return;
+        }
+        self.sync_output_interest();
+        let runnable = self.has_runnable_work()
+            || self.abi_major == 2 && (!self.wm.events.is_empty() || self.event_work_pending());
+        if runnable {
+            if let Some(poll) = self.poll.as_mut() {
+                let _ = poll.arm();
+            }
+        }
+    }
+
     /// Track real readiness: `EPOLLOUT` while output is queued, and no read
-    /// interest while the host event queue is full (C-14, C-25).
+    /// interest for a connection whose requests are held back (C-14, C-25).
     fn sync_output_interest(&mut self) {
         if self.poll.is_none() {
             return;
         }
-        let readable = !self.host.events_full();
+        // ABI v1 stops consuming requests at the host event bound, so a full
+        // queue withdraws read interest instead of waking dispatch for work it
+        // will refuse (C-14, C-25).
+        let input_blocked = self.abi_major != 2 && self.host.events_full();
         let mut updates = Vec::new();
         for client in self.clients.values_mut() {
+            let readable = !input_blocked && !client.paused && !client.pending_cleanup;
             let writable = client.output_pos < client.output.len();
             if writable != client.wants_write || readable != client.wants_read {
                 client.wants_write = writable;
@@ -690,11 +970,32 @@ impl Server {
         {
             return true;
         }
-        let ids: Vec<ClientId> = self.clients.keys().copied().collect();
-        ids.iter().any(|id| self.client_complete_frame(*id))
+        if !self.wm.events.is_empty() || self.event_work_pending() {
+            return true;
+        }
+        if self.abi_major == 2 {
+            // A connection waits on the lifecycle budget; counting it while
+            // that budget is closed would arm the loop for no progress.
+            if self.lifecycle_admission_open()
+                && self
+                    .clients
+                    .values()
+                    .any(|client| client.paused || client.pending_cleanup)
+            {
+                return true;
+            }
+        } else if self.host.events_full() {
+            // ABI v1 refuses new requests at the bound, so the full queue is
+            // back-pressure, not work (C-14, C-25).
+            return false;
+        }
+        self.clients
+            .keys()
+            .copied()
+            .any(|id| self.client_complete_frame(id))
     }
 
-    fn client_complete_frame(&self, id: ClientId) -> bool {
+    pub(crate) fn client_complete_frame(&self, id: ClientId) -> bool {
         let Some(client) = self.clients.get(&id) else {
             return false;
         };
@@ -1910,6 +2211,15 @@ impl Server {
             .map(|lease| lease.pixels.as_slice())
     }
 
+    /// Surface-local damage of one delivered snapshot, valid until its token
+    /// returns (C-X04-FRAME).
+    pub fn lease_damage(&self, token: u64) -> Option<&[Damage]> {
+        self.host
+            .leases
+            .get(&token)
+            .map(|lease| lease.damage.as_slice())
+    }
+
     pub fn finish_frame(&mut self, token: u64) -> Status {
         match self.host.finish_frame(token) {
             Ok((retired, surface)) => {
@@ -1928,6 +2238,47 @@ impl Server {
         }
     }
 
+    /// Return one delivered v2 lease.  Every lease this instance can create is
+    /// a software `FRAME`, which unlocks no device work and therefore accepts
+    /// only `release_sync_fd == -1`; a known token with any other descriptor
+    /// returns `V2_INVALID` and keeps the lease and the caller's fd
+    /// (C-X04-FRAME, lease completion matrix).
+    pub fn finish_lease_v2(&mut self, token: u64, release_sync_fd: i32) -> u32 {
+        if !self.host.leases.contains_key(&token) {
+            return crate::wm::V2_NOT_FOUND;
+        }
+        if release_sync_fd != -1 {
+            return crate::wm::V2_INVALID;
+        }
+        let (_, retired, _) = self.host.finish_lease(token).expect("lease exists");
+        // A freed snapshot delivers the accumulated damage without new
+        // drawing (X04 frame storage).  A retired ticket releases the same
+        // bytes, so the replacement Surface's deferred first frame is retried
+        // here too.
+        if !self.host.stopped && !self.host.fatal {
+            self.retry_pending_frames();
+        }
+        if retired {
+            return crate::wm::V2_STALE;
+        }
+        crate::wm::V2_OK
+    }
+
+    /// Deliver retained damage for every surface the pool or credit bound
+    /// deferred, without waiting for another drawing request.
+    pub fn retry_pending_frames(&mut self) {
+        let pending: Vec<SurfaceId> = self
+            .host
+            .surfaces
+            .iter()
+            .filter(|(_, record)| record.mapped && !record.damage.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for surface in pending {
+            self.refresh_surface(surface);
+        }
+    }
+
     // ------------------------------------------------------------------ teardown
 
     pub fn stop_instance(&mut self) -> Status {
@@ -1938,6 +2289,8 @@ impl Server {
             return Status::Ok;
         }
         self.close_all_clients();
+        self.wm.events.clear();
+        self.clear_pending_lifecycle();
         self.host.retire_all();
         self.host.seat = Default::default();
         self.host.stopped = true;
@@ -1949,6 +2302,8 @@ impl Server {
             return;
         }
         self.close_all_clients();
+        self.wm.events.clear();
+        self.clear_pending_lifecycle();
         self.host.retire_all();
         self.host.seat = Default::default();
         self.host.fatal = true;
@@ -1956,9 +2311,12 @@ impl Server {
     }
 
     fn close_all_clients(&mut self) {
+        // Termination is not a disconnect: a connection held back by the
+        // lifecycle budget still has to close before `destroy` succeeds
+        // (C-19, C-V2-LIFECYCLE termination).
         let ids: Vec<ClientId> = self.clients.keys().copied().collect();
         for id in ids {
-            self.drop_client(id);
+            self.drop_client_now(id);
         }
         self.reap();
     }
@@ -1971,6 +2329,12 @@ impl Server {
             .unwrap_or(-1)
     }
 
+    /// ABI major this instance was created with: 2 selects the v2 event
+    /// stream, 1 keeps the v1 CPU lease stream.
+    pub fn abi_major(&self) -> u32 {
+        self.abi_major
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.host.stopped
     }
@@ -1981,5 +2345,27 @@ impl Server {
 
     pub fn leases_outstanding(&self) -> usize {
         self.host.outstanding_leases()
+    }
+}
+
+/// Clamp one exported ARGB snapshot to the premultiplied invariant the host
+/// decodes from `format` alone: a channel never exceeds `Alpha`, and a zero
+/// `Alpha` contributes zero colour (C-X04-FRAME).  Core drawing can write
+/// arbitrary bits into a depth-32 drawable, so the snapshot is normalised
+/// instead of trusting them; already-premultiplied samples are unchanged.
+fn premultiply_export(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = pixel[3];
+        if alpha == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else {
+            for channel in &mut pixel[..3] {
+                if *channel > alpha {
+                    *channel = alpha;
+                }
+            }
+        }
     }
 }

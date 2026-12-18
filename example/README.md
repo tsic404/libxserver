@@ -18,14 +18,21 @@ that only links `-lxserver`.
 ## What it does
 
 - Owns a Unix listening socket and adopts connected X11 clients with
-  `xsv_adopt_client`.
+  `xsv_adopt_client` (the default ABI v1 host).  With `--profiles` it creates
+  an ABI major 2 instance through `xsv_create_v2`, adopts with
+  `xsv_adopt_client_v2` and polls the v2 event stream.
 - Polls the borrowed `xsv_poll_fd()` descriptor together with the Wayland event
   loop (never reads or closes it), dispatches a bounded budget and drains the
   versioned events.
-- Turns `UPSERT`/`FRAME`/`HIDE`/`DESTROY` into `wlr_scene` nodes. Frame pixels
-  are wrapped in a read-only `wlr_buffer` backed directly by the immutable
-  lease; when the scene drops the buffer the lease is returned with
-  `xsv_frame_done` (a retired surface reports `STALE` on its first return).
+- Turns `UPSERT`/`FRAME`/`HIDE`/`DESTROY` (v1) or
+  `SURFACE_UPSERT`/`FRAME=9`/`SURFACE_HIDE`/`SURFACE_DESTROY` (v2) into
+  `wlr_scene` nodes. Frame pixels are wrapped in a read-only `wlr_buffer`
+  backed directly by the immutable lease; the ARGB profile frame is reported
+  to the scene as `DRM_FORMAT_ARGB8888` so premultiplied alpha blends. When
+  the scene drops the buffer the lease is returned with `xsv_frame_done` (v1)
+  or `xsv_buffer_done_v2(token, outcome, -1)` (v2; a retired surface reports
+  `STALE` on its first return). A `BUFFER=8` event on a GPU-less v2 instance is
+  recorded as a host error and never presented.
 - Routes real seat input: pointer motion/buttons over an X surface activate the
   X seat (`ACTIVATE`), are injected as root-space coordinates, and hand back to
   native surfaces with `DEACTIVATE`. Compositor-global shortcuts are handled
@@ -70,6 +77,20 @@ comma-separated list of `xc-misc`, `shape`, `render`, `xfixes-damage`, `present`
 `xkb`, `randr`, `shm`, `xi2`.  `present` also requires `xfixes-damage`.  The real-client
 UAT carriers use it to run the same library with different extension sets.
 
+`--profiles` selects the ABI major 2 host instead of v1.  The example hosts
+`core_modern`, `render_argb` and `shm_fd` (for example
+`--profiles=core_modern,render_argb`; the GPU profiles and the role-XWM profile
+are refused because this host has no device or policy loop for them).  The v2
+event trace uses `"abi":2` records: `upsert` carries Surface ID, generation,
+XID and geometry; `frame_v2` carries Surface ID, generation, XID,
+`frame_sequence`, format, dimensions, stride, damage and the token.  The
+default v1 path (`--extensions`, no `--profiles`) is unchanged, and the two
+ABI versions never share events or leases.
+
+`--x11-above-native` is a UAT stacking policy: an X top-level mapping raises
+the X tree above native toplevels, so a native window can sit behind an X
+client (used by the X04 transparency carriers).
+
 Then connect clients: native Wayland clients to `WAYLAND_DISPLAY=xsv-example`,
 X11 clients to the X socket with the `MIT-MAGIC-COOKIE-1` cookie above (this
 subset intentionally has no toolkit compatibility beyond the declared core
@@ -79,9 +100,8 @@ protocol).
 
 | Binary | Role |
 | --- | --- |
-| `native-app` | real Wayland client: xdg-shell toplevel, wl_shm buffer, focus/key log |
-| `x11-app` | real X11 client speaking the declared subset directly over the socket: windows, override-redirect popup, event masks, focus, pointer grab |
-| `input-driver` | real Wayland client driving the compositor seat through `zwp_virtual_keyboard_v1` / `zwlr_virtual_pointer_v1` (same seat path as hardware) |
+| `native-app` | real Wayland client: xdg-shell toplevel, wl_shm buffer, focus/key log; `--width/--height/--color` for a flat-colour UAT surface and `--move-on-press` to request an interactive move |
+| `x11-app` | real X11 client speaking the declared subset directly over the socket: windows, override-redirect popup, event masks, focus, pointer grab; `--argb-view 1\|2` (with optional `--argb-second X,Y,W,H`) opens depth-32 ARGB Window Visual top-levels (`--profiles=core_modern,render_argb`) |
 | `ppm-check` | asserts one pixel in a captured frame |
 | `uat/clients/gtk-probe.c` | real GTK3 client on the X11 backend, built on demand: reports map, draw, focus and key events |
 | `uat/clients/cairo-probe.c` | real Xlib + cairo client, built on demand: paints the G12 scene through RENDER/SHM or the core fallback |
@@ -110,6 +130,12 @@ drives real clients and asserts the observable evidence:
 | `gtk3-randr-read-path.sh` | GTK3 over the RANDR 1.6 read path |
 | `gtk3-content-shm-toggle.sh` | GTK3 content with and without MIT-SHM |
 | `cairo-render-and-core-fallback.sh` | cairo RENDER/SHM comparison and the packed core fallback |
+| `transparency-live-composition.sh` | X04 U: ABI v2 host with `render_argb`; blue native background, two transparency views, native cover moved aside (plus invalid/stale move probes and an unmap cancel), host resize, close and same-geometry replacement, public v2 `FRAME`/Surface trace |
+| `transparency-multi-window-exit.sh` | X04 U / `TC-V2-LIFECYCLE`: one X11 connection opens two transparent top-levels, exits normally, both full footprints restored without restarting the host, replacement window shows only its own content |
+
+The transparency carriers compare whole captured footprints with
+`uat/check-transparency-frame.py` and tie the client XIDs, generations and event
+order to the public trace with `uat/check-transparency-trace.py`.
 
 The G9/G11/G12 carriers route the unmodified Xlib clients through
 `uat/xwire.py`, which records both directions of every connection.  The wire
@@ -121,7 +147,10 @@ tests/acceptance/native-and-x11-scene/run.sh
 tests/acceptance/gtk3-keys-under-xkb/run.sh
 tests/acceptance/xrandr-screen-inspection/run.sh
 tests/acceptance/run-uat.sh
+example/uat/transparency-live-composition.sh
+example/uat/transparency-multi-window-exit.sh
 ```
+
 
 The real-client carriers need `gtk+-3.0`, `cairo-xlib`, `libXext`,
 `libXfixes`, `libXdamage`, `libXpresent`, `xeyes`, `xrandr` and `xdpyinfo` on the

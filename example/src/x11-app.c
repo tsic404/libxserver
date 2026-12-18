@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <getopt.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -74,6 +75,13 @@
 #define EVENT_CONFIGURE_NOTIFY 22
 #define EVENT_CLIENT_MESSAGE 33
 
+#define OP_PUT_IMAGE 72
+#define OP_CREATE_COLORMAP 78
+/* CreateWindow value bits used by the ARGB transparency window. */
+#define CW_COLORMAP (1u << 13)
+/* The default maximum request length is 4096 four-byte units. */
+#define PUT_IMAGE_MAX_UNITS 4096u
+
 #define OP_INTERN_ATOM 16
 #define OP_CHANGE_PROPERTY 18
 #define ATOM_ATOM 4u
@@ -104,6 +112,8 @@ struct client {
     uint32_t id_base;
     uint32_t id_mask;
     uint32_t root;
+    uint32_t root_visual;
+    uint32_t argb_visual;
     uint32_t main_window;
     uint32_t popup_window;
     uint32_t dialog_window;
@@ -125,6 +135,15 @@ struct client {
     bool close_requested;
     int event_lines;
 };
+
+/* A terminated UAT client closes its display connection itself, so the server
+ * observes the same normal disconnect an application exit produces. */
+static volatile sig_atomic_t interrupted;
+
+static void terminate_on_signal(int signal_number) {
+    (void)signal_number;
+    interrupted = 1;
+}
 
 static uint64_t now_ms(void) {
     struct timespec ts;
@@ -426,6 +445,34 @@ static bool connect_display(struct client *client, const char *socket_path,
         return false;
     }
     client->root = get32(message + screen_start);
+    client->root_visual = get32(message + screen_start + 32);
+    /* Walk the screen's allowed depths for the depth-32 TrueColor visual; it
+     * only exists under `render_argb`. */
+    size_t reply_total = 8 + rest;
+    size_t cursor = screen_start + 40;
+    if (cursor <= reply_total) {
+        uint8_t num_depths = message[screen_start + 39];
+        for (uint8_t depth_index = 0; depth_index < num_depths; depth_index++) {
+            if (cursor + 8 > reply_total) {
+                break;
+            }
+            uint8_t depth = message[cursor];
+            uint16_t visuals =
+                (uint16_t)(message[cursor + 2] | (message[cursor + 3] << 8));
+            cursor += 8;
+            for (uint16_t visual_index = 0; visual_index < visuals; visual_index++) {
+                if (cursor + 24 > reply_total) {
+                    break;
+                }
+                uint32_t visual = get32(message + cursor);
+                uint8_t class = message[cursor + 4];
+                if (depth == 32 && class == 4) {
+                    client->argb_visual = visual;
+                }
+                cursor += 24;
+            }
+        }
+    }
     free(message);
     return true;
 }
@@ -1080,6 +1127,264 @@ static int render_demo_loop(struct client *client, int exit_after_ms) {
     return 0;
 }
 
+/* ---------------------------------------------- ABI v2 transparency fixture */
+
+/* One depth-32 ARGB top-level of the X04 UAT.  The two known views use the
+ * same patch layout; only the opaque marker colour and the half-alpha patch
+ * differ, so a replacement window over the same background is unambiguous. */
+struct argb_window {
+    uint32_t id;
+    uint32_t gc;
+    uint32_t colormap;
+    int x;
+    int y;
+    uint16_t width;
+    uint16_t height;
+    int view;
+};
+
+static uint32_t argb_view_pixel(int view, int x, int y) {
+    /* Memory order B, G, R, A; colour channels are premultiplied. */
+    if (x >= 16 && x < 112 && y >= 16 && y < 96) {
+        return 0x00000000u; /* clear patch */
+    }
+    if (x >= 16 && x < 112 && y >= 112 && y < 176) {
+        return view == 1 ? 0x80800000u : 0x00000000u; /* half-alpha red */
+    }
+    if (x >= 128 && x < 200 && y >= 16 && y < 88) {
+        return view == 1 ? 0xffff00ffu : 0xff00ff00u; /* opaque marker */
+    }
+    return 0xff202428u; /* opaque base */
+}
+
+static void create_colormap_visual(struct client *client, uint32_t colormap,
+                                   uint32_t visual) {
+    uint8_t request[16];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CREATE_COLORMAP;
+    request[1] = 0; /* AllocNone */
+    put16(request + 2, 4);
+    put32(request + 4, colormap);
+    put32(request + 8, client->root);
+    put32(request + 12, visual);
+    write_all(client->fd, request, sizeof(request));
+}
+
+static void create_window_visual(struct client *client, uint32_t window,
+                                 int16_t x, int16_t y, uint16_t width,
+                                 uint16_t height, uint8_t depth, uint32_t visual,
+                                 uint32_t mask, const uint32_t *values,
+                                 size_t count) {
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CREATE_WINDOW;
+    request[1] = depth;
+    put16(request + 2, (uint16_t)(8 + count));
+    put32(request + 4, window);
+    put32(request + 8, client->root);
+    put16(request + 12, (uint16_t)x);
+    put16(request + 14, (uint16_t)y);
+    put16(request + 16, width);
+    put16(request + 18, height);
+    put16(request + 20, 0); /* border */
+    put16(request + 22, 1); /* InputOutput */
+    put32(request + 24, visual);
+    put32(request + 28, mask);
+    for (size_t index = 0; index < count; index++) {
+        put32(request + 32 + index * 4, values[index]);
+    }
+    write_all(client->fd, request, 32 + count * 4);
+}
+
+static bool put_image_rows(struct client *client, const struct argb_window *window,
+                           uint16_t dst_y, uint16_t rows) {
+    size_t stride = (size_t)window->width * 4u;
+    size_t length = stride * rows;
+    size_t units = (24u + length) / 4u;
+    if (units > PUT_IMAGE_MAX_UNITS) {
+        return false;
+    }
+    uint8_t *request = malloc(24u + length);
+    if (request == NULL) {
+        return false;
+    }
+    memset(request, 0, 24);
+    request[0] = OP_PUT_IMAGE;
+    request[1] = 2; /* ZPixmap */
+    put16(request + 2, (uint16_t)units);
+    put32(request + 4, window->id);
+    put32(request + 8, window->gc);
+    put16(request + 12, window->width);
+    put16(request + 14, rows);
+    put16(request + 16, 0);
+    put16(request + 18, dst_y);
+    request[20] = 0;  /* left pad */
+    request[21] = 32; /* depth */
+    for (uint16_t row = 0; row < rows; row++) {
+        for (uint16_t column = 0; column < window->width; column++) {
+            put32(request + 24 + (size_t)row * stride + (size_t)column * 4u,
+                  argb_view_pixel(window->view, column, (int)dst_y + row));
+        }
+    }
+    bool ok = write_all(client->fd, request, 24u + length);
+    free(request);
+    return ok;
+}
+
+static bool argb_paint(struct client *client, const struct argb_window *window) {
+    size_t stride = (size_t)window->width * 4u;
+    if (stride == 0 || stride > PUT_IMAGE_MAX_UNITS * 4u - 40u) {
+        return false;
+    }
+    uint16_t max_rows = (uint16_t)((PUT_IMAGE_MAX_UNITS * 4u - 40u) / stride);
+    if (max_rows == 0) {
+        max_rows = 1;
+    }
+    for (uint16_t y = 0; y < window->height;) {
+        uint16_t rows =
+            (uint16_t)(window->height - y < max_rows ? window->height - y : max_rows);
+        if (!put_image_rows(client, window, y, rows)) {
+            return false;
+        }
+        y = (uint16_t)(y + rows);
+    }
+    log_event(client,
+              "\"event\":\"argb_paint\",\"window\":%u,\"view\":%d,\"width\":%u,"
+              "\"height\":%u",
+              window->id, window->view, window->width, window->height);
+    return true;
+}
+
+static bool argb_setup_window(struct client *client, struct argb_window *window,
+                              int view, int x, int y, int width, int height) {
+    window->view = view;
+    window->x = x;
+    window->y = y;
+    window->width = (uint16_t)width;
+    window->height = (uint16_t)height;
+    window->colormap = new_id(client);
+    create_colormap_visual(client, window->colormap, client->argb_visual);
+    window->id = new_id(client);
+    /* CWBackPixel, CWEventMask and CWColormap, in value-mask bit order. */
+    uint32_t values[3] = {0, WATCH_MASK, window->colormap};
+    create_window_visual(client, window->id, (int16_t)x, (int16_t)y,
+                         (uint16_t)width, (uint16_t)height, 32,
+                         client->argb_visual,
+                         CW_BACK_PIXEL | CW_EVENT_MASK | CW_COLORMAP, values, 3);
+    window->gc = new_id(client);
+    create_gc(client, window->gc, window->id, 0);
+    map_window(client, window->id);
+    if (!argb_paint(client, window)) {
+        log_event(client, "\"event\":\"argb_paint_failed\",\"window\":%u",
+                  window->id);
+        return false;
+    }
+    log_event(client,
+              "\"event\":\"argb_mapped\",\"window\":%u,\"view\":%d,\"x\":%d,"
+              "\"y\":%d,\"width\":%u,\"height\":%u,\"depth\":32,\"visual\":%u",
+              window->id, view, x, y, width, height, client->argb_visual);
+    return true;
+}
+
+static int argb_loop(struct client *client, int view, const char *second_geometry,
+                     int exit_after_ms, int x, int y, int width, int height) {
+    if (client->argb_visual == 0) {
+        log_event(client, "\"event\":\"argb_visual_missing\"");
+        return 1;
+    }
+    log_event(client, "\"event\":\"argb_setup\",\"argb_visual\":%u",
+              client->argb_visual);
+    struct argb_window windows[2];
+    signal(SIGTERM, terminate_on_signal);
+    signal(SIGINT, terminate_on_signal);
+    size_t count = 0;
+    if (!argb_setup_window(client, &windows[count++], view, x, y, width, height)) {
+        return 1;
+    }
+    if (second_geometry != NULL) {
+        int second_x = 0;
+        int second_y = 0;
+        int second_width = 0;
+        int second_height = 0;
+        if (sscanf(second_geometry, "%d,%d,%d,%d", &second_x, &second_y,
+                   &second_width, &second_height) != 4 ||
+            second_width <= 0 || second_height <= 0) {
+            log_event(client, "\"event\":\"argb_second_invalid\"");
+            return 2;
+        }
+        if (!argb_setup_window(client, &windows[count++], view == 1 ? 2 : 1,
+                               second_x, second_y, second_width, second_height)) {
+            return 1;
+        }
+    }
+    uint64_t start = now_ms();
+    while (!interrupted && now_ms() - start < (uint64_t)exit_after_ms) {
+        struct pollfd pfd = {.fd = client->fd, .events = POLLIN};
+        int ready = poll(&pfd, 1, 20);
+        if (ready <= 0) {
+            continue;
+        }
+        uint8_t packet[256];
+        int type = read_packet(client, packet, sizeof(packet));
+        if (type < 0) {
+            break;
+        }
+        if (type == 0) {
+            log_event(client, "\"event\":\"error\",\"code\":%u,\"request\":%u",
+                      packet[1], (uint16_t)(packet[10] | (packet[11] << 8)));
+            continue;
+        }
+        if (type == 1) {
+            continue;
+        }
+        uint8_t event_type = packet[0] & 0x7f;
+        if (event_type == EVENT_BUTTON_PRESS || event_type == EVENT_BUTTON_RELEASE) {
+            log_event(client,
+                      "\"event\":\"button\",\"kind\":\"%s\",\"button\":%u,"
+                      "\"event_window\":%u,\"root_x\":%d,\"root_y\":%d",
+                      event_type == EVENT_BUTTON_PRESS ? "press" : "release",
+                      packet[1], get32(packet + 12), get16(packet + 20),
+                      get16(packet + 22));
+            continue;
+        }
+        if (event_type != EVENT_CONFIGURE_NOTIFY) {
+            continue;
+        }
+        uint32_t window_id = get32(packet + 4);
+        uint16_t new_width = (uint16_t)get16(packet + 20);
+        uint16_t new_height = (uint16_t)get16(packet + 22);
+        for (size_t index = 0; index < count; index++) {
+            if (windows[index].id != window_id || new_width == 0 ||
+                new_height == 0) {
+                continue;
+            }
+            windows[index].x = get16(packet + 16);
+            windows[index].y = get16(packet + 18);
+            windows[index].width = new_width;
+            windows[index].height = new_height;
+            log_event(client,
+                      "\"event\":\"configure_notify\",\"window\":%u,\"x\":%d,"
+                      "\"y\":%d,\"width\":%u,\"height\":%u",
+                      window_id, windows[index].x, windows[index].y, new_width,
+                      new_height);
+            if (!argb_paint(client, &windows[index])) {
+                log_event(client, "\"event\":\"argb_paint_failed\",\"window\":%u",
+                          window_id);
+            }
+            log_event(client, "\"event\":\"repaint\",\"window\":%u,\"width\":%u,"
+                              "\"height\":%u",
+                      window_id, new_width, new_height);
+            break;
+        }
+    }
+    log_event(client, "\"event\":\"closing\"");
+    close(client->fd);
+    if (client->log != NULL) {
+        fclose(client->log);
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     struct client client = {0};
     const char *socket_path = NULL;
@@ -1099,6 +1404,8 @@ int main(int argc, char *argv[]) {
     int dialog_y = 0;
     int dialog_w = 0;
     int dialog_h = 0;
+    int argb_view = 0;
+    const char *argb_second = NULL;
     client.main_color[0] = 0.0;
     client.main_color[1] = 0.3;
     client.main_color[2] = 0.9;
@@ -1122,6 +1429,8 @@ int main(int argc, char *argv[]) {
         {"shape-inset", required_argument, NULL, 'i'},
         {"shape-size", required_argument, NULL, 'z'},
         {"render-demo", no_argument, NULL, 'R'},
+        {"argb-view", required_argument, NULL, 'V'},
+        {"argb-second", required_argument, NULL, 'Q'},
         {NULL, 0, NULL, 0},
     };
     bool make_popup = true;
@@ -1152,6 +1461,8 @@ int main(int argc, char *argv[]) {
         case 'i': shape_inset = atoi(optarg); break;
         case 'z': sscanf(optarg, "%d,%d", &shape_width, &shape_height); break;
         case 'R': render_demo = true; break;
+        case 'V': argb_view = atoi(optarg); break;
+        case 'Q': argb_second = optarg; break;
         default: return 2;
         }
     }
@@ -1180,6 +1491,14 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     client.next_id = 1;
+    if (argb_view != 0) {
+        if (argb_view != 1 && argb_view != 2) {
+            fprintf(stderr, "x11-app: --argb-view is 1 or 2\n");
+            return 2;
+        }
+        return argb_loop(&client, argb_view, argb_second, exit_after_ms, main_x,
+                         main_y, main_w, main_h);
+    }
     if (render_demo) {
         return render_demo_loop(&client, 30000);
     }

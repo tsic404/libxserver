@@ -7,6 +7,7 @@
 
 pub mod allocation_exhaustion;
 pub mod allocation_reuse;
+pub mod argb_visual;
 pub mod byte_order_clients;
 pub mod cairo_present;
 pub mod calculator_core;
@@ -72,10 +73,14 @@ pub mod setup_failures;
 pub mod shape_protocol;
 pub mod shape_rendering;
 pub mod shape_wire;
+pub mod shm_descriptor;
 pub mod shm_wire;
+pub mod software_frames;
 pub mod split_rectangle_frame;
 pub mod startup_requests;
 pub mod test_extension_echo;
+pub mod v1_leases;
+pub mod v2_lifecycle;
 pub mod window_attribute_masks;
 pub mod window_attribute_values;
 pub mod wirebytes;

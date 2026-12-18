@@ -98,9 +98,20 @@ enum {
     XSV_DROPPED = 2
 };
 
-/* xsv_event_frame.format. */
+/* xsv_event_frame.format.  ABI major 1 has exactly one CPU frame format; the
+ * fourth byte is padding. */
 enum {
     XSV_FORMAT_BGRX8888 = 1
+};
+
+/*
+ * ABI major 2 software frame formats (C-X04-FRAME).  The host decodes alpha
+ * only from FRAME.format.  Memory order is B, G, R, then X or A per pixel,
+ * independent of the host byte order.
+ */
+enum {
+    XSV_FORMAT_V2_BGRX8888 = 1,
+    XSV_FORMAT_V2_ARGB8888 = 2
 };
 
 /* xsv_input.kind values. */
@@ -266,7 +277,9 @@ enum {
     XSV_EVENT_V2_SURFACE_UPSERT = 5,
     XSV_EVENT_V2_SURFACE_HIDE = 6,
     XSV_EVENT_V2_SURFACE_DESTROY = 7,
-    XSV_EVENT_V2_BUFFER = 8
+    XSV_EVENT_V2_BUFFER = 8,
+    /* Software frame of one top-level surface subtree. */
+    XSV_EVENT_V2_FRAME = 9
 };
 
 /* xsv_window_request_v2.request_kind values. */
@@ -388,10 +401,66 @@ typedef struct xsv_surface_upsert_v2 {
     uint64_t transient_window_generation;
 } xsv_surface_upsert_v2;
 
+/* One surface-local damage rectangle (C-X04-FRAME). */
+typedef struct xsv_damage_rect_v2 {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} xsv_damage_rect_v2;
+
+/*
+ * Inline payload of an `XSV_EVENT_V2_FRAME` event.  The field order, types and
+ * units are fixed by C-X04-FRAME.  `pixels` and `damage` point outside the
+ * record: `pixels` stays valid until the token is returned, `damage` only
+ * until the next ABI call on the same instance, so copy it before then if it
+ * is needed later.
+ */
+typedef struct xsv_frame_descriptor_v2 {
+    uint32_t size;        /* sizeof(xsv_frame_descriptor_v2) */
+    uint32_t abi_version; /* 2 */
+    uint32_t format;      /* XSV_FORMAT_V2_* */
+    uint32_t width;       /* surface pixels */
+    uint32_t height;
+    uint32_t stride_bytes; /* width * 4 */
+    uint32_t damage_count;
+    uint32_t reserved;    /* written zero */
+    uint64_t byte_len;    /* readable bytes through `pixels` */
+    uint64_t token;       /* nonzero, unique among the instance's v2 leases */
+    const uint8_t *pixels;
+    const xsv_damage_rect_v2 *damage;
+} xsv_frame_descriptor_v2;
+
+/*
+ * Inline payload of an `XSV_EVENT_V2_BUFFER` event.  Only a GPU profile can
+ * produce it; software frames never carry descriptors.
+ */
+typedef struct xsv_buffer_descriptor_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t fourcc;
+    uint32_t width;
+    uint32_t height;
+    uint32_t plane_count;
+    uint32_t flags;
+    uint32_t fd_count;
+    uint64_t modifier;
+    uint64_t buffer_id;
+    uint64_t buffer_generation;
+    uint64_t acquire_sync_value;
+    uint32_t plane_fd_index[4];
+    uint32_t offset_bytes[4];
+    uint32_t stride_bytes[4];
+    uint32_t acquire_sync_fd_index;
+    uint32_t reserved;
+} xsv_buffer_descriptor_v2;
+
 typedef union xsv_event_payload_v2 {
     xsv_window_request_v2 window_request;
     xsv_window_close_request_v2 window_close_request;
     xsv_surface_upsert_v2 surface_upsert;
+    xsv_frame_descriptor_v2 frame;
+    xsv_buffer_descriptor_v2 buffer;
     uint64_t reserved[18];
 } xsv_event_payload_v2;
 
@@ -442,6 +511,22 @@ xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
 xsv_status_v2 xsv_resolve_window_v2(
     xsv_instance *instance,
     const xsv_window_result_v2 *result);
+
+/* ABI major 2 outcomes recorded by the host when a delivered FRAME or BUFFER
+ * lease is returned (C-X04-FRAME).  They settle reader ownership only. */
+enum {
+    XSV_BUFFER_PRESENTED = 1,
+    XSV_BUFFER_DROPPED = 2
+};
+
+/* Return one delivered v2 lease (X04, X03).  FRAME tokens require
+ * release_sync_fd == -1; a known token with an unusable fd argument returns
+ * XSV_V2_INVALID and keeps the lease and the caller's fd. */
+xsv_status_v2 xsv_buffer_done_v2(
+    xsv_instance *instance,
+    uint64_t token,
+    uint32_t outcome,
+    int release_sync_fd);
 
 #ifdef __cplusplus
 }

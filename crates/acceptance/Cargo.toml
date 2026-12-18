@@ -9,3 +9,4 @@ description = "Headless G1/G2 framework tests and the G3 C-host acceptance drive
 xcbproto-gen = { path = "../xcbproto-gen" }
 xserver-wire = { path = "../xserver-wire" }
 xserver-core = { path = "../xserver-core" }
+xserver-abi = { path = "../xserver-abi" }

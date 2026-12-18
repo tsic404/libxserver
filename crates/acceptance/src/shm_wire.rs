@@ -79,6 +79,18 @@ pub fn attach(order: Order, major: u8, shmseg: u32, shmid: u32, read_only: u8) -
     )
 }
 
+/// `AttachFd` (minor 6): `shmseg`, `read_only` and padding.  The descriptor
+/// travels beside the request's first byte, so it is never in these bytes.
+pub fn attach_fd(order: Order, major: u8, shmseg: u32, read_only: u8) -> Vec<u8> {
+    request(
+        order,
+        major,
+        ATTACH_FD,
+        3,
+        Raw::new().u32(order, shmseg).u8(read_only).pad(3),
+    )
+}
+
 pub fn detach(order: Order, major: u8, shmseg: u32) -> Vec<u8> {
     request(order, major, DETACH, 2, Raw::new().u32(order, shmseg))
 }

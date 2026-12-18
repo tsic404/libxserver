@@ -177,6 +177,7 @@ struct xsv_surface {
     uint32_t pending_width;
     uint32_t pending_height;
     uint32_t pending_stride;
+    uint32_t pending_format;
     /* Host-drawn chrome around the client interior (C-167): four frame strips
      * and the close control.  They sit outside the interior rectangle so the
      * client's own geometry and pixels are untouched, and they are host input,
@@ -290,6 +291,28 @@ struct server {
     int output_height;
 
     bool terminating;
+
+    /* ABI entry selection: the default instance is ABI v1; `--profiles`
+     * creates an ABI major 2 instance whose event stream and frame leases
+     * stay on the v2 calls. */
+    bool abi_v2;
+    uint64_t enabled_profiles;
+    /* UAT stacking policy: raise the X tree above native toplevels when an X
+     * surface maps, so a native window can sit behind an X client. */
+    bool x11_above_native;
+    /* Host-driven interactive move of a native toplevel (xdg_toplevel.move). */
+    struct tiny_toplevel *move_toplevel;
+    uint32_t move_serial;
+    uint32_t move_button;
+    /* The native pointer press whose release must reach wlroots, and the
+     * toplevel that owns it; used to validate xdg_toplevel.move requests. */
+    bool native_press_active;
+    struct tiny_toplevel *native_press_toplevel;
+    uint32_t native_press_serial;
+    uint32_t native_press_button;
+    struct wlr_surface *native_press_surface;
+    double move_grab_x;
+    double move_grab_y;
 };
 
 /* ------------------------------------------------------------------ trace */
@@ -327,6 +350,35 @@ static const char *status_name(xsv_status status) {
     return "?";
 }
 
+static const char *status_name_v2(xsv_status_v2 status) {
+    switch (status) {
+    case XSV_V2_OK: return "OK";
+    case XSV_V2_AGAIN: return "AGAIN";
+    case XSV_V2_LIMIT: return "LIMIT";
+    case XSV_V2_INVALID: return "INVALID";
+    case XSV_V2_STALE: return "STALE";
+    case XSV_V2_NOT_FOUND: return "NOT_FOUND";
+    }
+    return "?";
+}
+
+static const char *abi_status_name(const struct server *server, uint32_t status) {
+    return server->abi_v2 ? status_name_v2((xsv_status_v2)status)
+                          : status_name((xsv_status)status);
+}
+
+/* Return one delivered frame lease through the entry of the instance's ABI.
+ * A v1 instance uses the v1 call and a v2 instance the v2 call; neither call
+ * is legal on the other version (cross-call returns INVALID). */
+static uint32_t release_frame(struct server *server, uint64_t token, bool present) {
+    if (server->abi_v2) {
+        return (uint32_t)xsv_buffer_done_v2(
+            server->xsv, token, present ? XSV_BUFFER_PRESENTED : XSV_BUFFER_DROPPED, -1);
+    }
+    return (uint32_t)xsv_frame_done(server->xsv, token,
+                                    present ? XSV_PRESENTED : XSV_DROPPED);
+}
+
 /* -------------------------------------------------------------- xsv buffers */
 
 struct lease_buffer {
@@ -335,16 +387,18 @@ struct lease_buffer {
     uint64_t token;
     const uint8_t *pixels;
     size_t stride;
+    uint32_t drm_format;
 };
 
 static void lease_buffer_destroy(struct wlr_buffer *buffer) {
     struct lease_buffer *lease = wl_container_of(buffer, lease, base);
     /* Every reader is gone: hand the immutable pixels back to the library
      * (C-17).  A retired surface reports STALE on this first return (C-18). */
-    xsv_status status = xsv_frame_done(lease->server->xsv, lease->token, XSV_PRESENTED);
+    uint32_t status = release_frame(lease->server, lease->token, true);
     trace_json(lease->server,
                "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"PRESENTED\",\"status\":\"%s\"",
-               (unsigned long long)lease->token, status_name(status));
+               (unsigned long long)lease->token,
+               abi_status_name(lease->server, status));
     wlr_buffer_finish(buffer);
     free(lease);
 }
@@ -357,7 +411,7 @@ static bool lease_buffer_begin_data_ptr_access(struct wlr_buffer *buffer,
         return false; /* library pixels are immutable for the host (C-17) */
     }
     *data = (void *)lease->pixels;
-    *format = DRM_FORMAT_XRGB8888; /* memory order B, G, R, X */
+    *format = lease->drm_format;
     *stride = lease->stride;
     return true;
 }
@@ -464,16 +518,21 @@ static void xsv_surface_release_pending(struct xsv_surface *surface, bool presen
 
 static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t token,
                                       const uint8_t *pixels, uint32_t width,
-                                      uint32_t height, uint32_t stride) {
+                                      uint32_t height, uint32_t stride,
+                                      uint32_t format) {
     struct lease_buffer *lease = calloc(1, sizeof(*lease));
     if (lease == NULL) {
-        xsv_frame_done(surface->server->xsv, token, XSV_DROPPED);
+        (void)release_frame(surface->server, token, false);
         return;
     }
     lease->server = surface->server;
     lease->token = token;
     lease->pixels = pixels;
     lease->stride = stride;
+    /* Only the ARGB Window Visual frame carries alpha; every other software
+     * frame stays opaque BGRX (C-X04-FRAME). */
+    lease->drm_format = format == XSV_FORMAT_V2_ARGB8888 ? DRM_FORMAT_ARGB8888
+                                                         : DRM_FORMAT_XRGB8888;
     wlr_buffer_init(&lease->base, &lease_buffer_impl, (int)width, (int)height);
     if (surface->node == NULL) {
         surface->node = wlr_scene_buffer_create(surface->tree, &lease->base);
@@ -486,8 +545,9 @@ static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t toke
     /* The scene keeps its own reference; drop ours. */
     wlr_buffer_drop(&lease->base);
     trace_json(surface->server,
-               "\"event\":\"frame_attach\",\"surface\":%llu,\"width\":%u,\"height\":%u",
-               (unsigned long long)surface->id, width, height);
+               "\"event\":\"frame_attach\",\"surface\":%llu,\"width\":%u,\"height\":%u,"
+               "\"format\":%u",
+               (unsigned long long)surface->id, width, height, format);
 }
 
 static int pending_timer_fire(void *data) {
@@ -506,7 +566,7 @@ static int pending_timer_fire(void *data) {
     }
     xsv_surface_attach_buffer(surface, surface->pending_token, surface->pending_pixels,
                               surface->pending_width, surface->pending_height,
-                              surface->pending_stride);
+                              surface->pending_stride, surface->pending_format);
     surface->pending_token = 0;
     surface->pending_pixels = NULL;
     return 0;
@@ -516,11 +576,12 @@ static int pending_timer_fire_retired(void *data) {
     struct retired_lease *retired = data;
     wl_list_remove(&retired->link);
     wl_event_source_remove(retired->timer);
-    xsv_status status = xsv_frame_done(retired->server->xsv, retired->token, XSV_DROPPED);
+    uint32_t status = release_frame(retired->server, retired->token, false);
     trace_json(retired->server,
                "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"DROPPED\","
                "\"status\":\"%s\",\"retired\":true",
-               (unsigned long long)retired->token, status_name(status));
+               (unsigned long long)retired->token,
+               abi_status_name(retired->server, status));
     free(retired);
     return 0;
 }
@@ -533,21 +594,22 @@ static void xsv_surface_release_pending(struct xsv_surface *surface, bool presen
         wl_event_source_remove(surface->pending_timer);
         surface->pending_timer = NULL;
     }
-    xsv_status status = xsv_frame_done(surface->server->xsv, surface->pending_token,
-                                       present ? XSV_PRESENTED : XSV_DROPPED);
+    uint32_t status = release_frame(surface->server, surface->pending_token, present);
     trace_json(surface->server,
                "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"%s\",\"status\":\"%s\"",
                (unsigned long long)surface->pending_token,
-               present ? "PRESENTED" : "DROPPED", status_name(status));
+               present ? "PRESENTED" : "DROPPED",
+               abi_status_name(surface->server, status));
     surface->pending_token = 0;
     surface->pending_pixels = NULL;
 }
 
 static void xsv_surface_present_frame(struct xsv_surface *surface, uint64_t token,
                                       const uint8_t *pixels, uint32_t width,
-                                      uint32_t height, uint32_t stride) {
+                                      uint32_t height, uint32_t stride,
+                                      uint32_t format) {
     if (surface->server->presentation_delay_ms <= 0) {
-        xsv_surface_attach_buffer(surface, token, pixels, width, height, stride);
+        xsv_surface_attach_buffer(surface, token, pixels, width, height, stride, format);
         return;
     }
     /* Delayed presentation: the lease is held, the pixels stay valid and the
@@ -556,6 +618,7 @@ static void xsv_surface_present_frame(struct xsv_surface *surface, uint64_t toke
     xsv_surface_release_pending(surface, false);
     surface->pending_token = token;
     surface->pending_pixels = pixels;
+    surface->pending_format = format;
     surface->pending_width = width;
     surface->pending_height = height;
     surface->pending_stride = stride;
@@ -836,7 +899,8 @@ static void host_close_window(struct server *server, struct xsv_surface *surface
 
 static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
                                uint32_t width, uint32_t height, uint32_t stacking,
-                               bool is_override) {
+                               bool is_override, uint64_t event_generation,
+                               uint32_t xid) {
     struct xsv_surface *surface = NULL;
     for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
          item = item->next) {
@@ -866,10 +930,20 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
     surface->height = height;
     surface->stacking = stacking;
     surface->is_override = is_override;
-    if (!surface->is_mapped) {
-        surface->generation++;
+    bool was_mapped = surface->is_mapped;
+    if (!was_mapped) {
+        if (event_generation != 0) {
+            surface->generation = event_generation;
+        } else {
+            surface->generation++;
+        }
     }
     surface->is_mapped = true;
+    if (server->x11_above_native && !was_mapped) {
+        /* The UAT host stacking policy: a mapped X top-level lands above the
+         * native background toplevels. */
+        wlr_scene_node_raise_to_top(&server->x_tree->node);
+    }
     wlr_scene_node_set_enabled(&surface->tree->node, true);
     wlr_scene_node_set_position(&surface->tree->node, x, y);
     if (surface->node != NULL) {
@@ -877,15 +951,25 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
     }
     xsv_surface_chrome_layout(surface);
     xsv_surface_bring_to_stacking(surface);
-    trace_json(server,
-               "\"event\":\"upsert\",\"surface\":%llu,\"x\":%d,\"y\":%d,\"width\":%u,"
-               "\"height\":%u,\"stacking\":%u,\"override\":%s",
-               (unsigned long long)id, x, y, width, height, stacking,
-               is_override ? "true" : "false");
+    if (server->abi_v2) {
+        trace_json(server,
+                   "\"event\":\"upsert\",\"abi\":2,\"surface\":%llu,\"generation\":%llu,"
+                   "\"xid\":%u,\"x\":%d,\"y\":%d,\"width\":%u,\"height\":%u,"
+                   "\"stacking\":%u,\"override\":%s",
+                   (unsigned long long)id, (unsigned long long)surface->generation, xid,
+                   x, y, width, height, stacking, is_override ? "true" : "false");
+    } else {
+        trace_json(server,
+                   "\"event\":\"upsert\",\"surface\":%llu,\"x\":%d,\"y\":%d,\"width\":%u,"
+                   "\"height\":%u,\"stacking\":%u,\"override\":%s",
+                   (unsigned long long)id, x, y, width, height, stacking,
+                   is_override ? "true" : "false");
+    }
     trace_stack_order(server);
 }
 
-static void xsv_surface_hide(struct server *server, uint64_t id) {
+static void xsv_surface_hide(struct server *server, uint64_t id, uint64_t generation,
+                             uint32_t xid) {
     for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
          item = item->next) {
         struct xsv_surface *surface = wl_container_of(item, surface, link);
@@ -902,14 +986,22 @@ static void xsv_surface_hide(struct server *server, uint64_t id) {
             server->focused_x_generation = 0;
         }
         wlr_scene_node_set_enabled(&surface->tree->node, false);
-        trace_json(server, "\"event\":\"hide\",\"surface\":%llu",
-                   (unsigned long long)id);
+        if (server->abi_v2) {
+            trace_json(server,
+                       "\"event\":\"hide\",\"abi\":2,\"surface\":%llu,\"generation\":%llu,"
+                       "\"xid\":%u",
+                       (unsigned long long)id, (unsigned long long)generation, xid);
+        } else {
+            trace_json(server, "\"event\":\"hide\",\"surface\":%llu",
+                       (unsigned long long)id);
+        }
         trace_stack_order(server);
         return;
     }
 }
 
-static void xsv_surface_destroy(struct server *server, uint64_t id) {
+static void xsv_surface_destroy(struct server *server, uint64_t id, uint64_t generation,
+                                uint32_t xid) {
     for (struct wl_list *item = server->xsurfaces.next; item != &server->xsurfaces;
          item = item->next) {
         struct xsv_surface *surface = wl_container_of(item, surface, link);
@@ -924,8 +1016,15 @@ static void xsv_surface_destroy(struct server *server, uint64_t id) {
             server->focused_x_surface_id = 0;
             server->focused_x_generation = 0;
         }
-        trace_json(server, "\"event\":\"destroy\",\"surface\":%llu",
-                   (unsigned long long)id);
+        if (server->abi_v2) {
+            trace_json(server,
+                       "\"event\":\"destroy\",\"abi\":2,\"surface\":%llu,"
+                       "\"generation\":%llu,\"xid\":%u",
+                       (unsigned long long)id, (unsigned long long)generation, xid);
+        } else {
+            trace_json(server, "\"event\":\"destroy\",\"surface\":%llu",
+                       (unsigned long long)id);
+        }
         /* Destroying the subtree drops the scene's buffer reference, which
          * returns the lease (STALE on the first return after retirement). */
         wlr_scene_node_destroy(&surface->tree->node);
@@ -955,7 +1054,7 @@ static void xsv_surface_destroy(struct server *server, uint64_t id) {
                            (unsigned long long)id,
                            (unsigned long long)surface->pending_token);
             } else {
-                xsv_frame_done(server->xsv, surface->pending_token, XSV_DROPPED);
+                (void)release_frame(server, surface->pending_token, false);
             }
             surface->pending_token = 0;
             surface->pending_pixels = NULL;
@@ -968,7 +1067,105 @@ static void xsv_surface_destroy(struct server *server, uint64_t id) {
 
 /* -------------------------------------------------------------- xsv pumps */
 
+static void xsv_drain_events_v2(struct server *server) {
+    xsv_event_v2 event;
+    for (;;) {
+        memset(&event, 0, sizeof(event));
+        event.size = sizeof(event);
+        event.abi_version = XSV_ABI_VERSION_V2;
+        xsv_status_v2 status = xsv_next_event_v2(server->xsv, &event);
+        if (status == XSV_V2_AGAIN) {
+            return;
+        }
+        if (status != XSV_V2_OK) {
+            trace_json(server, "\"event\":\"xsv_event_error\",\"status\":\"%s\"",
+                       status_name_v2(status));
+            return;
+        }
+        switch (event.tag) {
+        case XSV_EVENT_V2_SURFACE_UPSERT: {
+            const xsv_surface_upsert_v2 *upsert = &event.payload.surface_upsert;
+            xsv_surface_upsert(server, event.object_id, upsert->x, upsert->y,
+                               upsert->width, upsert->height, upsert->stacking,
+                               (upsert->flags & XSV_SURFACE_OVERRIDE_REDIRECT) != 0,
+                               event.object_generation, event.xid);
+            break;
+        }
+        case XSV_EVENT_V2_SURFACE_HIDE:
+            xsv_surface_hide(server, event.object_id, event.object_generation, event.xid);
+            break;
+        case XSV_EVENT_V2_SURFACE_DESTROY:
+            xsv_surface_destroy(server, event.object_id, event.object_generation,
+                                event.xid);
+            break;
+        case XSV_EVENT_V2_FRAME: {
+            const xsv_frame_descriptor_v2 *frame = &event.payload.frame;
+            struct xsv_surface *surface = xsv_surface_by_id(server, event.object_id);
+            /* The damage array is only borrowed until the next ABI call, so it
+             * is copied into the trace before the frame is presented. */
+            char damage[512];
+            size_t used = 0;
+            damage[0] = '\0';
+            for (uint32_t index = 0;
+                 index < frame->damage_count && used + 40 < sizeof(damage); index++) {
+                const xsv_damage_rect_v2 *rect = &frame->damage[index];
+                int written = snprintf(damage + used, sizeof(damage) - used,
+                                       "%s[%u,%u,%u,%u]", index == 0 ? "" : ",",
+                                       rect->x, rect->y, rect->width, rect->height);
+                if (written < 0) {
+                    break;
+                }
+                used += (size_t)written;
+            }
+            trace_json(server,
+                       "\"event\":\"frame_v2\",\"surface\":%llu,\"generation\":%llu,"
+                       "\"xid\":%u,\"frame_sequence\":%llu,\"format\":%u,\"width\":%u,"
+                       "\"height\":%u,\"stride\":%u,\"byte_len\":%llu,"
+                       "\"damage_count\":%u,\"damage\":[%s],\"x\":%d,\"y\":%d,"
+                       "\"token\":%llu",
+                       (unsigned long long)event.object_id,
+                       (unsigned long long)event.object_generation, event.xid,
+                       (unsigned long long)event.frame_sequence, frame->format,
+                       frame->width, frame->height, frame->stride_bytes,
+                       (unsigned long long)frame->byte_len, frame->damage_count,
+                       damage, surface != NULL ? surface->x : 0,
+                       surface != NULL ? surface->y : 0,
+                       (unsigned long long)frame->token);
+            if (surface == NULL) {
+                (void)release_frame(server, frame->token, false);
+                break;
+            }
+            xsv_surface_present_frame(surface, frame->token, frame->pixels,
+                                      frame->width, frame->height,
+                                      frame->stride_bytes, frame->format);
+            break;
+        }
+        case XSV_EVENT_V2_BUFFER:
+            /* Only a GPU profile produces BUFFER; this host selects none, so a
+             * BUFFER is a host/protocol error rather than a presentable frame. */
+            for (uint32_t index = 0; index < event.fd_count; index++) {
+                close(event.fds[index]);
+            }
+            trace_json(server,
+                       "\"event\":\"xsv_event_error\",\"status\":\"UNEXPECTED_BUFFER\","
+                       "\"tag\":%u",
+                       event.tag);
+            break;
+        default:
+            trace_json(server,
+                       "\"event\":\"xsv_event_error\",\"status\":\"UNEXPECTED_TAG\","
+                       "\"tag\":%u",
+                       event.tag);
+            break;
+        }
+    }
+}
+
 static void xsv_drain_events(struct server *server) {
+    if (server->abi_v2) {
+        xsv_drain_events_v2(server);
+        return;
+    }
     xsv_event event;
     for (;;) {
         memset(&event, 0, sizeof(event));
@@ -988,31 +1185,24 @@ static void xsv_drain_events(struct server *server) {
             xsv_surface_upsert(server, event.header.surface, event.data.upsert.x,
                                event.data.upsert.y, event.data.upsert.width,
                                event.data.upsert.height, event.data.upsert.stacking,
-                               event.data.upsert.is_override_redirect);
+                               event.data.upsert.is_override_redirect, 0, 0);
             break;
         case XSV_EVENT_HIDE:
-            xsv_surface_hide(server, event.header.surface);
+            xsv_surface_hide(server, event.header.surface, 0, 0);
             break;
         case XSV_EVENT_DESTROY:
-            xsv_surface_destroy(server, event.header.surface);
+            xsv_surface_destroy(server, event.header.surface, 0, 0);
             break;
         case XSV_EVENT_FRAME: {
-            struct xsv_surface *surface = NULL;
-            for (struct wl_list *item = server->xsurfaces.next;
-                 item != &server->xsurfaces; item = item->next) {
-                struct xsv_surface *candidate = wl_container_of(item, candidate, link);
-                if (candidate->id == event.header.surface) {
-                    surface = candidate;
-                    break;
-                }
-            }
+            struct xsv_surface *surface = xsv_surface_by_id(server, event.header.surface);
             if (surface == NULL) {
-                xsv_frame_done(server->xsv, event.data.frame.token, XSV_DROPPED);
+                (void)release_frame(server, event.data.frame.token, false);
                 break;
             }
             xsv_surface_present_frame(surface, event.data.frame.token,
                                       event.data.frame.pixels, event.data.frame.width,
-                                      event.data.frame.height, event.data.frame.stride);
+                                      event.data.frame.height, event.data.frame.stride,
+                                      event.data.frame.format);
             break;
         }
         default:
@@ -1055,11 +1245,15 @@ static int handle_x_listen(int fd, uint32_t mask, void *data) {
             trace_json(server, "\"event\":\"accept_error\",\"errno\":%d", errno);
             return 0;
         }
-        xsv_status status = xsv_adopt_client(server->xsv, client);
-        if (status != XSV_OK) {
+        uint32_t status =
+            server->abi_v2
+                ? (uint32_t)xsv_adopt_client_v2(server->xsv, client,
+                                                XSV_CLIENT_APPLICATION)
+                : (uint32_t)xsv_adopt_client(server->xsv, client);
+        if (status != 0) {
             close(client);
             trace_json(server, "\"event\":\"adopt\",\"status\":\"%s\"",
-                       status_name(status));
+                       abi_status_name(server, status));
         } else {
             trace_json(server, "\"event\":\"adopt\",\"status\":\"OK\"");
         }
@@ -1242,6 +1436,67 @@ static void enter_native_pointer(struct server *server, double lx, double ly) {
     }
 }
 
+/* Drop the pending native press record; the release it was waiting for no
+ * longer belongs to a native receiver. */
+static void clear_native_press(struct server *server) {
+    server->native_press_active = false;
+    server->native_press_toplevel = NULL;
+    server->native_press_surface = NULL;
+    server->native_press_serial = 0;
+    server->native_press_button = 0;
+}
+
+/* Remember the native press whose release must reach wlroots, so a move
+ * request is honored only for a live grab and every delivered press keeps a
+ * matching release. */
+static void note_native_button(struct server *server, struct node_tag *tag,
+                               uint32_t serial,
+                               const struct wlr_pointer_button_event *event) {
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        struct tiny_toplevel *toplevel = toplevel_from_tag(tag);
+        server->native_press_active = toplevel != NULL;
+        server->native_press_toplevel = toplevel;
+        server->native_press_surface =
+            toplevel != NULL ? toplevel->xdg_toplevel->base->surface : NULL;
+        server->native_press_serial = toplevel != NULL ? serial : 0;
+        server->native_press_button = event->button;
+        return;
+    }
+    if (server->native_press_active &&
+        server->native_press_button == event->button) {
+        clear_native_press(server);
+    }
+}
+
+/* Deliver the release that owns an earlier native press.  The release goes to
+ * that surface even after an X seat handoff cleared pointer focus; when the
+ * press's window is gone the seat still needs the release notification to
+ * clear its pressed-button state, so focus is cleared first to keep the
+ * balancing event away from whatever is now under the cursor. */
+static void release_native_press(struct server *server, uint32_t time,
+                                 uint32_t button) {
+    if (!server->native_press_active ||
+        server->native_press_button != button) {
+        return;
+    }
+    if (server->native_press_surface != NULL) {
+        if (server->seat->pointer_state.focused_surface !=
+            server->native_press_surface) {
+            wlr_seat_pointer_notify_enter(server->seat,
+                                          server->native_press_surface, 0, 0);
+        }
+    } else if (server->seat->pointer_state.focused_surface != NULL) {
+        wlr_seat_pointer_clear_focus(server->seat);
+    }
+    (void)wlr_seat_pointer_notify_button(
+        server->seat, time, button, WL_POINTER_BUTTON_STATE_RELEASED);
+    trace_json(server,
+               "\"event\":\"native_press_release\",\"button\":%u,"
+               "\"seat_buttons\":%zu",
+               button, server->seat->pointer_state.button_count);
+    clear_native_press(server);
+}
+
 /* --------------------------------------------------------------- cursor */
 
 /* Chrome hit: returns the surface and its chrome part, or NULL when the point
@@ -1262,6 +1517,17 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
         /* The host owns this drag: no X pointer event is produced, the client
          * only sees the resulting ConfigureNotify (C-167). */
         host_resize_update(server, lx, ly);
+        return;
+    }
+    if (server->move_toplevel != NULL) {
+        /* Host interactive move: the client asked for it on a press, and the
+         * pointer stays with the host until the button is released. */
+        struct tiny_toplevel *toplevel = server->move_toplevel;
+        wlr_scene_node_set_position(&toplevel->scene_tree->node,
+                                    (int)(lx - server->move_grab_x),
+                                    (int)(ly - server->move_grab_y));
+        trace_json(server, "\"event\":\"native_move\",\"x\":%d,\"y\":%d",
+                   toplevel->scene_tree->node.x, toplevel->scene_tree->node.y);
         return;
     }
     struct node_tag *tag = tag_at(server, lx, ly);
@@ -1358,8 +1624,9 @@ static void deliver_native_button(struct server *server,
         return;
     }
     wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
-    wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button,
-                                   event->state);
+    uint32_t serial = wlr_seat_pointer_notify_button(
+        server->seat, event->time_msec, event->button, event->state);
+    note_native_button(server, tag, serial, event);
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && tag != NULL) {
         focus_toplevel(toplevel_from_tag(tag));
     }
@@ -1373,6 +1640,47 @@ static void deliver_native_button(struct server *server,
 static void server_cursor_button(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_button);
     struct wlr_pointer_button_event *event = data;
+    if (server->move_toplevel != NULL) {
+        /* A move grab owns the pointer until its initiating button releases,
+         * wherever the pointer is (including over X chrome).  Every button
+         * event still reaches wlroots so its pressed state stays balanced. */
+        if (event->state == WL_POINTER_BUTTON_STATE_RELEASED &&
+            event->button == server->move_button) {
+            if (server->native_press_active) {
+                release_native_press(server, event->time_msec, event->button);
+            } else {
+                (void)wlr_seat_pointer_notify_button(server->seat,
+                                                     event->time_msec,
+                                                     event->button,
+                                                     event->state);
+            }
+            trace_json(server,
+                       "\"event\":\"native_move_end\",\"x\":%d,\"y\":%d",
+                       server->move_toplevel->scene_tree->node.x,
+                       server->move_toplevel->scene_tree->node.y);
+            server->move_toplevel = NULL;
+            server->move_serial = 0;
+        } else {
+            (void)wlr_seat_pointer_notify_button(server->seat, event->time_msec,
+                                                 event->button, event->state);
+        }
+        return;
+    }
+    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED &&
+        server->native_press_active &&
+        server->native_press_button == event->button) {
+        /* A fresh press owns the button again; a press whose window vanished
+         * cannot own the release of this new click. */
+        clear_native_press(server);
+    }
+    if (server->native_press_active &&
+        event->state == WL_POINTER_BUTTON_STATE_RELEASED &&
+        event->button == server->native_press_button) {
+        /* Consume the release before chrome/X routing: the press already
+         * reached wlroots and its receiver keeps the matching release. */
+        release_native_press(server, event->time_msec, event->button);
+        return;
+    }
     struct node_tag *tag = tag_at(server, server->cursor->x, server->cursor->y);
     int part = 0;
     struct xsv_surface *chrome = chrome_surface_at(server, tag, &part);
@@ -1451,8 +1759,9 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
          * the surface under the cursor so this button has a receiver. */
         enter_native_pointer(server, server->cursor->x, server->cursor->y);
     }
-    wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button,
-                                   event->state);
+    uint32_t serial = wlr_seat_pointer_notify_button(
+        server->seat, event->time_msec, event->button, event->state);
+    note_native_button(server, tag, serial, event);
     if (event->state == WL_POINTER_BUTTON_STATE_PRESSED && tag != NULL) {
         focus_toplevel(toplevel_from_tag(tag));
     }
@@ -1891,9 +2200,30 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
     trace_json(toplevel->server, "\"event\":\"native_map\"");
 }
 
+
+/* A disappearing toplevel cannot own a pointer grab; cancel the move and drop
+ * its move ownership, but keep the pending press so its release stays with
+ * the native receiver instead of being routed to X or chrome. */
+static void forget_native_grab(struct server *server,
+                               struct tiny_toplevel *toplevel) {
+    if (server->move_toplevel == toplevel) {
+        trace_json(server, "\"event\":\"native_move_cancel\"");
+        server->move_toplevel = NULL;
+        server->move_serial = 0;
+    }
+    if (server->native_press_toplevel == toplevel) {
+        /* The press already reached wlroots: keep the pending release record so
+         * the release is consumed by the native receiver instead of becoming an
+         * unmatched X event, but forget the destroyed surface. */
+        server->native_press_toplevel = NULL;
+        server->native_press_surface = NULL;
+        server->native_press_serial = 0;
+    }
+}
 static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
     (void)data;
     struct tiny_toplevel *toplevel = wl_container_of(listener, toplevel, unmap);
+    forget_native_grab(toplevel->server, toplevel);
     wl_list_remove(&toplevel->link);
     if (toplevel->server->focused_native == toplevel) {
         toplevel->server->focused_native = NULL;
@@ -1920,12 +2250,47 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
     wl_list_remove(&toplevel->request_resize.link);
     wl_list_remove(&toplevel->request_maximize.link);
     wl_list_remove(&toplevel->request_fullscreen.link);
+    forget_native_grab(toplevel->server, toplevel);
     free(toplevel);
 }
 
 static void xdg_toplevel_request_move(struct wl_listener *listener, void *data) {
-    (void)listener;
-    (void)data;
+    struct tiny_toplevel *toplevel = wl_container_of(listener, toplevel, request_move);
+    struct server *server = toplevel->server;
+    const struct wlr_xdg_toplevel_move_event *event = data;
+    const char *reason = NULL;
+    if (server->seat_active) {
+        reason = "x_seat";
+    } else if (server->resize_active || server->move_toplevel != NULL) {
+        reason = "busy";
+    } else if (event == NULL || event->seat == NULL ||
+               event->seat->seat != server->seat) {
+        reason = "seat";
+    } else if (!server->native_press_active || event->serial == 0 ||
+               event->serial != server->native_press_serial) {
+        reason = "serial";
+    } else if (server->native_press_toplevel != toplevel ||
+               server->native_press_button != 1) {
+        reason = "target";
+    } else if (server->seat->pointer_state.focused_surface !=
+               toplevel->xdg_toplevel->base->surface) {
+        reason = "focus";
+    }
+    if (reason != NULL) {
+        trace_json(server,
+                   "\"event\":\"native_move_rejected\",\"reason\":\"%s\","
+                   "\"serial\":%u",
+                   reason, event != NULL ? event->serial : 0);
+        return;
+    }
+    server->move_toplevel = toplevel;
+    server->move_serial = event->serial;
+    server->move_button = server->native_press_button;
+    server->move_grab_x = server->cursor->x - toplevel->scene_tree->node.x;
+    server->move_grab_y = server->cursor->y - toplevel->scene_tree->node.y;
+    wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+    trace_json(server, "\"event\":\"native_move_begin\",\"x\":%d,\"y\":%d",
+               toplevel->scene_tree->node.x, toplevel->scene_tree->node.y);
 }
 
 static void xdg_toplevel_request_resize(struct wl_listener *listener, void *data) {
@@ -2062,22 +2427,100 @@ static bool parse_extensions(const char *list, uint32_t *mask) {
     return true;
 }
 
-static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t extensions) {
-    server->cookie_len = 0;
-    if (cookie_hex != NULL) {
-        size_t length = strlen(cookie_hex);
-        if (length % 2 != 0 || length / 2 > sizeof(server->cookie)) {
-            fprintf(stderr, "cookie must be an even-length hex string\n");
+/* ABI major 2 profiles this example can host.  `xwm_icccm_ewmh` needs the
+ * role-XWM policy loop and the GPU profiles need a device, so they are
+ * refused here instead of creating an instance the host cannot serve. */
+#define HOST_PROFILE_MASK                                                    \
+    (UINT64_C(1) << 0 /* core_modern */ | UINT64_C(1) << 2 /* render_argb */ | \
+     UINT64_C(1) << 8 /* shm_fd */)
+
+static bool profile_bit(const char *name, uint64_t *bit) {
+    static const struct {
+        const char *name;
+        uint64_t bit;
+    } names[] = {
+        {"core_modern", UINT64_C(1) << 0},
+        {"xwm_icccm_ewmh", UINT64_C(1) << 1},
+        {"render_argb", UINT64_C(1) << 2},
+        {"present_software", UINT64_C(1) << 3},
+        {"dri3_dmabuf", UINT64_C(1) << 4},
+        {"present_timeline", UINT64_C(1) << 5},
+        {"xi2_modern", UINT64_C(1) << 6},
+        {"randr_logical", UINT64_C(1) << 7},
+        {"shm_fd", UINT64_C(1) << 8},
+    };
+    for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
+        if (strcmp(name, names[index].name) == 0) {
+            *bit = names[index].bit;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Comma-separated ABI major 2 profile selection.  Any unknown name or a
+ * profile this host cannot serve is fatal: a misspelt UAT selection must not
+ * silently create a v1 or a narrower v2 instance. */
+static bool parse_profiles(const char *list, uint64_t *mask) {
+    *mask = 0;
+    if (list == NULL || list[0] == '\0') {
+        fprintf(stderr, "an empty --profiles list cannot select ABI v2\n");
+        return false;
+    }
+    char buffer[256];
+    if (strlen(list) >= sizeof(buffer)) {
+        fprintf(stderr, "profile list is too long\n");
+        return false;
+    }
+    snprintf(buffer, sizeof(buffer), "%s", list);
+    char *cursor = buffer;
+    while (cursor != NULL) {
+        char *comma = strchr(cursor, ',');
+        if (comma != NULL) {
+            *comma = '\0';
+        }
+        uint64_t bit = 0;
+        if (!profile_bit(cursor, &bit)) {
+            fprintf(stderr, "unknown profile '%s'\n", cursor);
             return false;
         }
-        for (size_t i = 0; i < length; i += 2) {
-            unsigned int value = 0;
-            if (sscanf(cookie_hex + i, "%2x", &value) != 1) {
-                fprintf(stderr, "invalid cookie hex\n");
-                return false;
-            }
-            server->cookie[server->cookie_len++] = (uint8_t)value;
+        if ((bit & ~HOST_PROFILE_MASK) != 0) {
+            fprintf(stderr,
+                    "profile '%s' is not hosted by this example "
+                    "(supported: core_modern, render_argb, shm_fd)\n",
+                    cursor);
+            return false;
         }
+        *mask |= bit;
+        cursor = comma != NULL ? comma + 1 : NULL;
+    }
+    return true;
+}
+
+static bool load_cookie(struct server *server, const char *cookie_hex) {
+    server->cookie_len = 0;
+    if (cookie_hex == NULL) {
+        return true;
+    }
+    size_t length = strlen(cookie_hex);
+    if (length % 2 != 0 || length / 2 > sizeof(server->cookie)) {
+        fprintf(stderr, "cookie must be an even-length hex string\n");
+        return false;
+    }
+    for (size_t i = 0; i < length; i += 2) {
+        unsigned int value = 0;
+        if (sscanf(cookie_hex + i, "%2x", &value) != 1) {
+            fprintf(stderr, "invalid cookie hex\n");
+            return false;
+        }
+        server->cookie[server->cookie_len++] = (uint8_t)value;
+    }
+    return true;
+}
+
+static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t extensions) {
+    if (!load_cookie(server, cookie_hex)) {
+        return false;
     }
     xsv_config config;
     memset(&config, 0, sizeof(config));
@@ -2107,6 +2550,43 @@ static bool create_xsv(struct server *server, const char *cookie_hex, uint32_t e
     return true;
 }
 
+static bool create_xsv_v2(struct server *server, const char *cookie_hex,
+                          uint64_t profiles) {
+    if (!load_cookie(server, cookie_hex)) {
+        return false;
+    }
+    if (server->cookie_len == 0) {
+        fprintf(stderr, "an ABI v2 instance requires --cookie\n");
+        return false;
+    }
+    xsv_config_v2 config;
+    memset(&config, 0, sizeof(config));
+    config.size = sizeof(config);
+    config.abi_version = XSV_ABI_VERSION_V2;
+    config.root_width = (uint32_t)server->output_width;
+    config.root_height = (uint32_t)server->output_height;
+    config.max_clients = 8;
+    config.max_windows = 64;
+    config.max_pixmaps = 64;
+    config.max_bytes = 64u * 1024u * 1024u;
+    config.max_pending_events = 128;
+    config.max_fds = 64;
+    config.max_xwm_resources = 64;
+    config.max_request_units = 4096;
+    config.max_output_bytes = 1u * 1024u * 1024u;
+    config.max_queued_input = 64;
+    config.cookie = server->cookie;
+    config.cookie_len = (uint32_t)server->cookie_len;
+    config.enabled_profiles = profiles;
+    config.max_buffer_bytes = 64u * 1024u * 1024u;
+    xsv_status_v2 status = xsv_create_v2(&config, &server->xsv);
+    if (status != XSV_V2_OK) {
+        fprintf(stderr, "xsv_create_v2 failed: %s\n", status_name_v2(status));
+        return false;
+    }
+    return true;
+}
+
 /* Open the host's own X11 connection to the instance it is embedding.  The
  * socketpair peer is adopted by the library, so the host module speaks X11 on
  * this end exactly like any other client (C-166, C-167). */
@@ -2121,8 +2601,11 @@ static int open_host_fd(struct server *server) {
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
         return -1;
     }
-    xsv_status status = xsv_adopt_client(server->xsv, pair[0]);
-    if (status != XSV_OK) {
+    uint32_t status =
+        server->abi_v2
+            ? (uint32_t)xsv_adopt_client_v2(server->xsv, pair[0], XSV_CLIENT_APPLICATION)
+            : (uint32_t)xsv_adopt_client(server->xsv, pair[0]);
+    if (status != 0) {
         close(pair[0]);
         close(pair[1]);
         return -1;
@@ -2166,10 +2649,13 @@ static void usage(const char *program) {
             "usage: %s --x11-socket PATH --cookie HEX [options]\n"
             "  --socket NAME            Wayland socket name (default xsv-example)\n"
             "  --width N --height N     output size (default %d x %d)\n"
-            "  --extensions LIST        comma-separated extension profile\n"
+            "  --extensions LIST        comma-separated extension profile (ABI v1)\n"
             "                           (core, xc-misc, shape, render,\n"
             "                            xfixes-damage, present, xkb, randr, shm,\n"
             "                            xi2, xtest)\n"
+            "  --profiles LIST          select ABI v2 profiles instead of v1:\n"
+            "                           core_modern, render_argb, shm_fd\n"
+            "  --x11-above-native       raise the X tree above native windows on map\n"
             "  --capture-dir PATH       SIGUSR1 writes frame-N.ppm here\n"
             "  --trace PATH             write JSON-lines transitions\n"
             "  --present-delay-ms N     hold presented X frames for N ms\n"
@@ -2189,6 +2675,8 @@ int main(int argc, char *argv[]) {
     const char *capture_dir = NULL;
     const char *cookie_hex = NULL;
     uint32_t extensions = 0;
+    uint64_t profiles = 0;
+    bool profiles_set = false;
     server.x_socket[0] = '\0';
 
     static const struct option options[] = {
@@ -2200,6 +2688,8 @@ int main(int argc, char *argv[]) {
         {"trace", required_argument, NULL, 't'},
         {"capture-dir", required_argument, NULL, 'C'},
         {"extensions", required_argument, NULL, 'e'},
+        {"profiles", required_argument, NULL, 'p'},
+        {"x11-above-native", no_argument, NULL, 'A'},
         {"present-delay-ms", required_argument, NULL, 'd'},
         {"native-x", required_argument, NULL, 'X'},
         {"native-y", required_argument, NULL, 'Y'},
@@ -2220,6 +2710,13 @@ int main(int argc, char *argv[]) {
                 return 2;
             }
             break;
+        case 'p':
+            if (!parse_profiles(optarg, &profiles)) {
+                return 2;
+            }
+            profiles_set = true;
+            break;
+        case 'A': server.x11_above_native = true; break;
         case 'C': capture_dir = optarg; break;
         case 'd': server.presentation_delay_ms = atoi(optarg); break;
         case 'X': server.native_x = atoi(optarg); break;
@@ -2227,6 +2724,12 @@ int main(int argc, char *argv[]) {
         default: usage(argv[0]); return 2;
         }
     }
+    if (profiles_set && extensions != 0) {
+        fprintf(stderr, "--profiles and --extensions select different ABI versions\n");
+        return 2;
+    }
+    server.abi_v2 = profiles_set;
+    server.enabled_profiles = profiles;
     if (server.x_socket[0] == '\0') {
         usage(argv[0]);
         return 2;
@@ -2322,7 +2825,11 @@ int main(int argc, char *argv[]) {
     wl_signal_add(&virtual_pointers->events.new_virtual_pointer,
                   &server.new_virtual_pointer);
 
-    if (!create_xsv(&server, cookie_hex, extensions)) {
+    if (server.abi_v2) {
+        if (!create_xsv_v2(&server, cookie_hex, profiles)) {
+            return 1;
+        }
+    } else if (!create_xsv(&server, cookie_hex, extensions)) {
         return 1;
     }
     server.x_listen_fd = open_x_socket(server.x_socket);
@@ -2379,11 +2886,21 @@ int main(int argc, char *argv[]) {
     trace_json(&server,
                "\"event\":\"fds\",\"poll\":%d,\"listen\":%d,\"loop\":%d",
                poll_fd, server.x_listen_fd, wl_event_loop_get_fd(loop));
-    trace_json(&server,
-               "\"event\":\"ready\",\"wayland_socket\":\"%s\",\"x11_socket\":\"%s\","
-               "\"width\":%d,\"height\":%d,\"extensions\":%u",
-               socket, server.x_socket, server.output_width, server.output_height,
-               extensions);
+    if (server.abi_v2) {
+        trace_json(&server,
+                   "\"event\":\"ready\",\"abi\":2,\"wayland_socket\":\"%s\","
+                   "\"x11_socket\":\"%s\",\"width\":%d,\"height\":%d,"
+                   "\"profiles\":%llu",
+                   socket, server.x_socket, server.output_width,
+                   server.output_height, (unsigned long long)profiles);
+    } else {
+        trace_json(&server,
+                   "\"event\":\"ready\",\"abi\":1,\"wayland_socket\":\"%s\","
+                   "\"x11_socket\":\"%s\",\"width\":%d,\"height\":%d,"
+                   "\"extensions\":%u",
+                   socket, server.x_socket, server.output_width,
+                   server.output_height, extensions);
+    }
     printf("READY %s %s\n", socket, server.x_socket);
     fflush(stdout);
 
@@ -2439,12 +2956,12 @@ int main(int argc, char *argv[]) {
             struct retired_lease *retired = wl_container_of(item, retired, link);
             item = item->next;
             wl_event_source_remove(retired->timer);
-            xsv_status status =
-                xsv_frame_done(server.xsv, retired->token, XSV_DROPPED);
+            uint32_t status = release_frame(&server, retired->token, false);
             trace_json(&server,
                        "\"event\":\"frame_done\",\"token\":%llu,"
                        "\"outcome\":\"DROPPED\",\"status\":\"%s\",\"retired\":true",
-                       (unsigned long long)retired->token, status_name(status));
+                       (unsigned long long)retired->token,
+                       abi_status_name(&server, status));
             wl_list_remove(&retired->link);
             free(retired);
         }
