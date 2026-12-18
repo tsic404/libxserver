@@ -396,4 +396,26 @@ mod tests {
         assert_eq!(descriptor.request_minors, vec![0]);
         assert!(descriptor.is_complete());
     }
+
+    #[test]
+    fn render_argb_extensions__stay_complete_and_exclude_g13_only_requests() {
+        let g13 = crate::registry::render_extension();
+        assert!(g13.request_minors.contains(&25));
+        assert!(g13.is_complete());
+
+        let extensions = profile_extensions(PROFILE_RENDER_ARGB)
+            .expect("render_argb descriptors must all be complete");
+        let render = extensions
+            .iter()
+            .find(|descriptor| descriptor.name == "RENDER")
+            .expect("render_argb includes RENDER");
+        assert!(render.is_complete());
+        assert_eq!(
+            render.request_minors,
+            vec![0, 1, 4, 5, 6, 7, 8, 10, 17, 19, 20, 22, 23, 24, 26, 27, 30, 33]
+        );
+        assert!(!render.request_minors.contains(&25));
+        assert!(!render.request_minors.contains(&28));
+        assert!(!render.request_minors.contains(&34));
+    }
 }

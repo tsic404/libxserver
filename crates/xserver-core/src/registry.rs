@@ -139,15 +139,16 @@ impl ExtensionDescriptor {
     }
 }
 
-/// The X04 `render_argb` subset: the baseline RENDER requests without
-/// `SetPictureTransform` (28) and `CreateLinearGradient` (34).  Those bounded
-/// forms belong to the G1–G13 `render` profile only, so an X04 instance never
-/// advertises or accepts them (C-X04 RENDER boundary).
+/// The X04 `render_argb` subset: the baseline RENDER requests without the
+/// G1–G13-only `CompositeGlyphs32` (25), `SetPictureTransform` (28) and
+/// `CreateLinearGradient` (34).  Those forms belong to the G1–G13 `render`
+/// profile only, so an X04 instance never advertises or accepts them
+/// (C-X04 RENDER boundary).
 pub fn render_extension_x04() -> ExtensionDescriptor {
     let mut descriptor = render_extension();
     descriptor
         .request_minors
-        .retain(|minor| *minor != 28 && *minor != 34);
+        .retain(|minor| !matches!(minor, 25 | 28 | 34));
     descriptor
 }
 
