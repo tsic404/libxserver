@@ -35,6 +35,7 @@ const OK: u32 = 0;
 const AGAIN: u32 = 1;
 const LIMIT: u32 = 2;
 const STALE: u32 = 4;
+const NOT_FOUND: u32 = 5;
 const BUSY: u32 = 4;
 const FATAL: u32 = 7;
 
@@ -2905,23 +2906,31 @@ pub fn window_request__write_half_close_pauses_commit() -> Result<(), String> {
         .map_err(|e| format!("write paused batch: {e}"))?;
     assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
     initiator.expect_silent()?;
+    if !world.poll_readable() {
+        return Err("the full queue left the descriptor unreadable before half-close".into());
+    }
     initiator
         .stream
         .shutdown(Shutdown::Write)
         .map_err(|e| format!("shutdown initiator write half: {e}"))?;
-    assert_eq!(
-        xsv_dispatch(world.instance, 4096),
-        OK,
-        "half-close dispatch"
-    );
+    // Drain the queued frame first so the readiness check below cannot be
+    // explained by that original event.
     let frame = world.event(size_of::<XsvEventV2>())?;
     if frame.header.tag != TAG_FRAME || frame.header.xid != f {
         return Err(format!(
-            "the original frame was not delivered after half-close: tag {} xid {:#x}",
+            "the original frame was not at the queue head: tag {} xid {:#x}",
             frame.header.tag, frame.header.xid
         ));
     }
     world.settle(&frame)?;
+    if !world.poll_readable() {
+        return Err("half-close did not keep readiness after the queued frame drained".into());
+    }
+    assert_eq!(
+        xsv_dispatch(world.instance, 4096),
+        OK,
+        "one ready dispatch after half-close"
+    );
     if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
         return Err("the half-closed request generated a policy event after dequeue".into());
     }
@@ -2933,6 +2942,64 @@ pub fn window_request__write_half_close_pauses_commit() -> Result<(), String> {
         || wr_map_state(&mut online, &mut world, b)? != 0
     {
         return Err("the half-closed batch mapped A or B".into());
+    }
+    Ok(())
+}
+
+/// A stale decision answers STALE before the full queue's capacity gate and
+/// leaves a same-XID replacement and the queued frame untouched.
+pub fn window_request__stale_resolve_precedes_capacity() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 6);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let a = app.xid(0x10);
+    let f = app.xid(0x11);
+    let c = app.xid(0x12);
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    wr_create_top(&mut app, &mut world, f, None, false)?;
+    app.pump_send(&mut world, &core_wire::map_window(Order::Le, a));
+    let request_a = wr_window_request(&world)?;
+    if request_a.xid != a || request_a.request_kind != 1 {
+        return Err(format!(
+            "A map request became kind {} xid {:#x}",
+            request_a.request_kind, request_a.xid
+        ));
+    }
+    wr_map_managed(&mut app, &mut world, f)?;
+    wr_queue_frame(&mut app, &mut world, f)?;
+    app.request(&mut world, &core_wire::destroy_window(Order::Le, a))?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    if wr_resolve(&world, request_a, 1, request_a.width, request_a.height) != STALE
+        || wr_resolve(&world, request_a, 1, request_a.width, request_a.height) != STALE
+    {
+        return Err("stale resolution under a full queue did not answer STALE twice".into());
+    }
+    if wr_map_state(&mut app, &mut world, a)? != 0 {
+        return Err("the replacement window was mapped by stale resolution".into());
+    }
+    let children = app.query_tree(&mut world)?;
+    if !children.contains(&a) || !children.contains(&f) {
+        return Err(format!("stale resolution changed QueryTree: {children:?}"));
+    }
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != f {
+        return Err(format!(
+            "the stale decision did not preserve the queued frame: tag {} xid {:#x}",
+            frame.header.tag, frame.header.xid
+        ));
+    }
+    world.settle(&frame)?;
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("stale resolution added an extra event".into());
+    }
+    wr_create_top(&mut app, &mut world, c, None, false)?;
+    app.pump_send(&mut world, &core_wire::map_window(Order::Le, c));
+    let request_c = wr_window_request(&world)?;
+    if wr_resolve(&world, request_c, 1, request_c.width, request_c.height) != OK {
+        return Err("the fresh map of C was rejected".into());
+    }
+    if wr_resolve(&world, request_c, 1, request_c.width, request_c.height) != NOT_FOUND {
+        return Err("a normally settled request did not answer NOT_FOUND".into());
     }
     Ok(())
 }

@@ -1395,6 +1395,24 @@ impl Server {
         if pending_window_generation != result.window_generation || pending_xid != result.xid {
             return V2_STALE;
         }
+        // A window destroyed or recreated since the request makes it stale.
+        // Check this before any capacity gate so back-pressure never turns a
+        // stale decision into LIMIT, and leave a same-XID replacement's policy
+        // state untouched.
+        let live_identity = self.windows.get(&result.xid).map(|window| window.identity);
+        if live_identity != Some(pending_window_generation) {
+            self.wm.pending.remove(&result.request_id);
+            self.wm.retired.insert(
+                result.request_id,
+                RetiredRequest {
+                    instance_generation: self.wm.instance_generation,
+                    xid: result.xid,
+                    window_generation: pending_window_generation,
+                    stale: true,
+                },
+            );
+            return V2_STALE;
+        }
         // A host decision that commits window-tree state is a lifecycle
         // transaction.  While a committed batch is still waiting, the decision
         // reports LIMIT and keeps the request pending; the host retries with the
@@ -1451,21 +1469,6 @@ impl Server {
             }
         }
         let pending = self.wm.pending.remove(&result.request_id).expect("pending");
-        // A window destroyed or recreated since the request makes it stale.
-        let live_identity = self.windows.get(&result.xid).map(|window| window.identity);
-        if live_identity != Some(pending.request.window_generation) {
-            self.wm.retired.insert(
-                result.request_id,
-                RetiredRequest {
-                    instance_generation: self.wm.instance_generation,
-                    xid: result.xid,
-                    window_generation: pending.request.window_generation,
-                    stale: true,
-                },
-            );
-            self.cancel_requests_for_window(result.xid);
-            return V2_STALE;
-        }
         self.wm.retired.insert(
             result.request_id,
             RetiredRequest {

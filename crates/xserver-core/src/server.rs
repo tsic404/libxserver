@@ -13157,6 +13157,152 @@ mod tests {
             "the same dispatch processes the request before its EOF cleanup"
         );
     }
+
+    /// A stale decision returns STALE before any capacity gate, leaves a
+    /// same-XID replacement and the queued frame untouched, and preserves the
+    /// normal duplicate NOT_FOUND and live-request LIMIT contracts.
+    #[test]
+    fn window_request_entry__stale_resolve_precedes_capacity_and_preserves_replacement() {
+        let mut server = batch_entry_server(1, 8);
+        let (_xwm, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, _peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let a = base | 0x10;
+        let f = base | 0x11;
+        let c = base | 0x12;
+        let d = base | 0x13;
+        let g = base | 0x14;
+
+        // A's map request is committed and delivered, but remains pending
+        // until the host resolves it.
+        server.handle_request(id, &create_window_frame(order, a, root));
+        drain_and_settle(&mut server);
+        server.handle_request(id, &window_frame(order, 8, a));
+        let request_a = match server.pop_v2_event().expect("A map request").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(request_a.xid, a);
+
+        // Fill the single queue slot with an unrelated frame while A's
+        // request stays pending.
+        queue_mapped_frame(&mut server, id, f);
+        let frame_seq = server.peek_v2_event().expect("queued frame").sequence;
+        let original_identity = server.windows.get(&a).map(|window| window.identity);
+
+        // Destroy A and create a same-XID replacement with distinct policy
+        // state; stale resolution must not touch either the replacement or
+        // the queued frame.
+        server.handle_request(id, &window_frame(order, 4, a));
+        assert!(!server.windows.contains_key(&a));
+        server.handle_request(id, &create_window_frame(order, a, root));
+        let replacement_identity = server.windows.get(&a).map(|window| window.identity);
+        assert_ne!(replacement_identity, original_identity);
+        server.wm.window_states.insert(
+            a,
+            crate::wm::WindowPolicyState {
+                state: 0x2,
+                state_version: 9,
+            },
+        );
+        let replacement_state = server.wm.window_states.get(&a).copied().expect("state");
+
+        assert_eq!(
+            resolve_map_decision(&mut server, request_a.clone()),
+            crate::wm::V2_STALE,
+            "a stale decision must precede the full queue capacity gate"
+        );
+        assert_eq!(
+            resolve_map_decision(&mut server, request_a.clone()),
+            crate::wm::V2_STALE,
+            "retrying the same stale decision stays STALE"
+        );
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0),
+            "stale resolution must not consume or add queued events"
+        );
+        assert_eq!(
+            server.peek_v2_event().map(|queued| queued.sequence),
+            Some(frame_seq),
+            "the queued event sequence is unchanged"
+        );
+        assert_eq!(
+            server.windows.get(&a).map(|window| window.identity),
+            replacement_identity,
+            "the same-XID replacement window survives stale resolution"
+        );
+        let after_state = server
+            .wm
+            .window_states
+            .get(&a)
+            .copied()
+            .expect("replacement state");
+        assert_eq!(
+            (after_state.state, after_state.state_version),
+            (replacement_state.state, replacement_state.state_version),
+            "stale resolution must not clear the replacement's policy state"
+        );
+        drain_and_settle(&mut server);
+
+        // A normally settled request still answers NOT_FOUND on repeat.
+        server.handle_request(id, &create_window_frame(order, c, root));
+        drain_and_settle(&mut server);
+        server.handle_request(id, &window_frame(order, 8, c));
+        let request_c = match server.pop_v2_event().expect("C map request").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(
+            resolve_map_decision(&mut server, request_c.clone()),
+            crate::wm::V2_OK
+        );
+        assert_eq!(
+            resolve_map_decision(&mut server, request_c.clone()),
+            crate::wm::V2_NOT_FOUND,
+            "a settled request is no longer pending"
+        );
+        drain_and_settle(&mut server);
+
+        // A live request still obeys the capacity gate and is not consumed.
+        server.handle_request(id, &create_window_frame(order, d, root));
+        drain_and_settle(&mut server);
+        server.handle_request(id, &window_frame(order, 8, d));
+        let request_d = match server.pop_v2_event().expect("D map request").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        queue_mapped_frame(&mut server, id, g);
+        let live_frame_seq = server.peek_v2_event().expect("queued live frame").sequence;
+        assert_eq!(
+            resolve_map_decision(&mut server, request_d.clone()),
+            crate::wm::V2_LIMIT,
+            "a live request under back-pressure still answers LIMIT"
+        );
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(
+            server.peek_v2_event().map(|queued| queued.sequence),
+            Some(live_frame_seq)
+        );
+        drain_and_settle(&mut server);
+        assert_eq!(
+            resolve_map_decision(&mut server, request_d.clone()),
+            crate::wm::V2_OK,
+            "the live request remained pending and commits after draining"
+        );
+    }
 }
 
 #[cfg(test)]

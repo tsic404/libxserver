@@ -110,3 +110,9 @@ fn post_commit_destroy_then_disconnect_keeps_q() {
 fn write_half_close_pauses_commit() {
     lifecycle::window_request__write_half_close_pauses_commit().expect("write half-close");
 }
+
+#[test]
+fn stale_resolve_precedes_capacity() {
+    lifecycle::window_request__stale_resolve_precedes_capacity()
+        .expect("stale resolve precedes capacity");
+}
