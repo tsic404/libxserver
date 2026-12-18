@@ -2831,3 +2831,108 @@ pub fn window_request__post_commit_destroy_keeps_p_delivery() -> Result<(), Stri
     }
     Ok(())
 }
+/// A destroyed target after commit keeps its committed record; a later
+/// initiator disconnect cancels only the unqueued P remainder.
+pub fn window_request__post_commit_destroy_then_disconnect_keeps_q() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 2);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let mut destroyer = App::adopt(&mut world);
+    let b = destroyer.xid(0x10);
+    let a = app.xid(0x11);
+    wr_create_top(&mut destroyer, &mut world, b, None, false)?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    let children = app.query_tree(&mut world)?;
+    let expected: Vec<u32> = children
+        .iter()
+        .rev()
+        .copied()
+        .filter(|xid| *xid == a || *xid == b)
+        .collect();
+    if expected != vec![a, b] {
+        return Err("QueryTree order does not list A above B".into());
+    }
+    app.stream
+        .write_all(&core_wire::map_subwindows(Order::Le, app.root))
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    if world.next(H).0 != LIMIT {
+        return Err("the post-commit batch did not fill Q=1 with P=1".into());
+    }
+    destroyer.request(&mut world, &core_wire::destroy_window(Order::Le, b))?;
+    drop(app);
+    assert_eq!(
+        xsv_dispatch(world.instance, 4096),
+        OK,
+        "disconnect dispatch"
+    );
+    let queued = wr_window_request(&world)?;
+    if queued.xid != a || queued.request_kind != 1 {
+        return Err(format!(
+            "the queued record became kind {} xid {:#x}, expected map A",
+            queued.request_kind, queued.xid
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the initiator disconnect left the P record deliverable".into());
+    }
+    if wr_resolve(&world, queued, 1, queued.width, queued.height) != STALE {
+        return Err("the delivered queued record did not answer STALE".into());
+    }
+    Ok(())
+}
+
+/// A paused batch whose peer half-closes its write direction is cancelled on
+/// readiness rather than committed after the queue slot is freed.
+pub fn window_request__write_half_close_pauses_commit() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 4);
+    let _xwm = world.adopt_xwm();
+    let mut online = App::adopt(&mut world);
+    let mut initiator = App::adopt(&mut world);
+    let b = online.xid(0x10);
+    let a = online.xid(0x11);
+    let f = online.xid(0x12);
+    let aux = initiator.xid(0x10);
+    wr_create_top(&mut online, &mut world, b, None, false)?;
+    wr_create_top(&mut online, &mut world, a, None, false)?;
+    wr_create_top(&mut online, &mut world, f, None, false)?;
+    wr_map_managed(&mut online, &mut world, f)?;
+    wr_queue_frame(&mut online, &mut world, f)?;
+    wr_create(&mut initiator, &mut world, aux, a, None, true)?;
+    initiator
+        .stream
+        .write_all(&core_wire::map_subwindows(Order::Le, initiator.root))
+        .map_err(|e| format!("write paused batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    initiator.expect_silent()?;
+    initiator
+        .stream
+        .shutdown(Shutdown::Write)
+        .map_err(|e| format!("shutdown initiator write half: {e}"))?;
+    assert_eq!(
+        xsv_dispatch(world.instance, 4096),
+        OK,
+        "half-close dispatch"
+    );
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != f {
+        return Err(format!(
+            "the original frame was not delivered after half-close: tag {} xid {:#x}",
+            frame.header.tag, frame.header.xid
+        ));
+    }
+    world.settle(&frame)?;
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the half-closed request generated a policy event after dequeue".into());
+    }
+    let aux_reply = online.reply(&mut world, &query_tree(Order::Le, a))?;
+    if !parse_query_tree(Order::Le, &aux_reply).2.is_empty() {
+        return Err("the half-closed initiator auxiliary child survived cleanup".into());
+    }
+    if wr_map_state(&mut online, &mut world, a)? != 0
+        || wr_map_state(&mut online, &mut world, b)? != 0
+    {
+        return Err("the half-closed batch mapped A or B".into());
+    }
+    Ok(())
+}

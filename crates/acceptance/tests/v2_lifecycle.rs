@@ -100,3 +100,13 @@ fn post_commit_destroy_keeps_p_delivery() {
     lifecycle::window_request__post_commit_destroy_keeps_p_delivery()
         .expect("post-commit target destroy");
 }
+#[test]
+fn post_commit_destroy_then_disconnect_keeps_q() {
+    lifecycle::window_request__post_commit_destroy_then_disconnect_keeps_q()
+        .expect("post-commit target destroy and initiator disconnect");
+}
+
+#[test]
+fn write_half_close_pauses_commit() {
+    lifecycle::window_request__write_half_close_pauses_commit().expect("write half-close");
+}

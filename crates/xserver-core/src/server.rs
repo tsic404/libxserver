@@ -1043,11 +1043,12 @@ impl Server {
         }
     }
 
-    /// Probe connections that hold buffered or uncommitted input for a peer
-    /// close without consuming their bytes.  A closed peer is removed even
-    /// when the socket still holds unread bytes (poll reports `POLLHUP`), so
-    /// an uncommitted request cannot run later just because a queue slot
-    /// opened.  Cleanup commits remain for the ready dispatch stepping here.
+    /// Probe paused or just-resumed connections for a peer close without
+    /// consuming their bytes.  A closed peer is removed even when the socket
+    /// still holds unread bytes (poll reports `POLLHUP`/`POLLRDHUP`), so an
+    /// uncommitted request cannot run later just because a queue slot opened.
+    /// Ordinary connections keep their complete buffered requests and are
+    /// processed before their EOF cleanup.
     pub(crate) fn prune_disconnected_input(&mut self) -> bool {
         if self.abi_major != 2 {
             return false;
@@ -1056,7 +1057,7 @@ impl Server {
             .clients
             .iter()
             .filter(|(_, client)| {
-                !client.pending_cleanup && (client.paused || client.decoder.pending_bytes() > 0)
+                !client.pending_cleanup && (client.paused || client.resumed_priority)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -9017,7 +9018,7 @@ extern "C" {
 fn peer_disconnected(fd: i32) -> bool {
     let mut entry = PollFd {
         fd,
-        events: 0,
+        events: POLLRDHUP,
         revents: 0,
     };
     // SAFETY: `entry` is a live C-layout record; timeout zero never blocks.
@@ -12975,7 +12976,12 @@ mod tests {
     fn window_request_entry__dequeue_defers_cleanup_and_detects_unread_eof() {
         use std::io::Write;
         use std::net::Shutdown;
-        for extra_unread in [false, true] {
+        for (label, extra_unread, shutdown) in [
+            ("both", false, Shutdown::Both),
+            ("both-unread", true, Shutdown::Both),
+            ("write-half", false, Shutdown::Write),
+            ("write-half-unread", true, Shutdown::Write),
+        ] {
             let mut server = batch_entry_server(1, 4);
             let (_xwm, _xwm_peer) = xwm_client(&mut server);
             let (online_id, online_base, _online_peer) = active_client(&mut server);
@@ -13008,9 +13014,7 @@ mod tests {
                     .write_all(&[43, 0, 1, 0])
                     .expect("write extra unread request");
             }
-            init_peer
-                .shutdown(Shutdown::Both)
-                .expect("shutdown initiator");
+            init_peer.shutdown(shutdown).expect("shutdown initiator");
             let popped = server.pop_v2_event().expect("original frame");
             assert!(matches!(&popped.event, V2Event::Frame(frame) if frame.xid == f));
             if let V2Event::Frame(frame) = &popped.event {
@@ -13018,7 +13022,7 @@ mod tests {
             }
             assert!(
                 server.windows.contains_key(&aux),
-                "dequeue must not commit cleanup (extra_unread={extra_unread})"
+                "dequeue must not commit cleanup (case={label})"
             );
             assert!(
                 server.clients.contains_key(&init_id),
@@ -13027,7 +13031,7 @@ mod tests {
             assert_eq!(server.dispatch(4096), crate::host::Status::Ok);
             assert!(
                 !server.windows.contains_key(&aux),
-                "first dispatch must clean the aux window (extra_unread={extra_unread})"
+                "first dispatch must clean the aux window (case={label})"
             );
             assert!(!server.clients.contains_key(&init_id));
             let drained = drain_and_settle(&mut server);
@@ -13035,10 +13039,123 @@ mod tests {
                 !drained
                     .iter()
                     .any(|event| matches!(event, V2Event::WindowRequest(_))),
-                "uncommitted input generated policy events"
+                "uncommitted input generated policy events (case={label})"
             );
             assert!(server.windows.contains_key(&a) && server.windows.contains_key(&b));
         }
+    }
+
+    /// Target destruction after commit keeps the record owned by its
+    /// initiator: a later initiator disconnect cancels only the unqueued P
+    /// remainder, while the already queued Q record stays deliverable and
+    /// resolves stale under its original id.
+    #[test]
+    fn window_request_entry__post_commit_destroy_then_disconnect_drops_p_keeps_q() {
+        use std::io::Write;
+        let mut server = batch_entry_server(1, 2);
+        let (_xwm, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let a = base | 0x10;
+        let b = base | 0x11;
+        server.handle_request(id, &create_window_frame(order, a, root));
+        server.handle_request(id, &create_window_frame(order, b, root));
+        let topdown: Vec<u32> = query_tree_children(&mut server, id)
+            .into_iter()
+            .rev()
+            .filter(|xid| *xid == a || *xid == b)
+            .collect();
+        assert_eq!(topdown.len(), 2);
+        peer.write_all(&window_frame(order, 9, root))
+            .expect("write MapSubwindows");
+        assert!(server.read_chunk(id));
+        assert!(server.process_one(id));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 1)
+        );
+
+        let target = topdown[1];
+        server.handle_request(id, &window_frame(order, 4, target));
+        assert!(!server.windows.contains_key(&target));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 1),
+            "target destruction keeps both committed records deliverable"
+        );
+
+        server.drop_client(id);
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0),
+            "initiator disconnect cancels only the unqueued P remainder"
+        );
+        let queued = server.pop_v2_event().expect("queued request survives");
+        let request = match queued.event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(request.xid, topdown[0]);
+        assert_eq!(
+            resolve_map_decision(&mut server, request),
+            crate::wm::V2_STALE,
+            "the delivered original id resolves stale"
+        );
+        assert!(
+            server.peek_v2_event().is_none(),
+            "the cancelled P record is not reissued"
+        );
+    }
+
+    /// An ordinary connection with a complete buffered request is processed
+    /// before its EOF is cleaned up; only a later dispatch removes it.
+    #[test]
+    fn ordinary_connection_processes_buffered_request_before_eof_cleanup() {
+        use std::io::Write;
+        use std::net::Shutdown;
+        let mut server = batch_entry_server(1, 3);
+        let (_xwm, _xwm_peer) = xwm_client(&mut server);
+        let (owner, base, _owner_peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let window = base | 0x10;
+        server.handle_request(owner, &create_window_frame(order, window, root));
+        drain_and_settle(&mut server);
+
+        let (id, _base, mut peer) = active_client(&mut server);
+        peer.write_all(&window_frame(order, 4, window))
+            .expect("write DestroyWindow");
+        assert!(server.read_chunk(id));
+        assert!(server
+            .clients
+            .get(&id)
+            .is_some_and(|client| client.decoder.pending_bytes() > 0));
+        assert!(!server.clients.get(&id).is_some_and(|client| client.paused));
+        peer.shutdown(Shutdown::Both)
+            .expect("shutdown ordinary peer");
+
+        assert_eq!(server.dispatch(4096), crate::host::Status::Ok);
+        assert!(
+            !server.windows.contains_key(&window),
+            "the complete buffered request must be dispatched before EOF cleanup"
+        );
+        assert!(
+            !server.clients.contains_key(&id),
+            "the same dispatch processes the request before its EOF cleanup"
+        );
     }
 }
 

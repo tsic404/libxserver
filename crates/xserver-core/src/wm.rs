@@ -1641,17 +1641,10 @@ impl Server {
     }
 
     /// A destroyed/recreated target invalidates settlement of its requests, but
-    /// committed `Q`/`P` records stay deliverable in their original order;
-    /// only the initiating connection's disconnect cancels `P` delivery.
+    /// committed `Q`/`P` records stay deliverable in their original order and
+    /// keep their initiator binding until delivery or that client's disconnect;
+    /// only the initiating connection cancels its unqueued `P`.
     pub(crate) fn cancel_requests_for_window(&mut self, xid: u32) {
-        let ids: Vec<u64> = self
-            .wm
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.request.xid == xid)
-            .map(|(id, _)| *id)
-            .collect();
-        self.cancel_pending_requests(&ids, false);
         self.wm.window_states.remove(&xid);
     }
 
