@@ -1614,10 +1614,10 @@ impl Server {
             .filter(|(_, pending)| pending.client == id)
             .map(|(id, _)| *id)
             .collect();
-        self.cancel_pending_requests(&ids);
+        self.cancel_pending_requests(&ids, true);
     }
 
-    fn cancel_pending_requests(&mut self, ids: &[u64]) {
+    fn cancel_pending_requests(&mut self, ids: &[u64], cancel_delivery: bool) {
         for &id in ids {
             if let Some(pending) = self.wm.pending.remove(&id) {
                 self.wm.retired.insert(
@@ -1631,7 +1631,7 @@ impl Server {
                 );
             }
         }
-        if ids.is_empty() {
+        if !cancel_delivery || ids.is_empty() {
             return;
         }
         self.wm.policy_backlog.retain(|queued| match &queued.event {
@@ -1640,7 +1640,9 @@ impl Server {
         });
     }
 
-    /// Cancel pending requests for a window that was destroyed (or recreated).
+    /// A destroyed/recreated target invalidates settlement of its requests, but
+    /// committed `Q`/`P` records stay deliverable in their original order;
+    /// only the initiating connection's disconnect cancels `P` delivery.
     pub(crate) fn cancel_requests_for_window(&mut self, xid: u32) {
         let ids: Vec<u64> = self
             .wm
@@ -1649,7 +1651,7 @@ impl Server {
             .filter(|(_, pending)| pending.request.xid == xid)
             .map(|(id, _)| *id)
             .collect();
-        self.cancel_pending_requests(&ids);
+        self.cancel_pending_requests(&ids, false);
         self.wm.window_states.remove(&xid);
     }
 

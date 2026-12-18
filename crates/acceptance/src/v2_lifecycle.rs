@@ -2094,6 +2094,11 @@ pub fn window_request__empty_queue_batch_keeps_p_bound() -> Result<(), String> {
             first.request_kind, first.xid
         ));
     }
+    // After the first dequeue, Q=1/P=0/S=0: P backfilled immediately and no
+    // lifecycle remainder is queued behind it.
+    if world.next(H).0 != LIMIT {
+        return Err("the backfilled B did not occupy the only dequeue slot".into());
+    }
     let second = wr_window_request(&world)?;
     if second.xid != b || second.request_kind != 1 {
         return Err(format!(
@@ -2226,6 +2231,9 @@ pub fn window_request__batch_commits_before_the_first_dequeue() -> Result<(), St
     let frame = world.event(size_of::<XsvEventV2>())?;
     if frame.header.tag != TAG_FRAME || frame.header.xid != f {
         return Err("the first read was not F's original frame".into());
+    }
+    if world.next(H).0 != LIMIT {
+        return Err("the pre-dequeue batch did not leave Q=2 with P=1".into());
     }
     let token = unsafe { frame.payload.frame.token };
     for want in expected {
@@ -2733,6 +2741,12 @@ pub fn window_request__precommit_disconnect_generates_no_policy_events() -> Resu
     {
         return Err("the paused pre-commit batch mapped A or B".into());
     }
+    // Keep one unread request behind the paused MapSubwindows, so EOF arrives
+    // with unread kernel bytes and cannot be missed by a peek-only probe.
+    initiator
+        .stream
+        .write_all(&[43, 0, 1, 0])
+        .map_err(|e| format!("write unread request: {e}"))?;
     initiator
         .stream
         .shutdown(Shutdown::Both)
@@ -2757,6 +2771,63 @@ pub fn window_request__precommit_disconnect_generates_no_policy_events() -> Resu
         || wr_map_state(&mut online, &mut world, b)? != 0
     {
         return Err("the disconnected batch mapped A or B".into());
+    }
+    Ok(())
+}
+
+/// A target destroyed after the batch commits keeps its committed `Q`/`P`
+/// record in the original order; settlement invalidates, delivery does not.
+pub fn window_request__post_commit_destroy_keeps_p_delivery() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 2);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let mut destroyer = App::adopt(&mut world);
+    let b = destroyer.xid(0x10);
+    let a = app.xid(0x11);
+    wr_create_top(&mut destroyer, &mut world, b, None, false)?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    let children = app.query_tree(&mut world)?;
+    let expected: Vec<u32> = children
+        .iter()
+        .rev()
+        .copied()
+        .filter(|xid| *xid == a || *xid == b)
+        .collect();
+    if expected != vec![a, b] {
+        return Err("QueryTree order does not list A above B".into());
+    }
+    app.stream
+        .write_all(&core_wire::map_subwindows(Order::Le, app.root))
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    if world.next(H).0 != LIMIT {
+        return Err("the post-commit batch did not fill Q=1 with P=1".into());
+    }
+    destroyer.request(&mut world, &core_wire::destroy_window(Order::Le, b))?;
+    let first = wr_window_request(&world)?;
+    if first.xid != a || first.request_kind != 1 {
+        return Err(format!(
+            "first record became kind {} xid {:#x}, expected map A",
+            first.request_kind, first.xid
+        ));
+    }
+    let second = wr_window_request(&world)?;
+    if second.xid != b || second.request_kind != 1 {
+        return Err(format!(
+            "destroyed target record became kind {} xid {:#x}, expected map B",
+            second.request_kind, second.xid
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the post-commit destroy delivered an unexpected extra record".into());
+    }
+    if wr_resolve(&world, second, 1, second.width, second.height) != STALE
+        || wr_resolve(&world, second, 1, second.width, second.height) != STALE
+    {
+        return Err("the delivered destroyed-target record did not answer STALE twice".into());
+    }
+    if wr_map_state(&mut app, &mut world, a)? != 0 {
+        return Err("the first policy event mapped A before the host decision".into());
     }
     Ok(())
 }

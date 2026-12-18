@@ -1043,18 +1043,21 @@ impl Server {
         }
     }
 
-    /// A paused connection never reads more input, but its peer may close while
-    /// a complete request waits uncommitted.  Probe those sockets without
-    /// consuming input so EOF cancels uncommitted work instead of later
-    /// committing it.  HUP is delivered by epoll even without read interest.
-    pub(crate) fn prune_paused_disconnected(&mut self) -> bool {
+    /// Probe connections that hold buffered or uncommitted input for a peer
+    /// close without consuming their bytes.  A closed peer is removed even
+    /// when the socket still holds unread bytes (poll reports `POLLHUP`), so
+    /// an uncommitted request cannot run later just because a queue slot
+    /// opened.  Cleanup commits remain for the ready dispatch stepping here.
+    pub(crate) fn prune_disconnected_input(&mut self) -> bool {
         if self.abi_major != 2 {
             return false;
         }
         let ids: Vec<ClientId> = self
             .clients
             .iter()
-            .filter(|(_, client)| client.paused)
+            .filter(|(_, client)| {
+                !client.pending_cleanup && (client.paused || client.decoder.pending_bytes() > 0)
+            })
             .map(|(id, _)| *id)
             .collect();
         let mut progressed = false;
@@ -8993,28 +8996,33 @@ struct MsgHdr {
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
-const MSG_PEEK: i32 = 2;
-const MSG_DONTWAIT: i32 = 0x40;
+const POLLHUP: i16 = 0x0010;
+const POLLERR: i16 = 0x0008;
+const POLLRDHUP: i16 = 0x2000;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
 
 extern "C" {
     fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
-    fn recv(fd: i32, buf: *mut std::ffi::c_void, len: usize, flags: i32) -> isize;
+    fn poll(fds: *mut PollFd, count: u64, timeout: i32) -> i32;
     fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
     fn close(fd: i32) -> i32;
 }
 
 fn peer_disconnected(fd: i32) -> bool {
-    let mut byte = 0u8;
-    // SAFETY: one-byte peek into a live local; no descriptor is consumed.
-    let count = unsafe {
-        recv(
-            fd,
-            (&mut byte as *mut u8).cast(),
-            1,
-            MSG_PEEK | MSG_DONTWAIT,
-        )
+    let mut entry = PollFd {
+        fd,
+        events: 0,
+        revents: 0,
     };
-    count == 0
+    // SAFETY: `entry` is a live C-layout record; timeout zero never blocks.
+    let ready = unsafe { poll(&mut entry, 1, 0) };
+    ready > 0 && (entry.revents & (POLLHUP | POLLERR | POLLRDHUP)) != 0
 }
 
 /// One nonblocking `recvmsg`: the bytes and the descriptors that arrived with
@@ -12715,6 +12723,322 @@ mod tests {
             "the delivered id resolves stale after its client disconnected"
         );
         assert!(server.peek_v2_event().is_none(), "P was not reissued");
+    }
+
+    fn queue_mapped_frame(server: &mut Server, id: ClientId, window: u32) {
+        let order = ByteOrder::Little;
+        map_managed_via_decision(server, id, window);
+        server.handle_request(id, &configure_size_frame(order, window, 16));
+        let request = match server.pop_v2_event().expect("resize request").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(
+            resolve_map_decision(server, request),
+            crate::wm::V2_OK,
+            "the resize request commits"
+        );
+        assert!(matches!(
+            server.pop_v2_event().expect("resize UPSERT").event,
+            V2Event::SurfaceUpsert { .. }
+        ));
+        assert!(matches!(
+            server.peek_v2_event().expect("queued frame").event,
+            V2Event::Frame(frame) if frame.xid == window
+        ));
+    }
+
+    fn input_only_window_frame(order: ByteOrder, xid: u32, parent: u32) -> Vec<u8> {
+        let mut frame = create_window_frame(order, xid, parent);
+        frame[1] = 0;
+        frame[22..24].copy_from_slice(&order.put_u16(2));
+        frame
+    }
+
+    /// `N=1, W=2`: the batch crosses the tight `P <= W - 1` bound, and each
+    /// dequeue checks the exact Q/P/S transition.
+    #[test]
+    fn window_request_entry__tight_n1_w2_counts() {
+        use std::io::Write;
+        let mut server = batch_entry_server(1, 2);
+        let (_xwm, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let a = base | 0x10;
+        let b = base | 0x11;
+        server.handle_request(id, &create_window_frame(order, a, root));
+        server.handle_request(id, &create_window_frame(order, b, root));
+        drain_queue(&mut server);
+        peer.write_all(&window_frame(order, 9, root))
+            .expect("write MapSubwindows");
+        assert!(server.read_chunk(id));
+        assert!(server.process_one(id));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 1),
+            "commit fills Q=1 and P=1 within W-1"
+        );
+        let first = match server.pop_v2_event().expect("A").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0),
+            "P backfills the freed slot immediately"
+        );
+        let second = match server.pop_v2_event().expect("B").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_ne!(first.xid, second.xid);
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// `N=2, W=3`: an existing FRAME plus the first policy event fill Q and the
+    /// second policy event occupies P before the first dequeue.
+    #[test]
+    fn window_request_entry__tight_n2_policy_counts() {
+        use std::io::Write;
+        let mut server = batch_entry_server(2, 3);
+        let (_xwm, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let a = base | 0x10;
+        let b = base | 0x11;
+        let f = base | 0x12;
+        server.handle_request(id, &create_window_frame(order, a, root));
+        server.handle_request(id, &create_window_frame(order, b, root));
+        queue_mapped_frame(&mut server, id, f);
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0)
+        );
+        peer.write_all(&window_frame(order, 9, root))
+            .expect("write MapSubwindows");
+        assert!(server.read_chunk(id));
+        assert!(server.process_one(id));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (2, 0, 1),
+            "existing FRAME + A fill Q=2 while B waits in P=1"
+        );
+        let frame = server.pop_v2_event().expect("original frame");
+        assert!(matches!(&frame.event, V2Event::Frame(frame) if frame.xid == f));
+        if let V2Event::Frame(frame) = &frame.event {
+            let _ = server.finish_lease_v2(frame.token, -1);
+        }
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (2, 0, 0),
+            "P backfills the freed slot before the next read"
+        );
+        assert!(matches!(
+            server.pop_v2_event().expect("A").event,
+            V2Event::WindowRequest(_)
+        ));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0)
+        );
+        assert!(matches!(
+            server.pop_v2_event().expect("B").event,
+            V2Event::WindowRequest(_)
+        ));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// Destroying a target after commit marks settlement stale but keeps the
+    /// committed Q/P delivery order intact.
+    #[test]
+    fn window_request_entry__post_commit_destroy_keeps_p_delivery() {
+        use std::io::Write;
+        let mut server = batch_entry_server(1, 2);
+        let (_xwm, _xwm_peer) = xwm_client(&mut server);
+        let (id, base, mut peer) = active_client(&mut server);
+        let order = ByteOrder::Little;
+        let root = server.root;
+        let a = base | 0x10;
+        let b = base | 0x11;
+        server.handle_request(id, &create_window_frame(order, a, root));
+        server.handle_request(id, &create_window_frame(order, b, root));
+        let topdown: Vec<u32> = query_tree_children(&mut server, id)
+            .into_iter()
+            .rev()
+            .filter(|xid| *xid == a || *xid == b)
+            .collect();
+        assert_eq!(topdown.len(), 2);
+        peer.write_all(&window_frame(order, 9, root))
+            .expect("write MapSubwindows");
+        assert!(server.read_chunk(id));
+        assert!(server.process_one(id));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 1)
+        );
+        let target = topdown[1];
+        server.handle_request(id, &window_frame(order, 4, target));
+        assert!(!server.windows.contains_key(&target));
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 1),
+            "target destroy must not delete the committed P record"
+        );
+        let first = match server.pop_v2_event().expect("first policy event").event {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(first.xid, topdown[0]);
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (1, 0, 0)
+        );
+        let second = match server
+            .pop_v2_event()
+            .expect("destroyed target record")
+            .event
+        {
+            V2Event::WindowRequest(request) => request,
+            other => panic!("expected WINDOW_REQUEST, got {other:?}"),
+        };
+        assert_eq!(second.xid, target);
+        assert_eq!(
+            resolve_map_decision(&mut server, second),
+            crate::wm::V2_STALE,
+            "the delivered destroyed-target record resolves stale"
+        );
+        assert_eq!(
+            (
+                server.dequeueable_events(),
+                server.backlog_events(),
+                server.policy_backlog_events()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// Dequeue must not commit cleanup; a paused EOF with unread kernel bytes
+    /// is recognized on the first dispatch and cannot release buffered work.
+    #[test]
+    fn window_request_entry__dequeue_defers_cleanup_and_detects_unread_eof() {
+        use std::io::Write;
+        use std::net::Shutdown;
+        for extra_unread in [false, true] {
+            let mut server = batch_entry_server(1, 4);
+            let (_xwm, _xwm_peer) = xwm_client(&mut server);
+            let (online_id, online_base, _online_peer) = active_client(&mut server);
+            let (init_id, init_base, mut init_peer) = active_client(&mut server);
+            let order = ByteOrder::Little;
+            let root = server.root;
+            let a = online_base | 0x10;
+            let b = online_base | 0x11;
+            let f = online_base | 0x12;
+            let aux = init_base | 0x10;
+            server.handle_request(online_id, &create_window_frame(order, a, root));
+            server.handle_request(online_id, &create_window_frame(order, b, root));
+            server.handle_request(init_id, &input_only_window_frame(order, aux, a));
+            queue_mapped_frame(&mut server, online_id, f);
+            assert!(server.windows.contains_key(&aux));
+            init_peer
+                .write_all(&window_frame(order, 9, root))
+                .expect("write MapSubwindows");
+            assert!(server.read_chunk(init_id));
+            assert!(
+                !server.process_one(init_id),
+                "the full queue pauses the uncommitted batch"
+            );
+            assert!(server
+                .clients
+                .get(&init_id)
+                .is_some_and(|client| client.paused));
+            if extra_unread {
+                init_peer
+                    .write_all(&[43, 0, 1, 0])
+                    .expect("write extra unread request");
+            }
+            init_peer
+                .shutdown(Shutdown::Both)
+                .expect("shutdown initiator");
+            let popped = server.pop_v2_event().expect("original frame");
+            assert!(matches!(&popped.event, V2Event::Frame(frame) if frame.xid == f));
+            if let V2Event::Frame(frame) = &popped.event {
+                let _ = server.finish_lease_v2(frame.token, -1);
+            }
+            assert!(
+                server.windows.contains_key(&aux),
+                "dequeue must not commit cleanup (extra_unread={extra_unread})"
+            );
+            assert!(
+                server.clients.contains_key(&init_id),
+                "dequeue must not remove the connection"
+            );
+            assert_eq!(server.dispatch(4096), crate::host::Status::Ok);
+            assert!(
+                !server.windows.contains_key(&aux),
+                "first dispatch must clean the aux window (extra_unread={extra_unread})"
+            );
+            assert!(!server.clients.contains_key(&init_id));
+            let drained = drain_and_settle(&mut server);
+            assert!(
+                !drained
+                    .iter()
+                    .any(|event| matches!(event, V2Event::WindowRequest(_))),
+                "uncommitted input generated policy events"
+            );
+            assert!(server.windows.contains_key(&a) && server.windows.contains_key(&b));
+        }
     }
 }
 

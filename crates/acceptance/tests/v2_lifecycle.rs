@@ -94,3 +94,9 @@ fn precommit_disconnect_generates_no_policy_events() {
     lifecycle::window_request__precommit_disconnect_generates_no_policy_events()
         .expect("pre-commit disconnect");
 }
+
+#[test]
+fn post_commit_destroy_keeps_p_delivery() {
+    lifecycle::window_request__post_commit_destroy_keeps_p_delivery()
+        .expect("post-commit target destroy");
+}

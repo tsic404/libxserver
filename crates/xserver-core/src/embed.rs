@@ -841,10 +841,9 @@ impl Server {
         // (C-V2-LIFECYCLE).
         let queue_full = self.abi_major == 1 && self.host.events_full();
         let admit_requests = !queue_full;
-        // A paused connection that closed cancels its buffered work before a
-        // queue slot makes it runnable; a held-back disconnect commits its
-        // cleanup once the lifecycle budget admits another transaction.
-        if self.abi_major == 2 && self.prune_paused_disconnected() {
+        // A connection that closed with buffered or paused input cancels its
+        // work here, before a newly freed slot lets that input run.
+        if self.abi_major == 2 && self.prune_disconnected_input() {
             return true;
         }
         if self.abi_major == 2 && self.lifecycle_admission_open() {
@@ -916,7 +915,6 @@ impl Server {
     /// without waiting for new writes or a returned lease (C-V2-LIFECYCLE).
     pub(crate) fn resume_lifecycle_work(&mut self) {
         if self.lifecycle_admission_open() {
-            self.prune_paused_disconnected();
             for client in self.clients.values_mut() {
                 if client.paused {
                     client.resumed_priority = true;
