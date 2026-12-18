@@ -61,7 +61,8 @@ $(eval $(call PROTOCOL_RULES,virtual-keyboard-unstable-v1,virtual-keyboard-unsta
 $(eval $(call PROTOCOL_RULES,wlr-virtual-pointer-unstable-v1,wlr-virtual-pointer-unstable-v1))
 
 xsv-compositor: src/compositor.c src/host-x11.c src/host-x11.h src/host-xwm.c \
-		src/host-xwm.h src/host-xsettings.c src/host-xsettings.h | $(BUILD)
+		src/host-xwm.h src/host-xsettings.c src/host-xsettings.h \
+		src/host-wait.h src/host-display.h src/host-control.h | $(BUILD)
 	$(CC) $(SERVER_CFLAGS) -o $@ src/compositor.c src/host-x11.c src/host-xwm.c \
 		src/host-xsettings.c $(SERVER_LIBS)
 

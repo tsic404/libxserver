@@ -19,6 +19,8 @@
  */
 #define _GNU_SOURCE
 #include "libxserver.h"
+#include "host-control.h"
+#include "host-display.h"
 #include "host-xwm.h"
 #include "host-xsettings.h"
 
@@ -161,6 +163,7 @@ struct xsv_surface {
      * so a remap of the same protocol id is distinguishable from the mapping
      * that was focused before (C-167). */
     uint64_t generation;
+    uint32_t xid;
     struct wlr_scene_tree *tree;
     struct wlr_scene_buffer *node;
     struct node_tag tag;
@@ -170,6 +173,7 @@ struct xsv_surface {
     uint32_t height;
     uint32_t stacking;
     bool is_override;
+    bool is_fullscreen;
     bool is_mapped;
     struct wl_event_source *pending_timer;
     uint64_t pending_token;
@@ -178,6 +182,9 @@ struct xsv_surface {
     uint32_t pending_height;
     uint32_t pending_stride;
     uint32_t pending_format;
+    uint64_t pending_mapping_epoch;
+    uint32_t pending_output_id;
+    uint64_t pending_output_generation;
     /* Host-drawn chrome around the client interior (C-167): four frame strips
      * and the close control.  They sit outside the interior rectangle so the
      * client's own geometry and pixels are untouched, and they are host input,
@@ -205,6 +212,24 @@ struct retired_lease {
 struct pending_window_decision {
     xsv_window_result_v2 result;
     bool retried;
+    uint32_t request_kind;
+    uint32_t requested_state;
+    uint32_t state_mask;
+};
+
+#define HOST_DISPLAY_OUTPUT_LIMIT 16
+#define HOST_FULLSCREEN_LIMIT 16
+
+struct host_fullscreen_window {
+    uint32_t xid;
+    uint64_t window_generation;
+    uint32_t output_id;
+    uint64_t output_generation;
+    int prev_x;
+    int prev_y;
+    uint32_t prev_width;
+    uint32_t prev_height;
+    bool active;
 };
 
 struct server {
@@ -297,6 +322,37 @@ struct server {
     int native_y;
     int output_width;
     int output_height;
+
+    /* Host logical-display state for `randr_logical`.  The example operates
+     * one primary and one secondary output over the configured nested
+     * surface; the library owns the committed topology and projections. */
+    bool logical_display;
+    int logical_a_width;
+    int logical_b_width;
+    int logical_height;
+    uint64_t display_generation;
+    uint64_t display_mapping_epoch;
+    uint32_t display_root_width;
+    uint32_t display_root_height;
+    uint32_t display_root_width_mm;
+    uint32_t display_root_height_mm;
+    xsv_output_v2 display_outputs[HOST_DISPLAY_OUTPUT_LIMIT];
+    uint32_t display_output_count;
+    uint32_t display_target_output_id;
+    int display_target_x;
+    int display_target_y;
+    uint32_t display_target_width;
+    uint32_t display_target_height;
+    bool display_active;
+    bool display_reject_next;
+    struct host_fullscreen_window fullscreen[HOST_FULLSCREEN_LIMIT];
+    size_t fullscreen_count;
+    char control_fifo[512];
+    struct host_control_fifo control_fifo_state;
+    int control_fd;
+    struct wl_event_source *control_source;
+    char control_buf[1024];
+    size_t control_buf_len;
 
     bool terminating;
 
@@ -403,12 +459,30 @@ static uint32_t release_frame(struct server *server, uint64_t token, bool presen
                                     present ? XSV_PRESENTED : XSV_DROPPED);
 }
 
+static void release_frame_traced(struct server *server, uint64_t token,
+                                 bool present, const char *reason) {
+    uint32_t status = release_frame(server, token, present);
+    char suffix[64] = "";
+    if (reason != NULL) {
+        snprintf(suffix, sizeof(suffix), ",\"reason\":\"%s\"", reason);
+    }
+    trace_json(server,
+               "\"event\":\"frame_done\",\"token\":%llu,"
+               "\"outcome\":\"%s\",\"status\":\"%s\"%s",
+               (unsigned long long)token,
+               present ? "PRESENTED" : "DROPPED",
+               abi_status_name(server, status), suffix);
+}
+
 /* -------------------------------------------------------------- xsv buffers */
 
 struct lease_buffer {
     struct wlr_buffer base;
     struct server *server;
     uint64_t token;
+    uint64_t mapping_epoch;
+    uint32_t output_id;
+    uint64_t output_generation;
     const uint8_t *pixels;
     uint8_t *owned;
     size_t stride;
@@ -424,12 +498,21 @@ static void lease_buffer_destroy(struct wlr_buffer *buffer) {
         /* Every reader is gone: hand the immutable pixels back to the library
          * (C-17).  A retired surface reports STALE on this first return
          * (C-18). */
-        uint32_t status = release_frame(lease->server, lease->token, true);
-        trace_json(lease->server,
-                   "\"event\":\"frame_done\",\"token\":%llu,"
-                   "\"outcome\":\"PRESENTED\",\"status\":\"%s\"",
-                   (unsigned long long)lease->token,
-                   abi_status_name(lease->server, status));
+        struct server *server = lease->server;
+        bool present = server->display_active;
+        const char *reason = NULL;
+        if (server->logical_display) {
+            present = host_display_frame_presentable(
+                server->display_active, server->display_mapping_epoch,
+                server->display_outputs, server->display_output_count,
+                lease->mapping_epoch, lease->output_id,
+                lease->output_generation);
+            if (!present) {
+                reason = !server->display_active ? "no_active_output"
+                                                 : "mapping_changed";
+            }
+        }
+        release_frame_traced(server, lease->token, present, reason);
     }
     wlr_buffer_finish(buffer);
     free(lease);
@@ -516,6 +599,7 @@ static void xsv_pump(struct server *server);
 static bool xsv_pump_budget(struct server *server, uint32_t budget);
 static void deactivate_seat(struct server *server);
 static bool xwm_role_enabled(const struct server *server);
+static void host_fullscreen_forget(struct server *server, uint32_t xid);
 
 static void trace_stack_order(struct server *server) {
     if (server->trace == NULL) {
@@ -547,7 +631,22 @@ static void trace_stack_order(struct server *server) {
 }
 
 static void xsv_surface_bring_to_stacking(struct xsv_surface *surface);
-static void xsv_surface_release_pending(struct xsv_surface *surface, bool present);
+static void xsv_surface_release_pending(struct xsv_surface *surface, bool present,
+                                        const char *reason);
+static struct host_fullscreen_window *host_fullscreen_find(struct server *server,
+                                                           uint32_t xid);
+static bool host_display_surface_output(struct server *server,
+                                        const struct xsv_surface *surface,
+                                        uint32_t *output_id,
+                                        uint64_t *output_generation) {
+    if (server == NULL || !server->logical_display || surface == NULL) {
+        return false;
+    }
+    return host_display_output_for_rect(
+        server->display_outputs, server->display_output_count, surface->x,
+        surface->y, surface->width, surface->height, output_id,
+        output_generation);
+}
 
 static bool host_copies_frames(const struct server *server) {
     /* A v2 instance also bounds outstanding FRAME read tickets by
@@ -560,50 +659,68 @@ static bool host_copies_frames(const struct server *server) {
 static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t token,
                                       const uint8_t *pixels, uint32_t width,
                                       uint32_t height, uint32_t stride,
-                                      uint32_t format) {
+                                      uint32_t format, uint64_t mapping_epoch,
+                                      uint32_t output_id,
+                                      uint64_t output_generation) {
+    struct server *server = surface->server;
+    if (!server->display_active) {
+        release_frame_traced(server, token, false, "no_active_output");
+        return;
+    }
+    if (server->logical_display &&
+        !host_display_frame_presentable(
+            server->display_active, server->display_mapping_epoch,
+            server->display_outputs, server->display_output_count,
+            mapping_epoch, output_id, output_generation)) {
+        release_frame_traced(server, token, false, "mapping_changed");
+        return;
+    }
     struct lease_buffer *lease = calloc(1, sizeof(*lease));
     if (lease == NULL) {
-        uint32_t status = release_frame(surface->server, token, false);
-        trace_json(surface->server,
+        uint32_t status = release_frame(server, token, false);
+        trace_json(server,
                    "\"event\":\"frame_done\",\"token\":%llu,"
                    "\"outcome\":\"DROPPED\",\"status\":\"%s\","
                    "\"alloc_failed\":true",
                    (unsigned long long)token,
-                   abi_status_name(surface->server, status));
+                   abi_status_name(server, status));
         return;
     }
     const uint8_t *attached_pixels = pixels;
     uint64_t attached_token = token;
-    if (host_copies_frames(surface->server)) {
+    if (host_copies_frames(server)) {
         size_t bytes = (size_t)stride * height;
         uint8_t *owned = malloc(bytes);
         if (owned == NULL) {
             /* A failed copy must not fall back to a long-held zero-copy
              * lease: under a small quota that would occupy the only ticket
              * and starve every later frame. */
-            uint32_t status = release_frame(surface->server, token, false);
-            trace_json(surface->server,
+            uint32_t status = release_frame(server, token, false);
+            trace_json(server,
                        "\"event\":\"frame_done\",\"token\":%llu,"
                        "\"outcome\":\"DROPPED\",\"status\":\"%s\","
                        "\"copy_failed\":true",
                        (unsigned long long)token,
-                       abi_status_name(surface->server, status));
+                       abi_status_name(server, status));
             free(lease);
             return;
         }
         memcpy(owned, pixels, bytes);
         attached_pixels = owned;
         lease->owned = owned;
-        uint32_t status = release_frame(surface->server, token, true);
-        trace_json(surface->server,
+        uint32_t status = release_frame(server, token, true);
+        trace_json(server,
                    "\"event\":\"frame_done\",\"token\":%llu,"
                    "\"outcome\":\"PRESENTED\",\"status\":\"%s\",\"copied\":true",
                    (unsigned long long)token,
-                   abi_status_name(surface->server, status));
+                   abi_status_name(server, status));
         attached_token = 0;
     }
-    lease->server = surface->server;
+    lease->server = server;
     lease->token = attached_token;
+    lease->mapping_epoch = mapping_epoch;
+    lease->output_id = output_id;
+    lease->output_generation = output_generation;
     lease->pixels = attached_pixels;
     lease->stride = stride;
     /* Only the ARGB Window Visual frame carries alpha; every other software
@@ -619,33 +736,79 @@ static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t toke
     } else {
         wlr_scene_buffer_set_buffer(surface->node, &lease->base);
     }
+    wlr_scene_node_set_enabled(&surface->tree->node, surface->is_mapped);
     /* The scene keeps its own reference; drop ours. */
     wlr_buffer_drop(&lease->base);
-    trace_json(surface->server,
+    trace_json(server,
                "\"event\":\"frame_attach\",\"surface\":%llu,\"width\":%u,\"height\":%u,"
-               "\"format\":%u",
-               (unsigned long long)surface->id, width, height, format);
+               "\"format\":%u,\"token\":%llu,\"output_id\":%u",
+               (unsigned long long)surface->id, width, height, format,
+               (unsigned long long)token, output_id);
+}
+
+static void xsv_surface_clear_pending(struct xsv_surface *surface) {
+    surface->pending_token = 0;
+    surface->pending_pixels = NULL;
+    surface->pending_width = 0;
+    surface->pending_height = 0;
+    surface->pending_stride = 0;
+    surface->pending_format = 0;
+    surface->pending_mapping_epoch = 0;
+    surface->pending_output_id = 0;
+    surface->pending_output_generation = 0;
 }
 
 static int pending_timer_fire(void *data) {
     struct xsv_surface *surface = data;
     surface->pending_timer = NULL;
+    struct server *server = surface->server;
+    if (surface->pending_token == 0) {
+        return 0;
+    }
     if (!surface->is_mapped) {
         /* The surface disappeared while presentation was delayed: finish the
          * reader (ourselves) and return the lease now, without touching the
          * scene (C-18, C-21). */
-        trace_json(surface->server,
+        trace_json(server,
                    "\"event\":\"delayed_frame_retired\",\"surface\":%llu,\"token\":%llu",
                    (unsigned long long)surface->id,
                    (unsigned long long)surface->pending_token);
-        xsv_surface_release_pending(surface, false);
+        xsv_surface_release_pending(surface, false, "surface_unmapped");
         return 0;
     }
-    xsv_surface_attach_buffer(surface, surface->pending_token, surface->pending_pixels,
-                              surface->pending_width, surface->pending_height,
-                              surface->pending_stride, surface->pending_format);
-    surface->pending_token = 0;
-    surface->pending_pixels = NULL;
+    const char *reason = NULL;
+    if (!server->display_active) {
+        reason = "no_active_output";
+    } else if (server->logical_display &&
+               !host_display_frame_presentable(
+                   server->display_active, server->display_mapping_epoch,
+                   server->display_outputs, server->display_output_count,
+                   surface->pending_mapping_epoch, surface->pending_output_id,
+                   surface->pending_output_generation)) {
+        reason = "mapping_changed";
+    }
+    if (reason != NULL) {
+        trace_json(server,
+                   "\"event\":\"delayed_frame_dropped\",\"surface\":%llu,"
+                   "\"token\":%llu,\"reason\":\"%s\"",
+                   (unsigned long long)surface->id,
+                   (unsigned long long)surface->pending_token, reason);
+        xsv_surface_release_pending(surface, false, reason);
+        return 0;
+    }
+    uint64_t token = surface->pending_token;
+    const uint8_t *pixels = surface->pending_pixels;
+    uint32_t width = surface->pending_width;
+    uint32_t height = surface->pending_height;
+    uint32_t stride = surface->pending_stride;
+    uint32_t format = surface->pending_format;
+    uint64_t mapping_epoch = surface->pending_mapping_epoch;
+    uint32_t output_id = surface->pending_output_id;
+    uint64_t output_generation = surface->pending_output_generation;
+    xsv_surface_clear_pending(surface);
+    xsv_surface_attach_buffer(surface, token, pixels, width, height, stride,
+                              format, mapping_epoch, output_id,
+                              output_generation);
     return 0;
 }
 
@@ -663,7 +826,8 @@ static int pending_timer_fire_retired(void *data) {
     return 0;
 }
 
-static void xsv_surface_release_pending(struct xsv_surface *surface, bool present) {
+static void xsv_surface_release_pending(struct xsv_surface *surface, bool present,
+                                        const char *reason) {
     if (surface->pending_token == 0) {
         return;
     }
@@ -671,43 +835,66 @@ static void xsv_surface_release_pending(struct xsv_surface *surface, bool presen
         wl_event_source_remove(surface->pending_timer);
         surface->pending_timer = NULL;
     }
-    uint32_t status = release_frame(surface->server, surface->pending_token, present);
-    trace_json(surface->server,
-               "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"%s\",\"status\":\"%s\"",
-               (unsigned long long)surface->pending_token,
-               present ? "PRESENTED" : "DROPPED",
-               abi_status_name(surface->server, status));
-    surface->pending_token = 0;
-    surface->pending_pixels = NULL;
+    release_frame_traced(surface->server, surface->pending_token, present,
+                         reason);
+    xsv_surface_clear_pending(surface);
 }
 
 static void xsv_surface_present_frame(struct xsv_surface *surface, uint64_t token,
                                       const uint8_t *pixels, uint32_t width,
                                       uint32_t height, uint32_t stride,
                                       uint32_t format) {
-    if (surface->server->presentation_delay_ms <= 0) {
-        xsv_surface_attach_buffer(surface, token, pixels, width, height, stride, format);
+    struct server *server = surface->server;
+    if (!server->display_active) {
+        release_frame_traced(server, token, false, "no_active_output");
+        return;
+    }
+    uint64_t mapping_epoch = server->display_mapping_epoch;
+    uint32_t output_id = 0;
+    uint64_t output_generation = 0;
+    if (server->logical_display) {
+        if (!host_display_surface_output(server, surface, &output_id,
+                                         &output_generation)) {
+            release_frame_traced(server, token, false, "no_active_output");
+            return;
+        }
+        if (!host_display_frame_presentable(
+                server->display_active, mapping_epoch, server->display_outputs,
+                server->display_output_count, mapping_epoch, output_id,
+                output_generation)) {
+            release_frame_traced(server, token, false, "mapping_changed");
+            return;
+        }
+    }
+    if (server->presentation_delay_ms <= 0) {
+        xsv_surface_attach_buffer(surface, token, pixels, width, height,
+                                  stride, format, mapping_epoch, output_id,
+                                  output_generation);
         return;
     }
     /* Delayed presentation: the lease is held, the pixels stay valid and the
      * compositor keeps running until the timer fires (C-21, C-25). */
     /* A pending frame that is superseded was never presented. */
-    xsv_surface_release_pending(surface, false);
+    xsv_surface_release_pending(surface, false, "superseded");
     surface->pending_token = token;
     surface->pending_pixels = pixels;
     surface->pending_format = format;
     surface->pending_width = width;
     surface->pending_height = height;
     surface->pending_stride = stride;
+    surface->pending_mapping_epoch = mapping_epoch;
+    surface->pending_output_id = output_id;
+    surface->pending_output_generation = output_generation;
     surface->pending_timer = wl_event_loop_add_timer(
-        wl_display_get_event_loop(surface->server->wl_display),
+        wl_display_get_event_loop(server->wl_display),
         pending_timer_fire, surface);
     wl_event_source_timer_update(surface->pending_timer,
-                                 surface->server->presentation_delay_ms);
-    trace_json(surface->server,
-               "\"event\":\"frame_held\",\"surface\":%llu,\"token\":%llu,\"delay_ms\":%d",
+                                 server->presentation_delay_ms);
+    trace_json(server,
+               "\"event\":\"frame_held\",\"surface\":%llu,\"token\":%llu,"
+               "\"width\":%u,\"height\":%u,\"delay_ms\":%d",
                (unsigned long long)surface->id, (unsigned long long)token,
-               surface->server->presentation_delay_ms);
+               width, height, server->presentation_delay_ms);
 }
 
 static void xsv_surface_bring_to_stacking(struct xsv_surface *surface) {
@@ -741,8 +928,8 @@ static void xsv_surface_bring_to_stacking(struct xsv_surface *surface) {
 static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
     static const float frame_color[4] = {0.16f, 0.17f, 0.20f, 1.0f};
     static const float close_color[4] = {0.82f, 0.24f, 0.24f, 1.0f};
-    if (surface->is_override) {
-        /* Override-redirect windows have no frame and no close control. */
+    if (surface->is_override || surface->is_fullscreen) {
+        /* Override-redirect and fullscreen windows have no host frame. */
         for (int index = 0; index < CHROME_COUNT; index++) {
             if (surface->chrome[index] != NULL) {
                 wlr_scene_node_set_enabled(&surface->chrome[index]->node, false);
@@ -1007,6 +1194,7 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
     surface->height = height;
     surface->stacking = stacking;
     surface->is_override = is_override;
+    surface->xid = xid;
     bool was_mapped = surface->is_mapped;
     if (!was_mapped) {
         if (event_generation != 0) {
@@ -1021,7 +1209,7 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
          * native background toplevels. */
         wlr_scene_node_raise_to_top(&server->x_tree->node);
     }
-    wlr_scene_node_set_enabled(&surface->tree->node, true);
+    wlr_scene_node_set_enabled(&surface->tree->node, server->display_active);
     wlr_scene_node_set_position(&surface->tree->node, x, y);
     if (surface->node != NULL) {
         wlr_scene_buffer_set_dest_size(surface->node, (int)width, (int)height);
@@ -1054,6 +1242,8 @@ static void xsv_surface_hide(struct server *server, uint64_t id, uint64_t genera
             continue;
         }
         surface->is_mapped = false;
+        surface->is_fullscreen = false;
+        host_fullscreen_forget(server, surface->xid);
         /* Only the target that actually held the host focus can invalidate it;
          * an unrelated surface leaving must not let a later motion override a
          * client's chosen child focus. */
@@ -1088,6 +1278,8 @@ static void xsv_surface_destroy(struct server *server, uint64_t id, uint64_t gen
         wl_list_remove(&surface->link);
         server->x_surface_count--;
         surface->is_mapped = false;
+        surface->is_fullscreen = false;
+        host_fullscreen_forget(server, surface->xid);
         if (surface->id == server->focused_x_surface_id) {
             server->focused_x_window = 0;
             server->focused_x_surface_id = 0;
@@ -1146,7 +1338,9 @@ static void xsv_surface_destroy(struct server *server, uint64_t id, uint64_t gen
 
 static bool pending_decision_push(struct server *server,
                                   const xsv_window_result_v2 *result,
-                                  bool retried) {
+                                  bool retried, uint32_t request_kind,
+                                  uint32_t requested_state,
+                                  uint32_t state_mask) {
     if (server->pending_decision_count == server->pending_decision_capacity) {
         size_t next = server->pending_decision_capacity == 0
                           ? 8
@@ -1163,6 +1357,9 @@ static bool pending_decision_push(struct server *server,
         &server->pending_decisions[server->pending_decision_count++];
     entry->result = *result;
     entry->retried = retried;
+    entry->request_kind = request_kind;
+    entry->requested_state = requested_state;
+    entry->state_mask = state_mask;
     return true;
 }
 
@@ -1177,6 +1374,363 @@ static void pending_decision_drop_front(struct server *server) {
                     sizeof(server->pending_decisions[0]));
     }
     server->pending_decision_count--;
+}
+
+/* ------------------------------------------------ host logical display */
+
+static void host_output_fill(xsv_output_v2 *out, uint32_t output_id,
+                             uint32_t flags, uint64_t generation, int32_t x,
+                             int32_t y, uint32_t width, uint32_t height) {
+    memset(out, 0, sizeof(*out));
+    out->size = sizeof(*out);
+    out->abi_version = XSV_ABI_VERSION_V2;
+    out->output_id = output_id;
+    out->flags = flags;
+    out->generation = generation;
+    out->x = x;
+    out->y = y;
+    out->width = width;
+    out->height = height;
+    out->pixel_width = width;
+    out->pixel_height = height;
+    out->refresh_millihz = 60000;
+    out->scale_num = 1;
+    out->scale_den = 1;
+    out->rotation = 0;
+}
+
+static size_t host_format_outputs(char *buffer, size_t size,
+                                  const xsv_output_v2 *outputs,
+                                  uint32_t count) {
+    size_t used = 0;
+    buffer[0] = '\0';
+    for (uint32_t index = 0; index < count; index++) {
+        const xsv_output_v2 *out = &outputs[index];
+        int written = snprintf(
+            buffer + used, size - used,
+            "%s{\"id\":%u,\"flags\":%u,\"generation\":%llu,\"x\":%d,\"y\":%d,"
+            "\"width\":%u,\"height\":%u,\"pixel_width\":%u,\"pixel_height\":%u,"
+            "\"refresh\":%u,\"scale_num\":%u,\"scale_den\":%u,\"rotation\":%u}",
+            index == 0 ? "" : ",", out->output_id, out->flags,
+            (unsigned long long)out->generation, out->x, out->y, out->width,
+            out->height, out->pixel_width, out->pixel_height,
+            out->refresh_millihz, out->scale_num, out->scale_den,
+            out->rotation);
+        if (written < 0 || (size_t)written >= size - used) {
+            break;
+        }
+        used += (size_t)written;
+    }
+    return used;
+}
+
+static bool host_display_compute_target(const xsv_output_v2 *outputs,
+                                        uint32_t count, uint32_t *output_id,
+                                        int *x, int *y, uint32_t *width,
+                                        uint32_t *height) {
+    int32_t min_x = 0;
+    int32_t min_y = 0;
+    bool have = false;
+    for (uint32_t index = 0; index < count; index++) {
+        const xsv_output_v2 *out = &outputs[index];
+        if ((out->flags & XSV_OUTPUT_ACTIVE) == 0) {
+            continue;
+        }
+        if (!have) {
+            min_x = out->x;
+            min_y = out->y;
+            have = true;
+        } else {
+            if (out->x < min_x) {
+                min_x = out->x;
+            }
+            if (out->y < min_y) {
+                min_y = out->y;
+            }
+        }
+    }
+    if (!have) {
+        return false;
+    }
+    const xsv_output_v2 *chosen = NULL;
+    for (uint32_t index = 0; index < count; index++) {
+        const xsv_output_v2 *out = &outputs[index];
+        if ((out->flags & (XSV_OUTPUT_ACTIVE | XSV_OUTPUT_PRIMARY)) ==
+            (XSV_OUTPUT_ACTIVE | XSV_OUTPUT_PRIMARY)) {
+            chosen = out;
+            break;
+        }
+    }
+    if (chosen == NULL) {
+        for (uint32_t index = 0; index < count; index++) {
+            const xsv_output_v2 *out = &outputs[index];
+            if ((out->flags & XSV_OUTPUT_ACTIVE) == 0) {
+                continue;
+            }
+            if (chosen == NULL || out->y < chosen->y ||
+                (out->y == chosen->y &&
+                 (out->x < chosen->x ||
+                  (out->x == chosen->x && out->output_id < chosen->output_id)))) {
+                chosen = out;
+            }
+        }
+    }
+    if (chosen == NULL) {
+        return false;
+    }
+    *output_id = chosen->output_id;
+    *x = (int)(chosen->x - min_x);
+    *y = (int)(chosen->y - min_y);
+    *width = chosen->width;
+    *height = chosen->height;
+    return true;
+}
+
+static struct host_fullscreen_window *host_fullscreen_find(
+    struct server *server, uint32_t xid) {
+    for (size_t index = 0; index < server->fullscreen_count; index++) {
+        if (server->fullscreen[index].active &&
+            server->fullscreen[index].xid == xid) {
+            return &server->fullscreen[index];
+        }
+    }
+    return NULL;
+}
+
+static void host_fullscreen_forget(struct server *server, uint32_t xid) {
+    if (xid == 0) {
+        return;
+    }
+    for (size_t index = 0; index < server->fullscreen_count; index++) {
+        if (server->fullscreen[index].xid != xid) {
+            continue;
+        }
+        server->fullscreen[index] =
+            server->fullscreen[server->fullscreen_count - 1];
+        server->fullscreen_count--;
+        return;
+    }
+}
+
+static void host_fullscreen_set_surface_state(struct server *server,
+                                              uint32_t xid, bool fullscreen) {
+    for (struct wl_list *item = server->xsurfaces.next;
+         item != &server->xsurfaces; item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        if (surface->xid != xid) {
+            continue;
+        }
+        surface->is_fullscreen = fullscreen;
+        xsv_surface_chrome_layout(surface);
+    }
+}
+
+static void host_fullscreen_place(struct server *server,
+                                  struct host_fullscreen_window *entry,
+                                  const char *reason) {
+    if (!entry->active) {
+        return;
+    }
+    struct host_display_choice choice;
+    if (!server->display_active || server->xwm == NULL ||
+        !host_display_select_output(server->display_outputs,
+                                    server->display_output_count,
+                                    entry->output_id, entry->output_generation,
+                                    &choice)) {
+        trace_json(server,
+                   "\"event\":\"fullscreen_place\",\"reason\":\"%s\","
+                   "\"xid\":%u,\"output_id\":%u,\"status\":\"DEFERRED\"",
+                   reason, entry->xid, entry->output_id);
+        return;
+    }
+    bool ok = host_xwm_configure(server->xwm, entry->xid, choice.x, choice.y,
+                                 choice.width, choice.height);
+    entry->output_id = choice.output_id;
+    entry->output_generation = choice.output_generation;
+    trace_json(server,
+               "\"event\":\"fullscreen_place\",\"reason\":\"%s\","
+               "\"xid\":%u,\"output_id\":%u,\"x\":%d,\"y\":%d,"
+               "\"width\":%u,\"height\":%u,\"status\":\"%s\"",
+               reason, entry->xid, entry->output_id, choice.x, choice.y,
+               choice.width, choice.height, ok ? "OK" : "FAILED");
+}
+
+static void host_fullscreen_apply_action(
+    struct server *server, uint32_t xid, uint32_t request_kind,
+    uint32_t requested_state, uint32_t state_mask, int32_t x, int32_t y,
+    uint32_t width, uint32_t height) {
+    if (!server->logical_display ||
+        request_kind != XSV_REQUEST_EWMH_STATE ||
+        (state_mask & XSV_STATE_FULLSCREEN) == 0 || xid == 0) {
+        return;
+    }
+    struct host_fullscreen_window *entry = host_fullscreen_find(server, xid);
+    bool currently = entry != NULL;
+    bool desired = currently;
+    if (requested_state == 0) {
+        desired = false;
+    } else if (requested_state == 1) {
+        desired = true;
+    } else if (requested_state == 2) {
+        desired = !currently;
+    } else {
+        return;
+    }
+    if (desired) {
+        if (entry == NULL) {
+            if (server->fullscreen_count >= HOST_FULLSCREEN_LIMIT) {
+                trace_json(server,
+                           "\"event\":\"fullscreen_policy\",\"xid\":%u,"
+                           "\"desired\":true,\"status\":\"LIMIT\"",
+                           xid);
+                return;
+            }
+            entry = &server->fullscreen[server->fullscreen_count++];
+            memset(entry, 0, sizeof(*entry));
+            entry->xid = xid;
+            entry->prev_x = x;
+            entry->prev_y = y;
+            entry->prev_width = width > 0 ? width : 1;
+            entry->prev_height = height > 0 ? height : 1;
+            entry->active = true;
+        }
+        host_fullscreen_set_surface_state(server, xid, true);
+        host_fullscreen_place(server, entry, "fullscreen_request");
+        trace_json(server,
+                   "\"event\":\"fullscreen_policy\",\"xid\":%u,"
+                   "\"action\":%u,\"desired\":true,\"output_id\":%u,"
+                   "\"status\":\"OK\"",
+                   xid, requested_state, entry->output_id);
+        return;
+    }
+    host_fullscreen_set_surface_state(server, xid, false);
+    if (entry != NULL) {
+        int prev_x = entry->prev_x;
+        int prev_y = entry->prev_y;
+        uint32_t prev_width = entry->prev_width;
+        uint32_t prev_height = entry->prev_height;
+        host_fullscreen_forget(server, xid);
+        if (server->display_active && server->xwm != NULL &&
+            prev_width > 0 && prev_height > 0) {
+            bool ok = host_xwm_configure(server->xwm, xid, prev_x, prev_y,
+                                         prev_width, prev_height);
+            trace_json(server,
+                       "\"event\":\"fullscreen_place\",\"reason\":\"exit\","
+                       "\"xid\":%u,\"x\":%d,\"y\":%d,\"width\":%u,"
+                       "\"height\":%u,\"status\":\"%s\"",
+                       xid, prev_x, prev_y, prev_width, prev_height,
+                       ok ? "OK" : "FAILED");
+        }
+    }
+    trace_json(server,
+               "\"event\":\"fullscreen_policy\",\"xid\":%u,"
+               "\"action\":%u,\"desired\":false,\"status\":\"OK\"",
+               xid, requested_state);
+}
+
+static void host_display_apply_topology(struct server *server,
+                                        uint64_t generation,
+                                        const uint32_t root[4],
+                                        const xsv_output_v2 *outputs,
+                                        uint32_t count) {
+    uint32_t copy_count = count < HOST_DISPLAY_OUTPUT_LIMIT
+                              ? count
+                              : HOST_DISPLAY_OUTPUT_LIMIT;
+    if (outputs == NULL) {
+        copy_count = 0;
+    }
+    xsv_output_v2 previous[HOST_DISPLAY_OUTPUT_LIMIT];
+    uint32_t previous_count = server->display_output_count;
+    if (previous_count > 0) {
+        memcpy(previous, server->display_outputs,
+               previous_count * sizeof(previous[0]));
+    }
+    xsv_output_v2 next[HOST_DISPLAY_OUTPUT_LIMIT];
+    if (copy_count > 0) {
+        memcpy(next, outputs, copy_count * sizeof(next[0]));
+    }
+    bool mapping_changed = false;
+    if (server->logical_display) {
+        mapping_changed = host_display_mapping_changed(
+            previous_count > 0 ? previous : NULL, previous_count,
+            copy_count > 0 ? next : NULL, copy_count);
+        if (mapping_changed) {
+            server->display_mapping_epoch++;
+        }
+    }
+    server->display_generation = generation;
+    server->display_root_width = root[0];
+    server->display_root_height = root[1];
+    server->display_root_width_mm = root[2];
+    server->display_root_height_mm = root[3];
+    server->display_output_count = copy_count;
+    if (copy_count > 0) {
+        memcpy(server->display_outputs, next,
+               copy_count * sizeof(xsv_output_v2));
+    }
+    uint32_t target_id = 0;
+    int target_x = 0;
+    int target_y = 0;
+    uint32_t target_width = 0;
+    uint32_t target_height = 0;
+    bool active = host_display_compute_target(
+        server->display_outputs, copy_count, &target_id, &target_x, &target_y,
+        &target_width, &target_height);
+    server->display_active = active;
+    server->display_target_output_id = target_id;
+    server->display_target_x = target_x;
+    server->display_target_y = target_y;
+    server->display_target_width = target_width;
+    server->display_target_height = target_height;
+
+    char formatted[2048];
+    host_format_outputs(formatted, sizeof(formatted), server->display_outputs,
+                        copy_count);
+    trace_json(server,
+               "\"event\":\"topology_changed\",\"abi\":2,"
+               "\"topology_generation\":%llu,"
+               "\"root\":[%u,%u,%u,%u],\"output_count\":%u,\"outputs\":[%s],"
+               "\"active\":%s,\"target_output_id\":%u,"
+               "\"target\":[%d,%d,%u,%u]",
+               (unsigned long long)generation, root[0], root[1], root[2],
+               root[3], copy_count, formatted, active ? "true" : "false",
+               target_id, target_x, target_y, target_width, target_height);
+
+    if (!active) {
+        for (struct wl_list *item = server->xsurfaces.next;
+             item != &server->xsurfaces; item = item->next) {
+            struct xsv_surface *surface = wl_container_of(item, surface, link);
+            xsv_surface_release_pending(surface, false, "no_active_output");
+            if (surface->node != NULL) {
+                wlr_scene_buffer_set_buffer(surface->node, NULL);
+            }
+            wlr_scene_node_set_enabled(&surface->tree->node, false);
+        }
+        for (size_t index = 0; index < X_BUTTON_WORDS; index++) {
+            server->x_buttons_orphaned[index] |= server->x_buttons_held[index];
+            server->x_buttons_held[index] = 0;
+        }
+        return;
+    }
+    for (struct wl_list *item = server->xsurfaces.next;
+         item != &server->xsurfaces; item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        if (mapping_changed) {
+            xsv_surface_release_pending(surface, false, "mapping_changed");
+            if (surface->node != NULL) {
+                wlr_scene_buffer_set_buffer(surface->node, NULL);
+            }
+        }
+        if (surface->is_mapped) {
+            wlr_scene_node_set_enabled(&surface->tree->node, true);
+        }
+    }
+    if (mapping_changed) {
+        for (size_t index = 0; index < server->fullscreen_count; index++) {
+            host_fullscreen_place(server, &server->fullscreen[index],
+                                  "topology");
+        }
+    }
 }
 
 static void trace_window_decision(struct server *server,
@@ -1224,19 +1778,29 @@ static void trace_window_pre_state(struct server *server,
 static void xsv_handle_window_request_v2(struct server *server,
                                          const xsv_event_v2 *event) {
     const xsv_window_request_v2 *request = &event->payload.window_request;
+    /* Snapshot the borrowed payload before any host round trip or ABI call
+     * can invalidate the event memory. */
+    uint32_t request_kind = request->request_kind;
+    uint32_t requested_state = request->requested_state;
+    uint32_t state_mask = request->state_mask;
+    uint32_t xid = request->xid;
+    int32_t request_x = request->x;
+    int32_t request_y = request->y;
+    uint32_t request_width = request->width;
+    uint32_t request_height = request->height;
     trace_json(server,
                "\"event\":\"window_request\",\"abi\":2,\"sequence\":%llu,"
                "\"request_kind\":%u,\"requested_state\":%u,\"state_mask\":%u,"
                "\"request_id\":%llu,\"instance_generation\":%llu,"
                "\"window_generation\":%llu,\"expected_state_version\":%llu,"
                "\"xid\":%u,\"x\":%d,\"y\":%d,\"width\":%u,\"height\":%u",
-               (unsigned long long)event->sequence, request->request_kind,
-               request->requested_state, request->state_mask,
+               (unsigned long long)event->sequence, request_kind,
+               requested_state, state_mask,
                (unsigned long long)request->request_id,
                (unsigned long long)request->instance_generation,
                (unsigned long long)request->window_generation,
-               (unsigned long long)request->expected_state_version, request->xid,
-               request->x, request->y, request->width, request->height);
+               (unsigned long long)request->expected_state_version, xid,
+               request_x, request_y, request_width, request_height);
     xsv_window_result_v2 result;
     memset(&result, 0, sizeof(result));
     result.size = sizeof(result);
@@ -1245,14 +1809,15 @@ static void xsv_handle_window_request_v2(struct server *server,
     result.instance_generation = request->instance_generation;
     result.request_id = request->request_id;
     result.window_generation = request->window_generation;
-    result.xid = request->xid;
-    result.x = request->x;
-    result.y = request->y;
-    result.width = request->width;
-    result.height = request->height;
+    result.xid = xid;
+    result.x = request_x;
+    result.y = request_y;
+    result.width = request_width;
+    result.height = request_height;
     if (server->pending_decision_count > 0) {
         /* Keep the delivered request order behind the parked decision. */
-        if (!pending_decision_push(server, &result, false)) {
+        if (!pending_decision_push(server, &result, false, request_kind,
+                                   requested_state, state_mask)) {
             trace_json(server,
                        "\"event\":\"window_decision_drop\",\"reason\":\"OOM\","
                        "\"request_id\":%llu",
@@ -1263,8 +1828,14 @@ static void xsv_handle_window_request_v2(struct server *server,
     trace_window_pre_state(server, &result, false);
     xsv_status_v2 status = xsv_resolve_window_v2(server->xsv, &result);
     trace_window_decision(server, &result, status, false);
+    if (status == XSV_V2_OK && result.decision == XSV_DECISION_ACCEPT) {
+        host_fullscreen_apply_action(server, xid, request_kind,
+                                     requested_state, state_mask, request_x,
+                                     request_y, request_width, request_height);
+    }
     if (status == XSV_V2_LIMIT) {
-        if (!pending_decision_push(server, &result, true)) {
+        if (!pending_decision_push(server, &result, true, request_kind,
+                                   requested_state, state_mask)) {
             trace_json(server,
                        "\"event\":\"window_decision_drop\",\"reason\":\"OOM\","
                        "\"request_id\":%llu",
@@ -1275,15 +1846,15 @@ static void xsv_handle_window_request_v2(struct server *server,
 
 /* Retry the oldest parked decision after the event queue was drained. */
 static xsv_status_v2 retry_pending_decision_v2(struct server *server) {
-    struct pending_window_decision *entry = &server->pending_decisions[0];
-    xsv_status_v2 status = xsv_resolve_window_v2(server->xsv, &entry->result);
-    trace_window_decision(server, &entry->result, status, entry->retried);
+    struct pending_window_decision entry = server->pending_decisions[0];
+    xsv_status_v2 status = xsv_resolve_window_v2(server->xsv, &entry.result);
+    trace_window_decision(server, &entry.result, status, entry.retried);
     if (status == XSV_V2_LIMIT) {
         /* The queue was drained after the state readback, so a remaining LIMIT
          * is the instance's non-transient pixel-budget refusal.  Settle this
          * request identity explicitly as a rejection so later decisions are
          * not blocked. */
-        xsv_window_result_v2 rejected = entry->result;
+        xsv_window_result_v2 rejected = entry.result;
         rejected.decision = XSV_DECISION_REJECT;
         xsv_status_v2 settled = xsv_resolve_window_v2(server->xsv, &rejected);
         trace_window_decision(server, &rejected, settled, true);
@@ -1291,7 +1862,105 @@ static xsv_status_v2 retry_pending_decision_v2(struct server *server) {
         return settled;
     }
     pending_decision_drop_front(server);
+    if (status == XSV_V2_OK && entry.result.decision == XSV_DECISION_ACCEPT) {
+        host_fullscreen_apply_action(
+            server, entry.result.xid, entry.request_kind,
+            entry.requested_state, entry.state_mask, entry.result.x,
+            entry.result.y, entry.result.width, entry.result.height);
+    }
     return status;
+}
+
+static void xsv_handle_display_config_request(struct server *server,
+                                              const xsv_event_v2 *event) {
+    const xsv_display_config_request_v2 *request =
+        &event->payload.display_config_request;
+    uint64_t request_id = request->request_id;
+    uint64_t expected = request->expected_topology_generation;
+    uint32_t request_kind = request->request_kind;
+    uint32_t count = request->output_count;
+    uint64_t deadline = request->deadline_monotonic_ns;
+    uint32_t root[4] = {request->root_width, request->root_height,
+                        request->root_width_mm, request->root_height_mm};
+    xsv_output_v2 *outputs = NULL;
+    if (count > 0) {
+        outputs = calloc(count, sizeof(*outputs));
+        if (outputs != NULL && request->outputs != NULL) {
+            memcpy(outputs, request->outputs, count * sizeof(*outputs));
+        }
+    }
+    char formatted[2048];
+    if (outputs != NULL) {
+        host_format_outputs(formatted, sizeof(formatted), outputs, count);
+    } else {
+        formatted[0] = '\0';
+    }
+    trace_json(server,
+               "\"event\":\"display_config_request\",\"abi\":2,"
+               "\"sequence\":%llu,\"request_id\":%llu,"
+               "\"request_kind\":%u,\"expected_topology_generation\":%llu,"
+               "\"deadline_monotonic_ns\":%llu,\"root\":[%u,%u,%u,%u],"
+               "\"output_count\":%u,\"outputs\":[%s]",
+               (unsigned long long)event->sequence,
+               (unsigned long long)request_id, request_kind,
+               (unsigned long long)expected, (unsigned long long)deadline,
+               root[0], root[1], root[2], root[3], count, formatted);
+    bool reject = server->display_reject_next;
+    if (reject) {
+        server->display_reject_next = false;
+    }
+    if (!reject && count > 0 && outputs == NULL) {
+        reject = true;
+    }
+    xsv_display_config_v2 decision;
+    memset(&decision, 0, sizeof(decision));
+    decision.size = sizeof(decision);
+    decision.abi_version = XSV_ABI_VERSION_V2;
+    decision.request_id = request_id;
+    decision.expected_topology_generation = expected;
+    if (reject) {
+        decision.decision = XSV_DECISION_REJECT;
+        decision.new_topology_generation = 0;
+        decision.output_count = 0;
+        decision.outputs = NULL;
+    } else {
+        decision.decision = XSV_DECISION_ACCEPT;
+        decision.new_topology_generation = expected + 1;
+        decision.output_count = count;
+        decision.outputs = count > 0 ? outputs : NULL;
+    }
+    xsv_status_v2 status =
+        xsv_resolve_display_config_v2(server->xsv, &decision);
+    trace_json(server,
+               "\"event\":\"display_config_decision\",\"abi\":2,"
+               "\"request_id\":%llu,\"expected_topology_generation\":%llu,"
+               "\"decision\":\"%s\",\"new_topology_generation\":%llu,"
+               "\"output_count\":%u,\"status\":\"%s\"",
+               (unsigned long long)request_id,
+               (unsigned long long)expected,
+               reject ? "REJECT" : "ACCEPT",
+               (unsigned long long)decision.new_topology_generation,
+               decision.output_count,
+               status_name_v2(status));
+    free(outputs);
+}
+
+static void xsv_handle_topology_changed(struct server *server,
+                                        const xsv_event_v2 *event) {
+    const xsv_topology_v2 *topology = &event->payload.topology;
+    uint32_t root[4] = {topology->root_width, topology->root_height,
+                        topology->root_width_mm, topology->root_height_mm};
+    uint32_t copy_count = topology->output_count < HOST_DISPLAY_OUTPUT_LIMIT
+                              ? topology->output_count
+                              : HOST_DISPLAY_OUTPUT_LIMIT;
+    xsv_output_v2 copied[HOST_DISPLAY_OUTPUT_LIMIT];
+    if (copy_count > 0 && topology->outputs != NULL) {
+        memcpy(copied, topology->outputs, copy_count * sizeof(*copied));
+    } else {
+        copy_count = 0;
+    }
+    host_display_apply_topology(server, topology->topology_generation, root,
+                                copied, copy_count);
 }
 
 static bool xsv_process_queued_events_v2(struct server *server) {
@@ -1312,6 +1981,12 @@ static bool xsv_process_queued_events_v2(struct server *server) {
         switch (event.tag) {
         case XSV_EVENT_V2_WINDOW_REQUEST:
             xsv_handle_window_request_v2(server, &event);
+            break;
+        case XSV_EVENT_V2_DISPLAY_CONFIG_REQUEST:
+            xsv_handle_display_config_request(server, &event);
+            break;
+        case XSV_EVENT_V2_TOPOLOGY_CHANGED:
+            xsv_handle_topology_changed(server, &event);
             break;
         case XSV_EVENT_V2_SURFACE_UPSERT: {
             const xsv_surface_upsert_v2 *upsert =
@@ -2705,9 +3380,11 @@ static bool parse_extensions(const char *list, uint32_t *mask) {
  * and are refused here; `xwm_icccm_ewmh` uses the host's role-XWM connection
  * and policy loop. */
 #define PROFILE_XWM_BIT (UINT64_C(1) << 1)
+#define PROFILE_RANDR_LOGICAL_BIT (UINT64_C(1) << 7)
 #define HOST_PROFILE_MASK                                                    \
     (UINT64_C(1) << 0 /* core_modern */ | PROFILE_XWM_BIT |                  \
-     UINT64_C(1) << 2 /* render_argb */ | UINT64_C(1) << 8 /* shm_fd */)
+     UINT64_C(1) << 2 /* render_argb */ | PROFILE_RANDR_LOGICAL_BIT |         \
+     UINT64_C(1) << 8 /* shm_fd */)
 
 static bool profile_bit(const char *name, uint64_t *bit) {
     static const struct {
@@ -2763,7 +3440,7 @@ static bool parse_profiles(const char *list, uint64_t *mask) {
             fprintf(stderr,
                     "profile '%s' is not hosted by this example "
                     "(supported: core_modern, xwm_icccm_ewmh, render_argb, "
-                    "shm_fd)\n",
+                    "randr_logical, shm_fd)\n",
                     cursor);
             return false;
         }
@@ -2948,6 +3625,291 @@ static struct host_xsettings *open_host_xsettings(struct server *server) {
     return settings;
 }
 
+/* ------------------------------------------------------- logical display */
+
+static xsv_status_v2 host_display_submit(struct server *server,
+                                         const char *reason,
+                                         uint64_t generation,
+                                         const uint32_t root[4],
+                                         const xsv_output_v2 *outputs,
+                                         uint32_t count) {
+    uint64_t expected = server->display_generation;
+    xsv_topology_v2 topology;
+    memset(&topology, 0, sizeof(topology));
+    topology.size = sizeof(topology);
+    topology.abi_version = XSV_ABI_VERSION_V2;
+    topology.output_count = count;
+    topology.reserved = 0;
+    topology.topology_generation = generation;
+    topology.root_width = root[0];
+    topology.root_height = root[1];
+    topology.root_width_mm = root[2];
+    topology.root_height_mm = root[3];
+    topology.outputs = count > 0 ? outputs : NULL;
+    char formatted[2048];
+    host_format_outputs(formatted, sizeof(formatted), outputs, count);
+    trace_json(server,
+               "\"event\":\"host_submit_topology\",\"reason\":\"%s\","
+               "\"expected\":%llu,\"topology_generation\":%llu,"
+               "\"root\":[%u,%u,%u,%u],\"output_count\":%u,\"outputs\":[%s]",
+               reason, (unsigned long long)expected,
+               (unsigned long long)generation, root[0], root[1], root[2],
+               root[3], count, formatted);
+    xsv_status_v2 status =
+        xsv_submit_topology_v2(server->xsv, expected, &topology);
+    trace_json(server,
+               "\"event\":\"host_submit_result\",\"reason\":\"%s\","
+               "\"expected\":%llu,\"topology_generation\":%llu,"
+               "\"status\":\"%s\"",
+               reason, (unsigned long long)expected,
+               (unsigned long long)generation, status_name_v2(status));
+    return status;
+}
+
+static bool host_display_initialize(struct server *server) {
+    if (!server->logical_display) {
+        return true;
+    }
+    int width = server->output_width;
+    int height = server->output_height;
+    if (width < 2 || height < 1) {
+        fprintf(stderr,
+                "randr_logical requires an output at least 2 pixels wide\n");
+        return false;
+    }
+    int a_width = width >= 700 ? 600 : width / 2;
+    if (a_width < 1) {
+        a_width = 1;
+    }
+    int b_width = width - a_width;
+    if (b_width < 1) {
+        fprintf(stderr, "invalid logical output split for width %d\n", width);
+        return false;
+    }
+    server->logical_a_width = a_width;
+    server->logical_b_width = b_width;
+    server->logical_height = height;
+    uint32_t root[4] = {(uint32_t)width, (uint32_t)height, 0, 0};
+    xsv_output_v2 outputs[2];
+    host_output_fill(&outputs[0], 40,
+                     XSV_OUTPUT_CONNECTED | XSV_OUTPUT_ACTIVE |
+                         XSV_OUTPUT_PRIMARY,
+                     2, 0, 0, (uint32_t)a_width, (uint32_t)height);
+    host_output_fill(&outputs[1], 41,
+                     XSV_OUTPUT_CONNECTED | XSV_OUTPUT_ACTIVE, 2, a_width, 0,
+                     (uint32_t)b_width, (uint32_t)height);
+    xsv_status_v2 status =
+        host_display_submit(server, "initial", 2, root, outputs, 2);
+    if (status != XSV_V2_OK) {
+        fprintf(stderr, "initial logical topology failed: %s\n",
+                status_name_v2(status));
+        return false;
+    }
+    xsv_pump(server);
+    if (server->display_generation != 2 ||
+        server->display_output_count != 2 || !server->display_active ||
+        server->display_target_output_id != 40) {
+        fprintf(stderr, "initial logical topology was not committed\n");
+        return false;
+    }
+    return true;
+}
+
+static bool host_control_is_submit(const char *command) {
+    return strcmp(command, "remove-a") == 0 ||
+           strcmp(command, "remove-b") == 0 ||
+           strcmp(command, "restore-a") == 0 ||
+           strcmp(command, "primary-a") == 0;
+}
+
+static xsv_status_v2 host_control_submit(struct server *server,
+                                         const char *command) {
+    if (!server->logical_display) {
+        return XSV_V2_INVALID;
+    }
+    uint64_t generation = server->display_generation + 1;
+    uint32_t root[4] = {server->display_root_width,
+                        server->display_root_height,
+                        server->display_root_width_mm,
+                        server->display_root_height_mm};
+    xsv_output_v2 outputs[2];
+    uint32_t count = 0;
+    if (strcmp(command, "remove-a") == 0) {
+        root[0] = (uint32_t)server->logical_b_width;
+        root[1] = (uint32_t)server->logical_height;
+        root[2] = 0;
+        root[3] = 0;
+        host_output_fill(&outputs[0], 41,
+                         XSV_OUTPUT_CONNECTED | XSV_OUTPUT_ACTIVE,
+                         generation, 0, 0,
+                         (uint32_t)server->logical_b_width,
+                         (uint32_t)server->logical_height);
+        count = 1;
+    } else if (strcmp(command, "remove-b") == 0) {
+        count = 0;
+    } else if (strcmp(command, "restore-a") == 0) {
+        root[0] = (uint32_t)server->logical_a_width;
+        root[1] = (uint32_t)server->logical_height;
+        root[2] = 0;
+        root[3] = 0;
+        host_output_fill(&outputs[0], 40,
+                         XSV_OUTPUT_CONNECTED | XSV_OUTPUT_ACTIVE |
+                             XSV_OUTPUT_PRIMARY,
+                         generation, 0, 0,
+                         (uint32_t)server->logical_a_width,
+                         (uint32_t)server->logical_height);
+        count = 1;
+    } else if (strcmp(command, "primary-a") == 0) {
+        root[0] = (uint32_t)server->output_width;
+        root[1] = (uint32_t)server->logical_height;
+        root[2] = 0;
+        root[3] = 0;
+        host_output_fill(&outputs[0], 40,
+                         XSV_OUTPUT_CONNECTED | XSV_OUTPUT_ACTIVE |
+                             XSV_OUTPUT_PRIMARY,
+                         generation, 0, 0,
+                         (uint32_t)server->logical_a_width,
+                         (uint32_t)server->logical_height);
+        host_output_fill(&outputs[1], 41,
+                         XSV_OUTPUT_CONNECTED | XSV_OUTPUT_ACTIVE,
+                         generation, server->logical_a_width, 0,
+                         (uint32_t)server->logical_b_width,
+                         (uint32_t)server->logical_height);
+        count = 2;
+    } else {
+        return XSV_V2_INVALID;
+    }
+    xsv_status_v2 status =
+        host_display_submit(server, command, generation, root, outputs, count);
+    if (status == XSV_V2_OK) {
+        xsv_pump(server);
+    }
+    return status;
+}
+
+static void host_control_command(struct server *server, char *line) {
+    while (*line == ' ' || *line == '\t' || *line == '\r') {
+        line++;
+    }
+    size_t length = strlen(line);
+    while (length > 0 && (line[length - 1] == ' ' ||
+                          line[length - 1] == '\t' ||
+                          line[length - 1] == '\r')) {
+        line[--length] = '\0';
+    }
+    if (length == 0) {
+        return;
+    }
+    char *command = strtok(line, " \t");
+    if (command == NULL) {
+        return;
+    }
+    if (strcmp(command, "reject-next") == 0) {
+        server->display_reject_next = true;
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"reject-next\","
+                   "\"status\":\"OK\"");
+        return;
+    }
+    if (strcmp(command, "status") == 0) {
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"status\","
+                   "\"status\":\"OK\",\"topology_generation\":%llu,"
+                   "\"root\":[%u,%u,%u,%u],\"output_count\":%u,"
+                   "\"active\":%s,\"target_output_id\":%u,"
+                   "\"target\":[%d,%d,%u,%u]",
+                   (unsigned long long)server->display_generation,
+                   server->display_root_width, server->display_root_height,
+                   server->display_root_width_mm,
+                   server->display_root_height_mm,
+                   server->display_output_count,
+                   server->display_active ? "true" : "false",
+                   server->display_target_output_id,
+                   server->display_target_x, server->display_target_y,
+                   server->display_target_width,
+                   server->display_target_height);
+        return;
+    }
+    if (!host_control_is_submit(command)) {
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"%s\","
+                   "\"status\":\"UNKNOWN\"",
+                   command);
+        return;
+    }
+    xsv_status_v2 status = host_control_submit(server, command);
+    trace_json(server,
+               "\"event\":\"host_control\",\"command\":\"%s\","
+               "\"status\":\"%s\"",
+               command, status_name_v2(status));
+}
+
+static int handle_control_read(int fd, uint32_t mask, void *data) {
+    (void)mask;
+    struct server *server = data;
+    for (;;) {
+        if (server->control_buf_len >= sizeof(server->control_buf) - 1) {
+            server->control_buf_len = 0;
+        }
+        ssize_t got =
+            read(fd, server->control_buf + server->control_buf_len,
+                 sizeof(server->control_buf) - 1 - server->control_buf_len);
+        if (got > 0) {
+            server->control_buf_len += (size_t)got;
+            server->control_buf[server->control_buf_len] = '\0';
+            char *start = server->control_buf;
+            char *newline = NULL;
+            while ((newline = strchr(start, '\n')) != NULL) {
+                *newline = '\0';
+                host_control_command(server, start);
+                start = newline + 1;
+            }
+            size_t remaining = strlen(start);
+            if (remaining > 0 && start != server->control_buf) {
+                memmove(server->control_buf, start, remaining);
+            }
+            server->control_buf_len = remaining;
+            continue;
+        }
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        return 0;
+    }
+}
+
+static bool open_control_fifo(struct server *server,
+                              struct wl_event_loop *loop) {
+    if (server->control_fifo[0] == '\0') {
+        return true;
+    }
+    if (!host_control_fifo_create(server->control_fifo,
+                                  &server->control_fifo_state)) {
+        fprintf(stderr,
+                "control fifo path already exists or cannot be created: %s\n",
+                server->control_fifo);
+        return false;
+    }
+    int fd = open(server->control_fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        perror("control fifo open");
+        host_control_fifo_cleanup(server->control_fifo,
+                                  &server->control_fifo_state);
+        return false;
+    }
+    server->control_fd = fd;
+    server->control_source = wl_event_loop_add_fd(
+        loop, fd, WL_EVENT_READABLE, handle_control_read, server);
+    if (server->control_source == NULL) {
+        close(fd);
+        server->control_fd = -1;
+        host_control_fifo_cleanup(server->control_fifo,
+                                  &server->control_fifo_state);
+        return false;
+    }
+    return true;
+}
+
 
 /* ---------------------------------------------------------------- startup */
 
@@ -2977,7 +3939,8 @@ static void usage(const char *program) {
             "                            xi2, xtest)\n"
             "  --profiles LIST          select ABI v2 profiles instead of v1:\n"
             "                           core_modern, xwm_icccm_ewmh, render_argb,\n"
-            "                           shm_fd\n"
+            "                           randr_logical, shm_fd\n"
+            "  --control-fifo PATH      host display control FIFO (randr_logical)\n"
             "  --max-pending-events N   ABI v2 event queue capacity (default 128)\n"
             "  --max-windows N          ABI v2 window quota (default 64)\n"
             "  --x11-above-native       raise the X tree above native windows on map\n"
@@ -2998,6 +3961,9 @@ int main(int argc, char *argv[]) {
     server.native_y = 90;
     server.max_pending_events = 128;
     server.max_windows = 64;
+    server.display_active = true;
+    server.display_generation = 1;
+    server.control_fd = -1;
     const char *wayland_socket = "xsv-example";
     const char *trace_path = NULL;
     const char *capture_dir = NULL;
@@ -3017,6 +3983,7 @@ int main(int argc, char *argv[]) {
         {"capture-dir", required_argument, NULL, 'C'},
         {"extensions", required_argument, NULL, 'e'},
         {"profiles", required_argument, NULL, 'p'},
+        {"control-fifo", required_argument, NULL, 'F'},
         {"max-pending-events", required_argument, NULL, 'P'},
         {"max-windows", required_argument, NULL, 'W'},
         {"x11-above-native", no_argument, NULL, 'A'},
@@ -3047,6 +4014,13 @@ int main(int argc, char *argv[]) {
             }
             profiles_set = true;
             break;
+        case 'F':
+            if (!host_control_path_copy(optarg, server.control_fifo,
+                                        sizeof(server.control_fifo))) {
+                fprintf(stderr, "invalid --control-fifo path '%s'\n", optarg);
+                return 2;
+            }
+            break;
         case 'P':
             if (!parse_positive_u32(optarg, &server.max_pending_events)) {
                 fprintf(stderr, "invalid --max-pending-events '%s'\n", optarg);
@@ -3074,6 +4048,8 @@ int main(int argc, char *argv[]) {
     }
     server.abi_v2 = profiles_set;
     server.enabled_profiles = profiles;
+    server.logical_display =
+        server.abi_v2 && (profiles & PROFILE_RANDR_LOGICAL_BIT) != 0;
     if (server.x_socket[0] == '\0') {
         usage(argv[0]);
         return 2;
@@ -3176,6 +4152,11 @@ int main(int argc, char *argv[]) {
     } else if (!create_xsv(&server, cookie_hex, extensions)) {
         return 1;
     }
+    if (!host_display_initialize(&server)) {
+        xsv_stop(server.xsv);
+        xsv_destroy(server.xsv);
+        return 1;
+    }
 
     /* The host's own authenticated X11 connection: it is how window
      * operations address a visible window without the ABI exposing an XID
@@ -3255,6 +4236,9 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "backend start failed\n");
         return 1;
     }
+    if (!open_control_fifo(&server, loop)) {
+        return 1;
+    }
     trace_json(&server,
                "\"event\":\"fds\",\"poll\":%d,\"listen\":%d,\"loop\":%d",
                poll_fd, server.x_listen_fd, wl_event_loop_get_fd(loop));
@@ -3318,6 +4302,16 @@ int main(int argc, char *argv[]) {
     if (server.xsv != NULL) {
         close(server.x_listen_fd);
         unlink(server.x_socket);
+        if (server.control_source != NULL) {
+            wl_event_source_remove(server.control_source);
+            server.control_source = NULL;
+        }
+        if (server.control_fd >= 0) {
+            close(server.control_fd);
+            server.control_fd = -1;
+        }
+        host_control_fifo_cleanup(server.control_fifo,
+                                  &server.control_fifo_state);
         /* Close both host connections before the library stops so their
          * descriptors are not adopted by a stopped instance. */
         host_xsettings_close(server.xsettings);
@@ -3344,11 +4338,7 @@ int main(int argc, char *argv[]) {
             struct xsv_surface *surface = wl_container_of(item, surface, link);
             item = item->next;
             wlr_scene_node_destroy(&surface->tree->node);
-            if (surface->pending_timer != NULL) {
-                wl_event_source_remove(surface->pending_timer);
-                surface->pending_timer = NULL;
-                xsv_surface_release_pending(surface, false);
-            }
+            xsv_surface_release_pending(surface, false, "shutdown");
             wl_list_remove(&surface->link);
             free(surface);
         }

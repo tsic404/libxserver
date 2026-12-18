@@ -89,6 +89,11 @@ uint32_t host_xwm_resolve(struct host_xwm *xwm,
 bool host_xwm_resize(struct host_xwm *xwm, uint32_t window, uint32_t width,
                      uint32_t height);
 
+/* ConfigureWindow on the full geometry, used when the host places a
+ * fullscreen window on its current logical output. */
+bool host_xwm_configure(struct host_xwm *xwm, uint32_t window, int x, int y,
+                        uint32_t width, uint32_t height);
+
 /* Route ICCCM WM_DELETE_WINDOW when the client declares it in WM_PROTOCOLS.
  * Never kills the client. */
 enum host_xwm_close host_xwm_request_close(struct host_xwm *xwm, uint32_t window);

@@ -27,6 +27,17 @@ that only links `-lxserver`.
   delivered `WINDOW_REQUEST` through `xsv_resolve_window_v2`, parking a
   `XSV_V2_LIMIT` decision until the queue drains and retrying it with the
   original request ID.
+- With `randr_logical` the host owns the logical-display policy for the
+  nested output: it submits a two-output topology through
+  `xsv_submit_topology_v2`, answers `DISPLAY_CONFIG_REQUEST` through
+  `xsv_resolve_display_config_v2` (reject or accept the client's candidate),
+  and re-places a fullscreen X11 window when the active output changes.  A
+  primary-only change keeps the window on its still-active output; removing
+  or reshaping an active output invalidates pending frames so they settle as
+  `DROPPED` instead of `PRESENTED`.  The `--control-fifo` commands let the UAT
+  operator drive the host side.  When no output is active the host drops
+  frames and refuses ordinary input while preserving the root and the window
+  mapping.
 - Polls the borrowed `xsv_poll_fd()` descriptor together with the Wayland event
   loop (never reads or closes it), dispatches a bounded budget and drains the
   versioned events.
@@ -88,8 +99,8 @@ comma-separated list of `xc-misc`, `shape`, `render`, `xfixes-damage`, `present`
 UAT carriers use it to run the same library with different extension sets.
 
 `--profiles` selects the ABI major 2 host instead of v1.  The example hosts
-`core_modern`, `xwm_icccm_ewmh`, `render_argb` and `shm_fd` (for example
-`--profiles=core_modern,xwm_icccm_ewmh` or
+`core_modern`, `xwm_icccm_ewmh`, `render_argb`, `randr_logical` and `shm_fd`
+(for example `--profiles=core_modern,xwm_icccm_ewmh` or
 `--profiles=core_modern,render_argb`; the GPU profiles are refused because this
 host has no device for them).  `--max-pending-events` and `--max-windows` set
 the v2 instance quotas and default to 128 and 64, matching previous carriers;
@@ -101,6 +112,18 @@ dimensions, stride, damage and the token; `window_request` and
 `window_decision` carry the policy request ID, window identity, geometry and
 decision status.  The default v1 path (`--extensions`, no `--profiles`) is
 unchanged, and the two ABI versions never share events or leases.
+
+With `randr_logical`, `--control-fifo PATH` creates a FIFO driven by the host
+operator (`status`, `reject-next`, `remove-a`, `remove-b`, `restore-a`,
+`primary-a`).  It refuses an existing path and only removes the FIFO this
+instance created.  The host splits the nested output into logical output A
+(primary) and B (secondary), submits that initial topology gen 2 before
+serving clients, and traces `host_submit_topology`/`host_submit_result`,
+`topology_changed`, `display_config_request`/`display_config_decision` and
+`fullscreen_place`.  A rejected primary change leaves the committed layout
+untouched; removing A moves a fullscreen window to B, removing B enters the
+no-active state (root and mapping preserved, frames dropped, input `BUSY`) and
+restoring A puts the same window back fullscreen on A.
 
 `--x11-above-native` is a UAT stacking policy: an X top-level mapping raises
 the X tree above native toplevels, so a native window can sit behind an X
@@ -124,6 +147,7 @@ protocol).
 | `uat/clients/cairo-probe.c` | real Xlib + cairo client, built on demand: paints the G12 scene through RENDER/SHM or the core fallback |
 | `uat/clients/shape-inspect.c` | second X11 connection for the xeyes UAT: reads the Bounding region of a shaped window |
 | `uat/clients/present-probe.c` | real Xlib/XFIXES/DAMAGE/Present client, built on demand: presents pixmap damage, reuses the pixmap and issues NotifyMSC |
+| `uat/clients/logical-display-client.c` | real Xlib/Xrandr/Xinerama client for `SCN-X06`, built on demand: one connection and one window, paired RANDR/Xinerama queries, window moves, primary-output requests, fullscreen and input-driven repaints |
 
 `x11-app --shape-demo` is a separate mode used by the headless G6 UAT carrier
 (`tests/acceptance/shape-demo/run.sh`): two overlapping windows select motion, and
@@ -153,6 +177,9 @@ drives real clients and asserts the observable evidence:
 | `window-request-limit-settlement.sh` | drained `XSV_V2_LIMIT` retry settles the oversized ConfigureWindow(A) as `REJECT` with the same request ID, then accepts and `UPSERT`s the following MapWindow(B); A stays unmapped, B is viewable, connection stays open |
 | `host-roundtrip-policy-overlap.sh` | shared XWM connection regression: while a host focus round trip awaits its reply, another client's `MapWindow` policy event arrives; event draining is deferred during the round trip, both replies are consumed, the new window is accepted, and the same connection still focuses it later |
 | `window-request-retry-backfill.sh` | retry-readback backfill: N=1 W=4 with an already-mapped C connection; C closes during the pending head's `window_pre_state` readback pump, `DESTROY(C)` is drained before the FIFO retry so A and B are accepted in request order and both `UPSERT` |
+| `logical-display.sh` | X06 `SCN-X06` U: `randr_logical` host with logical outputs A/B over the nested surface; a real X11 client queries both extensions, moves across outputs, gets a rejected then accepted primary change, and the host restores A; fullscreen on A migrates to B when A is removed, degrades to no-active when B is removed without dropping the connection or mapping, then re-fullscreens the same window when A is restored |
+| `logical-display-delayed.sh` | X06 delayed presentation: with `--present-delay-ms`, a frame still held for A when A is removed is returned once as `DROPPED`/`mapping_changed` and never attached or settled as `PRESENTED`; B's fresh frame is held and then attached at its own size |
+| `logical-display-isolation.sh` | X06 profile isolation: with `core_modern,xwm_icccm_ewmh` but no `randr_logical`, a fullscreen request follows the ordinary window-policy path without hiding the host frame/close chrome, moving the window, or emitting any X06 policy/placement trace |
 
 The batch-map carrier checks its host trace and client log with
 `uat/check-batch-map.py`; its evidence stays under
@@ -165,6 +192,15 @@ its evidence stays under `example/build/host-roundtrip-policy-overlap/`.  The
 retry-backfill carrier checks the readback/drain ordering with
 `uat/check-request-retry-backfill.py`; its evidence stays under
 `example/build/xwm-retry-backfill/`.  The transparency carriers compare whole
+frames.  The logical-display carrier checks the committed topology
+generations, display decisions, fullscreen migration, no-active degradation
+and restore evidence across the host trace, client log and wire log with
+`uat/check-logical-display.py`; its evidence stays under
+`example/build/logical-display/`.  The delayed carrier checks token
+settlement and fresh-frame delivery with `uat/check-logical-delayed.py`
+(`example/build/logical-display-delayed/`); the isolation carrier checks the
+non-X06 trace and unchanged chrome pixels with `uat/check-logical-isolation.py`
+(`example/build/logical-display-isolation/`).
 
 The G9/G11/G12 carriers route the unmodified Xlib clients through
 `uat/xwire.py`, which records both directions of every connection.  The wire
@@ -182,6 +218,9 @@ example/uat/window-request-batch-mapping.sh
 example/uat/window-request-limit-settlement.sh
 example/uat/host-roundtrip-policy-overlap.sh
 example/uat/window-request-retry-backfill.sh
+example/uat/logical-display.sh
+example/uat/logical-display-delayed.sh
+example/uat/logical-display-isolation.sh
 ```
 
 

@@ -1,12 +1,24 @@
 #!/usr/bin/env sh
 # Isolated unit tests that need no library, server, socket or host loop.
 #
-# `tests/c/unit_host_wait.c` supplies every host-X11 wait round itself and
-# checks the shipped `example/src/host-wait.h` policy directly; the C host
+# `tests/c/unit_host_wait.c` exercises the shipped `example/src/host-wait.h`
+# wait policy; `unit_host_display.c` covers the X06 host display policy
+# (`host-display.h`); `unit_host_control.c` covers control-FIFO ownership
+# (`host-control.h`); `unit_host_x11.c` includes the shipped host-X11
+# connection and drives its reply framing over a socketpair.  The C host
 # carriers under `tests/acceptance/` remain the end-to-end lane.
 set -eu
 cd "$(dirname "$0")/../.."
 mkdir -p target/unit
 cc -std=c11 -Wall -Wextra -Werror -Iexample/src \
     -o target/unit/unit_host_wait tests/c/unit_host_wait.c
-exec ./target/unit/unit_host_wait
+./target/unit/unit_host_wait
+cc -std=c11 -Wall -Wextra -Werror -Iexample/src -Iinclude \
+    -o target/unit/unit_host_display tests/c/unit_host_display.c
+./target/unit/unit_host_display
+cc -std=c11 -Wall -Wextra -Werror -Iexample/src \
+    -o target/unit/unit_host_control tests/c/unit_host_control.c
+./target/unit/unit_host_control
+cc -std=c11 -Wall -Wextra -Werror -Iexample/src \
+    -o target/unit/unit_host_x11 tests/c/unit_host_x11.c
+./target/unit/unit_host_x11
