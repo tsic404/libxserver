@@ -1400,6 +1400,7 @@ int main(int argc, char *argv[]) {
     int popup_h = 120;
     int popup_delay_ms = 500;
     int exit_after_ms = 6000;
+    int map_delay_ms = 0;
     int dialog_x = -1;
     int dialog_y = 0;
     int dialog_w = 0;
@@ -1422,6 +1423,7 @@ int main(int argc, char *argv[]) {
         {"popup-color", required_argument, NULL, 'P'},
         {"popup-delay-ms", required_argument, NULL, 'd'},
         {"exit-after-ms", required_argument, NULL, 'e'},
+        {"map-delay-ms", required_argument, NULL, 'L'},
         {"no-popup", no_argument, NULL, 'n'},
         {"protocols", required_argument, NULL, 'W'},
         {"dialog", required_argument, NULL, 'D'},
@@ -1453,6 +1455,7 @@ int main(int argc, char *argv[]) {
         case 'P': parse_color(optarg, client.popup_color); break;
         case 'd': popup_delay_ms = atoi(optarg); break;
         case 'e': exit_after_ms = atoi(optarg); break;
+        case 'L': map_delay_ms = atoi(optarg); break;
         case 'n': make_popup = false; break;
         case 'W': declare_close = strcmp(optarg, "delete-window") == 0; break;
         case 'D': sscanf(optarg, "%d,%d,%d,%d", &dialog_x, &dialog_y, &dialog_w,
@@ -1520,6 +1523,14 @@ int main(int argc, char *argv[]) {
     create_window(&client, client.main_window, client.root, (int16_t)main_x,
                   (int16_t)main_y, (uint16_t)main_w, (uint16_t)main_h, 0, 1, 0,
                   CW_BACK_PIXEL | CW_EVENT_MASK, main_values, 2);
+    if (map_delay_ms > 0) {
+        struct timespec delay = {
+            .tv_sec = map_delay_ms / 1000,
+            .tv_nsec = (long)(map_delay_ms % 1000) * 1000000L,
+        };
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {
+        }
+    }
     map_window(&client, client.main_window);
     create_gc(&client, client.main_gc, client.main_window, background);
     poly_fill(&client, client.main_window, client.main_gc, 12, 12,

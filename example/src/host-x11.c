@@ -245,12 +245,11 @@ uint8_t host_x11_take_error(struct host_x11 *x11) {
 
 /* ------------------------------------------------------------- setup */
 
-static bool handle_setup(struct host_x11 *x11, const uint8_t *cookie,
-                         size_t cookie_len) {
-    static const char auth_name[] = AUTH_NAME;
-    size_t name_length = sizeof(auth_name) - 1u;
+static bool handle_setup_with_auth(struct host_x11 *x11, const uint8_t *name,
+                                   size_t name_length, const uint8_t *data,
+                                   size_t data_length) {
     size_t name_padded = (name_length + 3u) & ~(size_t)3u;
-    size_t data_padded = (cookie_len + 3u) & ~(size_t)3u;
+    size_t data_padded = (data_length + 3u) & ~(size_t)3u;
     size_t total = 12u + name_padded + data_padded;
     uint8_t *request = calloc(1, total);
     if (request == NULL) {
@@ -260,9 +259,13 @@ static bool handle_setup(struct host_x11 *x11, const uint8_t *cookie,
     host_x11_put16(request + 2, 11);
     host_x11_put16(request + 4, 0);
     host_x11_put16(request + 6, (uint16_t)name_length);
-    host_x11_put16(request + 8, (uint16_t)cookie_len);
-    memcpy(request + 12, auth_name, name_length);
-    memcpy(request + 12 + name_padded, cookie, cookie_len);
+    host_x11_put16(request + 8, (uint16_t)data_length);
+    if (name_length > 0) {
+        memcpy(request + 12, name, name_length);
+    }
+    if (data_length > 0) {
+        memcpy(request + 12 + name_padded, data, data_length);
+    }
     bool written = write_full(x11, request, total);
     free(request);
     if (!written) {
@@ -347,12 +350,10 @@ uint32_t host_x11_new_id(const struct host_x11 *x11, uint32_t index) {
 
 /* --------------------------------------------------------------- lifecycle */
 
-struct host_x11 *host_x11_open(int fd, const uint8_t *cookie, size_t cookie_len,
-                               host_x11_pump_fn pump, void *pump_context) {
-    if (fd < 0 || cookie == NULL || cookie_len == 0) {
-        if (fd >= 0) {
-            close(fd);
-        }
+static struct host_x11 *open_stream(int fd, const uint8_t *name, size_t name_len,
+                                    const uint8_t *data, size_t data_len,
+                                    host_x11_pump_fn pump, void *pump_context) {
+    if (fd < 0) {
         return NULL;
     }
     int flags = fcntl(fd, F_GETFL, 0);
@@ -368,13 +369,31 @@ struct host_x11 *host_x11_open(int fd, const uint8_t *cookie, size_t cookie_len,
     x11->fd = fd;
     x11->pump = pump;
     x11->pump_context = pump_context;
-    if (!handle_setup(x11, cookie, cookie_len)) {
+    if (!handle_setup_with_auth(x11, name, name_len, data, data_len)) {
         close(fd);
         free(x11);
         return NULL;
     }
     x11->last_error = 0;
     return x11;
+}
+
+struct host_x11 *host_x11_open(int fd, const uint8_t *cookie, size_t cookie_len,
+                               host_x11_pump_fn pump, void *pump_context) {
+    if (cookie == NULL || cookie_len == 0) {
+        if (fd >= 0) {
+            close(fd);
+        }
+        return NULL;
+    }
+    static const char auth_name[] = AUTH_NAME;
+    return open_stream(fd, (const uint8_t *)auth_name, sizeof(auth_name) - 1u,
+                       cookie, cookie_len, pump, pump_context);
+}
+
+struct host_x11 *host_x11_open_empty_auth(int fd, host_x11_pump_fn pump,
+                                          void *pump_context) {
+    return open_stream(fd, NULL, 0, NULL, 0, pump, pump_context);
 }
 
 void host_x11_close(struct host_x11 *x11) {

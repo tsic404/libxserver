@@ -4,7 +4,10 @@
 
 REQUIRED_WLROOTS := 0.20.2
 WLROOTS_PC := wlroots-0.20
+# Build against the installed package instead of the source tree with
+#   make XSV_INCLUDE=/usr/include/libxserver XSV_LIB=/usr/lib
 XSV_LIB ?= ../target/debug
+XSV_INCLUDE ?= ../include
 
 CC ?= cc
 SCANNER ?= wayland-scanner
@@ -14,7 +17,7 @@ SERVER_PKGS := $(WLROOTS_PC) wayland-server xkbcommon pixman-1
 CLIENT_PKGS := wayland-client xkbcommon
 
 WARN := -Wall -Wextra -Wno-unused-parameter
-SERVER_CFLAGS := $(WARN) -DWLR_USE_UNSTABLE -I../include -I$(BUILD) \
+SERVER_CFLAGS := $(WARN) -DWLR_USE_UNSTABLE -I$(XSV_INCLUDE) -I$(BUILD) \
 	$(shell pkg-config --cflags $(SERVER_PKGS))
 SERVER_LIBS := $(shell pkg-config --libs $(SERVER_PKGS)) \
 	-L$(XSV_LIB) -lxserver -Wl,-rpath,$(abspath $(XSV_LIB))
@@ -29,7 +32,8 @@ PROTOCOLS := \
 	$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.c \
 	$(BUILD)/wlr-virtual-pointer-unstable-v1-client-protocol.h
 
-all: check-deps xsv-compositor native-app x11-app input-driver ppm-check
+all: check-deps xsv-compositor native-app x11-app input-driver ppm-check \
+	batch-map-client
 
 check-deps:
 	@v=$$(pkg-config --modversion $(WLROOTS_PC) 2>/dev/null || true); \
@@ -80,7 +84,11 @@ x11-app: src/x11-app.c
 ppm-check: src/ppm-check.c
 	$(CC) $(WARN) -o $@ src/ppm-check.c
 
+batch-map-client: uat/clients/batch-map-client.c
+	$(CC) $(WARN) -o $@ uat/clients/batch-map-client.c
+
 clean:
-	rm -rf $(BUILD) xsv-compositor native-app x11-app input-driver ppm-check
+	rm -rf $(BUILD) xsv-compositor native-app x11-app input-driver ppm-check \
+		batch-map-client
 
 .PHONY: all check-deps clean

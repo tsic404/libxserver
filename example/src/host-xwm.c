@@ -16,9 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define OP_CHANGE_WINDOW_ATTRIBUTES 2
+#define OP_GET_WINDOW_ATTRIBUTES 3
 #define OP_CONFIGURE_WINDOW 12
 #define OP_GET_GEOMETRY 14
+#define OP_CHANGE_PROPERTY 18
 #define OP_GET_PROPERTY 20
+#define OP_SET_SELECTION_OWNER 22
+#define OP_GET_SELECTION_OWNER 23
 #define OP_SEND_EVENT 25
 #define OP_GET_INPUT_FOCUS 43
 #define OP_SET_INPUT_FOCUS 42
@@ -28,12 +33,33 @@
 #define EVENT_CLIENT_MESSAGE 33
 #define CW_WIDTH 4u
 #define CW_HEIGHT 8u
+#define CW_EVENT_MASK 11u
+#define CW_EVENT_MASK_BIT (1u << CW_EVENT_MASK)
+#define SUBSTRUCTURE_NOTIFY_MASK (1u << 19)
+#define SUBSTRUCTURE_REDIRECT_MASK (1u << 20)
 
 #define MATCH_ANY 0u
 /* ICCCM 2.0: a client declaring WM_DELETE_WINDOW in WM_PROTOCOLS is entitled
  * to a normal close instead of connection loss. */
 #define WM_PROTOCOLS_NAME "WM_PROTOCOLS"
 #define WM_DELETE_WINDOW_NAME "WM_DELETE_WINDOW"
+#define WM_S0_NAME "WM_S0"
+#define COMPOSITE_MANAGER_NAME "_NET_WM_CM_S0"
+#define ATOM_TYPE_NAME "ATOM"
+#define WINDOW_TYPE_NAME "WINDOW"
+#define CARDINAL_TYPE_NAME "CARDINAL"
+
+/* X02: the role XWM owns the seven protected root management properties. */
+#define ROOT_PROPERTY_COUNT 7
+static const char *const ROOT_PROPERTY_NAMES[ROOT_PROPERTY_COUNT] = {
+    "_NET_SUPPORTING_WM_CHECK",
+    "_NET_SUPPORTED",
+    "_NET_CLIENT_LIST",
+    "_NET_CLIENT_LIST_STACKING",
+    "_NET_ACTIVE_WINDOW",
+    "_NET_CURRENT_DESKTOP",
+    "_NET_NUMBER_OF_DESKTOPS",
+};
 
 /* Room for a GetProperty reply over a 64-atom request. */
 #define REPLY_CAPACITY (32u + 64u * 4u)
@@ -43,6 +69,10 @@ struct host_xwm {
     uint32_t root;
     uint32_t wm_protocols;
     uint32_t wm_delete_window;
+    uint32_t wm_s0;
+    uint32_t composite_manager;
+    uint32_t root_property_count;
+    bool owns_root;
     bool in_request;
 };
 
@@ -333,13 +363,224 @@ enum host_xwm_close host_xwm_request_close(struct host_xwm *xwm,
 
 /* --------------------------------------------------------------- lifecycle */
 
-struct host_xwm *host_xwm_open(int fd, const uint8_t *cookie, size_t cookie_len,
-                               host_xwm_pump_fn pump, void *pump_context) {
-    struct host_x11 *x11 =
-        host_x11_open(fd, cookie, cookie_len, pump, pump_context);
-    if (x11 == NULL) {
-        return NULL;
+static bool send_selection_owner(struct host_x11 *x11, uint32_t owner,
+                                 uint32_t selection) {
+    uint8_t request[16];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_SET_SELECTION_OWNER;
+    host_x11_put16(request + 2, 4);
+    host_x11_put32(request + 4, owner);
+    host_x11_put32(request + 8, selection);
+    host_x11_put32(request + 12, 0); /* CurrentTime */
+    return host_x11_send(x11, request, sizeof(request)) != 0;
+}
+
+static bool query_selection_owner(struct host_x11 *x11, uint32_t selection,
+                                  uint32_t *owner) {
+    uint8_t request[8];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_GET_SELECTION_OWNER;
+    host_x11_put16(request + 2, 2);
+    host_x11_put32(request + 4, selection);
+    uint16_t sequence = host_x11_send(x11, request, sizeof(request));
+    if (sequence == 0) {
+        return false;
     }
+    uint8_t reply[32];
+    if (!host_x11_await_reply(x11, sequence, reply, sizeof(reply), NULL)) {
+        return false;
+    }
+    *owner = host_x11_get32(reply + 8);
+    return true;
+}
+
+static bool send_root_redirect(struct host_x11 *x11, uint32_t root) {
+    uint8_t request[16];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CHANGE_WINDOW_ATTRIBUTES;
+    host_x11_put16(request + 2, 4);
+    host_x11_put32(request + 4, root);
+    host_x11_put32(request + 8, CW_EVENT_MASK_BIT);
+    host_x11_put32(request + 12,
+                   SUBSTRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_REDIRECT_MASK);
+    return host_x11_send(x11, request, sizeof(request)) != 0;
+}
+
+static bool query_own_event_mask(struct host_x11 *x11, uint32_t window,
+                                 uint32_t *mask) {
+    uint8_t request[8];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_GET_WINDOW_ATTRIBUTES;
+    host_x11_put16(request + 2, 2);
+    host_x11_put32(request + 4, window);
+    uint16_t sequence = host_x11_send(x11, request, sizeof(request));
+    if (sequence == 0) {
+        return false;
+    }
+    uint8_t reply[64];
+    size_t length = 0;
+    if (!host_x11_await_reply(x11, sequence, reply, sizeof(reply), &length) ||
+        length < 40u) {
+        return false;
+    }
+    *mask = host_x11_get32(reply + 36);
+    return true;
+}
+
+static bool send_property32(struct host_x11 *x11, uint32_t window,
+                            uint32_t property, uint32_t type,
+                            const uint32_t *values, uint32_t count) {
+    uint8_t request[64];
+    if (count > 8u) {
+        return false;
+    }
+    size_t length = 24u + (size_t)count * 4u;
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CHANGE_PROPERTY;
+    host_x11_put16(request + 2, (uint16_t)(length / 4u));
+    host_x11_put32(request + 4, window);
+    host_x11_put32(request + 8, property);
+    host_x11_put32(request + 12, type);
+    request[16] = 32; /* format */
+    host_x11_put32(request + 20, count);
+    for (uint32_t index = 0; index < count; index++) {
+        host_x11_put32(request + 24u + (size_t)index * 4u, values[index]);
+    }
+    return host_x11_send(x11, request, length) != 0;
+}
+
+static bool query_property_equals(struct host_x11 *x11, uint32_t window,
+                                  uint32_t property, uint32_t expected_type,
+                                  const uint32_t *expected, uint32_t count) {
+    uint8_t request[24];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_GET_PROPERTY;
+    request[1] = 0; /* no deletion */
+    host_x11_put16(request + 2, 6);
+    host_x11_put32(request + 4, window);
+    host_x11_put32(request + 8, property);
+    host_x11_put32(request + 12, 0); /* AnyPropertyType */
+    host_x11_put32(request + 16, 0); /* offset */
+    host_x11_put32(request + 20, 64); /* long_length in 32-bit units */
+    uint16_t sequence = host_x11_send(x11, request, sizeof(request));
+    if (sequence == 0) {
+        return false;
+    }
+    uint8_t reply[320];
+    size_t length = 0;
+    if (!host_x11_await_reply(x11, sequence, reply, sizeof(reply), &length) ||
+        length < 32u) {
+        return false;
+    }
+    if (reply[1] != 32 || host_x11_get32(reply + 8) != expected_type ||
+        host_x11_get32(reply + 12) != 0 ||
+        host_x11_get32(reply + 16) != count ||
+        length < 32u + (size_t)count * 4u) {
+        return false;
+    }
+    for (uint32_t index = 0; index < count; index++) {
+        if (host_x11_get32(reply + 32u + (size_t)index * 4u) !=
+            expected[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Take the screen's WM roles and management state on the role connection:
+ * one XWM owner per screen, selections, protected root properties and the
+ * root redirect selection (X02).  Ownership is checked before takeover and
+ * the committed state is read back through this connection's own view. */
+static bool claim_root_screen(struct host_xwm *xwm) {
+    struct host_x11 *x11 = xwm->x11;
+    host_x11_take_error(x11);
+    xwm->wm_s0 = host_x11_intern_atom(x11, WM_S0_NAME);
+    xwm->composite_manager = host_x11_intern_atom(x11, COMPOSITE_MANAGER_NAME);
+    uint32_t atom_type = host_x11_intern_atom(x11, ATOM_TYPE_NAME);
+    uint32_t window_type = host_x11_intern_atom(x11, WINDOW_TYPE_NAME);
+    uint32_t cardinal_type = host_x11_intern_atom(x11, CARDINAL_TYPE_NAME);
+    uint32_t properties[ROOT_PROPERTY_COUNT];
+    for (uint32_t index = 0; index < ROOT_PROPERTY_COUNT; index++) {
+        properties[index] =
+            host_x11_intern_atom(x11, ROOT_PROPERTY_NAMES[index]);
+    }
+    if (xwm->wm_s0 == 0 || xwm->composite_manager == 0 || atom_type == 0 ||
+        window_type == 0 || cardinal_type == 0 || host_x11_is_broken(x11)) {
+        return false;
+    }
+    for (uint32_t index = 0; index < ROOT_PROPERTY_COUNT; index++) {
+        if (properties[index] == 0) {
+            return false;
+        }
+    }
+    uint32_t owner = 0;
+    if (!query_selection_owner(x11, xwm->wm_s0, &owner) || owner != 0 ||
+        !query_selection_owner(x11, xwm->composite_manager, &owner) ||
+        owner != 0) {
+        return false;
+    }
+    if (!send_selection_owner(x11, xwm->root, xwm->wm_s0) ||
+        !send_selection_owner(x11, xwm->root, xwm->composite_manager) ||
+        !send_root_redirect(x11, xwm->root)) {
+        return false;
+    }
+    /* No extra client window is created: `_NET_SUPPORTING_WM_CHECK` names the
+     * root, which already owns the same property, so a bounded W=2 instance
+     * keeps both window slots for the application. */
+    uint32_t check_window[1] = {xwm->root};
+    uint32_t none[1] = {0};
+    uint32_t workspace[1] = {0};
+    uint32_t workspace_count[1] = {1};
+    bool written =
+        send_property32(x11, xwm->root, properties[0], window_type,
+                        check_window, 1) &&
+        send_property32(x11, xwm->root, properties[1], atom_type, properties,
+                        ROOT_PROPERTY_COUNT) &&
+        send_property32(x11, xwm->root, properties[2], window_type, NULL, 0) &&
+        send_property32(x11, xwm->root, properties[3], window_type, NULL, 0) &&
+        send_property32(x11, xwm->root, properties[4], window_type, none, 1) &&
+        send_property32(x11, xwm->root, properties[5], cardinal_type,
+                        workspace, 1) &&
+        send_property32(x11, xwm->root, properties[6], cardinal_type,
+                        workspace_count, 1);
+    if (!written) {
+        return false;
+    }
+    uint32_t own_mask = 0;
+    if (!query_selection_owner(x11, xwm->wm_s0, &owner) ||
+        owner != xwm->root ||
+        !query_selection_owner(x11, xwm->composite_manager, &owner) ||
+        owner != xwm->root ||
+        !query_own_event_mask(x11, xwm->root, &own_mask) ||
+        (own_mask & (SUBSTRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_REDIRECT_MASK)) !=
+            (SUBSTRUCTURE_NOTIFY_MASK | SUBSTRUCTURE_REDIRECT_MASK)) {
+        return false;
+    }
+    bool properties_match =
+        query_property_equals(x11, xwm->root, properties[0], window_type,
+                              check_window, 1) &&
+        query_property_equals(x11, xwm->root, properties[1], atom_type,
+                              properties, ROOT_PROPERTY_COUNT) &&
+        query_property_equals(x11, xwm->root, properties[2], window_type, NULL,
+                              0) &&
+        query_property_equals(x11, xwm->root, properties[3], window_type, NULL,
+                              0) &&
+        query_property_equals(x11, xwm->root, properties[4], window_type, none,
+                              1) &&
+        query_property_equals(x11, xwm->root, properties[5], cardinal_type,
+                              workspace, 1) &&
+        query_property_equals(x11, xwm->root, properties[6], cardinal_type,
+                              workspace_count, 1);
+    if (!properties_match || host_x11_is_broken(x11) ||
+        host_x11_take_error(x11) != 0) {
+        return false;
+    }
+    xwm->root_property_count = ROOT_PROPERTY_COUNT;
+    xwm->owns_root = true;
+    return true;
+}
+
+static struct host_xwm *finish_open(struct host_x11 *x11) {
     struct host_xwm *xwm = calloc(1, sizeof(*xwm));
     if (xwm == NULL) {
         host_x11_close(x11);
@@ -357,6 +598,82 @@ struct host_xwm *host_xwm_open(int fd, const uint8_t *cookie, size_t cookie_len,
     }
     host_x11_take_error(x11);
     return xwm;
+}
+
+struct host_xwm *host_xwm_open(int fd, const uint8_t *cookie, size_t cookie_len,
+                               host_xwm_pump_fn pump, void *pump_context) {
+    return finish_open(host_x11_open(fd, cookie, cookie_len, pump, pump_context));
+}
+
+struct host_xwm *host_xwm_open_role(int fd, host_xwm_pump_fn pump,
+                                    void *pump_context) {
+    struct host_x11 *x11 = host_x11_open_empty_auth(fd, pump, pump_context);
+    if (x11 == NULL) {
+        return NULL;
+    }
+    struct host_xwm *xwm = calloc(1, sizeof(*xwm));
+    if (xwm == NULL) {
+        host_x11_close(x11);
+        return NULL;
+    }
+    xwm->x11 = x11;
+    xwm->root = host_x11_root(x11);
+    if (xwm->root == 0 || !claim_root_screen(xwm)) {
+        host_x11_close(x11);
+        free(xwm);
+        return NULL;
+    }
+    xwm->wm_protocols = host_x11_intern_atom(x11, WM_PROTOCOLS_NAME);
+    xwm->wm_delete_window = host_x11_intern_atom(x11, WM_DELETE_WINDOW_NAME);
+    if (xwm->wm_protocols == 0 || xwm->wm_delete_window == 0 ||
+        host_x11_is_broken(x11)) {
+        host_x11_close(x11);
+        free(xwm);
+        return NULL;
+    }
+    host_x11_take_error(x11);
+    return xwm;
+}
+
+bool host_xwm_owns_root(const struct host_xwm *xwm) {
+    return xwm != NULL && xwm->owns_root;
+}
+
+uint32_t host_xwm_wm_s0(const struct host_xwm *xwm) {
+    return xwm != NULL ? xwm->wm_s0 : 0;
+}
+
+uint32_t host_xwm_composite_manager(const struct host_xwm *xwm) {
+    return xwm != NULL ? xwm->composite_manager : 0;
+}
+
+uint32_t host_xwm_root_property_count(const struct host_xwm *xwm) {
+    return xwm != NULL ? xwm->root_property_count : 0;
+}
+
+bool host_xwm_window_map_state(struct host_xwm *xwm, uint32_t window,
+                               uint8_t *map_state) {
+    if (!is_usable(xwm) || window == 0 || map_state == NULL) {
+        return false;
+    }
+    uint8_t request[8];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_GET_WINDOW_ATTRIBUTES;
+    host_x11_put16(request + 2, 2);
+    host_x11_put32(request + 4, window);
+    uint16_t sequence = host_x11_send(xwm->x11, request, sizeof(request));
+    if (sequence == 0) {
+        return false;
+    }
+    uint8_t reply[64];
+    size_t length = 0;
+    if (!host_x11_await_reply(xwm->x11, sequence, reply, sizeof(reply),
+                              &length) ||
+        length < 44u || reply[0] != 1) {
+        return false;
+    }
+    *map_state = reply[26];
+    return true;
 }
 
 void host_xwm_close(struct host_xwm *xwm) {

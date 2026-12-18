@@ -200,6 +200,13 @@ struct retired_lease {
 #define X_BUTTON_WORDS 4
 
 
+/* One delivered v2 WINDOW_REQUEST waiting for queue room after an
+ * XSV_V2_LIMIT retry.  Delivery order is retained across retries. */
+struct pending_window_decision {
+    xsv_window_result_v2 result;
+    bool retried;
+};
+
 struct server {
     struct wl_display *wl_display;
     struct wlr_backend *backend;
@@ -280,6 +287,7 @@ struct server {
     char capture_dir[512];
     int capture_seq;
     int presentation_delay_ms;
+    int host_pump_delay_ms;
     struct wlr_swapchain *capture_swapchain;
     int capture_width;
     int capture_height;
@@ -297,6 +305,16 @@ struct server {
      * stay on the v2 calls. */
     bool abi_v2;
     uint64_t enabled_profiles;
+    /* ABI v2 instance quotas; the defaults keep earlier carriers identical. */
+    uint32_t max_pending_events;
+    uint32_t max_windows;
+    /* Delivered WINDOW_REQUEST decisions parked after XSV_V2_LIMIT. */
+    struct pending_window_decision *pending_decisions;
+    size_t pending_decision_count;
+    size_t pending_decision_capacity;
+    /* Set while a host bridge pump dispatches the library; event draining is
+     * deferred until the host round trip completes. */
+    bool suppress_event_drain;
     /* UAT stacking policy: raise the X tree above native toplevels when an X
      * surface maps, so a native window can sit behind an X client. */
     bool x11_above_native;
@@ -317,17 +335,23 @@ struct server {
 
 /* ------------------------------------------------------------------ trace */
 
-static uint64_t now_ms(void) {
+static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t now_ms(void) {
+    return now_ns() / 1000000u;
 }
 
 static void trace_json(struct server *server, const char *format, ...) {
     if (server->trace == NULL) {
         return;
     }
-    fprintf(server->trace, "{\"t_ms\":%llu,", (unsigned long long)now_ms());
+    uint64_t ns = now_ns();
+    fprintf(server->trace, "{\"t_ms\":%llu,\"t_ns\":%llu,",
+            (unsigned long long)(ns / 1000000u), (unsigned long long)ns);
     va_list args;
     va_start(args, format);
     vfprintf(server->trace, format, args);
@@ -386,19 +410,27 @@ struct lease_buffer {
     struct server *server;
     uint64_t token;
     const uint8_t *pixels;
+    uint8_t *owned;
     size_t stride;
     uint32_t drm_format;
 };
 
 static void lease_buffer_destroy(struct wlr_buffer *buffer) {
     struct lease_buffer *lease = wl_container_of(buffer, lease, base);
-    /* Every reader is gone: hand the immutable pixels back to the library
-     * (C-17).  A retired surface reports STALE on this first return (C-18). */
-    uint32_t status = release_frame(lease->server, lease->token, true);
-    trace_json(lease->server,
-               "\"event\":\"frame_done\",\"token\":%llu,\"outcome\":\"PRESENTED\",\"status\":\"%s\"",
-               (unsigned long long)lease->token,
-               abi_status_name(lease->server, status));
+    if (lease->owned != NULL) {
+        free(lease->owned);
+    }
+    if (lease->token != 0) {
+        /* Every reader is gone: hand the immutable pixels back to the library
+         * (C-17).  A retired surface reports STALE on this first return
+         * (C-18). */
+        uint32_t status = release_frame(lease->server, lease->token, true);
+        trace_json(lease->server,
+                   "\"event\":\"frame_done\",\"token\":%llu,"
+                   "\"outcome\":\"PRESENTED\",\"status\":\"%s\"",
+                   (unsigned long long)lease->token,
+                   abi_status_name(lease->server, status));
+    }
     wlr_buffer_finish(buffer);
     free(lease);
 }
@@ -483,6 +515,7 @@ static void focus_toplevel(struct tiny_toplevel *toplevel) {
 static void xsv_pump(struct server *server);
 static bool xsv_pump_budget(struct server *server, uint32_t budget);
 static void deactivate_seat(struct server *server);
+static bool xwm_role_enabled(const struct server *server);
 
 static void trace_stack_order(struct server *server) {
     if (server->trace == NULL) {
@@ -516,18 +549,62 @@ static void trace_stack_order(struct server *server) {
 static void xsv_surface_bring_to_stacking(struct xsv_surface *surface);
 static void xsv_surface_release_pending(struct xsv_surface *surface, bool present);
 
+static bool host_copies_frames(const struct server *server) {
+    /* A v2 instance also bounds outstanding FRAME read tickets by
+     * max_pending_events.  When that quota cannot cover one ticket per
+     * window, holding a zero-copy lease on every surface would starve later
+     * frames; copy the immutable pixels and settle the ticket immediately. */
+    return server->abi_v2 && server->max_pending_events < server->max_windows;
+}
+
 static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t token,
                                       const uint8_t *pixels, uint32_t width,
                                       uint32_t height, uint32_t stride,
                                       uint32_t format) {
     struct lease_buffer *lease = calloc(1, sizeof(*lease));
     if (lease == NULL) {
-        (void)release_frame(surface->server, token, false);
+        uint32_t status = release_frame(surface->server, token, false);
+        trace_json(surface->server,
+                   "\"event\":\"frame_done\",\"token\":%llu,"
+                   "\"outcome\":\"DROPPED\",\"status\":\"%s\","
+                   "\"alloc_failed\":true",
+                   (unsigned long long)token,
+                   abi_status_name(surface->server, status));
         return;
     }
+    const uint8_t *attached_pixels = pixels;
+    uint64_t attached_token = token;
+    if (host_copies_frames(surface->server)) {
+        size_t bytes = (size_t)stride * height;
+        uint8_t *owned = malloc(bytes);
+        if (owned == NULL) {
+            /* A failed copy must not fall back to a long-held zero-copy
+             * lease: under a small quota that would occupy the only ticket
+             * and starve every later frame. */
+            uint32_t status = release_frame(surface->server, token, false);
+            trace_json(surface->server,
+                       "\"event\":\"frame_done\",\"token\":%llu,"
+                       "\"outcome\":\"DROPPED\",\"status\":\"%s\","
+                       "\"copy_failed\":true",
+                       (unsigned long long)token,
+                       abi_status_name(surface->server, status));
+            free(lease);
+            return;
+        }
+        memcpy(owned, pixels, bytes);
+        attached_pixels = owned;
+        lease->owned = owned;
+        uint32_t status = release_frame(surface->server, token, true);
+        trace_json(surface->server,
+                   "\"event\":\"frame_done\",\"token\":%llu,"
+                   "\"outcome\":\"PRESENTED\",\"status\":\"%s\",\"copied\":true",
+                   (unsigned long long)token,
+                   abi_status_name(surface->server, status));
+        attached_token = 0;
+    }
     lease->server = surface->server;
-    lease->token = token;
-    lease->pixels = pixels;
+    lease->token = attached_token;
+    lease->pixels = attached_pixels;
     lease->stride = stride;
     /* Only the ARGB Window Visual frame carries alpha; every other software
      * frame stays opaque BGRX (C-X04-FRAME). */
@@ -1067,97 +1144,292 @@ static void xsv_surface_destroy(struct server *server, uint64_t id, uint64_t gen
 
 /* -------------------------------------------------------------- xsv pumps */
 
-static void xsv_drain_events_v2(struct server *server) {
-    xsv_event_v2 event;
+static bool pending_decision_push(struct server *server,
+                                  const xsv_window_result_v2 *result,
+                                  bool retried) {
+    if (server->pending_decision_count == server->pending_decision_capacity) {
+        size_t next = server->pending_decision_capacity == 0
+                          ? 8
+                          : server->pending_decision_capacity * 2;
+        struct pending_window_decision *grown =
+            realloc(server->pending_decisions, next * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        server->pending_decisions = grown;
+        server->pending_decision_capacity = next;
+    }
+    struct pending_window_decision *entry =
+        &server->pending_decisions[server->pending_decision_count++];
+    entry->result = *result;
+    entry->retried = retried;
+    return true;
+}
+
+static void pending_decision_drop_front(struct server *server) {
+    if (server->pending_decision_count == 0) {
+        return;
+    }
+    if (server->pending_decision_count > 1) {
+        memmove(&server->pending_decisions[0],
+                &server->pending_decisions[1],
+                (server->pending_decision_count - 1) *
+                    sizeof(server->pending_decisions[0]));
+    }
+    server->pending_decision_count--;
+}
+
+static void trace_window_decision(struct server *server,
+                                  const xsv_window_result_v2 *result,
+                                  xsv_status_v2 status, bool retried) {
+    trace_json(server,
+               "\"event\":\"window_decision\",\"abi\":2,\"request_id\":%llu,"
+               "\"instance_generation\":%llu,\"window_generation\":%llu,"
+               "\"xid\":%u,\"decision\":\"%s\",\"status\":\"%s\","
+               "\"retried\":%s,\"x\":%d,\"y\":%d,\"width\":%u,\"height\":%u",
+               (unsigned long long)result->request_id,
+               (unsigned long long)result->instance_generation,
+               (unsigned long long)result->window_generation,
+               result->xid,
+               result->decision == XSV_DECISION_ACCEPT ? "ACCEPT" : "REJECT",
+               status_name_v2(status), retried ? "true" : "false", result->x,
+               result->y, result->width, result->height);
+}
+
+static void trace_window_pre_state(struct server *server,
+                                  const xsv_window_result_v2 *result,
+                                  bool retried) {
+    if (server->xwm == NULL || !xwm_role_enabled(server)) {
+        return;
+    }
+    uint8_t map_state = 0xffu;
+    bool queried = host_xwm_window_map_state(server->xwm, result->xid,
+                                             &map_state);
+    trace_json(server,
+               "\"event\":\"window_pre_state\",\"abi\":2,"
+               "\"source\":\"xwm_role_get_window_attributes\","
+               "\"retried\":%s,\"request_id\":%llu,\"instance_generation\":%llu,"
+               "\"window_generation\":%llu,\"xid\":%u,\"map_state\":%u,"
+               "\"status\":\"%s\"",
+               retried ? "true" : "false",
+               (unsigned long long)result->request_id,
+               (unsigned long long)result->instance_generation,
+               (unsigned long long)result->window_generation, result->xid,
+               (unsigned)map_state, queried ? "OK" : "FAILED");
+}
+
+/* Accept the requested geometry/state; the host does not take focus here.
+ * A LIMIT attempt parks the decision with its original request ID so the
+ * pump can drain queued events and retry the same record (C-V2-WINDOW-REQUEST). */
+static void xsv_handle_window_request_v2(struct server *server,
+                                         const xsv_event_v2 *event) {
+    const xsv_window_request_v2 *request = &event->payload.window_request;
+    trace_json(server,
+               "\"event\":\"window_request\",\"abi\":2,\"sequence\":%llu,"
+               "\"request_kind\":%u,\"requested_state\":%u,\"state_mask\":%u,"
+               "\"request_id\":%llu,\"instance_generation\":%llu,"
+               "\"window_generation\":%llu,\"expected_state_version\":%llu,"
+               "\"xid\":%u,\"x\":%d,\"y\":%d,\"width\":%u,\"height\":%u",
+               (unsigned long long)event->sequence, request->request_kind,
+               request->requested_state, request->state_mask,
+               (unsigned long long)request->request_id,
+               (unsigned long long)request->instance_generation,
+               (unsigned long long)request->window_generation,
+               (unsigned long long)request->expected_state_version, request->xid,
+               request->x, request->y, request->width, request->height);
+    xsv_window_result_v2 result;
+    memset(&result, 0, sizeof(result));
+    result.size = sizeof(result);
+    result.abi_version = XSV_ABI_VERSION_V2;
+    result.decision = XSV_DECISION_ACCEPT;
+    result.instance_generation = request->instance_generation;
+    result.request_id = request->request_id;
+    result.window_generation = request->window_generation;
+    result.xid = request->xid;
+    result.x = request->x;
+    result.y = request->y;
+    result.width = request->width;
+    result.height = request->height;
+    if (server->pending_decision_count > 0) {
+        /* Keep the delivered request order behind the parked decision. */
+        if (!pending_decision_push(server, &result, false)) {
+            trace_json(server,
+                       "\"event\":\"window_decision_drop\",\"reason\":\"OOM\","
+                       "\"request_id\":%llu",
+                       (unsigned long long)result.request_id);
+        }
+        return;
+    }
+    trace_window_pre_state(server, &result, false);
+    xsv_status_v2 status = xsv_resolve_window_v2(server->xsv, &result);
+    trace_window_decision(server, &result, status, false);
+    if (status == XSV_V2_LIMIT) {
+        if (!pending_decision_push(server, &result, true)) {
+            trace_json(server,
+                       "\"event\":\"window_decision_drop\",\"reason\":\"OOM\","
+                       "\"request_id\":%llu",
+                       (unsigned long long)result.request_id);
+        }
+    }
+}
+
+/* Retry the oldest parked decision after the event queue was drained. */
+static xsv_status_v2 retry_pending_decision_v2(struct server *server) {
+    struct pending_window_decision *entry = &server->pending_decisions[0];
+    xsv_status_v2 status = xsv_resolve_window_v2(server->xsv, &entry->result);
+    trace_window_decision(server, &entry->result, status, entry->retried);
+    if (status == XSV_V2_LIMIT) {
+        /* The queue was drained after the state readback, so a remaining LIMIT
+         * is the instance's non-transient pixel-budget refusal.  Settle this
+         * request identity explicitly as a rejection so later decisions are
+         * not blocked. */
+        xsv_window_result_v2 rejected = entry->result;
+        rejected.decision = XSV_DECISION_REJECT;
+        xsv_status_v2 settled = xsv_resolve_window_v2(server->xsv, &rejected);
+        trace_window_decision(server, &rejected, settled, true);
+        pending_decision_drop_front(server);
+        return settled;
+    }
+    pending_decision_drop_front(server);
+    return status;
+}
+
+static bool xsv_process_queued_events_v2(struct server *server) {
     for (;;) {
+        xsv_event_v2 event;
         memset(&event, 0, sizeof(event));
         event.size = sizeof(event);
         event.abi_version = XSV_ABI_VERSION_V2;
         xsv_status_v2 status = xsv_next_event_v2(server->xsv, &event);
         if (status == XSV_V2_AGAIN) {
-            return;
+            return true;
         }
         if (status != XSV_V2_OK) {
             trace_json(server, "\"event\":\"xsv_event_error\",\"status\":\"%s\"",
                        status_name_v2(status));
-            return;
+            return false;
         }
         switch (event.tag) {
+        case XSV_EVENT_V2_WINDOW_REQUEST:
+            xsv_handle_window_request_v2(server, &event);
+            break;
         case XSV_EVENT_V2_SURFACE_UPSERT: {
-            const xsv_surface_upsert_v2 *upsert = &event.payload.surface_upsert;
-            xsv_surface_upsert(server, event.object_id, upsert->x, upsert->y,
-                               upsert->width, upsert->height, upsert->stacking,
-                               (upsert->flags & XSV_SURFACE_OVERRIDE_REDIRECT) != 0,
-                               event.object_generation, event.xid);
+            const xsv_surface_upsert_v2 *upsert =
+                &event.payload.surface_upsert;
+            xsv_surface_upsert(
+                server, event.object_id, upsert->x, upsert->y, upsert->width,
+                upsert->height, upsert->stacking,
+                (upsert->flags & XSV_SURFACE_OVERRIDE_REDIRECT) != 0,
+                event.object_generation, event.xid);
             break;
         }
         case XSV_EVENT_V2_SURFACE_HIDE:
-            xsv_surface_hide(server, event.object_id, event.object_generation, event.xid);
+            xsv_surface_hide(server, event.object_id, event.object_generation,
+                             event.xid);
             break;
         case XSV_EVENT_V2_SURFACE_DESTROY:
-            xsv_surface_destroy(server, event.object_id, event.object_generation,
-                                event.xid);
+            xsv_surface_destroy(server, event.object_id,
+                                event.object_generation, event.xid);
             break;
         case XSV_EVENT_V2_FRAME: {
             const xsv_frame_descriptor_v2 *frame = &event.payload.frame;
-            struct xsv_surface *surface = xsv_surface_by_id(server, event.object_id);
-            /* The damage array is only borrowed until the next ABI call, so it
-             * is copied into the trace before the frame is presented. */
+            struct xsv_surface *surface =
+                xsv_surface_by_id(server, event.object_id);
+            /* The damage array is only borrowed until the next ABI call, so
+             * it is copied into the trace before the frame is presented. */
             char damage[512];
             size_t used = 0;
             damage[0] = '\0';
             for (uint32_t index = 0;
-                 index < frame->damage_count && used + 40 < sizeof(damage); index++) {
+                 index < frame->damage_count && used + 40 < sizeof(damage);
+                 index++) {
                 const xsv_damage_rect_v2 *rect = &frame->damage[index];
-                int written = snprintf(damage + used, sizeof(damage) - used,
-                                       "%s[%u,%u,%u,%u]", index == 0 ? "" : ",",
-                                       rect->x, rect->y, rect->width, rect->height);
+                int written = snprintf(
+                    damage + used, sizeof(damage) - used, "%s[%u,%u,%u,%u]",
+                    index == 0 ? "" : ",", rect->x, rect->y, rect->width,
+                    rect->height);
                 if (written < 0) {
                     break;
                 }
                 used += (size_t)written;
             }
             trace_json(server,
-                       "\"event\":\"frame_v2\",\"surface\":%llu,\"generation\":%llu,"
-                       "\"xid\":%u,\"frame_sequence\":%llu,\"format\":%u,\"width\":%u,"
+                       "\"event\":\"frame_v2\",\"surface\":%llu,"
+                       "\"generation\":%llu,\"xid\":%u,"
+                       "\"frame_sequence\":%llu,\"format\":%u,\"width\":%u,"
                        "\"height\":%u,\"stride\":%u,\"byte_len\":%llu,"
-                       "\"damage_count\":%u,\"damage\":[%s],\"x\":%d,\"y\":%d,"
-                       "\"token\":%llu",
+                       "\"damage_count\":%u,\"damage\":[%s],\"x\":%d,"
+                       "\"y\":%d,\"token\":%llu",
                        (unsigned long long)event.object_id,
-                       (unsigned long long)event.object_generation, event.xid,
-                       (unsigned long long)event.frame_sequence, frame->format,
-                       frame->width, frame->height, frame->stride_bytes,
-                       (unsigned long long)frame->byte_len, frame->damage_count,
-                       damage, surface != NULL ? surface->x : 0,
+                       (unsigned long long)event.object_generation,
+                       event.xid,
+                       (unsigned long long)event.frame_sequence,
+                       frame->format, frame->width, frame->height,
+                       frame->stride_bytes,
+                       (unsigned long long)frame->byte_len,
+                       frame->damage_count, damage,
+                       surface != NULL ? surface->x : 0,
                        surface != NULL ? surface->y : 0,
                        (unsigned long long)frame->token);
             if (surface == NULL) {
                 (void)release_frame(server, frame->token, false);
                 break;
             }
-            xsv_surface_present_frame(surface, frame->token, frame->pixels,
-                                      frame->width, frame->height,
-                                      frame->stride_bytes, frame->format);
+            xsv_surface_present_frame(
+                surface, frame->token, frame->pixels, frame->width,
+                frame->height, frame->stride_bytes, frame->format);
             break;
         }
         case XSV_EVENT_V2_BUFFER:
-            /* Only a GPU profile produces BUFFER; this host selects none, so a
-             * BUFFER is a host/protocol error rather than a presentable frame. */
+            /* Only a GPU profile produces BUFFER; this host selects none,
+             * so a BUFFER is a host/protocol error rather than a
+             * presentable frame. */
             for (uint32_t index = 0; index < event.fd_count; index++) {
                 close(event.fds[index]);
             }
             trace_json(server,
-                       "\"event\":\"xsv_event_error\",\"status\":\"UNEXPECTED_BUFFER\","
-                       "\"tag\":%u",
+                       "\"event\":\"xsv_event_error\","
+                       "\"status\":\"UNEXPECTED_BUFFER\",\"tag\":%u",
                        event.tag);
             break;
         default:
             trace_json(server,
-                       "\"event\":\"xsv_event_error\",\"status\":\"UNEXPECTED_TAG\","
-                       "\"tag\":%u",
+                       "\"event\":\"xsv_event_error\","
+                       "\"status\":\"UNEXPECTED_TAG\",\"tag\":%u",
                        event.tag);
             break;
         }
+    }
+}
+
+static void xsv_drain_events_v2(struct server *server) {
+    bool head_prepared = false;
+    for (;;) {
+        if (!xsv_process_queued_events_v2(server)) {
+            return;
+        }
+        if (server->pending_decision_count == 0) {
+            return;
+        }
+        if (!head_prepared) {
+            struct pending_window_decision *entry =
+                &server->pending_decisions[0];
+            trace_json(server,
+                       "\"event\":\"window_drain_boundary\",\"abi\":2,"
+                       "\"pending\":%zu",
+                       server->pending_decision_count);
+            if (entry->result.decision == XSV_DECISION_ACCEPT) {
+                trace_window_pre_state(server, &entry->result, entry->retried);
+            }
+            head_prepared = true;
+            /* The state readback pump can dispatch client work and queue ABI
+             * events (for example DESTROY from another connection's cleanup).
+             * Re-drain them before treating this retry's LIMIT as a persistent
+             * refusal. */
+            continue;
+        }
+        (void)retry_pending_decision_v2(server);
+        head_prepared = false;
     }
 }
 
@@ -1216,7 +1488,9 @@ static bool xsv_pump_budget(struct server *server, uint32_t budget) {
         return false;
     }
     xsv_dispatch(server->xsv, budget);
-    xsv_drain_events(server);
+    if (!server->suppress_event_drain) {
+        xsv_drain_events(server);
+    }
     if (server->seat_active && server->x_surface_count == 0) {
         deactivate_seat(server);
     }
@@ -2427,12 +2701,13 @@ static bool parse_extensions(const char *list, uint32_t *mask) {
     return true;
 }
 
-/* ABI major 2 profiles this example can host.  `xwm_icccm_ewmh` needs the
- * role-XWM policy loop and the GPU profiles need a device, so they are
- * refused here instead of creating an instance the host cannot serve. */
+/* ABI major 2 profiles this example can host.  The GPU profiles need a device
+ * and are refused here; `xwm_icccm_ewmh` uses the host's role-XWM connection
+ * and policy loop. */
+#define PROFILE_XWM_BIT (UINT64_C(1) << 1)
 #define HOST_PROFILE_MASK                                                    \
-    (UINT64_C(1) << 0 /* core_modern */ | UINT64_C(1) << 2 /* render_argb */ | \
-     UINT64_C(1) << 8 /* shm_fd */)
+    (UINT64_C(1) << 0 /* core_modern */ | PROFILE_XWM_BIT |                  \
+     UINT64_C(1) << 2 /* render_argb */ | UINT64_C(1) << 8 /* shm_fd */)
 
 static bool profile_bit(const char *name, uint64_t *bit) {
     static const struct {
@@ -2487,7 +2762,8 @@ static bool parse_profiles(const char *list, uint64_t *mask) {
         if ((bit & ~HOST_PROFILE_MASK) != 0) {
             fprintf(stderr,
                     "profile '%s' is not hosted by this example "
-                    "(supported: core_modern, render_argb, shm_fd)\n",
+                    "(supported: core_modern, xwm_icccm_ewmh, render_argb, "
+                    "shm_fd)\n",
                     cursor);
             return false;
         }
@@ -2566,10 +2842,10 @@ static bool create_xsv_v2(struct server *server, const char *cookie_hex,
     config.root_width = (uint32_t)server->output_width;
     config.root_height = (uint32_t)server->output_height;
     config.max_clients = 8;
-    config.max_windows = 64;
+    config.max_windows = server->max_windows;
     config.max_pixmaps = 64;
     config.max_bytes = 64u * 1024u * 1024u;
-    config.max_pending_events = 128;
+    config.max_pending_events = server->max_pending_events;
     config.max_fds = 64;
     config.max_xwm_resources = 64;
     config.max_request_units = 4096;
@@ -2591,19 +2867,40 @@ static bool create_xsv_v2(struct server *server, const char *cookie_hex,
  * socketpair peer is adopted by the library, so the host module speaks X11 on
  * this end exactly like any other client (C-166, C-167). */
 static bool host_pump(void *context) {
-    return xsv_pump_budget(context, BRIDGE_DISPATCH_BUDGET);
+    struct server *server = context;
+    /* While a host X11 round trip awaits its reply, only dispatch the
+     * library so no policy event can re-enter this connection before the
+     * outer wait consumes its reply. */
+    bool previous = server->suppress_event_drain;
+    server->suppress_event_drain = true;
+    if (server->host_pump_delay_ms > 0 && server->seat_active) {
+        trace_json(server,
+                   "\"event\":\"host_pump_delay\",\"phase\":\"begin\",\"ms\":%d",
+                   server->host_pump_delay_ms);
+        struct timespec delay = {
+            .tv_sec = server->host_pump_delay_ms / 1000,
+            .tv_nsec =
+                (long)(server->host_pump_delay_ms % 1000) * 1000000L,
+        };
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {
+        }
+        trace_json(server, "\"event\":\"host_pump_delay\",\"phase\":\"end\"");
+    }
+    bool pumped = xsv_pump_budget(server, BRIDGE_DISPATCH_BUDGET);
+    server->suppress_event_drain = previous;
+    return pumped;
 }
 
 /* Adopt one end of a fresh stream and return the other, or -1 when the host
  * cannot own another client. */
-static int open_host_fd(struct server *server) {
+static int open_host_fd(struct server *server, uint32_t role) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
         return -1;
     }
     uint32_t status =
         server->abi_v2
-            ? (uint32_t)xsv_adopt_client_v2(server->xsv, pair[0], XSV_CLIENT_APPLICATION)
+            ? (uint32_t)xsv_adopt_client_v2(server->xsv, pair[0], role)
             : (uint32_t)xsv_adopt_client(server->xsv, pair[0]);
     if (status != 0) {
         close(pair[0]);
@@ -2613,13 +2910,23 @@ static int open_host_fd(struct server *server) {
     return pair[1];
 }
 
+static bool xwm_role_enabled(const struct server *server) {
+    return server->abi_v2 &&
+           (server->enabled_profiles & PROFILE_XWM_BIT) != 0;
+}
+
 static struct host_xwm *open_host_xwm(struct server *server) {
-    int fd = open_host_fd(server);
+    bool role_xwm = xwm_role_enabled(server);
+    int fd = open_host_fd(server, role_xwm ? XSV_CLIENT_XWM
+                                            : XSV_CLIENT_APPLICATION);
     if (fd < 0) {
         return NULL;
     }
-    struct host_xwm *xwm = host_xwm_open(
-        fd, server->cookie, server->cookie_len, host_pump, server);
+    struct host_xwm *xwm =
+        role_xwm
+            ? host_xwm_open_role(fd, host_pump, server)
+            : host_xwm_open(fd, server->cookie, server->cookie_len, host_pump,
+                            server);
     if (xwm == NULL) {
         return NULL;
     }
@@ -2628,7 +2935,7 @@ static struct host_xwm *open_host_xwm(struct server *server) {
 }
 
 static struct host_xsettings *open_host_xsettings(struct server *server) {
-    int fd = open_host_fd(server);
+    int fd = open_host_fd(server, XSV_CLIENT_APPLICATION);
     if (fd < 0) {
         return NULL;
     }
@@ -2644,6 +2951,21 @@ static struct host_xsettings *open_host_xsettings(struct server *server) {
 
 /* ---------------------------------------------------------------- startup */
 
+static bool parse_positive_u32(const char *text, uint32_t *out) {
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long value = strtoul(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value == 0 ||
+        value > UINT32_MAX) {
+        return false;
+    }
+    *out = (uint32_t)value;
+    return true;
+}
+
 static void usage(const char *program) {
     fprintf(stderr,
             "usage: %s --x11-socket PATH --cookie HEX [options]\n"
@@ -2654,11 +2976,15 @@ static void usage(const char *program) {
             "                            xfixes-damage, present, xkb, randr, shm,\n"
             "                            xi2, xtest)\n"
             "  --profiles LIST          select ABI v2 profiles instead of v1:\n"
-            "                           core_modern, render_argb, shm_fd\n"
+            "                           core_modern, xwm_icccm_ewmh, render_argb,\n"
+            "                           shm_fd\n"
+            "  --max-pending-events N   ABI v2 event queue capacity (default 128)\n"
+            "  --max-windows N          ABI v2 window quota (default 64)\n"
             "  --x11-above-native       raise the X tree above native windows on map\n"
             "  --capture-dir PATH       SIGUSR1 writes frame-N.ppm here\n"
             "  --trace PATH             write JSON-lines transitions\n"
             "  --present-delay-ms N     hold presented X frames for N ms\n"
+            "  --host-pump-delay-ms N   UAT: pause host X11 pump for N ms\n"
             "  --native-x N --native-y N  native toplevel placement\n",
             program, DEFAULT_WIDTH, DEFAULT_HEIGHT);
 }
@@ -2670,6 +2996,8 @@ int main(int argc, char *argv[]) {
     server.output_height = DEFAULT_HEIGHT;
     server.native_x = 620;
     server.native_y = 90;
+    server.max_pending_events = 128;
+    server.max_windows = 64;
     const char *wayland_socket = "xsv-example";
     const char *trace_path = NULL;
     const char *capture_dir = NULL;
@@ -2689,8 +3017,11 @@ int main(int argc, char *argv[]) {
         {"capture-dir", required_argument, NULL, 'C'},
         {"extensions", required_argument, NULL, 'e'},
         {"profiles", required_argument, NULL, 'p'},
+        {"max-pending-events", required_argument, NULL, 'P'},
+        {"max-windows", required_argument, NULL, 'W'},
         {"x11-above-native", no_argument, NULL, 'A'},
         {"present-delay-ms", required_argument, NULL, 'd'},
+        {"host-pump-delay-ms", required_argument, NULL, 'H'},
         {"native-x", required_argument, NULL, 'X'},
         {"native-y", required_argument, NULL, 'Y'},
         {"help", no_argument, NULL, '?'},
@@ -2716,9 +3047,22 @@ int main(int argc, char *argv[]) {
             }
             profiles_set = true;
             break;
+        case 'P':
+            if (!parse_positive_u32(optarg, &server.max_pending_events)) {
+                fprintf(stderr, "invalid --max-pending-events '%s'\n", optarg);
+                return 2;
+            }
+            break;
+        case 'W':
+            if (!parse_positive_u32(optarg, &server.max_windows)) {
+                fprintf(stderr, "invalid --max-windows '%s'\n", optarg);
+                return 2;
+            }
+            break;
         case 'A': server.x11_above_native = true; break;
         case 'C': capture_dir = optarg; break;
         case 'd': server.presentation_delay_ms = atoi(optarg); break;
+        case 'H': server.host_pump_delay_ms = atoi(optarg); break;
         case 'X': server.native_x = atoi(optarg); break;
         case 'Y': server.native_y = atoi(optarg); break;
         default: usage(argv[0]); return 2;
@@ -2832,6 +3176,36 @@ int main(int argc, char *argv[]) {
     } else if (!create_xsv(&server, cookie_hex, extensions)) {
         return 1;
     }
+
+    /* The host's own authenticated X11 connection: it is how window
+     * operations address a visible window without the ABI exposing an XID
+     * (C-16, C-167).  With `xwm_icccm_ewmh` it is the role-XWM connection and
+     * owns the X02 root selections, properties and redirect.  In that profile
+     * the application endpoint stays closed until role and root ownership
+     * are verified; other profiles keep the optional-host behavior. */
+    server.xwm = open_host_xwm(&server);
+    if (server.xwm == NULL) {
+        trace_json(&server, "\"event\":\"host_xwm\",\"status\":\"UNAVAILABLE\"");
+        if (xwm_role_enabled(&server)) {
+            fprintf(stderr,
+                    "role XWM initialization failed; refusing to open the X11 "
+                    "endpoint\n");
+            xsv_stop(server.xsv);
+            xsv_destroy(server.xsv);
+            return 1;
+        }
+    } else {
+        trace_json(&server,
+                   "\"event\":\"host_xwm\",\"status\":\"OK\",\"role\":\"%s\","
+                   "\"root\":%u,\"wm_s0\":%u,\"composite_manager\":%u,"
+                   "\"root_properties\":%u,\"substructure_redirect\":%s",
+                   xwm_role_enabled(&server) ? "XWM" : "APPLICATION",
+                   host_xwm_root(server.xwm), host_xwm_wm_s0(server.xwm),
+                   host_xwm_composite_manager(server.xwm),
+                   host_xwm_root_property_count(server.xwm),
+                   host_xwm_owns_root(server.xwm) ? "true" : "false");
+    }
+
     server.x_listen_fd = open_x_socket(server.x_socket);
     if (server.x_listen_fd < 0) {
         fprintf(stderr, "cannot listen on %s: %s\n", server.x_socket,
@@ -2839,28 +3213,26 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* The host's own authenticated X11 connection: it is how window
-     * operations address a visible window without the ABI exposing an XID
-     * (C-16, C-167).  Failure is not fatal; chrome operations then report
-     * FAILED instead of guessing. */
-    server.xwm = open_host_xwm(&server);
-    if (server.xwm == NULL) {
-        trace_json(&server, "\"event\":\"host_xwm\",\"status\":\"UNAVAILABLE\"");
-    } else {
-        trace_json(&server, "\"event\":\"host_xwm\",\"status\":\"OK\",\"root\":%u",
-                   host_xwm_root(server.xwm));
-    }
-
     /* The host-owned XSettings client (C-166): GTK and Qt resolve this live
-     * `_XSETTINGS_S0` owner before they read any setting.  Failure is not
-     * fatal; the rest of the session still runs. */
-    server.xsettings = open_host_xsettings(&server);
-    if (server.xsettings == NULL) {
-        trace_json(&server, "\"event\":\"host_xsettings\",\"status\":\"UNAVAILABLE\"");
-    } else {
+     * `_XSETTINGS_S0` owner before they read any setting.  It needs one client
+     * window, so a quota below three keeps both top-level slots for the XWM
+     * batch carrier.  Failure is not fatal; the rest of the session runs. */
+    if (server.abi_v2 && server.max_windows < 3) {
         trace_json(&server,
-                   "\"event\":\"host_xsettings\",\"status\":\"OK\",\"window\":%u",
-                   host_xsettings_window(server.xsettings));
+                   "\"event\":\"host_xsettings\",\"status\":\"SKIPPED\","
+                   "\"reason\":\"max_windows\",\"max_windows\":%u",
+                   server.max_windows);
+    } else {
+        server.xsettings = open_host_xsettings(&server);
+        if (server.xsettings == NULL) {
+            trace_json(&server,
+                       "\"event\":\"host_xsettings\",\"status\":\"UNAVAILABLE\"");
+        } else {
+            trace_json(&server,
+                       "\"event\":\"host_xsettings\",\"status\":\"OK\","
+                       "\"window\":%u",
+                       host_xsettings_window(server.xsettings));
+        }
     }
 
     int poll_fd = xsv_poll_fd(server.xsv);
@@ -2890,9 +3262,11 @@ int main(int argc, char *argv[]) {
         trace_json(&server,
                    "\"event\":\"ready\",\"abi\":2,\"wayland_socket\":\"%s\","
                    "\"x11_socket\":\"%s\",\"width\":%d,\"height\":%d,"
-                   "\"profiles\":%llu",
+                   "\"profiles\":%llu,\"max_pending_events\":%u,"
+                   "\"max_windows\":%u",
                    socket, server.x_socket, server.output_width,
-                   server.output_height, (unsigned long long)profiles);
+                   server.output_height, (unsigned long long)profiles,
+                   server.max_pending_events, server.max_windows);
     } else {
         trace_json(&server,
                    "\"event\":\"ready\",\"abi\":1,\"wayland_socket\":\"%s\","
@@ -3012,5 +3386,6 @@ int main(int argc, char *argv[]) {
     if (server.trace != NULL) {
         fclose(server.trace);
     }
+    free(server.pending_decisions);
     return 0;
 }

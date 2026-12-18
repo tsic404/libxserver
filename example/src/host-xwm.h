@@ -41,6 +41,21 @@ enum host_xwm_close {
  * an atom request fails. */
 struct host_xwm *host_xwm_open(int fd, const uint8_t *cookie, size_t cookie_len,
                                host_xwm_pump_fn pump, void *pump_context);
+/* Open the host's role-XWM connection on an XWM-role stream (empty-auth
+ * Setup).  On success the connection owns WM_S0, _NET_WM_CM_S0, the X02
+ * protected root properties and root SubstructureRedirect. */
+struct host_xwm *host_xwm_open_role(int fd, host_xwm_pump_fn pump,
+                                    void *pump_context);
+/* Observations of the role screen ownership, for the host trace. */
+bool host_xwm_owns_root(const struct host_xwm *xwm);
+uint32_t host_xwm_wm_s0(const struct host_xwm *xwm);
+uint32_t host_xwm_composite_manager(const struct host_xwm *xwm);
+uint32_t host_xwm_root_property_count(const struct host_xwm *xwm);
+/* Read the window's current map state through the role connection before a
+ * policy decision is committed, so the trace observes server state rather
+ * than client-local timing. */
+bool host_xwm_window_map_state(struct host_xwm *xwm, uint32_t window,
+                               uint8_t *map_state);
 void host_xwm_close(struct host_xwm *xwm);
 
 /* A window rectangle in root coordinates: the geometry a surface presents. */
