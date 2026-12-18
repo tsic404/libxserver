@@ -2071,13 +2071,21 @@ pub fn gradient_errors__preserve_state_and_allow_reuse() -> Result<(), String> {
             drain_damage(&mut client, damage_event).is_empty(),
             "{order:?} gradient transform rejections reported damage"
         );
+        // A live caller-owned set keeps the gradient-role rule, not set
+        // resolution, as the first failure for 32-bit glyph composition.
+        let glyphset = client.xid(72);
+        client.send_and_pump(
+            &mut server,
+            &glyph_wire::create_glyph_set(order, major, glyphset, render::FORMAT_A8),
+        );
+        ensure!(!client.has_pending(), "{order:?} CreateGlyphSet answered");
 
         let before =
             crate::render_protocol::image(&mut client, &mut server, pixmap, 0, 0, 2, 1, u32::MAX);
         // Forbidden gradient roles.
         // ADR-019 admits the no-mask gradient source; every other gradient
         // role stays forbidden.
-        let forbidden: [(&str, Vec<u8>); 7] = [
+        let forbidden: [(&str, Vec<u8>); 9] = [
             (
                 "Composite mask",
                 render::composite(
@@ -2172,6 +2180,38 @@ pub fn gradient_errors__preserve_state_and_allow_reuse() -> Result<(), String> {
                     gradient,
                     0,
                     0,
+                    0,
+                    0,
+                    &[],
+                ),
+            ),
+            (
+                "CompositeGlyphs32 source",
+                glyph_wire::composite_glyphs(
+                    order,
+                    major,
+                    25,
+                    render::OP_OVER,
+                    gradient,
+                    destination,
+                    0,
+                    glyphset,
+                    0,
+                    0,
+                    &[],
+                ),
+            ),
+            (
+                "CompositeGlyphs32 destination",
+                glyph_wire::composite_glyphs(
+                    order,
+                    major,
+                    25,
+                    render::OP_OVER,
+                    solid,
+                    gradient,
+                    0,
+                    glyphset,
                     0,
                     0,
                     &[],

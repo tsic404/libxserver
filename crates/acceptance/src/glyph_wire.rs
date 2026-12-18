@@ -94,6 +94,8 @@ pub enum Element {
     Glyphs8 { dx: i16, dy: i16, ids: Vec<u8> },
     /// A run of 16-bit glyph IDs with signed deltas.
     Glyphs16 { dx: i16, dy: i16, ids: Vec<u16> },
+    /// A run of 32-bit glyph IDs with signed deltas.
+    Glyphs32 { dx: i16, dy: i16, ids: Vec<u32> },
     /// A glyph-set switch; IDs are always big-endian (RENDER 0.11).
     Switch(u32),
 }
@@ -103,13 +105,14 @@ impl Element {
         match self {
             Self::Glyphs8 { ids, .. } => ids.len(),
             Self::Glyphs16 { ids, .. } => ids.len() * 2,
+            Self::Glyphs32 { ids, .. } => ids.len() * 4,
             Self::Switch(_) => 4,
         }
     }
 }
 
-/// `CompositeGlyphs8` (23) when `minor` is 23; `CompositeGlyphs16` (24) uses
-/// 16-bit IDs from the same element list.
+/// `CompositeGlyphs8` (23), `CompositeGlyphs16` (24) or `CompositeGlyphs32`
+/// (25) from the same element list; each minor selects its ID width.
 #[allow(clippy::too_many_arguments)]
 pub fn composite_glyphs(
     order: Order,
@@ -154,6 +157,16 @@ pub fn composite_glyphs(
                     .i16(order, *dy);
                 for id in ids {
                     body = body.u16(order, *id);
+                }
+            }
+            Element::Glyphs32 { dx, dy, ids } => {
+                body = body
+                    .u8(ids.len() as u8)
+                    .pad(3)
+                    .i16(order, *dx)
+                    .i16(order, *dy);
+                for id in ids {
+                    body = body.u32(order, *id);
                 }
             }
             Element::Switch(set) => {

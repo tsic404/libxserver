@@ -166,7 +166,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-346 | AC-69 | render_extension.rs::gradient_filters_and_attributes__follow_the_picture_matrix | unit |  |
 | TC-347 | AC-72 | render_extension.rs::gradient_errors__preserve_state_and_allow_id_reuse | unit |  |
 | TC-348 | AC-66 | render_extension.rs::gradient_composites__register_absolute_destination_pixels_and_clip | unit |  |
-| TC-349 | AC-72 | render_extension.rs::gradient_composites__reject_forbidden_roles_masks_and_operators_in_order | unit |  |
+| TC-349 | AC-72 | render_extension.rs::gradient_composites__reject_forbidden_roles_masks_and_operators_in_order; glyph_requests.rs::glyphs32__classify_errors_in_order_without_state_change | unit |  |
 
 ## G8: XFIXES Regions and DAMAGE 1.1
 
@@ -383,6 +383,10 @@ per-case report lines and the comments are where the design number stays.
 | TC-324 | AC-209 | drawing_requests.rs::cursor_name__interns_exact_bytes_for_a_live_cursor | unit |  |
 | TC-325 | AC-210 | drawing_requests.rs::new_minors__follow_selection_and_negotiation | unit |  |
 | TC-342 | AC-222 | extension_event_ranges.rs::supported_profiles__cover_protocol_codes_and_advertise_registered_ranges | unit |  |
+| TC-326 | AC-211 | glyph_requests.rs::glyph_sets__upload_draw_replace_and_retire; glyph_requests.rs::glyph_credit__owner_disconnect_releases_only_its_sets | unit |  |
+| TC-327 | AC-211 | glyph_requests.rs::glyph_minors__follow_negotiation_and_report_bad_request; glyph_requests.rs::glyphs32__follow_negotiation_and_draw_full_width_keys; glyph_requests.rs::combined_profile__serves_glyph_composition_and_cursor_requests | unit |  |
+| TC-328 | AC-212 | glyph_requests.rs::glyph_composition__aligns_the_pen_and_clips | unit |  |
+| TC-329 | AC-212 | glyph_requests.rs::glyph_errors__classify_without_state_change; glyph_requests.rs::glyph_work_budget__refuses_before_the_first_write; glyph_requests.rs::glyphs32__classify_errors_in_order_without_state_change | unit |  |
 
 ## User acceptance journeys
 

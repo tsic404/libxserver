@@ -958,6 +958,7 @@ impl Server {
                 }
                 self.glyph_composite(id, order, sequence, opcode, minor, frame);
             }
+            25 => self.glyph_composite(id, order, sequence, opcode, minor, frame),
             26 => self.render_fill_rectangles(id, order, sequence, opcode, frame),
             27 => {
                 if !self.render_minor_ready(id, 5) {
@@ -982,7 +983,7 @@ impl Server {
 
     /// Whether this connection negotiated any supported RENDER 0.x version
     /// before the request (C-62, C-210).
-    fn render_negotiated(&self, id: ClientId) -> bool {
+    pub(crate) fn render_negotiated(&self, id: ClientId) -> bool {
         self.clients
             .get(&id)
             .and_then(|client| client.render_version)

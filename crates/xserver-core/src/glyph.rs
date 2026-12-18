@@ -10,11 +10,12 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use xserver_wire::generated::core::{
-    ERROR_ALLOC, ERROR_DRAWABLE, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_MATCH,
+    ERROR_ALLOC, ERROR_DRAWABLE, ERROR_IDCHOICE, ERROR_IMPLEMENTATION, ERROR_MATCH, ERROR_REQUEST,
 };
 use xserver_wire::glyph::{
     decode_add_glyphs_request, decode_composite_glyphs_request, decode_create_glyph_set_request,
-    decode_free_glyph_set_request, decode_free_glyphs_request, GlyphCommand, GlyphInfo,
+    decode_free_glyph_set_request, decode_free_glyphs_request, CompositeGlyphsRequest,
+    GlyphCommand, GlyphInfo,
 };
 use xserver_wire::ByteOrder;
 
@@ -389,9 +390,9 @@ impl Server {
         self.retained_bytes_used = self.retained_bytes_used.saturating_sub(freed);
     }
 
-    /// RENDER `CompositeGlyphs8` (23) and `CompositeGlyphs16` (24): draw the
-    /// glyph-element stream with `Over` onto a live XRGB24 or ARGB32 picture
-    /// (C-209, C-210).
+    /// RENDER `CompositeGlyphs8` (23), `CompositeGlyphs16` (24) and
+    /// `CompositeGlyphs32` (25): draw the glyph-element stream with `Over`
+    /// onto a live XRGB24 or ARGB32 picture (C-208–C-210).
     pub(crate) fn glyph_composite(
         &mut self,
         id: ClientId,
@@ -408,6 +409,10 @@ impl Server {
                 return;
             }
         };
+        if minor == 25 {
+            self.glyph_composite32(id, sequence, opcode, request);
+            return;
+        }
         if !operator_defined(request.op) {
             self.render_error(
                 id,
@@ -536,7 +541,207 @@ impl Server {
         let Some(align) = align else {
             return;
         };
-        let Some((drawable_width, drawable_height)) = self.drawable_bounds(&dst) else {
+        self.draw_glyph_placements(
+            id,
+            sequence,
+            opcode,
+            minor,
+            &src,
+            &dst,
+            mask_format,
+            align,
+            &placements,
+            work,
+            request.src_x,
+            request.src_y,
+        );
+    }
+
+    /// RENDER `CompositeGlyphs32` (25): full-width glyph keys and the ordered
+    /// rejection table in C-210.
+    fn glyph_composite32(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: CompositeGlyphsRequest,
+    ) {
+        const MINOR: u16 = 25;
+        if !self.render_negotiated(id) {
+            self.send_error(
+                id,
+                ERROR_REQUEST,
+                sequence,
+                u32::from(opcode),
+                opcode,
+                MINOR,
+            );
+            return;
+        }
+        if !operator_defined(request.op) {
+            self.render_error(
+                id,
+                sequence,
+                PICT_OP_OFFSET,
+                u32::from(request.op),
+                opcode,
+                MINOR,
+            );
+            return;
+        }
+        let Some(src) = self.owned_picture(id, sequence, opcode, MINOR, request.src) else {
+            return;
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, MINOR, request.dst) else {
+            return;
+        };
+        // An unknown explicit mask format is `PictFormat`; a known non-A8
+        // format is an excluded form checked after the role rules (C-210).
+        let mask_format = match request.mask_format {
+            0 => None,
+            format => match RenderFormat::from_id(format) {
+                Some(RenderFormat::A8) => Some(RenderFormat::A8),
+                Some(_) => None,
+                None => {
+                    self.render_error(id, sequence, PICT_FORMAT_OFFSET, format, opcode, MINOR);
+                    return;
+                }
+            },
+        };
+        let has_set =
+            matches!(self.glyph_sets.get(&request.glyphset), Some(set) if set.owner == id);
+        if !has_set {
+            self.glyph_set_error(id, sequence, request.glyphset, opcode, MINOR);
+            return;
+        }
+        if src.source == PictureSource::Gradient {
+            self.send_error(id, ERROR_MATCH, sequence, request.src, opcode, MINOR);
+            return;
+        }
+        match dst.source {
+            PictureSource::Solid(_) | PictureSource::Gradient => {
+                self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, MINOR);
+                return;
+            }
+            // Minor 25 reports a retired-pixmap Picture as an unsupported
+            // destination form rather than a core drawable error (C-210).
+            PictureSource::RetiredPixmap(_) => {
+                self.send_error(
+                    id,
+                    ERROR_IMPLEMENTATION,
+                    sequence,
+                    request.dst,
+                    opcode,
+                    MINOR,
+                );
+                return;
+            }
+            PictureSource::Window(_) | PictureSource::LivePixmap(_) => {}
+        }
+        if !matches!(dst.format, RenderFormat::Xrgb24 | RenderFormat::Argb32) {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.dst,
+                opcode,
+                MINOR,
+            );
+            return;
+        }
+        if request.op != OP_OVER {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                u32::from(request.op),
+                opcode,
+                MINOR,
+            );
+            return;
+        }
+        if request.mask_format != 0 && mask_format.is_none() {
+            self.send_error(
+                id,
+                ERROR_IMPLEMENTATION,
+                sequence,
+                request.mask_format,
+                opcode,
+                MINOR,
+            );
+            return;
+        }
+        for command in &request.commands {
+            if let GlyphCommand::SetSwitch(switched) = command {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, *switched, opcode, MINOR);
+                return;
+            }
+        }
+        let Some(set) = self.glyph_sets.get(&request.glyphset) else {
+            return;
+        };
+        let mut pen = (0i64, 0i64);
+        let mut align: Option<(i16, i16)> = None;
+        let mut placements: Vec<(Rc<Glyph>, i64, i64)> = Vec::new();
+        let mut work: u64 = 0;
+        for command in &request.commands {
+            let GlyphCommand::Element { dx, dy, glyphs } = command else {
+                continue;
+            };
+            pen.0 += i64::from(*dx);
+            pen.1 += i64::from(*dy);
+            if align.is_none() {
+                align = Some((*dx, *dy));
+            }
+            for glyph in glyphs {
+                let Some(entry) = set.glyphs.get(glyph) else {
+                    self.render_error(id, sequence, GLYPH_OFFSET, *glyph, opcode, MINOR);
+                    return;
+                };
+                let (origin, advanced) = place_glyph(pen, &entry.info);
+                placements.push((Rc::clone(entry), origin.0, origin.1));
+                work = work.saturating_add(entry.pixels());
+                pen = advanced;
+            }
+        }
+        let Some(align) = align else {
+            return;
+        };
+        self.draw_glyph_placements(
+            id,
+            sequence,
+            opcode,
+            MINOR,
+            &src,
+            &dst,
+            mask_format,
+            align,
+            &placements,
+            work,
+            request.src_x,
+            request.src_y,
+        );
+    }
+
+    /// Composite validated glyph placements; work and scratch are reserved
+    /// before the first write (C-25, C-209, C-210).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glyph_placements(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        minor: u16,
+        src: &Picture,
+        dst: &Picture,
+        mask_format: Option<RenderFormat>,
+        align: (i16, i16),
+        placements: &[(Rc<Glyph>, i64, i64)],
+        work: u64,
+        src_x: i16,
+        src_y: i16,
+    ) {
+        let Some((drawable_width, drawable_height)) = self.drawable_bounds(dst) else {
             return;
         };
         match mask_format {
@@ -547,7 +752,7 @@ impl Server {
                     self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
                     return;
                 }
-                let clip = self.destination_clip(&dst);
+                let clip = self.destination_clip(dst);
                 // Sample every glyph before the first write so an aliased
                 // source returns the pixels from before this request (C-67).
                 type Planned = (
@@ -557,7 +762,7 @@ impl Server {
                     Vec<Option<Sample>>,
                 );
                 let mut planned: Vec<Planned> = Vec::new();
-                for (glyph, x, y) in &placements {
+                for (glyph, x, y) in placements {
                     let Some((left, top, right, bottom)) = clip_rect(
                         *x,
                         *y,
@@ -580,10 +785,10 @@ impl Server {
                         continue;
                     }
                     let samples = self.glyph_samples(
-                        &src,
+                        src,
                         align,
-                        request.src_x,
-                        request.src_y,
+                        src_x,
+                        src_y,
                         left as i32,
                         top as i32,
                         width,
@@ -609,7 +814,7 @@ impl Server {
                     let mask_alphas: Vec<Option<u16>> =
                         coverage.iter().map(|value| Some(*value)).collect();
                     let _ = self.composite_into(
-                        &dst,
+                        dst,
                         dst.format,
                         (left, top, width, height),
                         OP_OVER,
@@ -619,7 +824,7 @@ impl Server {
                     );
                     written.extend(spans);
                 }
-                self.report_render_damage(id, sequence, &dst, written);
+                self.report_render_damage(id, sequence, dst, written);
             }
             Some(RenderFormat::A8) => {
                 // The per-glyph accumulation and the scratch mask are both
@@ -631,7 +836,7 @@ impl Server {
                 // The temporary mask covers the glyph extents clipped to the
                 // drawable, as the reference server's scratch pixmap does.
                 let mut bounds: Option<(i64, i64, i64, i64)> = None;
-                for (glyph, x, y) in &placements {
+                for (glyph, x, y) in placements {
                     if glyph.info.width == 0 || glyph.info.height == 0 {
                         continue;
                     }
@@ -667,8 +872,8 @@ impl Server {
                 }
                 let mut coverage = vec![0u16; width as usize * height as usize];
                 let mut covered_any = false;
-                let clip = self.destination_clip(&dst);
-                for (glyph, x, y) in &placements {
+                let clip = self.destination_clip(dst);
+                for (glyph, x, y) in placements {
                     let Some((glyph_left, glyph_top, glyph_right, glyph_bottom)) = clip_rect(
                         *x,
                         *y,
@@ -702,10 +907,10 @@ impl Server {
                     return;
                 }
                 let samples = self.glyph_samples(
-                    &src,
+                    src,
                     align,
-                    request.src_x,
-                    request.src_y,
+                    src_x,
+                    src_y,
                     left as i32,
                     top as i32,
                     width,
@@ -728,7 +933,7 @@ impl Server {
                 let mask_alphas: Vec<Option<u16>> =
                     coverage.iter().map(|value| Some(*value)).collect();
                 let _ = self.composite_into(
-                    &dst,
+                    dst,
                     dst.format,
                     (left as i32, top as i32, width, height),
                     OP_OVER,
@@ -736,7 +941,7 @@ impl Server {
                     &mask_alphas,
                     &clip,
                 );
-                self.report_render_damage(id, sequence, &dst, written);
+                self.report_render_damage(id, sequence, dst, written);
             }
             Some(_) => {}
         }

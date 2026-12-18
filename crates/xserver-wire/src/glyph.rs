@@ -172,8 +172,8 @@ pub struct CompositeGlyphsRequest {
 }
 
 /// Decode `CompositeGlyphs8` (23), `CompositeGlyphs16` (24) or
-/// `CompositeGlyphs32` (25). Only the first two are admitted; the shared codec
-/// keeps the 32-bit width available to the exclusion test.
+/// `CompositeGlyphs32` (25): the glyph-element layout carries 8-, 16- or
+/// 32-bit IDs in the connection's byte order (C-209).
 pub fn decode_composite_glyphs_request(
     order: ByteOrder,
     frame: &[u8],
@@ -181,8 +181,6 @@ pub fn decode_composite_glyphs_request(
 ) -> WireResult<CompositeGlyphsRequest> {
     let glyph_bytes = match minor {
         24 => 2,
-        // 25 is excluded at dispatch; parse it as 4 so a well-framed request
-        // fails on the request set, not on its framing.
         25 => 4,
         _ => 1,
     };
@@ -565,6 +563,132 @@ mod tests {
             let error = decode_composite_glyphs_request(order, &frame(order, 23, &body), 23)
                 .expect_err("short fixed header");
             assert_eq!(error.kind, WireErrorKind::BadLength);
+        }
+    }
+
+    #[test]
+    fn composite_glyphs32__decodes_full_width_ids_and_zero_count() {
+        for order in ORDERS {
+            let body = composite_body(order, 0)
+                .u8(2)
+                .pad(3)
+                .i16(1)
+                .i16(0)
+                .u32(0x0800_0001)
+                .u32(0x0800_0002)
+                .u8(5)
+                .pad(3)
+                .i16(1)
+                .i16(0)
+                .u32(0x0800_0003)
+                .u32(0x0800_010a)
+                .u32(0x0800_0004)
+                .u32(0x0800_0005)
+                .u32(0x0800_0006)
+                .u8(0)
+                .pad(3)
+                .i16(2)
+                .i16(0)
+                .done();
+            let bytes = frame(order, 25, &body);
+            assert_eq!(bytes.len(), 80);
+            let request =
+                decode_composite_glyphs_request(order, &bytes, 25).expect("CompositeGlyphs32");
+            assert_eq!(request.op, 3);
+            assert_eq!(request.glyphset, 0x40);
+            assert_eq!(
+                request.commands,
+                vec![
+                    GlyphCommand::Element {
+                        dx: 1,
+                        dy: 0,
+                        glyphs: vec![0x0800_0001, 0x0800_0002],
+                    },
+                    GlyphCommand::Element {
+                        dx: 1,
+                        dy: 0,
+                        glyphs: vec![
+                            0x0800_0003,
+                            0x0800_010a,
+                            0x0800_0004,
+                            0x0800_0005,
+                            0x0800_0006,
+                        ],
+                    },
+                    GlyphCommand::Element {
+                        dx: 2,
+                        dy: 0,
+                        glyphs: Vec::new(),
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn composite_glyphs32__rejects_truncated_lists_without_padding() {
+        for order in ORDERS {
+            // Two CARD32 IDs are declared but only one follows.
+            let body = composite_body(order, 0)
+                .u8(2)
+                .pad(3)
+                .i16(0)
+                .i16(0)
+                .u32(1)
+                .done();
+            let error = decode_composite_glyphs_request(order, &frame(order, 25, &body), 25)
+                .expect_err("truncated 32-bit list");
+            assert_eq!(error.kind, WireErrorKind::BadLength);
+
+            // A complete 0xff prefix without its four-byte set ID.
+            let body = composite_body(order, 0)
+                .u8(0xff)
+                .pad(3)
+                .i16(0)
+                .i16(0)
+                .done();
+            let error = decode_composite_glyphs_request(order, &frame(order, 25, &body), 25)
+                .expect_err("short switch");
+            assert_eq!(error.kind, WireErrorKind::BadLength);
+
+            // A trailing four-byte unit cannot begin another element.
+            let body = composite_body(order, 0).raw(&[1, 2, 3, 4]).done();
+            let error = decode_composite_glyphs_request(order, &frame(order, 25, &body), 25)
+                .expect_err("trailing data");
+            assert_eq!(error.kind, WireErrorKind::BadLength);
+        }
+    }
+
+    #[test]
+    fn composite_glyphs32__rejects_a_short_fixed_header() {
+        for order in ORDERS {
+            let body = Body::new(order)
+                .u8(3)
+                .pad(3)
+                .u32(0x50)
+                .u32(0x51)
+                .u32(0)
+                .u32(0x40)
+                .done();
+            let error = decode_composite_glyphs_request(order, &frame(order, 25, &body), 25)
+                .expect_err("short 25 header");
+            assert_eq!(error.kind, WireErrorKind::BadLength);
+        }
+    }
+
+    #[test]
+    fn composite_glyphs32__reads_the_switch_set_big_endian() {
+        for order in ORDERS {
+            let body = composite_body(order, 0)
+                .u8(0xff)
+                .pad(3)
+                .i16(0)
+                .i16(0)
+                .raw(&[0x00, 0x00, 0x01, 0x02])
+                .done();
+            let request = decode_composite_glyphs_request(order, &frame(order, 25, &body), 25)
+                .expect("CompositeGlyphs32 switch");
+            assert_eq!(request.commands, vec![GlyphCommand::SetSwitch(0x0000_0102)]);
         }
     }
 }
