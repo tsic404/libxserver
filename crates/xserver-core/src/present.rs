@@ -40,6 +40,8 @@ const MASK_ACCEPTED: u32 = MASK_CONFIGURE | MASK_COMPLETE | MASK_IDLE;
 const COMPLETE_KIND_PIXMAP: u8 = 0;
 const COMPLETE_KIND_NOTIFY_MSC: u8 = 1;
 const COMPLETE_MODE_COPY: u8 = 0;
+/// No active logical output can receive the copy (C-X06-COMMIT).
+const COMPLETE_MODE_SKIP: u8 = 2;
 
 /// `PresentOptionCopy` in the request's `options` field (C-106).
 const OPTION_COPY: u32 = 2;
@@ -611,7 +613,14 @@ impl Server {
                 if !self.present_window_alive(work.window, work.window_identity) {
                     return;
                 }
-                self.present_complete(work.window, work.serial, COMPLETE_KIND_NOTIFY_MSC, ust, msc);
+                self.present_complete(
+                    work.window,
+                    work.serial,
+                    COMPLETE_KIND_NOTIFY_MSC,
+                    COMPLETE_MODE_COPY,
+                    ust,
+                    msc,
+                );
             }
             PresentKind::Pixmap => {
                 let Some(source) = work.source.as_ref() else {
@@ -622,20 +631,25 @@ impl Server {
                     self.present_release(source);
                     return;
                 }
-                let copied = self.present_copy(&work, source);
-                if !copied.is_empty() {
-                    let rects: Vec<crate::host::Damage> = copied
-                        .rects()
-                        .iter()
-                        .map(|rect| crate::host::Damage {
-                            x: rect.x,
-                            y: rect.y,
-                            width: rect.width,
-                            height: rect.height,
-                        })
-                        .collect();
-                    self.host_draw_window(work.window, &rects);
-                    self.damage_drawable(work.window, &copied, None);
+                // With no active logical output the request still settles:
+                // pixels and damage stay, the copy is skipped (C-X06-COMMIT).
+                let skip_copy = self.display.enabled && !self.has_active_display_output();
+                if !skip_copy {
+                    let copied = self.present_copy(&work, source);
+                    if !copied.is_empty() {
+                        let rects: Vec<crate::host::Damage> = copied
+                            .rects()
+                            .iter()
+                            .map(|rect| crate::host::Damage {
+                                x: rect.x,
+                                y: rect.y,
+                                width: rect.width,
+                                height: rect.height,
+                            })
+                            .collect();
+                        self.host_draw_window(work.window, &rects);
+                        self.damage_drawable(work.window, &copied, None);
+                    }
                 }
                 // Idle carries the admitted XID even after it was freed.
                 for (context, owner) in self.present_contexts(work.window, MASK_IDLE) {
@@ -657,10 +671,29 @@ impl Server {
                         self.queue(owner, bytes);
                     }
                 }
-                self.present_complete(work.window, work.serial, COMPLETE_KIND_PIXMAP, ust, msc);
+                let mode = if skip_copy {
+                    COMPLETE_MODE_SKIP
+                } else {
+                    COMPLETE_MODE_COPY
+                };
+                self.present_complete(
+                    work.window,
+                    work.serial,
+                    COMPLETE_KIND_PIXMAP,
+                    mode,
+                    ust,
+                    msc,
+                );
                 for (window, identity, serial) in &work.notifies {
                     if self.present_window_alive(*window, *identity) {
-                        self.present_complete(*window, *serial, COMPLETE_KIND_PIXMAP, ust, msc);
+                        self.present_complete(
+                            *window,
+                            *serial,
+                            COMPLETE_KIND_PIXMAP,
+                            mode,
+                            ust,
+                            msc,
+                        );
                     }
                 }
                 self.present_release(source);
@@ -668,7 +701,15 @@ impl Server {
         }
     }
 
-    fn present_complete(&mut self, window: u32, serial: u32, kind: u8, ust: u64, msc: u64) {
+    fn present_complete(
+        &mut self,
+        window: u32,
+        serial: u32,
+        kind: u8,
+        mode: u8,
+        ust: u64,
+        msc: u64,
+    ) {
         for (context, owner) in self.present_contexts(window, MASK_COMPLETE) {
             let major = self.present_major();
             if let Some(bytes) = self.present_event_bytes(owner, |order, sequence| {
@@ -678,7 +719,7 @@ impl Server {
                     major,
                     &CompleteNotify {
                         kind,
-                        mode: COMPLETE_MODE_COPY,
+                        mode,
                         event: context,
                         window,
                         serial,

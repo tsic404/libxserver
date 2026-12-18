@@ -45,6 +45,7 @@ pub mod host_xsettings;
 pub mod include_inferiors;
 pub mod input_only_depth;
 pub mod keyboard_mapping;
+pub mod logical_display;
 pub mod native_startup;
 pub mod output_admission;
 pub mod pixel_budget;

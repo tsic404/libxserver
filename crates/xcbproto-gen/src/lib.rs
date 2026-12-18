@@ -48,6 +48,7 @@ impl GenConfig {
                 root.join("vendor/xcb-proto-1.17.0/src/ge.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/present.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/randr.xml"),
+                root.join("vendor/xcb-proto-1.17.0/src/xinerama.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/shm.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/xinput.xml"),
                 root.join("vendor/xcb-proto-1.17.0/src/xtest.xml"),

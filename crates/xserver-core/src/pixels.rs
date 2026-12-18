@@ -105,8 +105,29 @@ impl WindowPixels {
     /// Allocate zeroed storage for `len` pixels, dense when small enough and
     /// lazily committed beyond the eager limit.
     pub(crate) fn zeroed(len: usize) -> io::Result<Self> {
+        Self::try_zeroed(len, false)
+    }
+
+    /// Same fallible allocation with an injected allocator failure, so callers
+    /// can be tested without provoking a real out-of-memory condition.
+    pub(crate) fn zeroed_injected_failure(len: usize) -> io::Result<Self> {
+        Self::try_zeroed(len, true)
+    }
+
+    fn try_zeroed(len: usize, fail: bool) -> io::Result<Self> {
+        if fail {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "injected pixel allocation failure",
+            ));
+        }
         if len <= EAGER_PIXELS {
-            Ok(Self::Dense(vec![0; len]))
+            let mut pixels = Vec::new();
+            pixels.try_reserve_exact(len).map_err(|_| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "pixel allocation failed")
+            })?;
+            pixels.resize(len, 0);
+            Ok(Self::Dense(pixels))
         } else {
             Ok(Self::Mapped(MappedPixels::new(len)?))
         }

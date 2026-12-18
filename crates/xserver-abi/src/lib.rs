@@ -8,8 +8,11 @@
 use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
+use xserver_core::display::{Output, OUTPUT_LIMIT};
 use xserver_core::host::{HostEvent, Limits, Status, FRAME_FORMAT_BGRX8888, MAX_DAMAGE_RECTS};
-use xserver_core::wm::{ResolveWindow, V2Event, V2_INVALID, V2_LIMIT, V2_OK};
+use xserver_core::wm::{
+    ResolveWindow, V2Event, V2_INVALID, V2_LIMIT, V2_NOT_FOUND, V2_OK, V2_STALE,
+};
 use xserver_core::{Server, ServerConfig};
 
 pub const ABI_VERSION: u32 = 1;
@@ -32,12 +35,18 @@ const _: () = assert!(
     std::mem::size_of::<xserver_core::host::Damage>() == std::mem::size_of::<XsvDamageRectV2>()
 );
 const BUFFER_DESCRIPTOR_V2_BYTES: usize = std::mem::size_of::<XsvBufferDescriptorV2>();
+const OUTPUT_V2_BYTES: usize = std::mem::size_of::<XsvOutputV2>();
+const TOPOLOGY_V2_BYTES: usize = std::mem::size_of::<XsvTopologyV2>();
+const DISPLAY_CONFIG_REQUEST_V2_BYTES: usize = std::mem::size_of::<XsvDisplayConfigRequestV2>();
+const DISPLAY_CONFIG_V2_BYTES: usize = std::mem::size_of::<XsvDisplayConfigV2>();
 
 const ROLE_APPLICATION: u32 = 1;
 const ROLE_XWM: u32 = 2;
 
 const EVENT_V2_WINDOW_REQUEST: u32 = 1;
 const EVENT_V2_WINDOW_CLOSE_REQUEST: u32 = 2;
+const EVENT_V2_DISPLAY_CONFIG_REQUEST: u32 = 3;
+const EVENT_V2_TOPOLOGY_CHANGED: u32 = 4;
 const EVENT_V2_SURFACE_UPSERT: u32 = 5;
 const EVENT_V2_SURFACE_HIDE: u32 = 6;
 const EVENT_V2_SURFACE_DESTROY: u32 = 7;
@@ -348,6 +357,77 @@ pub struct XsvWindowResultV2 {
     pub reserved: u32,
 }
 
+/// `xsv_output_v2`: one output of a logical topology (C-X06-OUTPUT).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvOutputV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub output_id: u32,
+    pub flags: u32,
+    pub generation: u64,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub refresh_millihz: u32,
+    pub scale_num: u32,
+    pub scale_den: u32,
+    pub rotation: u32,
+    pub reserved: u32,
+}
+
+/// `xsv_topology_v2`: host topology submission and committed tag 4 payload.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvTopologyV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub output_count: u32,
+    pub reserved: u32,
+    pub topology_generation: u64,
+    pub root_width: u32,
+    pub root_height: u32,
+    pub root_width_mm: u32,
+    pub root_height_mm: u32,
+    pub outputs: *const XsvOutputV2,
+}
+
+/// `xsv_display_config_request_v2`: tag 3 inline payload with the candidate
+/// root appended (C-X06-ABI).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvDisplayConfigRequestV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub request_kind: u32,
+    pub output_count: u32,
+    pub request_id: u64,
+    pub expected_topology_generation: u64,
+    pub deadline_monotonic_ns: u64,
+    pub outputs: *const XsvOutputV2,
+    pub root_width: u32,
+    pub root_height: u32,
+    pub root_width_mm: u32,
+    pub root_height_mm: u32,
+}
+
+/// `xsv_display_config_v2`: one host decision for a pending config request.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvDisplayConfigV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub decision: u32,
+    pub output_count: u32,
+    pub request_id: u64,
+    pub expected_topology_generation: u64,
+    pub new_topology_generation: u64,
+    pub outputs: *const XsvOutputV2,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub union XsvEventPayloadV2 {
@@ -356,6 +436,8 @@ pub union XsvEventPayloadV2 {
     pub surface_upsert: XsvSurfaceUpsertV2,
     pub frame: XsvFrameDescriptorV2,
     pub buffer: XsvBufferDescriptorV2,
+    pub display_config_request: XsvDisplayConfigRequestV2,
+    pub topology: XsvTopologyV2,
     pub reserved: [u64; 18],
 }
 
@@ -426,6 +508,9 @@ pub struct XsvInstance {
     /// thread is rejected before it touches the queue or a lease.
     owner: std::thread::ThreadId,
     _formats: Vec<XsvFormatV2>,
+    /// Event-owned output array for the last delivered tag 3/4, valid until
+    /// the next ABI call on this instance (C-X06-ABI).
+    event_outputs: Vec<XsvOutputV2>,
 }
 
 /// Whether the caller may use `instance` at all.  `owner` and `v2` are written
@@ -655,6 +740,7 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
         v2: false,
         owner: std::thread::current().id(),
         _formats: Vec::new(),
+        event_outputs: Vec::new(),
     });
     // SAFETY: `out` is writable per the caller contract.
     unsafe { *out = Box::into_raw(instance) };
@@ -702,6 +788,42 @@ pub extern "C" fn xsv_poll_fd(instance: *const XsvInstance) -> i32 {
     // SAFETY: the instance pointer is valid for this owner thread.
     let server = unsafe { &(*instance).server };
     server.poll_descriptor()
+}
+
+/// Test harness hook, not part of the C ABI: pin this instance's monotonic
+/// clock so X06 deadline boundaries are deterministic.
+#[doc(hidden)]
+pub fn set_test_monotonic_clock_ns(instance: *mut XsvInstance, now_ns: u64) {
+    if instance.is_null() || !usable_by_caller(instance) {
+        return;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &mut *instance };
+    inst.server.set_test_monotonic_clock_ns(now_ns);
+}
+
+/// Test harness hook, not part of the C ABI: force root backing allocation to
+/// take the allocator error path on this instance.
+#[doc(hidden)]
+pub fn set_test_root_backing_allocation_failure(instance: *mut XsvInstance, fail: bool) {
+    if instance.is_null() || !usable_by_caller(instance) {
+        return;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &mut *instance };
+    inst.server.set_test_root_backing_allocation_failure(fail);
+}
+
+/// Test harness hook, not part of the C ABI: return the production poll timer
+/// delay computed for this instance.
+#[doc(hidden)]
+pub fn test_poll_timer_delay_ns(instance: *const XsvInstance) -> Option<u64> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return None;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.poll_timer_delay_ns()
 }
 
 /// Process at most `budget` work items without waiting on peer I/O.
@@ -1070,6 +1192,7 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
         v2: true,
         owner: std::thread::current().id(),
         _formats: formats,
+        event_outputs: Vec::new(),
     });
     // SAFETY: `out` is writable per the caller contract.
     unsafe { *out = Box::into_raw(instance) };
@@ -1120,6 +1243,8 @@ fn v2_payload_bytes(tag: u32) -> Option<usize> {
     match tag {
         EVENT_V2_WINDOW_REQUEST => Some(WINDOW_REQUEST_V2_BYTES),
         EVENT_V2_WINDOW_CLOSE_REQUEST => Some(WINDOW_CLOSE_REQUEST_V2_BYTES),
+        EVENT_V2_DISPLAY_CONFIG_REQUEST => Some(DISPLAY_CONFIG_REQUEST_V2_BYTES),
+        EVENT_V2_TOPOLOGY_CHANGED => Some(TOPOLOGY_V2_BYTES),
         EVENT_V2_SURFACE_UPSERT => Some(SURFACE_UPSERT_V2_BYTES),
         EVENT_V2_SURFACE_HIDE | EVENT_V2_SURFACE_DESTROY => Some(0),
         EVENT_V2_BUFFER => Some(BUFFER_DESCRIPTOR_V2_BYTES),
@@ -1164,6 +1289,8 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
     let tag = match &peeked.event {
         V2Event::WindowRequest(_) => EVENT_V2_WINDOW_REQUEST,
         V2Event::WindowCloseRequest(_) => EVENT_V2_WINDOW_CLOSE_REQUEST,
+        V2Event::DisplayConfigRequest(_) => EVENT_V2_DISPLAY_CONFIG_REQUEST,
+        V2Event::TopologyChanged(_) => EVENT_V2_TOPOLOGY_CHANGED,
         V2Event::SurfaceUpsert { .. } => EVENT_V2_SURFACE_UPSERT,
         V2Event::SurfaceHide { .. } => EVENT_V2_SURFACE_HIDE,
         V2Event::SurfaceDestroy { .. } => EVENT_V2_SURFACE_DESTROY,
@@ -1184,6 +1311,27 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
     }
     let Some(queued) = inst.server.pop_v2_event() else {
         return xserver_core::wm::V2_AGAIN;
+    };
+    let event_outputs: Option<&[Output]> = match &queued.event {
+        V2Event::DisplayConfigRequest(request) => Some(&request.outputs),
+        V2Event::TopologyChanged(event) => Some(&event.outputs),
+        _ => None,
+    };
+    let (output_count, outputs_ptr) = match event_outputs {
+        Some(outputs) => {
+            inst.event_outputs.clear();
+            inst.event_outputs.reserve(outputs.len());
+            for output in outputs {
+                inst.event_outputs.push(output_to_v2(output));
+            }
+            let ptr = if outputs.is_empty() {
+                std::ptr::null()
+            } else {
+                inst.event_outputs.as_ptr()
+            };
+            (outputs.len() as u32, ptr)
+        }
+        None => (0, std::ptr::null()),
     };
     let mut header = XsvEventV2Header {
         size: capacity as u32,
@@ -1222,6 +1370,22 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
             header.xid = request.xid;
             header.status = request.protocol;
             header.payload_size = WINDOW_CLOSE_REQUEST_V2_BYTES as u32;
+        }
+        V2Event::DisplayConfigRequest(request) => {
+            header.instance_generation = request.instance_generation;
+            header.request_id = request.request_id;
+            header.sequence = request.sequence;
+            header.payload_size =
+                (DISPLAY_CONFIG_REQUEST_V2_BYTES as u32) + output_count * OUTPUT_V2_BYTES as u32;
+            header.fds = [0; 5];
+        }
+        V2Event::TopologyChanged(event) => {
+            header.instance_generation = event.instance_generation;
+            header.request_id = 0;
+            header.sequence = 0;
+            header.payload_size =
+                (TOPOLOGY_V2_BYTES as u32) + output_count * OUTPUT_V2_BYTES as u32;
+            header.fds = [0; 5];
         }
         V2Event::SurfaceUpsert {
             instance_generation,
@@ -1369,6 +1533,40 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
                         transient_window_generation,
                     });
             }
+            V2Event::DisplayConfigRequest(request) => {
+                payload.cast::<XsvDisplayConfigRequestV2>().write_unaligned(
+                    XsvDisplayConfigRequestV2 {
+                        size: DISPLAY_CONFIG_REQUEST_V2_BYTES as u32,
+                        abi_version: ABI_VERSION_V2,
+                        request_kind: request.request_kind,
+                        output_count,
+                        request_id: request.request_id,
+                        expected_topology_generation: request.expected_topology_generation,
+                        deadline_monotonic_ns: request.deadline_monotonic_ns,
+                        outputs: outputs_ptr,
+                        root_width: request.root_width,
+                        root_height: request.root_height,
+                        root_width_mm: request.root_width_mm,
+                        root_height_mm: request.root_height_mm,
+                    },
+                );
+            }
+            V2Event::TopologyChanged(event) => {
+                payload
+                    .cast::<XsvTopologyV2>()
+                    .write_unaligned(XsvTopologyV2 {
+                        size: TOPOLOGY_V2_BYTES as u32,
+                        abi_version: ABI_VERSION_V2,
+                        output_count,
+                        reserved: 0,
+                        topology_generation: event.topology_generation,
+                        root_width: event.root_width,
+                        root_height: event.root_height,
+                        root_width_mm: event.root_width_mm,
+                        root_height_mm: event.root_height_mm,
+                        outputs: outputs_ptr,
+                    });
+            }
             V2Event::SurfaceHide { .. } | V2Event::SurfaceDestroy { .. } => {}
             V2Event::Frame(_) => {
                 payload
@@ -1446,6 +1644,197 @@ pub extern "C" fn xsv_resolve_window_v2(
         state: raw.state,
         focus: raw.focus,
     })
+}
+
+fn read_u64(ptr: *const u8, offset: usize) -> u64 {
+    // SAFETY: the caller promised a readable record at least `offset + 8`
+    // bytes long.
+    unsafe { ptr.add(offset).cast::<u64>().read_unaligned() }
+}
+
+fn read_i32(ptr: *const u8, offset: usize) -> i32 {
+    read_u32(ptr, offset) as i32
+}
+
+/// Convert one committed output into its ABI record (C-X06-OUTPUT).
+fn output_to_v2(output: &Output) -> XsvOutputV2 {
+    XsvOutputV2 {
+        size: OUTPUT_V2_BYTES as u32,
+        abi_version: ABI_VERSION_V2,
+        output_id: output.output_id,
+        flags: output.flags,
+        generation: output.generation,
+        x: output.x,
+        y: output.y,
+        width: output.width,
+        height: output.height,
+        pixel_width: output.pixel_width,
+        pixel_height: output.pixel_height,
+        refresh_millihz: output.refresh_millihz,
+        scale_num: output.scale_num,
+        scale_den: output.scale_den,
+        rotation: output.rotation,
+        reserved: 0,
+    }
+}
+
+/// Read `count` ABI output records starting at `ptr`, validating each record
+/// prefix and reserved field (C-X06-OUTPUT).
+unsafe fn read_output_array(ptr: *const XsvOutputV2, count: usize) -> Result<Vec<Output>, ()> {
+    let mut outputs = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = ptr.add(index).cast::<u8>();
+        if read_u32(entry, 0) < OUTPUT_V2_BYTES as u32 || read_u32(entry, 4) != ABI_VERSION_V2 {
+            return Err(());
+        }
+        if read_u32(entry, 64) != 0 {
+            return Err(());
+        }
+        outputs.push(Output {
+            output_id: read_u32(entry, 8),
+            flags: read_u32(entry, 12),
+            generation: read_u64(entry, 16),
+            x: read_i32(entry, 24),
+            y: read_i32(entry, 28),
+            width: read_u32(entry, 32),
+            height: read_u32(entry, 36),
+            pixel_width: read_u32(entry, 40),
+            pixel_height: read_u32(entry, 44),
+            refresh_millihz: read_u32(entry, 48),
+            scale_num: read_u32(entry, 52),
+            scale_den: read_u32(entry, 56),
+            rotation: read_u32(entry, 60),
+        });
+    }
+    Ok(outputs)
+}
+
+/// Host-initiated full topology submission (C-X06-ABI).
+#[no_mangle]
+pub extern "C" fn xsv_submit_topology_v2(
+    instance: *mut XsvInstance,
+    expected_topology_generation: u64,
+    topology: *const XsvTopologyV2,
+) -> u32 {
+    if instance.is_null() {
+        return V2_INVALID;
+    }
+    // Version, profile and owner thread are checked before any layout read.
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &mut *instance };
+    if !inst.server.logical_display_enabled() || !inst.server.is_running() {
+        return V2_INVALID;
+    }
+    if topology.is_null() {
+        return V2_INVALID;
+    }
+    let raw = topology.cast::<u8>();
+    if read_u32(raw, 0) < TOPOLOGY_V2_BYTES as u32 || read_u32(raw, 4) != ABI_VERSION_V2 {
+        return V2_INVALID;
+    }
+    if read_u32(raw, 12) != 0 {
+        return V2_INVALID;
+    }
+    let output_count = read_u32(raw, 8) as usize;
+    if output_count > OUTPUT_LIMIT || expected_topology_generation == 0 {
+        return V2_INVALID;
+    }
+    let outputs_ptr = unsafe { raw.add(40).cast::<*const XsvOutputV2>().read_unaligned() };
+    if (output_count == 0) != outputs_ptr.is_null() {
+        return V2_INVALID;
+    }
+    if inst
+        .server
+        .submit_topology_expected(expected_topology_generation)
+        != V2_OK
+    {
+        return V2_STALE;
+    }
+    let outputs = if output_count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the caller supplies `output_count` records at the pointer.
+        match unsafe { read_output_array(outputs_ptr, output_count) } {
+            Ok(outputs) => outputs,
+            Err(()) => return V2_INVALID,
+        }
+    };
+    let new_generation = read_u64(raw, 16);
+    let root = [
+        read_u32(raw, 24),
+        read_u32(raw, 28),
+        read_u32(raw, 32),
+        read_u32(raw, 36),
+    ];
+    inst.server
+        .submit_topology_v2(new_generation, root, outputs)
+}
+
+/// Host decision for one pending RandR configuration request (C-X06-WRITE).
+#[no_mangle]
+pub extern "C" fn xsv_resolve_display_config_v2(
+    instance: *mut XsvInstance,
+    result: *const XsvDisplayConfigV2,
+) -> u32 {
+    if instance.is_null() || result.is_null() {
+        return V2_INVALID;
+    }
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &mut *instance };
+    if !inst.server.logical_display_enabled() || !inst.server.is_running() {
+        return V2_INVALID;
+    }
+    let raw = result.cast::<u8>();
+    if read_u32(raw, 0) < DISPLAY_CONFIG_V2_BYTES as u32 || read_u32(raw, 4) != ABI_VERSION_V2 {
+        return V2_INVALID;
+    }
+    let decision = read_u32(raw, 8);
+    if decision > 1 {
+        return V2_INVALID;
+    }
+    let output_count = read_u32(raw, 12) as usize;
+    if output_count > OUTPUT_LIMIT {
+        return V2_INVALID;
+    }
+    let request_id = read_u64(raw, 16);
+    let expected = read_u64(raw, 24);
+    let new_generation = read_u64(raw, 32);
+    if request_id == 0 || expected == 0 {
+        return V2_INVALID;
+    }
+    let outputs_ptr = unsafe { raw.add(40).cast::<*const XsvOutputV2>().read_unaligned() };
+    if (output_count == 0) != outputs_ptr.is_null() {
+        return V2_INVALID;
+    }
+    let stage = inst.server.display_resolve_classify(request_id, expected);
+    if stage != V2_OK {
+        return stage;
+    }
+    if decision == 0 {
+        if new_generation != 0 || output_count != 0 {
+            return V2_INVALID;
+        }
+        return inst
+            .server
+            .resolve_display_config_v2(0, request_id, expected, 0, Vec::new());
+    }
+    let outputs = if output_count == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the caller supplies `output_count` records at the pointer.
+        match unsafe { read_output_array(outputs_ptr, output_count) } {
+            Ok(outputs) => outputs,
+            Err(()) => return V2_INVALID,
+        }
+    };
+    inst.server
+        .resolve_display_config_v2(1, request_id, expected, new_generation, outputs)
 }
 
 #[cfg(test)]

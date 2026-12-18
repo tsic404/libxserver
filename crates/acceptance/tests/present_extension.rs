@@ -80,3 +80,8 @@ fn present_copy__shape_clip_preserves_outside_pixels() -> Result<(), String> {
     // AC-104 / TC-172.
     acceptance::present::present_copy__shape_clip_preserves_pixels_outside()
 }
+
+#[test]
+fn no_active_output__present_pixmap_completes_as_skip() -> Result<(), String> {
+    acceptance::present::no_active_output__present_pixmap_completes_as_skip()
+}

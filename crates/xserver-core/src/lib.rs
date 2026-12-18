@@ -13,6 +13,7 @@ pub mod atoms;
 pub mod bitmap;
 pub mod color;
 pub mod damage;
+pub mod display;
 pub mod draw;
 pub mod embed;
 pub(crate) mod font;
@@ -25,6 +26,7 @@ pub mod poll;
 pub mod present;
 pub mod profile;
 pub mod randr;
+pub mod randr_logical;
 pub mod region;
 pub mod registry;
 pub mod render;
@@ -53,10 +55,10 @@ pub use profile::{
 pub use region::{Region, RegionRect};
 pub use registry::{
     big_requests_extension, damage_extension, generic_event_extension, present_extension,
-    randr_extension, render_extension, shape_extension, shm_extension, test_extension,
-    test_registry, xc_misc_extension, xfixes_extension, xinput_extension, xkb_extension,
-    xkb_extension_with_latch_lock_state, xtest_extension, ExtensionDescriptor, ExtensionKind,
-    ExtensionRegistry, RegistryError,
+    randr_extension, randr_logical_extension, render_extension, shape_extension, shm_extension,
+    test_extension, test_registry, xc_misc_extension, xfixes_extension, xinerama_extension,
+    xinput_extension, xkb_extension, xkb_extension_with_latch_lock_state, xtest_extension,
+    ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

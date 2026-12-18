@@ -993,6 +993,75 @@ present returns `XSV_INVALID` without creating an instance.
   as a void no-op; any other operand is `BadValue`. Without the XTEST bit the
   minor stays outside the set and answers `BadRequest`.
 
+
+### X06 logical display (`randr_logical`)
+
+An ABI major 2 instance selects `randr_logical` with `enabled_profiles` bit 7
+(`0x80`); it admits `RANDR` and `XINERAMA` together from one committed topology
+snapshot and does not depend on XWM, X05 or GPU profiles. The static
+single-output selection (`XSV_EXTENSION_RANDR`) keeps its read-only surface:
+it advertises no `XINERAMA`, no write minors and no topology changes, and the
+v2 submission entry returns `XSV_V2_INVALID`.
+
+- Creation prepares topology generation 1 with output 1, generation 1, flags
+  `0x7`, origin `(0,0)`, native/logical setup size, `60000` mHz, scale `1/1`
+  and rotation 0; no `TOPOLOGY_CHANGED` event is queued.
+- `xsv_submit_topology_v2(instance, expected_generation, topology)` validates
+  the v2 record prefix, nonzero expected generation, output count (at most
+  255), pointer/null shape, reserved fields, current generation, `current + 1`
+  new generation and the full replacement layout before atomically committing.
+  It returns `INVALID` for malformed records, `STALE` for a mismatched current
+  generation and `LIMIT` when no event slot, server XID or root backing
+  allocation is available; failures change nothing. `xsv_output_v2` entries
+  are sparse-free, strictly ascending
+  `output_id`s with `flags` only `CONNECTED`/`ACTIVE`/`PRIMARY` (active implies
+  connected, primary implies active, at most one primary), generation rules
+  keyed on connection state, native/scale/rotation bounds and normalized active
+  rectangles whose origin must remain within `0..32767` and bounding box within
+  `65535`; no active output must repeat the current root four fields.
+- `xsv_display_config_request_v2` (tag 3) and `xsv_topology_v2` (tag 4) extend
+  the v2 event payload without changing other union offsets or sizes. A tag 3
+  carries the admission request id, request kind (1 `SetCrtcConfig`, 2
+  `SetScreenSize`, 3 `SetOutputPrimary`), the unwrapped initiating connection
+  sequence (wire replies keep its low 16 bits), candidate outputs and root, and
+  `monotonic_ns + 1000000000` deadline; a tag 4
+  carries the committed generation, root and outputs. Both require caller
+  capacity through the inline record only, report `payload_size` including the
+  external output array, and keep the array in instance-owned storage until
+  the next ABI call.
+- `xsv_resolve_display_config_v2` accepts `new_topology_generation=expected+1`
+  with the exact candidate outputs or rejects with zero generation/count/null
+  outputs. Record and id validation precedes expired/cancelled `STALE`
+  classification; cancelled/expired calls never commit or send notifications.
+  An accepted `SetCrtcConfig` answers `Success` with the new stamp, rejected or
+  cancelled writes answer `Failed(3)` / `BadAccess`, and expired void writes
+  answer `BadImplementation`; one pending decision per instance means later
+  legal writes are settled as busy rejects without a second tag 3.
+- A commit reserves its tag 4 slot before wire delivery or cleanup can consume
+  it. A root pixel-size change commits a matching backing and storage
+  accounting before the new geometry and sends core `ConfigureNotify` to root
+  `StructureNotify` subscribers; a failed allocation or reservation changes
+  neither topology nor a pending decision.
+- The committed snapshot projects: RANDR resources/modes/CRTC/output XIDs
+  (server XIDs never reused after retirement), mode names
+  `widthxheight@refreshmHz`, output names `X11-<id>`, per-output immutable
+  `XSV_SCALE` (`CARDINAL`, `[scale_num, scale_den]`), monitors/primary and
+  `GetScreenInfo`/root geometry; and six `XINERAMA` minors (`QueryVersion=1.1`,
+  active lists in normalized `(y,x,output_id)` order, `GetState`/`IsActive`,
+  count/`QueryScreens` and indexed `GetScreenSize`). `RANDR` adds only
+  `SetScreenSize(7)`, `SetCrtcConfig(21)`, `SetOutputPrimary(30)` and
+  `BadMode`; other minors and static write requests answer `BadRequest`.
+- A commit sends the wire result before ordered `RANDR` notifications
+  (`ScreenChangeNotify`, then `CrtcChange`/`OutputChange` by ascending
+  `output_id` with old identity before a replacement, then
+  `OutputProperty` NewValue/Deleted). Entering no recent active output keeps
+  root pixels/millimetres and mapped windows, settles held input on its
+  original target, refuses ordinary input with `XSV_BUSY` and makes Present
+  pixmap complete with mode Skip while still returning Idle; restoring an
+  active output reopens input without reconnecting clients. Host fullscreen
+  placement remains host policy.
+
+
 ## RANDR 1.6
 
 `xsv_config` version 2 with `XSV_EXTENSION_RANDR` (`0x40`) registers the

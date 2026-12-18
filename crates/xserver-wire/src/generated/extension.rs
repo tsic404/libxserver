@@ -261,6 +261,30 @@ pub type OUTPUT = u32;
 
 pub type TIMESTAMP = u32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScreenInfo {
+    pub x_org: i16,
+    pub y_org: i16,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub fn decode_screen_info(c: &mut Cursor<'_>) -> WireResult<ScreenInfo> {
+    let x_org = c.read_i16()?;
+    let y_org = c.read_i16()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    Ok(ScreenInfo { x_org, y_org, width, height })
+}
+
+pub fn encode_screen_info(w: &mut Writer, value: &ScreenInfo) -> WireResult<()> {
+    w.write_i16(value.x_org)?;
+    w.write_i16(value.y_org)?;
+    w.write_u16(value.width)?;
+    w.write_u16(value.height)?;
+    Ok(())
+}
+
 pub type SEG = u32;
 
 pub type VISUALID = u32;
@@ -2571,6 +2595,110 @@ pub fn decode_rand_rselect_input_request(order: ByteOrder, frame: &[u8]) -> Wire
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetCrtcConfigRequest {
+    pub crtc: u32,
+    pub timestamp: u32,
+    pub config_timestamp: u32,
+    pub x: i16,
+    pub y: i16,
+    pub mode: u32,
+    pub rotation: u16,
+    pub outputs: Vec<u32>,
+}
+
+pub fn decode_set_crtc_config_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetCrtcConfigRequest> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.request_header(21, true)?;
+    c.require_frame_matches_header(header.units)?;
+    let crtc = c.read_u32()?;
+    let timestamp = c.read_u32()?;
+    let config_timestamp = c.read_u32()?;
+    let x = c.read_i16()?;
+    let y = c.read_i16()?;
+    let mode = c.read_u32()?;
+    let rotation = c.read_u16()?;
+    c.skip(2)?;
+    if !c.remaining().is_multiple_of(4) {
+        return Err(WireError::bad_length("outputs", c.remaining() as u32));
+    }
+    let count = c.remaining() / 4;
+    let mut outputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        outputs.push(c.read_u32()?);
+    }
+    c.expect_end()?;
+    Ok(SetCrtcConfigRequest { crtc, timestamp, config_timestamp, x, y, mode, rotation, outputs })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetCrtcConfigReply {
+    pub status: u8,
+    pub timestamp: u32,
+}
+
+pub const SET_CRTC_CONFIG_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_set_crtc_config_reply(order: ByteOrder, frame: &[u8]) -> WireResult<SetCrtcConfigReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("SetCrtcConfigReply", header.extra_units)); }
+    let status = header.data;
+    let timestamp = c.read_u32()?;
+    c.skip(20)?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(SetCrtcConfigReply { status, timestamp })
+}
+
+
+pub fn encode_set_crtc_config_reply(order: ByteOrder, sequence: u16, value: &SetCrtcConfigReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.status, sequence, 32)?;
+    w.write_u32(value.timestamp)?;
+    w.pad(20)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetOutputPrimaryRequest {
+    pub window: u32,
+    pub output: u32,
+}
+
+pub fn decode_set_output_primary_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetOutputPrimaryRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(30, true)?;
+    c.require_units(3)?;
+    let window = c.read_u32()?;
+    let output = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SetOutputPrimaryRequest { window, output })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetScreenSizeRequest {
+    pub window: u32,
+    pub width: u16,
+    pub height: u16,
+    pub mm_width: u32,
+    pub mm_height: u32,
+}
+
+pub fn decode_set_screen_size_request(order: ByteOrder, frame: &[u8]) -> WireResult<SetScreenSizeRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(7, true)?;
+    c.require_units(5)?;
+    let window = c.read_u32()?;
+    let width = c.read_u16()?;
+    let height = c.read_u16()?;
+    let mm_width = c.read_u32()?;
+    let mm_height = c.read_u32()?;
+    c.expect_end()?;
+    Ok(SetScreenSizeRequest { window, width, height, mm_width, mm_height })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreateCursorRequest {
     pub cid: u32,
     pub source: u32,
@@ -3081,6 +3209,219 @@ pub fn decode_set_cursor_name_request(order: ByteOrder, frame: &[u8]) -> WireRes
     Ok(SetCursorNameRequest { cursor, name })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenCountRequest {
+    pub window: u32,
+}
+
+pub fn decode_get_screen_count_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenCountRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(2, true)?;
+    c.require_units(2)?;
+    let window = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetScreenCountRequest { window })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenCountReply {
+    pub screen_count: u8,
+    pub window: u32,
+}
+
+pub const GET_SCREEN_COUNT_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_screen_count_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenCountReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetScreenCountReply", header.extra_units)); }
+    let screen_count = header.data;
+    let window = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetScreenCountReply { screen_count, window })
+}
+
+
+pub fn encode_get_screen_count_reply(order: ByteOrder, sequence: u16, value: &GetScreenCountReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, value.screen_count, sequence, 32)?;
+    w.write_u32(value.window)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenSizeRequest {
+    pub window: u32,
+    pub screen: u32,
+}
+
+pub fn decode_get_screen_size_request(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenSizeRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(3, true)?;
+    c.require_units(3)?;
+    let window = c.read_u32()?;
+    let screen = c.read_u32()?;
+    c.expect_end()?;
+    Ok(GetScreenSizeRequest { window, screen })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GetScreenSizeReply {
+    pub width: u32,
+    pub height: u32,
+    pub window: u32,
+    pub screen: u32,
+}
+
+pub const GET_SCREEN_SIZE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_get_screen_size_reply(order: ByteOrder, frame: &[u8]) -> WireResult<GetScreenSizeReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("GetScreenSizeReply", header.extra_units)); }
+    let width = c.read_u32()?;
+    let height = c.read_u32()?;
+    let window = c.read_u32()?;
+    let screen = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(GetScreenSizeReply { width, height, window, screen })
+}
+
+
+pub fn encode_get_screen_size_reply(order: ByteOrder, sequence: u16, value: &GetScreenSizeReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.width)?;
+    w.write_u32(value.height)?;
+    w.write_u32(value.window)?;
+    w.write_u32(value.screen)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IsActiveRequest {
+}
+
+pub fn decode_is_active_request(order: ByteOrder, frame: &[u8]) -> WireResult<IsActiveRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(4, true)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(IsActiveRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IsActiveReply {
+    pub state: u32,
+}
+
+pub const IS_ACTIVE_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_is_active_reply(order: ByteOrder, frame: &[u8]) -> WireResult<IsActiveReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("IsActiveReply", header.extra_units)); }
+    let state = c.read_u32()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(IsActiveReply { state })
+}
+
+
+pub fn encode_is_active_reply(order: ByteOrder, sequence: u16, value: &IsActiveReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u32(value.state)?;
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryScreensRequest {
+}
+
+pub fn decode_query_screens_request(order: ByteOrder, frame: &[u8]) -> WireResult<QueryScreensRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(5, true)?;
+    c.require_units(1)?;
+    c.expect_end()?;
+    Ok(QueryScreensRequest {  })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryScreensReply {
+    pub screen_info: Vec<ScreenInfo>,
+}
+
+pub const QUERY_SCREENS_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_query_screens_reply(order: ByteOrder, frame: &[u8]) -> WireResult<QueryScreensReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    let number = c.read_u32()? as usize;
+    c.skip(20)?;
+    let mut screen_info = Vec::with_capacity(number);
+    for _ in 0..number {
+        screen_info.push(decode_screen_info(&mut c)?);
+    }
+    c.expect_end()?;
+    Ok(QueryScreensReply { screen_info })
+}
+
+
+pub fn encode_query_screens_reply(order: ByteOrder, sequence: u16, value: &QueryScreensReply) -> WireResult<Vec<u8>> {
+    let number = value.screen_info.len();
+    let mut w = Writer::reply(order, 0, sequence, (32) + number * 8)?;
+    w.write_u32(number as u32)?;
+    w.pad(20)?;
+    for item in &value.screen_info {
+        encode_screen_info(&mut w, item)?;
+    }
+    Ok(w.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XineramaQueryVersionRequest {
+    pub major: u8,
+    pub minor: u8,
+}
+
+pub fn decode_xinerama_query_version_request(order: ByteOrder, frame: &[u8]) -> WireResult<XineramaQueryVersionRequest> {
+    let mut c = Cursor::new(frame, order);
+    let _header = c.request_header(0, true)?;
+    c.require_units(2)?;
+    let major = c.read_u8()?;
+    let minor = c.read_u8()?;
+    c.skip(2)?;
+    c.expect_end()?;
+    Ok(XineramaQueryVersionRequest { major, minor })
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XineramaQueryVersionReply {
+    pub major: u16,
+    pub minor: u16,
+}
+
+pub const XINERAMA_QUERY_VERSION_REPLY_MIN_BYTES: usize = 32;
+pub fn decode_xinerama_query_version_reply(order: ByteOrder, frame: &[u8]) -> WireResult<XineramaQueryVersionReply> {
+    let mut c = Cursor::new(frame, order);
+    let header = c.reply_header()?;
+    if header.extra_units != 0 { return Err(WireError::bad_length("XineramaQueryVersionReply", header.extra_units)); }
+    let major = c.read_u16()?;
+    let minor = c.read_u16()?;
+    c.skip(c.remaining())?;
+    c.expect_end()?;
+    Ok(XineramaQueryVersionReply { major, minor })
+}
+
+
+pub fn encode_xinerama_query_version_reply(order: ByteOrder, sequence: u16, value: &XineramaQueryVersionReply) -> WireResult<Vec<u8>> {
+    let mut w = Writer::reply(order, 0, sequence, 32)?;
+    w.write_u16(value.major)?;
+    w.write_u16(value.minor)?;
+    Ok(w.finish())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GetExtensionVersionRequest {
