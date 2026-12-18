@@ -69,7 +69,7 @@ pub(crate) struct RandrClientState {
 
 impl RandrClientState {
     /// Whether the last exchange negotiated at least 1.1 (C-118).
-    fn at_least_1_1(&self) -> bool {
+    pub(crate) fn at_least_1_1(&self) -> bool {
         self.version
             .map(|(major, minor)| major > 1 || (major == 1 && minor >= 1))
             .unwrap_or(false)
@@ -114,7 +114,20 @@ impl Server {
         }
     }
 
-    fn randr_error_code(&self, offset: u8) -> u8 {
+    pub(crate) fn randr_error(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        offset: u8,
+        bad: u32,
+        opcode: u8,
+        minor: u16,
+    ) {
+        let code = self.randr_error_code(offset);
+        self.send_error(id, code, sequence, bad, opcode, minor);
+    }
+
+    pub(crate) fn randr_error_code(&self, offset: u8) -> u8 {
         self.registry
             .find_name(b"RANDR")
             .and_then(|extension| extension.error_base)
@@ -122,17 +135,38 @@ impl Server {
             .unwrap_or(128u8.wrapping_add(offset))
     }
 
-    fn bad_output(&mut self, id: ClientId, sequence: u16, bad: u32, opcode: u8, minor: u16) {
+    pub(crate) fn bad_output(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        bad: u32,
+        opcode: u8,
+        minor: u16,
+    ) {
         let code = self.randr_error_code(0);
         self.send_error(id, code, sequence, bad, opcode, minor);
     }
 
-    fn bad_crtc(&mut self, id: ClientId, sequence: u16, bad: u32, opcode: u8, minor: u16) {
+    pub(crate) fn bad_crtc(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        bad: u32,
+        opcode: u8,
+        minor: u16,
+    ) {
         let code = self.randr_error_code(1);
         self.send_error(id, code, sequence, bad, opcode, minor);
     }
 
-    fn bad_window(&mut self, id: ClientId, sequence: u16, bad: u32, opcode: u8, minor: u16) {
+    pub(crate) fn bad_window(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        bad: u32,
+        opcode: u8,
+        minor: u16,
+    ) {
         self.send_error(id, ERROR_WINDOW, sequence, bad, opcode, minor);
     }
 
@@ -822,11 +856,11 @@ impl Server {
     }
 }
 
-struct ScreenInfoRequest {
-    window: u32,
+pub(crate) struct ScreenInfoRequest {
+    pub(crate) window: u32,
 }
 
-fn decode_get_screen_info_request(
+pub(crate) fn decode_get_screen_info_request(
     order: ByteOrder,
     frame: &[u8],
 ) -> Result<ScreenInfoRequest, WireError> {
@@ -838,12 +872,12 @@ fn decode_get_screen_info_request(
     Ok(ScreenInfoRequest { window })
 }
 
-struct OutputPropertyRequest {
-    output: u32,
-    property: u32,
+pub(crate) struct OutputPropertyRequest {
+    pub(crate) output: u32,
+    pub(crate) property: u32,
 }
 
-fn decode_query_output_property_request(
+pub(crate) fn decode_query_output_property_request(
     order: ByteOrder,
     frame: &[u8],
 ) -> Result<OutputPropertyRequest, WireError> {
@@ -856,11 +890,11 @@ fn decode_query_output_property_request(
     Ok(OutputPropertyRequest { output, property })
 }
 
-struct CrtcTransformRequest {
-    crtc: u32,
+pub(crate) struct CrtcTransformRequest {
+    pub(crate) crtc: u32,
 }
 
-fn decode_get_crtc_transform_request(
+pub(crate) fn decode_get_crtc_transform_request(
     order: ByteOrder,
     frame: &[u8],
 ) -> Result<CrtcTransformRequest, WireError> {
@@ -872,12 +906,12 @@ fn decode_get_crtc_transform_request(
     Ok(CrtcTransformRequest { crtc })
 }
 
-struct MonitorsRequest {
-    window: u32,
-    get_active: u8,
+pub(crate) struct MonitorsRequest {
+    pub(crate) window: u32,
+    pub(crate) get_active: u8,
 }
 
-fn decode_get_monitors_request(
+pub(crate) fn decode_get_monitors_request(
     order: ByteOrder,
     frame: &[u8],
 ) -> Result<MonitorsRequest, WireError> {

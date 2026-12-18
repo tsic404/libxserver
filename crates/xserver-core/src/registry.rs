@@ -24,6 +24,7 @@ pub enum ExtensionKind {
     Present,
     Xkb,
     Randr,
+    Xinerama,
     Shm,
     XInput,
     XTest,
@@ -76,8 +77,16 @@ impl ExtensionKind {
             Self::Randr => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
+                // C-115 static read subset and the X06 logical superset, which
+                // adds the three host-mediated write requests (C-X06-QUERY).
                 declared == [0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 42]
+                    || declared
+                        == [
+                            0, 4, 5, 6, 7, 8, 9, 10, 11, 15, 20, 21, 22, 23, 25, 27, 28, 30, 31, 42,
+                        ]
             }
+            // Xinerama 1.1's complete six-request snapshot (C-X06-QUERY).
+            Self::Xinerama => minors.iter().all(|minor| *minor <= 5),
             // The SysV request set is all-or-nothing (C-128, C-129); the
             // `shm_fd` profile's descriptor adds the two FD minors (X04).
             Self::Shm => {
@@ -293,6 +302,34 @@ pub fn randr_extension() -> ExtensionDescriptor {
     descriptor.minor_version = 6;
     descriptor.event_range = 2;
     descriptor.error_range = 4;
+    descriptor
+}
+
+/// The X06 logical-display RANDR superset (C-X06-QUERY): C-115's read and
+/// selection requests plus the host-mediated `SetScreenSize` (7),
+/// `SetCrtcConfig` (21) and `SetOutputPrimary` (30).
+pub fn randr_logical_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "RANDR",
+        &[
+            0, 4, 5, 6, 7, 8, 9, 10, 11, 15, 20, 21, 22, 23, 25, 27, 28, 30, 31, 42,
+        ],
+        ExtensionKind::Randr,
+    );
+    descriptor.major_version = 1;
+    descriptor.minor_version = 6;
+    descriptor.event_range = 2;
+    descriptor.error_range = 4;
+    descriptor
+}
+
+/// Xinerama 1.1, advertised only by the X06 logical-display profile
+/// (C-X06-QUERY).  It has no events or error codes.
+pub fn xinerama_extension() -> ExtensionDescriptor {
+    let mut descriptor =
+        ExtensionDescriptor::new("XINERAMA", &[0, 1, 2, 3, 4, 5], ExtensionKind::Xinerama);
+    descriptor.major_version = 1;
+    descriptor.minor_version = 1;
     descriptor
 }
 

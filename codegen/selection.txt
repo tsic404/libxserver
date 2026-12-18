@@ -186,6 +186,15 @@ extension GetCrtcGamma
 extension GetScreenResourcesCurrent
 extension GetPanning
 extension GetOutputPrimary
+# X06 logical display configuration writes and the Xinerama snapshot.
+extension RANDR:SetScreenSize
+extension RANDR:SetCrtcConfig
+extension RANDR:SetOutputPrimary
+extension XINERAMA:QueryVersion
+extension XINERAMA:GetScreenCount
+extension XINERAMA:GetScreenSize
+extension XINERAMA:IsActive
+extension XINERAMA:QueryScreens
 
 # Multi-reply stream policy: the terminal record is the reply whose one-byte
 # name_len data byte is zero. The hint never delimits the stream (C-8).

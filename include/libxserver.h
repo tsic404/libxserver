@@ -455,12 +455,90 @@ typedef struct xsv_buffer_descriptor_v2 {
     uint32_t reserved;
 } xsv_buffer_descriptor_v2;
 
+/*
+ * X06 logical display records (C-X06-ABI / C-X06-OUTPUT).  `xsv_output_v2`
+ * is the shared output record; `xsv_topology_v2` is the host submission and
+ * the tag 4 `TOPOLOGY_CHANGED` payload; `xsv_display_config_request_v2` is
+ * the tag 3 payload (the existing prefix plus the candidate root fields).
+ */
+typedef struct xsv_output_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t output_id;
+    uint32_t flags; /* XSV_OUTPUT_* bits */
+    uint64_t generation;
+    int32_t x; /* host layout pixels, may be negative */
+    int32_t y;
+    uint32_t width;  /* logical pixels */
+    uint32_t height;
+    uint32_t pixel_width;  /* native pixels */
+    uint32_t pixel_height;
+    uint32_t refresh_millihz;
+    uint32_t scale_num;
+    uint32_t scale_den;
+    uint32_t rotation;  /* clockwise degrees: 0, 90, 180 or 270 */
+    uint32_t reserved;
+} xsv_output_v2;
+
+enum {
+    XSV_OUTPUT_CONNECTED = 0x01,
+    XSV_OUTPUT_ACTIVE = 0x02,
+    XSV_OUTPUT_PRIMARY = 0x04
+};
+
+typedef struct xsv_topology_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t output_count;
+    uint32_t reserved; /* must be zero */
+    uint64_t topology_generation;
+    uint32_t root_width;
+    uint32_t root_height;
+    uint32_t root_width_mm;
+    uint32_t root_height_mm;
+    const xsv_output_v2 *outputs;
+} xsv_topology_v2;
+
+typedef struct xsv_display_config_request_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t request_kind; /* XSV_DISPLAY_CONFIG_* */
+    uint32_t output_count;
+    uint64_t request_id;
+    uint64_t expected_topology_generation;
+    uint64_t deadline_monotonic_ns;
+    const xsv_output_v2 *outputs;
+    uint32_t root_width;
+    uint32_t root_height;
+    uint32_t root_width_mm;
+    uint32_t root_height_mm;
+} xsv_display_config_request_v2;
+
+enum {
+    XSV_DISPLAY_CONFIG_SET_CRTC = 1,
+    XSV_DISPLAY_CONFIG_SET_SCREEN_SIZE = 2,
+    XSV_DISPLAY_CONFIG_SET_OUTPUT_PRIMARY = 3
+};
+
+typedef struct xsv_display_config_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t decision;    /* XSV_DECISION_REJECT / XSV_DECISION_ACCEPT */
+    uint32_t output_count;
+    uint64_t request_id;
+    uint64_t expected_topology_generation;
+    uint64_t new_topology_generation;
+    const xsv_output_v2 *outputs;
+} xsv_display_config_v2;
+
 typedef union xsv_event_payload_v2 {
     xsv_window_request_v2 window_request;
     xsv_window_close_request_v2 window_close_request;
     xsv_surface_upsert_v2 surface_upsert;
     xsv_frame_descriptor_v2 frame;
     xsv_buffer_descriptor_v2 buffer;
+    xsv_display_config_request_v2 display_config_request;
+    xsv_topology_v2 topology;
     uint64_t reserved[18];
 } xsv_event_payload_v2;
 
@@ -511,6 +589,14 @@ xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
 xsv_status_v2 xsv_resolve_window_v2(
     xsv_instance *instance,
     const xsv_window_result_v2 *result);
+/* X06 host topology submission and pending RandR decision (C-X06-ABI/WRITE). */
+xsv_status_v2 xsv_submit_topology_v2(
+    xsv_instance *instance,
+    uint64_t expected_topology_generation,
+    const xsv_topology_v2 *topology);
+xsv_status_v2 xsv_resolve_display_config_v2(
+    xsv_instance *instance,
+    const xsv_display_config_v2 *result);
 
 /* ABI major 2 outcomes recorded by the host when a delivered FRAME or BUFFER
  * lease is returned (C-X04-FRAME).  They settle reader ownership only. */

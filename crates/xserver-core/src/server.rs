@@ -190,6 +190,8 @@ pub(crate) struct Client {
     pub(crate) sequence: u16,
     /// Last completely processed request sequence.
     pub(crate) last_sequence: u16,
+    /// Unwrapped request count for ABI records; the wire keeps the low 16.
+    pub(crate) full_sequence: u64,
     pub(crate) base: u32,
     pub(crate) mask: u32,
     pub(crate) state: ClientState,
@@ -202,6 +204,9 @@ pub(crate) struct Client {
     /// A lifecycle request is waiting in this connection's input order for
     /// the host to drain the committed batch (C-V2-LIFECYCLE).
     pub(crate) paused: bool,
+    /// The pause comes from this connection's pending X06 display decision, so
+    /// lifecycle wakeups must leave it held (C-X06-WRITE).
+    pub(crate) display_pause: bool,
     /// A connection released from back-pressure gets its buffered policy work
     /// ahead of new event producers on the next dispatch.
     pub(crate) resumed_priority: bool,
@@ -602,6 +607,17 @@ pub struct Server {
     pub(crate) max_pixmaps: usize,
     /// ABI major 2 window/XWM policy state and host event queue.
     pub(crate) wm: crate::wm::WmState,
+    /// X06 logical display topology, configuration stamp and pending decision.
+    pub(crate) display: crate::display::DisplayState,
+    /// Full sequence of the request currently being handled (C-X06-ABI).
+    pub(crate) current_request_sequence: u64,
+    /// Test-harness monotonic clock; `None` reads the real clock.
+    pub(crate) test_clock_ns: Option<u64>,
+    /// Last poll-timer delay computed for the readiness descriptor, kept for
+    /// deterministic assertions without waiting on a real timer.
+    pub(crate) last_poll_timer_delay_ns: Option<u64>,
+    /// Test-harness switch that makes root backing allocation report OOM.
+    pub(crate) test_fail_root_backing_allocation: bool,
     pub(crate) windows: BTreeMap<u32, Window>,
     pub(crate) pixmaps: BTreeMap<u32, Pixmap>,
     pub(crate) gcs: BTreeMap<u32, GcResource>,
@@ -763,6 +779,26 @@ impl Server {
         };
         let mut windows = BTreeMap::new();
         windows.insert(root, root_window);
+        let effective_width_mm = if config.root_width_mm == 0 {
+            config.root_width / 4
+        } else {
+            config.root_width_mm
+        };
+        let effective_height_mm = if config.root_height_mm == 0 {
+            config.root_height / 4
+        } else {
+            config.root_height_mm
+        };
+        let display = if config.profiles & crate::profile::PROFILE_RANDR_LOGICAL != 0 {
+            crate::display::DisplayState::logical(
+                width,
+                height,
+                effective_width_mm,
+                effective_height_mm,
+            )
+        } else {
+            crate::display::DisplayState::inactive()
+        };
         Ok(Self {
             cookie: config.cookie,
             registry,
@@ -777,20 +813,17 @@ impl Server {
             request_fds: Vec::new(),
             passive_grabs: BTreeMap::new(),
             abi_major: config.abi_major,
-            root_width_mm: if config.root_width_mm == 0 {
-                config.root_width / 4
-            } else {
-                config.root_width_mm
-            },
-            root_height_mm: if config.root_height_mm == 0 {
-                config.root_height / 4
-            } else {
-                config.root_height_mm
-            },
+            root_width_mm: effective_width_mm,
+            root_height_mm: effective_height_mm,
             xwm_max_resources: config.xwm_max_resources,
             max_windows: config.max_windows,
             max_pixmaps: config.max_pixmaps,
             wm: crate::wm::WmState::new(),
+            display,
+            current_request_sequence: 0,
+            test_clock_ns: None,
+            last_poll_timer_delay_ns: None,
+            test_fail_root_backing_allocation: false,
             windows,
             pixmaps: BTreeMap::new(),
             gcs: BTreeMap::new(),
@@ -900,6 +933,7 @@ impl Server {
                 output_pos: 0,
                 sequence: 1,
                 last_sequence: 0,
+                full_sequence: 1,
                 base,
                 mask: self.xid_mask,
                 state: ClientState::AwaitingSetup,
@@ -907,6 +941,7 @@ impl Server {
                 wants_write: false,
                 wants_read: true,
                 paused: false,
+                display_pause: false,
                 resumed_priority: false,
                 pending_cleanup: false,
                 grants: BTreeSet::new(),
@@ -1084,6 +1119,15 @@ impl Server {
             return false;
         };
         if state == ClientState::Closing {
+            return false;
+        }
+        // A connection holding a pending X06 display decision keeps its later
+        // requests in input order until the decision settles (C-X06-WRITE).
+        if self
+            .clients
+            .get(&id)
+            .is_some_and(|client| client.paused && client.display_pause)
+        {
             return false;
         }
         if state == ClientState::AwaitingSetup {
@@ -1309,6 +1353,9 @@ impl Server {
         let sequence = client.sequence;
         client.last_sequence = sequence;
         client.sequence = sequence.wrapping_add(1);
+        let full = client.full_sequence;
+        client.full_sequence = full.wrapping_add(1);
+        self.current_request_sequence = full;
         sequence
     }
 
@@ -1380,6 +1427,7 @@ impl Server {
             client.state = ClientState::Active;
             client.sequence = 1;
             client.last_sequence = 0;
+            client.full_sequence = 1;
             client.output.extend_from_slice(&reply);
         }
         true
@@ -1568,16 +1616,28 @@ impl Server {
     }
 
     fn handle_request_now(&mut self, id: ClientId, frame: &[u8]) {
-        let (order, sequence) = {
+        let (order, sequence, full) = {
             let client = self.clients.get_mut(&id).expect("client exists");
             let sequence = client.sequence;
             client.last_sequence = sequence;
             client.sequence = sequence.wrapping_add(1);
-            (client.order.expect("active client has an order"), sequence)
+            let full = client.full_sequence;
+            client.full_sequence = full.wrapping_add(1);
+            (
+                client.order.expect("active client has an order"),
+                sequence,
+                full,
+            )
         };
+        self.current_request_sequence = full;
         // Every processed request advances the X server clock used by
         // committed-property notifications (C-50).
         self.now = self.now.wrapping_add(1);
+        if self.abi_major == 2 {
+            // A host decision deadline settles before any other request runs
+            // (C-X06-WRITE).
+            self.display_settle_expired();
+        }
         let opcode = frame[0];
         // X04: a request's wire definition fixes how many descriptors it
         // carries.  A missing or extra descriptor closes the extras and
@@ -1742,7 +1802,16 @@ impl Server {
             ExtensionKind::Present => {
                 self.handle_present(id, order, sequence, opcode, minor, frame)
             }
-            ExtensionKind::Randr => self.handle_randr(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::Randr => {
+                if self.logical_display_enabled() {
+                    self.handle_randr_logical(id, order, sequence, opcode, minor, frame)
+                } else {
+                    self.handle_randr(id, order, sequence, opcode, minor, frame)
+                }
+            }
+            ExtensionKind::Xinerama => {
+                self.handle_xinerama(id, order, sequence, opcode, minor, frame)
+            }
             ExtensionKind::Shm => self.handle_shm(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XInput => self.handle_xinput(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XTest => self.handle_xtest(id, order, sequence, opcode, minor, frame),
@@ -8543,6 +8612,7 @@ impl Server {
     /// (C-V2-WINDOW-REQUEST cancellation).
     pub(crate) fn drop_client(&mut self, id: ClientId) {
         if self.abi_major == 2 {
+            self.cancel_display_for_client(id);
             self.cancel_client_policy_requests(id);
             let affected = self.client_surfaces(id);
             if affected.is_empty() {

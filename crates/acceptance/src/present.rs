@@ -3495,3 +3495,136 @@ pub fn present_copy__shape_clip_preserves_pixels_outside() -> Result<(), String>
     }
     Ok(())
 }
+
+fn logical_present_server() -> Server {
+    let descriptors = select(ENABLED_PRESENT | ENABLED_XFIXES_DAMAGE).unwrap();
+    let mut registry = xserver_core::ExtensionRegistry::new();
+    for descriptor in descriptors {
+        registry.register(descriptor).unwrap();
+    }
+    let mut config = xserver_core::ServerConfig::new(crate::session::COOKIE);
+    config.registry = registry;
+    config.root_width = 640;
+    config.root_height = 480;
+    config.root_width_mm = 160;
+    config.root_height_mm = 120;
+    config.profiles = xserver_core::PROFILE_RANDR_LOGICAL;
+    config.embedded = true;
+    let mut server = Server::new(config).expect("logical present server starts");
+    // No active logical output: PresentPixmap must complete as Skip, keeping
+    // pixels and returning the Idle ticket (C-X06-COMMIT).
+    assert_eq!(
+        server.submit_topology_v2(2, [640, 480, 160, 120], Vec::new()),
+        0,
+        "no-active topology commits"
+    );
+    server
+}
+
+/// C-X06-COMMIT: without active outputs a Present pixmap completes with the
+/// Skip mode and normal Idle, leaving the destination pixels unchanged.
+pub fn no_active_output__present_pixmap_completes_as_skip() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = logical_present_server();
+        let mut pair = attach(&mut server, order);
+        negotiate(&mut server, &mut pair);
+        let present = pair.present;
+        let window = pair.client.xid(0x340);
+        let pixmap = pair.client.xid(0x341);
+        let context = pair.client.xid(0x342);
+        let attrs = WindowAttributes {
+            background_pixel: Some(0x0000_00FF),
+            ..WindowAttributes::default()
+        };
+        let root = pair.client.root;
+        create_window(
+            &mut pair.client,
+            &mut server,
+            root,
+            window,
+            0,
+            0,
+            8,
+            8,
+            INPUT_OUTPUT,
+            &attrs,
+        );
+        map(&mut pair.client, &mut server, window);
+        create_pixmap(&mut pair.client, &mut server, pixmap, 8, 8);
+        let gc = pair.client.xid(0x343);
+        fill(
+            &mut pair.client,
+            &mut server,
+            pixmap,
+            gc,
+            0x00FF_0000,
+            &[(0, 0, 8, 8)],
+        );
+        let before = read_pixel(&mut pair.client, &mut server, window, 0, 0);
+        ensure!(
+            before == 0x0000_00FF,
+            "{order:?} window background was not blue"
+        );
+        pair.client.send_and_pump(
+            &mut server,
+            &select_input(order, present, context, window, MASK_COMPLETE | MASK_IDLE),
+        );
+        pair.client.send_and_pump(
+            &mut server,
+            &present_pixmap(
+                order,
+                present,
+                window,
+                pixmap,
+                7,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                &[],
+            ),
+        );
+        asleep_until_due(&server, 1);
+        let records = wait_until(&mut pair.client, &mut server, present, 2);
+        let skipped = records.iter().any(|record| {
+            matches!(
+                record,
+                PresentRecord::Complete {
+                    kind: COMPLETE_KIND_PIXMAP,
+                    mode: 2,
+                    window: w,
+                    serial: 7,
+                    ..
+                } if *w == window
+            )
+        });
+        ensure!(
+            skipped,
+            "{order:?} PresentPixmap did not complete with Skip: {records:?}"
+        );
+        let idle = records.iter().any(|record| {
+            matches!(
+                record,
+                PresentRecord::Idle { window: w, serial: 7, pixmap: p, .. }
+                    if *w == window && *p == pixmap
+            )
+        });
+        ensure!(
+            idle,
+            "{order:?} PresentPixmap did not return its Idle ticket: {records:?}"
+        );
+        let after = read_pixel(&mut pair.client, &mut server, window, 0, 0);
+        ensure!(
+            after == before,
+            "{order:?} Skip mode changed the destination pixels ({before:#08x} -> {after:#08x})"
+        );
+    }
+    Ok(())
+}

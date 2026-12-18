@@ -787,6 +787,11 @@ impl Server {
         // Due Present work is runnable without any host frame input (C-107).
         self.flush_due_present();
         let mut used = 0u32;
+        // An expired display decision settles before any other request
+        // (C-X06-WRITE); it consumes one unit of the same budget.
+        if used < budget && self.display_settle_expired() {
+            used += 1;
+        }
         while used < budget {
             if self.host.seat.cancel_pending {
                 self.commit_cancellation();
@@ -823,13 +828,43 @@ impl Server {
                 let _ = poll.arm();
             }
         }
-        // Future work arms the timer instead of the wake counter, so the
-        // descriptor becomes readable when the next tick is due (C-107).
-        let next = self.present_next_delay();
-        if let Some(poll) = self.poll.as_mut() {
-            let _ = poll.set_timer(next);
-        }
+        self.refresh_poll_timer();
         Status::Ok
+    }
+
+    /// Arm the readiness descriptor for the next presentation tick or
+    /// display-decision deadline (C-107, C-X06-WRITE).
+    pub(crate) fn refresh_poll_timer(&mut self) {
+        let present = self.present_next_delay();
+        let display = self.display_next_delay();
+        let next = match (present, display) {
+            (Some(present), Some(display)) => Some(present.min(display)),
+            (Some(present), None) => Some(present),
+            (None, Some(display)) => Some(display),
+            (None, None) => None,
+        };
+        self.last_poll_timer_delay_ns =
+            next.map(|delay| delay.as_nanos().min(u64::MAX as u128) as u64);
+        // A pinned test clock does not advance the kernel timerfd: keep a
+        // positive display delay off the real timer while recording the
+        // production scheduling value above.  A zero delay still arms so the
+        // readiness descriptor wakes at the deadline.
+        let arm = match (self.test_clock_ns, present, display) {
+            (Some(_), present, Some(display)) if !display.is_zero() => {
+                present.filter(|present| *present < display)
+            }
+            _ => next,
+        };
+        if let Some(poll) = self.poll.as_mut() {
+            let _ = poll.set_timer(arm);
+        }
+    }
+
+    /// Production poll timer delay computed by the last refresh; test
+    /// harnesses compare it without sleeping.
+    #[doc(hidden)]
+    pub fn poll_timer_delay_ns(&self) -> Option<u64> {
+        self.last_poll_timer_delay_ns
     }
 
     fn dispatch_one_step(&mut self) -> bool {
@@ -907,7 +942,7 @@ impl Server {
             && self
                 .clients
                 .values()
-                .any(|client| client.paused || client.pending_cleanup)
+                .any(|client| (client.paused && !client.display_pause) || client.pending_cleanup)
     }
 
     /// Resume the work a dequeued event unblocks: the batch remainder goes into
@@ -916,10 +951,10 @@ impl Server {
     pub(crate) fn resume_lifecycle_work(&mut self) {
         if self.lifecycle_admission_open() {
             for client in self.clients.values_mut() {
-                if client.paused {
+                if client.paused && !client.display_pause {
                     client.resumed_priority = true;
+                    client.paused = false;
                 }
-                client.paused = false;
             }
         }
         if self.poll.is_none() {
@@ -937,7 +972,7 @@ impl Server {
 
     /// Track real readiness: `EPOLLOUT` while output is queued, and no read
     /// interest for a connection whose requests are held back (C-14, C-25).
-    fn sync_output_interest(&mut self) {
+    pub(crate) fn sync_output_interest(&mut self) {
         if self.poll.is_none() {
             return;
         }
@@ -963,7 +998,7 @@ impl Server {
         }
     }
 
-    fn has_runnable_work(&self) -> bool {
+    pub(crate) fn has_runnable_work(&self) -> bool {
         if !self.host.seat.queue.is_empty()
             || self.host.seat.cancel_pending
             || self.host.seat.activate_pending
@@ -977,10 +1012,9 @@ impl Server {
             // A connection waits on the lifecycle budget; counting it while
             // that budget is closed would arm the loop for no progress.
             if self.lifecycle_admission_open()
-                && self
-                    .clients
-                    .values()
-                    .any(|client| client.paused || client.pending_cleanup)
+                && self.clients.values().any(|client| {
+                    (client.paused && !client.display_pause) || client.pending_cleanup
+                })
             {
                 return true;
             }
@@ -990,9 +1024,9 @@ impl Server {
             return false;
         }
         self.clients
-            .keys()
-            .copied()
-            .any(|id| self.client_complete_frame(id))
+            .iter()
+            .filter(|(_, client)| !client.paused && !client.pending_cleanup)
+            .any(|(id, _)| self.client_complete_frame(*id))
     }
 
     pub(crate) fn client_complete_frame(&self, id: ClientId) -> bool {
@@ -1082,7 +1116,10 @@ impl Server {
             }
             INPUT_MOTION | INPUT_BUTTON_PRESS | INPUT_BUTTON_RELEASE | INPUT_KEY_PRESS
             | INPUT_KEY_RELEASE => {
-                if !self.host.seat.active || self.host.seat.cancel_pending {
+                if !self.host.seat.active
+                    || self.host.seat.cancel_pending
+                    || (self.display.enabled && !self.has_active_display_output())
+                {
                     return Status::Busy;
                 }
                 if self.host.seat.queue.len() >= self.host.limits.max_queued_input {
@@ -1185,6 +1222,49 @@ impl Server {
         // A cancellation is a committed state change with no input cause
         // (C-94, C-99).
         self.xkb_notify_state(previous, 0, 0);
+    }
+
+    /// Apply the input-visible part of an X06 topology commit (C-X06-COMMIT):
+    /// entering no-active outputs settles held buttons/keys and grabs without
+    /// revoking the seat; a mapping change discards queued old-coordinate
+    /// records; restoring outputs reopens normal input.
+    pub(crate) fn display_input_topology_changed(
+        &mut self,
+        mapping_changed: bool,
+        became_no_active: bool,
+        became_active: bool,
+    ) {
+        if became_no_active {
+            self.host.seat.queue.clear();
+            let state = self.host.seat.state_mask();
+            let previous = self.xkb_snapshot();
+            let buttons: Vec<u8> = self.host.seat.buttons.iter().copied().collect();
+            let keys: Vec<u8> = self.host.seat.keys.iter().copied().collect();
+            for button in buttons {
+                self.emit_button(button, false, state);
+            }
+            for keycode in keys {
+                self.emit_key(keycode, false, state);
+            }
+            self.host.seat.buttons.clear();
+            self.host.seat.keys.clear();
+            self.host.seat.pointer_grab = None;
+            self.host.seat.keyboard_grab = None;
+            self.xi2_grab = None;
+            let path = std::mem::take(&mut self.host.seat.pointer_path);
+            for window in path.iter().rev().copied() {
+                if self.windows.contains_key(&window) {
+                    self.emit_crossing(window, LEAVE_NOTIFY, NOTIFY_NONLINEAR, NOTIFY_NORMAL);
+                }
+            }
+            self.xkb_notify_state(previous, 0, 0);
+        } else if mapping_changed {
+            // Unsubmitted pointer/key records referenced the old mapping.
+            self.host.seat.queue.clear();
+        }
+        if became_active && self.host.seat.active {
+            self.recompute_pointer();
+        }
     }
 
     pub(crate) fn apply_input(&mut self, record: InputRecord) {

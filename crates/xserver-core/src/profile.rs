@@ -34,8 +34,11 @@ pub const PROFILE_KNOWN: u64 = PROFILE_CORE_MODERN
 
 /// Profiles this artifact implements.  A selection naming any other known bit
 /// is refused instead of advertising an unimplemented capability.
-pub const PROFILE_SUPPORTED: u64 =
-    PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH | PROFILE_RENDER_ARGB | PROFILE_SHM_FD;
+pub const PROFILE_SUPPORTED: u64 = PROFILE_CORE_MODERN
+    | PROFILE_XWM_ICCCM_EWMH
+    | PROFILE_RENDER_ARGB
+    | PROFILE_RANDR_LOGICAL
+    | PROFILE_SHM_FD;
 
 /// Admission for an ABI major 2 `enabled_profiles` selection.  Reserved bits
 /// and dependency gaps refuse the whole selection; no profile is implied.
@@ -69,6 +72,17 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
         ] {
             if !descriptor.is_complete() {
                 return Err(ProfileError::Unavailable("render_argb"));
+            }
+            selected.push(descriptor);
+        }
+    }
+    if profiles & PROFILE_RANDR_LOGICAL != 0 {
+        for descriptor in [
+            crate::registry::randr_logical_extension(),
+            crate::registry::xinerama_extension(),
+        ] {
+            if !descriptor.is_complete() {
+                return Err(ProfileError::Unavailable("randr_logical"));
             }
             selected.push(descriptor);
         }
@@ -381,6 +395,7 @@ mod tests {
             Err(ProfileError::UnknownBits(1 << 31))
         );
         assert!(admit_profiles(PROFILE_RENDER_ARGB).is_ok());
+        assert!(admit_profiles(PROFILE_RANDR_LOGICAL).is_ok());
         assert!(admit_profiles(PROFILE_SHM_FD).is_ok());
         assert_eq!(
             admit_profiles(PROFILE_PRESENT_SOFTWARE),

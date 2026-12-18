@@ -150,6 +150,10 @@ pub enum V2Event {
         window_generation: u64,
     },
     Frame(SoftwareFrame),
+    /// X06 tag 3: candidate display configuration awaiting the host decision.
+    DisplayConfigRequest(crate::display::DisplayConfigRequestEvent),
+    /// X06 tag 4: committed logical topology snapshot.
+    TopologyChanged(crate::display::TopologyChangedEvent),
 }
 
 /// What a window-tree request needs from the v2 event queue before it runs
@@ -249,8 +253,8 @@ pub struct WmState {
     /// identity is ranked by the order the host last saw, not by a cache
     /// (C-V2-LIFECYCLE ordering).
     pub pre_stack: Option<Vec<u32>>,
-    next_request_id: u64,
-    next_event_sequence: u64,
+    pub(crate) next_request_id: u64,
+    pub(crate) next_event_sequence: u64,
     pending: BTreeMap<u64, PendingRequest>,
     retired: BTreeMap<u64, RetiredRequest>,
     pub(crate) window_states: BTreeMap<u32, WindowPolicyState>,
@@ -1146,6 +1150,13 @@ impl Server {
     /// returns (C-X04-FRAME).
     pub fn pop_v2_event(&mut self) -> Option<QueuedV2Event> {
         let event = self.wm.events.pop_front()?;
+        if let V2Event::DisplayConfigRequest(request) = &event.event {
+            if let Some(pending) = self.display.pending.as_mut() {
+                if pending.request_id == request.request_id {
+                    pending.delivered = true;
+                }
+            }
+        }
         // Delivery state first: a dequeued `UPSERT` is what makes the
         // generation's frames admissible (C-X04-FRAME).
         match &event.event {
