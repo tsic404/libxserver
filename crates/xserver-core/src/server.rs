@@ -1711,6 +1711,10 @@ impl Server {
             return;
         };
         let minor = frame[1] as u16;
+        if !extension.descriptor.request_minors.contains(&frame[1]) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
+            return;
+        }
         match extension.descriptor.kind {
             ExtensionKind::TestEcho32 if minor == 1 => match decode_echo32_request(order, frame) {
                 Ok(request) => {
