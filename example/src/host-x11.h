@@ -31,6 +31,10 @@ typedef bool (*host_x11_pump_fn)(void *context);
  * stream and returns NULL. */
 struct host_x11 *host_x11_open(int fd, const uint8_t *cookie, size_t cookie_len,
                                host_x11_pump_fn pump, void *pump_context);
+/* Speak X11 on an XWM-role stream adopted with XSV_CLIENT_XWM.  The role
+ * connection completes standard Setup with empty auth name and data (X02). */
+struct host_x11 *host_x11_open_empty_auth(int fd, host_x11_pump_fn pump,
+                                          void *pump_context);
 void host_x11_close(struct host_x11 *x11);
 
 bool host_x11_is_broken(const struct host_x11 *x11);

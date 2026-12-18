@@ -20,7 +20,13 @@ that only links `-lxserver`.
 - Owns a Unix listening socket and adopts connected X11 clients with
   `xsv_adopt_client` (the default ABI v1 host).  With `--profiles` it creates
   an ABI major 2 instance through `xsv_create_v2`, adopts with
-  `xsv_adopt_client_v2` and polls the v2 event stream.
+  `xsv_adopt_client_v2` and polls the v2 event stream.  With
+  `xwm_icccm_ewmh` its host connection is a real `XSV_CLIENT_XWM` role client
+  (empty-auth Setup) that owns `WM_S0`, `_NET_WM_CM_S0`, the seven protected
+  root properties and root `SubstructureRedirect`; the v2 pump accepts every
+  delivered `WINDOW_REQUEST` through `xsv_resolve_window_v2`, parking a
+  `XSV_V2_LIMIT` decision until the queue drains and retrying it with the
+  original request ID.
 - Polls the borrowed `xsv_poll_fd()` descriptor together with the Wayland event
   loop (never reads or closes it), dispatches a bounded budget and drains the
   versioned events.
@@ -52,11 +58,15 @@ surface is retired, which is what TC-35 exercises.
 
 ## Build
 
-The library must already be built (`cargo build -p xserver-abi`). Then:
+The library must already be built (`cargo build -p xserver-abi`), or the
+`xserver-abi` package must be installed. Then:
 
 ```sh
 make -C example check-deps
 make -C example
+# or build/link against the installed package paths:
+make -C example clean all \
+    XSV_INCLUDE=/usr/include/libxserver XSV_LIB=/usr/lib
 ```
 
 `check-deps` requires exactly `wlroots-0.20` **0.20.2** and the pkg-config
@@ -78,14 +88,19 @@ comma-separated list of `xc-misc`, `shape`, `render`, `xfixes-damage`, `present`
 UAT carriers use it to run the same library with different extension sets.
 
 `--profiles` selects the ABI major 2 host instead of v1.  The example hosts
-`core_modern`, `render_argb` and `shm_fd` (for example
-`--profiles=core_modern,render_argb`; the GPU profiles and the role-XWM profile
-are refused because this host has no device or policy loop for them).  The v2
-event trace uses `"abi":2` records: `upsert` carries Surface ID, generation,
-XID and geometry; `frame_v2` carries Surface ID, generation, XID,
-`frame_sequence`, format, dimensions, stride, damage and the token.  The
-default v1 path (`--extensions`, no `--profiles`) is unchanged, and the two
-ABI versions never share events or leases.
+`core_modern`, `xwm_icccm_ewmh`, `render_argb` and `shm_fd` (for example
+`--profiles=core_modern,xwm_icccm_ewmh` or
+`--profiles=core_modern,render_argb`; the GPU profiles are refused because this
+host has no device for them).  `--max-pending-events` and `--max-windows` set
+the v2 instance quotas and default to 128 and 64, matching previous carriers;
+when `max_windows` is below 3 the host skips its one-window XSettings client
+so small quotas stay available to X11 clients.  The v2 event trace uses
+`"abi":2` records: `upsert` carries Surface ID, generation, XID and geometry;
+`frame_v2` carries Surface ID, generation, XID, `frame_sequence`, format,
+dimensions, stride, damage and the token; `window_request` and
+`window_decision` carry the policy request ID, window identity, geometry and
+decision status.  The default v1 path (`--extensions`, no `--profiles`) is
+unchanged, and the two ABI versions never share events or leases.
 
 `--x11-above-native` is a UAT stacking policy: an X top-level mapping raises
 the X tree above native toplevels, so a native window can sit behind an X
@@ -102,6 +117,8 @@ protocol).
 | --- | --- |
 | `native-app` | real Wayland client: xdg-shell toplevel, wl_shm buffer, focus/key log; `--width/--height/--color` for a flat-colour UAT surface and `--move-on-press` to request an interactive move |
 | `x11-app` | real X11 client speaking the declared subset directly over the socket: windows, override-redirect popup, event masks, focus, pointer grab; `--argb-view 1\|2` (with optional `--argb-second X,Y,W,H`) opens depth-32 ARGB Window Visual top-levels (`--profiles=core_modern,render_argb`) |
+| `batch-map-client` | independent X11 client for the batch-map UAT: one authenticated connection, two distinguishable managed top-levels A/B, a single `MapSubwindows(root)` write, then waits for both `MapNotify` events before querying tree, geometry and attributes; `--allow-other-children` keeps the relative A-below-B stack check for the retry-backfill UAT |
+| `batch-map-client --oversized-configure` | limit-settlement mode: sends ConfigureWindow(A, 65535x65535) and MapWindow(B) in one write, then asserts ConfigureNotify(A) keeps the old geometry, MapNotify(B) arrives, and both windows remain queryable |
 | `ppm-check` | asserts one pixel in a captured frame |
 | `uat/clients/gtk-probe.c` | real GTK3 client on the X11 backend, built on demand: reports map, draw, focus and key events |
 | `uat/clients/cairo-probe.c` | real Xlib + cairo client, built on demand: paints the G12 scene through RENDER/SHM or the core fallback |
@@ -132,10 +149,22 @@ drives real clients and asserts the observable evidence:
 | `cairo-render-and-core-fallback.sh` | cairo RENDER/SHM comparison and the packed core fallback |
 | `transparency-live-composition.sh` | X04 U: ABI v2 host with `render_argb`; blue native background, two transparency views, native cover moved aside (plus invalid/stale move probes and an unmap cancel), host resize, close and same-geometry replacement, public v2 `FRAME`/Surface trace |
 | `transparency-multi-window-exit.sh` | X04 U / `TC-V2-LIFECYCLE`: one X11 connection opens two transparent top-levels, exits normally, both full footprints restored without restarting the host, replacement window shows only its own content |
+| `window-request-batch-mapping.sh` | X02 batch mapping U: `core_modern,xwm_icccm_ewmh`, N=1 W=2, role-XWM ownership; one client `MapSubwindows(root)` delivers two ordered requests, exercises `XSV_V2_LIMIT` retry with the same request ID, accepts both, emits both `UPSERT`, and queries both windows |
+| `window-request-limit-settlement.sh` | drained `XSV_V2_LIMIT` retry settles the oversized ConfigureWindow(A) as `REJECT` with the same request ID, then accepts and `UPSERT`s the following MapWindow(B); A stays unmapped, B is viewable, connection stays open |
+| `host-roundtrip-policy-overlap.sh` | shared XWM connection regression: while a host focus round trip awaits its reply, another client's `MapWindow` policy event arrives; event draining is deferred during the round trip, both replies are consumed, the new window is accepted, and the same connection still focuses it later |
+| `window-request-retry-backfill.sh` | retry-readback backfill: N=1 W=4 with an already-mapped C connection; C closes during the pending head's `window_pre_state` readback pump, `DESTROY(C)` is drained before the FIFO retry so A and B are accepted in request order and both `UPSERT` |
 
-The transparency carriers compare whole captured footprints with
-`uat/check-transparency-frame.py` and tie the client XIDs, generations and event
-order to the public trace with `uat/check-transparency-trace.py`.
+The batch-map carrier checks its host trace and client log with
+`uat/check-batch-map.py`; its evidence stays under
+`example/build/xwm-batch-mapping/`.  The limit-settlement carrier checks the
+ordered `LIMIT` -> `REJECT` settlement and the following `MapWindow` with
+`uat/check-limit-settlement.py`; its evidence stays under
+`example/build/xwm-limit-settlement/`.  The host-roundtrip carrier checks the
+overlap window and shared-connection reuse with `uat/check-host-roundtrip.py`;
+its evidence stays under `example/build/host-roundtrip-policy-overlap/`.  The
+retry-backfill carrier checks the readback/drain ordering with
+`uat/check-request-retry-backfill.py`; its evidence stays under
+`example/build/xwm-retry-backfill/`.  The transparency carriers compare whole
 
 The G9/G11/G12 carriers route the unmodified Xlib clients through
 `uat/xwire.py`, which records both directions of every connection.  The wire
@@ -149,6 +178,10 @@ tests/acceptance/xrandr-screen-inspection/run.sh
 tests/acceptance/run-uat.sh
 example/uat/transparency-live-composition.sh
 example/uat/transparency-multi-window-exit.sh
+example/uat/window-request-batch-mapping.sh
+example/uat/window-request-limit-settlement.sh
+example/uat/host-roundtrip-policy-overlap.sh
+example/uat/window-request-retry-backfill.sh
 ```
 
 
