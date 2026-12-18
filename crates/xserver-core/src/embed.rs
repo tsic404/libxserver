@@ -817,7 +817,7 @@ impl Server {
         // Readiness is renewed while work can still advance: committed events,
         // a batch remainder or a released connection (C-V2-LIFECYCLE).
         if self.has_runnable_work()
-            || self.abi_major == 2 && (!self.wm.events.is_empty() || self.lifecycle_work_pending())
+            || self.abi_major == 2 && (!self.wm.events.is_empty() || self.event_work_pending())
         {
             if let Some(poll) = self.poll.as_mut() {
                 let _ = poll.arm();
@@ -841,8 +841,12 @@ impl Server {
         // (C-V2-LIFECYCLE).
         let queue_full = self.abi_major == 1 && self.host.events_full();
         let admit_requests = !queue_full;
-        // A held-back disconnect commits its X01 cleanup as soon as the
-        // lifecycle budget admits another transaction (C-V2-LIFECYCLE).
+        // A paused connection that closed cancels its buffered work before a
+        // queue slot makes it runnable; a held-back disconnect commits its
+        // cleanup once the lifecycle budget admits another transaction.
+        if self.abi_major == 2 && self.prune_paused_disconnected() {
+            return true;
+        }
         if self.abi_major == 2 && self.lifecycle_admission_open() {
             if let Some(id) = ids.iter().copied().find(|id| {
                 self.clients
@@ -854,9 +858,22 @@ impl Server {
             }
         }
         if admit_requests {
-            for id in &ids {
-                if self.client_available_for_work(*id) && self.process_one(*id) {
-                    return true;
+            let mut ordered = ids.clone();
+            ordered.sort_by_key(|id| {
+                !self
+                    .clients
+                    .get(id)
+                    .is_some_and(|client| client.resumed_priority)
+            });
+            for id in ordered {
+                if self.client_available_for_work(id) {
+                    let progressed = self.process_one(id);
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        client.resumed_priority = false;
+                    }
+                    if progressed {
+                        return true;
+                    }
                 }
             }
         }
@@ -899,7 +916,11 @@ impl Server {
     /// without waiting for new writes or a returned lease (C-V2-LIFECYCLE).
     pub(crate) fn resume_lifecycle_work(&mut self) {
         if self.lifecycle_admission_open() {
+            self.prune_paused_disconnected();
             for client in self.clients.values_mut() {
+                if client.paused {
+                    client.resumed_priority = true;
+                }
                 client.paused = false;
             }
         }
@@ -908,7 +929,7 @@ impl Server {
         }
         self.sync_output_interest();
         let runnable = self.has_runnable_work()
-            || self.abi_major == 2 && (!self.wm.events.is_empty() || self.lifecycle_work_pending());
+            || self.abi_major == 2 && (!self.wm.events.is_empty() || self.event_work_pending());
         if runnable {
             if let Some(poll) = self.poll.as_mut() {
                 let _ = poll.arm();
@@ -951,7 +972,7 @@ impl Server {
         {
             return true;
         }
-        if !self.wm.events.is_empty() || !self.wm.backlog.is_empty() {
+        if !self.wm.events.is_empty() || self.event_work_pending() {
             return true;
         }
         if self.abi_major == 2 {

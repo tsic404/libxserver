@@ -158,11 +158,11 @@ pub enum V2Event {
 pub(crate) enum LifecycleRoom {
     /// No lifecycle notification and no queue room.
     None,
-    /// `slots` host policy events (`WINDOW_REQUEST`) push straight into the
-    /// queue and need that many genuinely empty slots; their affected frames
-    /// stay valid until the host decides.  `lifecycle` marks that the same
-    /// request also commits lifecycle notifications in a transaction.
-    Policy { slots: usize, lifecycle: bool },
+    /// A transaction contains policy events (`WINDOW_REQUEST`).  Admission
+    /// needs one genuinely empty queue slot and no waiting remainder from a
+    /// previous batch of either kind; `lifecycle` marks that the same request
+    /// also commits lifecycle notifications.
+    Policy { lifecycle: bool },
     /// Lifecycle notifications commit; queued frames of the notified Surfaces
     /// are dropped by that commit and count as room.
     Lifecycle,
@@ -204,6 +204,25 @@ struct RetiredRequest {
     stale: bool,
 }
 
+/// One staged policy request, committed with the transaction that issued it.
+#[derive(Clone, Copy, Debug)]
+struct PendingPolicy {
+    client: ClientId,
+    sequence: u16,
+    xid: u32,
+    request_kind: u32,
+    requested_state: u32,
+    state_mask: u32,
+    geometry: (i32, i32, u32, u32),
+}
+
+/// Notifications and policy requests collected while one X11 request commits.
+#[derive(Default)]
+struct PendingTransaction {
+    lifecycle: Vec<PendingLifecycle>,
+    policy: Vec<PendingPolicy>,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WindowPolicyState {
     pub(crate) state: u32,
@@ -219,8 +238,13 @@ pub struct WmState {
     /// notifications the queue had no room for (C-V2-LIFECYCLE `S`).  At most
     /// one batch waits here, which bounds it by `2 * max_windows`.
     pub backlog: VecDeque<QueuedV2Event>,
-    /// Notifications collected while one X11 transaction is committing.
-    pub transaction: Option<Vec<PendingLifecycle>>,
+    /// Policy requests the last committed transaction could not enqueue
+    /// (C-V2-WINDOW-REQUEST `P`).  They precede `backlog` in delivery order and
+    /// are bounded by `max_windows - 1`.
+    pub policy_backlog: VecDeque<QueuedV2Event>,
+    /// Notifications and policy requests collected while one X11 transaction
+    /// commits.
+    pub transaction: Option<PendingTransaction>,
     /// Root stacking order captured when the transaction opened: a retired
     /// identity is ranked by the order the host last saw, not by a cache
     /// (C-V2-LIFECYCLE ordering).
@@ -241,6 +265,7 @@ impl WmState {
             xwm: None,
             events: VecDeque::new(),
             backlog: VecDeque::new(),
+            policy_backlog: VecDeque::new(),
             transaction: None,
             pre_stack: None,
             next_request_id: 1,
@@ -345,7 +370,8 @@ impl Server {
         };
         let entry = self.lifecycle_entry(surface, event);
         match self.wm.transaction.as_mut() {
-            Some(pending) => {
+            Some(transaction) => {
+                let pending = &mut transaction.lifecycle;
                 match pending.iter_mut().find(|queued| queued.surface == surface) {
                     Some(slot) => *slot = entry,
                     None => pending.push(entry),
@@ -399,7 +425,9 @@ impl Server {
             monotonic_ns,
             event: entry.event,
         };
-        if self.wm.events.len() < self.host.limits.max_pending_events && self.wm.backlog.is_empty()
+        if self.wm.events.len() < self.host.limits.max_pending_events
+            && self.wm.backlog.is_empty()
+            && self.wm.policy_backlog.is_empty()
         {
             self.wm.events.push_back(queued);
         } else {
@@ -417,6 +445,11 @@ impl Server {
     /// `S`: the committed batch remainder waiting for queue room.
     pub(crate) fn backlog_events(&self) -> usize {
         self.wm.backlog.len()
+    }
+
+    /// `P`: the policy-request remainder of the last committed batch.
+    pub(crate) fn policy_backlog_events(&self) -> usize {
+        self.wm.policy_backlog.len()
     }
 
     /// Opcodes that commit window-tree state and therefore produce lifecycle
@@ -699,10 +732,7 @@ impl Server {
                     return LifecycleRoom::None;
                 }
                 if self.managed_window(xid) && !self.is_xwm_client(id) {
-                    LifecycleRoom::Policy {
-                        slots: 1,
-                        lifecycle: false,
-                    }
+                    LifecycleRoom::Policy { lifecycle: false }
                 } else {
                     LifecycleRoom::Lifecycle
                 }
@@ -739,7 +769,6 @@ impl Server {
                 }
                 if policy_slots > 0 {
                     LifecycleRoom::Policy {
-                        slots: policy_slots,
                         lifecycle: has_lifecycle,
                     }
                 } else if has_lifecycle {
@@ -819,10 +848,7 @@ impl Server {
                     && self.managed_window(request.window)
                     && !self.is_xwm_client(id)
                 {
-                    return LifecycleRoom::Policy {
-                        slots: 1,
-                        lifecycle: false,
-                    };
+                    return LifecycleRoom::Policy { lifecycle: false };
                 }
                 if !window.mapped || window.parent != self.root || window.input_only {
                     return LifecycleRoom::None;
@@ -903,7 +929,10 @@ impl Server {
     /// those identities are freed by the commit itself, so they count as room;
     /// a frame of any other Surface does not.
     pub(crate) fn lifecycle_admission_open_for(&self, affected: &[u64]) -> bool {
-        if !self.wm.backlog.is_empty() || self.wm.transaction.is_some() {
+        if !self.wm.backlog.is_empty()
+            || !self.wm.policy_backlog.is_empty()
+            || self.wm.transaction.is_some()
+        {
             return false;
         }
         let freed = self.queued_frames_for(affected);
@@ -911,19 +940,26 @@ impl Server {
     }
 
     /// Whether the host queue admits this request's room kind.  Policy events
-    /// need genuinely empty queue slots because their affected frames stay
+    /// need one genuinely empty queue slot because their affected frames stay
     /// valid; a lifecycle commit may count the affected frames it drops itself.
+    /// Both kinds wait while any previous batch remainder is pending.
     pub(crate) fn lifecycle_room_open(&self, room: LifecycleRoom, affected: &[u64]) -> bool {
         match room {
             LifecycleRoom::None => true,
-            LifecycleRoom::Policy { slots, .. } => {
-                if !self.wm.backlog.is_empty() || self.wm.transaction.is_some() {
-                    return false;
-                }
-                self.wm.events.len().saturating_add(slots) <= self.host.limits.max_pending_events
-            }
+            LifecycleRoom::Policy { .. } => self.lifecycle_admission_open(),
             LifecycleRoom::Lifecycle => self.lifecycle_admission_open_for(affected),
         }
+    }
+
+    /// Open one transaction after admission has already accepted the request.
+    pub(crate) fn open_transaction(&mut self) {
+        self.wm.transaction = Some(PendingTransaction::default());
+        // The pre-commit stacking order is what a retired identity is ordered
+        // by, so it is captured before the request rewrites the tree.
+        self.wm.pre_stack = self
+            .windows
+            .get(&self.root)
+            .map(|window| window.children.clone());
     }
 
     /// Open one window-tree transaction.  The caller validates the request
@@ -933,13 +969,7 @@ impl Server {
         if !self.lifecycle_admission_open_for(affected) {
             return false;
         }
-        self.wm.transaction = Some(Vec::new());
-        // The pre-commit stacking order is what a retired identity is ordered
-        // by, so it is captured before the request rewrites the tree.
-        self.wm.pre_stack = self
-            .windows
-            .get(&self.root)
-            .map(|window| window.children.clone());
+        self.open_transaction();
         true
     }
 
@@ -949,22 +979,80 @@ impl Server {
         self.wm.pre_stack = None;
     }
 
-    /// Commit the collected notifications atomically: drop the frames they
-    /// invalidate, fill the queue in batch order, keep the remainder as this
-    /// transaction's backlog, then repaint what is visible again.
+    /// Commit collected policy requests and notifications atomically: drop the
+    /// frames the notifications invalidate, fill the queue with policy events
+    /// first, keep their remainder in `P`, then queue lifecycle notifications
+    /// with their remainder in `S`, and repaint what is visible again.
     pub(crate) fn commit_lifecycle_transaction(&mut self) {
-        let Some(mut pending) = self.wm.transaction.take() else {
+        let Some(PendingTransaction {
+            mut lifecycle,
+            policy,
+        }) = self.wm.transaction.take()
+        else {
             return;
         };
         let _ = self.wm.pre_stack.take();
-        pending.sort_by_key(|entry| (entry.rank, entry.stacking, entry.xid));
+        lifecycle.sort_by_key(|entry| (entry.rank, entry.stacking, entry.xid));
+        let mut policy_events = Vec::with_capacity(policy.len());
+        for staged in policy {
+            let Some(window) = self.windows.get(&staged.xid) else {
+                continue;
+            };
+            let request_id = self.wm.next_request_id;
+            self.wm.next_request_id = request_id + 1;
+            let request = WindowRequest {
+                request_kind: staged.request_kind,
+                requested_state: staged.requested_state,
+                state_mask: staged.state_mask,
+                instance_generation: self.wm.instance_generation,
+                request_id,
+                window_generation: window.identity,
+                expected_state_version: self
+                    .wm
+                    .window_states
+                    .get(&staged.xid)
+                    .map(|state| state.state_version)
+                    .unwrap_or(0),
+                xid: staged.xid,
+                x: staged.geometry.0,
+                y: staged.geometry.1,
+                width: staged.geometry.2,
+                height: staged.geometry.3,
+            };
+            self.wm.pending.insert(
+                request_id,
+                PendingRequest {
+                    request: request.clone(),
+                    client: staged.client,
+                    sequence: staged.sequence,
+                },
+            );
+            let sequence = self.wm.next_event_sequence;
+            self.wm.next_event_sequence = sequence.wrapping_add(1);
+            policy_events.push(QueuedV2Event {
+                sequence,
+                monotonic_ns: self.wm.now_ns(),
+                event: V2Event::WindowRequest(request),
+            });
+        }
         // A queued snapshot of an affected identity no longer matches its new
         // notification, so no affected frame is delivered; freeing all of them
-        // first is what gives the whole batch its room.
-        for entry in &pending {
+        // first is what gives the lifecycle notifications their room.
+        for entry in &lifecycle {
             self.drop_queued_frames(entry.surface);
         }
-        for entry in pending {
+        let max = self.host.limits.max_pending_events;
+        for event in policy_events {
+            if self.wm.events.len() < max
+                && self.wm.policy_backlog.is_empty()
+                && self.wm.backlog.is_empty()
+            {
+                self.wm.events.push_back(event);
+            } else {
+                self.wm.policy_backlog.push_back(event);
+            }
+        }
+        for entry in lifecycle {
             self.commit_lifecycle(entry);
         }
         if self.abi_major == 2 {
@@ -988,18 +1076,30 @@ impl Server {
         }
     }
 
-    /// Backfill the queue from the committed backlog, in order and ahead of any
-    /// new event, leaving the queued events in place (C-V2-LIFECYCLE dequeue).
-    pub(crate) fn flush_lifecycle_backlog(&mut self) {
+    /// Backfill the queue from the committed remainders, in order and ahead of
+    /// any new event: policy requests (`P`) precede lifecycle notifications
+    /// (`S`) because that is their commit order (C-V2-WINDOW-REQUEST).
+    pub(crate) fn flush_backlogs(&mut self) {
         while self.wm.events.len() < self.host.limits.max_pending_events {
-            let Some(next) = self.wm.backlog.pop_front() else {
+            let next = self
+                .wm
+                .policy_backlog
+                .pop_front()
+                .or_else(|| self.wm.backlog.pop_front());
+            let Some(next) = next else {
                 break;
             };
             self.wm.events.push_back(next);
         }
     }
 
-    /// Whether the backend still owes the host committed notifications.
+    /// Whether the backend still owes the host committed notifications or
+    /// policy requests.
+    pub(crate) fn event_work_pending(&self) -> bool {
+        !self.wm.backlog.is_empty() || !self.wm.policy_backlog.is_empty()
+    }
+
+    /// Whether the backend still owes committed lifecycle notifications.
     pub(crate) fn lifecycle_work_pending(&self) -> bool {
         !self.wm.backlog.is_empty()
     }
@@ -1031,11 +1131,13 @@ impl Server {
     /// `XSV_FATAL` termination may do this (C-19, C-V2-LIFECYCLE termination).
     pub(crate) fn clear_pending_lifecycle(&mut self) {
         self.wm.backlog.clear();
+        self.wm.policy_backlog.clear();
         self.wm.transaction = None;
+        self.wm.pre_stack = None;
     }
 
     pub fn peek_v2_event(&mut self) -> Option<QueuedV2Event> {
-        self.flush_lifecycle_backlog();
+        self.flush_backlogs();
         self.wm.events.front().cloned()
     }
 
@@ -1073,7 +1175,7 @@ impl Server {
             // goes to that work first: a retried frame would take it back and
             // starve the committed batch.
             let waiting = self.lifecycle_work_waiting();
-            self.flush_lifecycle_backlog();
+            self.flush_backlogs();
             self.resume_lifecycle_work();
             if !waiting {
                 self.retry_pending_frames();
@@ -1091,8 +1193,8 @@ impl Server {
         Some(event)
     }
 
-    /// Enqueue one policy request for a managed window.  Returns the request
-    /// id, or `None` when the v2 event queue is full.
+    /// Enqueue an EWMH policy request immediately.  Map and configure policy
+    /// requests are staged by `stage_window_request` instead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn queue_window_request(
         &mut self,
@@ -1140,6 +1242,36 @@ impl Server {
         Some(request_id)
     }
 
+    /// Stage one map/configure policy request for the open transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_window_request(
+        &mut self,
+        client: ClientId,
+        sequence: u16,
+        xid: u32,
+        request_kind: u32,
+        requested_state: u32,
+        state_mask: u32,
+        geometry: (i32, i32, u32, u32),
+    ) -> bool {
+        if !self.windows.contains_key(&xid) {
+            return false;
+        }
+        let Some(transaction) = self.wm.transaction.as_mut() else {
+            return false;
+        };
+        transaction.policy.push(PendingPolicy {
+            client,
+            sequence,
+            xid,
+            request_kind,
+            requested_state,
+            state_mask,
+            geometry,
+        });
+        true
+    }
+
     /// Current requested geometry of a managed window in root pixels.
     pub(crate) fn window_root_geometry(&self, xid: u32) -> Option<(i32, i32, u32, u32)> {
         let window = self.windows.get(&xid)?;
@@ -1152,7 +1284,10 @@ impl Server {
         ))
     }
 
-    /// Defer an ordinary application `MapWindow` on a managed window.
+    /// Defer an ordinary application `MapWindow` on a managed window.  ABI v2
+    /// stages the request in the open transaction; ABI v1 and a call outside
+    /// one keep the original direct-queue semantics, where a full queue is a
+    /// `BadAlloc`.
     pub(crate) fn defer_map_window(
         &mut self,
         id: ClientId,
@@ -1163,6 +1298,17 @@ impl Server {
             return None;
         }
         let geometry = self.window_root_geometry(xid)?;
+        if self.wm.transaction.is_some() {
+            return Some(self.stage_window_request(
+                id,
+                sequence,
+                xid,
+                REQUEST_KIND_MAP,
+                0,
+                0,
+                geometry,
+            ));
+        }
         Some(
             self.queue_window_request(id, sequence, xid, REQUEST_KIND_MAP, 0, 0, geometry)
                 .is_some(),
@@ -1170,8 +1316,9 @@ impl Server {
     }
 
     /// Defer an ordinary application `ConfigureWindow` that changes managed
-    /// geometry.  Returns `Some(true)` when the request was queued, `Some(false)`
-    /// when the queue is full (answer `BadAlloc`), `None` to commit directly.
+    /// geometry.  `Some(true)` means the request was staged, `Some(false)` means
+    /// the queue was full and the caller must answer `BadAlloc`, `None` commits
+    /// directly.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn defer_configure_window(
         &mut self,
@@ -1182,6 +1329,17 @@ impl Server {
     ) -> Option<bool> {
         if !self.managed_window(xid) || self.is_xwm_client(id) {
             return None;
+        }
+        if self.wm.transaction.is_some() {
+            return Some(self.stage_window_request(
+                id,
+                sequence,
+                xid,
+                REQUEST_KIND_CONFIGURE,
+                0,
+                0,
+                geometry,
+            ));
         }
         Some(
             self.queue_window_request(id, sequence, xid, REQUEST_KIND_CONFIGURE, 0, 0, geometry)
@@ -1444,6 +1602,44 @@ impl Server {
         self.set_focus(crate::input::FocusTarget::Window(xid));
     }
 
+    /// Cancel one connection's unsettled policy requests immediately.  Queued
+    /// records stay in `Q` and are still delivered; only the unqueued `P`
+    /// remainder is dropped, and every original id resolves stale
+    /// (C-V2-WINDOW-REQUEST cancellation).
+    pub(crate) fn cancel_client_policy_requests(&mut self, id: ClientId) {
+        let ids: Vec<u64> = self
+            .wm
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.client == id)
+            .map(|(id, _)| *id)
+            .collect();
+        self.cancel_pending_requests(&ids);
+    }
+
+    fn cancel_pending_requests(&mut self, ids: &[u64]) {
+        for &id in ids {
+            if let Some(pending) = self.wm.pending.remove(&id) {
+                self.wm.retired.insert(
+                    id,
+                    RetiredRequest {
+                        instance_generation: self.wm.instance_generation,
+                        xid: pending.request.xid,
+                        window_generation: pending.request.window_generation,
+                        stale: true,
+                    },
+                );
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        self.wm.policy_backlog.retain(|queued| match &queued.event {
+            V2Event::WindowRequest(request) => !ids.contains(&request.request_id),
+            _ => true,
+        });
+    }
+
     /// Cancel pending requests for a window that was destroyed (or recreated).
     pub(crate) fn cancel_requests_for_window(&mut self, xid: u32) {
         let ids: Vec<u64> = self
@@ -1453,19 +1649,7 @@ impl Server {
             .filter(|(_, pending)| pending.request.xid == xid)
             .map(|(id, _)| *id)
             .collect();
-        for id in ids {
-            if let Some(pending) = self.wm.pending.remove(&id) {
-                self.wm.retired.insert(
-                    id,
-                    RetiredRequest {
-                        instance_generation: self.wm.instance_generation,
-                        xid,
-                        window_generation: pending.request.window_generation,
-                        stale: true,
-                    },
-                );
-            }
-        }
+        self.cancel_pending_requests(&ids);
         self.wm.window_states.remove(&xid);
     }
 
@@ -1478,26 +1662,7 @@ impl Server {
             // the XWM; a new XWM starts from the live compositor tree (X02).
             self.release_xwm_root_state();
         }
-        let ids: Vec<u64> = self
-            .wm
-            .pending
-            .iter()
-            .filter(|(_, pending)| pending.client == id)
-            .map(|(id, _)| *id)
-            .collect();
-        for request_id in ids {
-            if let Some(pending) = self.wm.pending.remove(&request_id) {
-                self.wm.retired.insert(
-                    request_id,
-                    RetiredRequest {
-                        instance_generation: self.wm.instance_generation,
-                        xid: pending.request.xid,
-                        window_generation: pending.request.window_generation,
-                        stale: true,
-                    },
-                );
-            }
-        }
+        self.cancel_client_policy_requests(id);
     }
 
     /// Emit the v2 surface events and retire a destroyed window's policy state.

@@ -1891,3 +1891,872 @@ fn reparent_frame(order: Order, window: u32, parent: u32) -> Vec<u8> {
         .i16(order, 0)
         .done()
 }
+
+fn wr_create_top(
+    app: &mut App,
+    world: &mut World,
+    xid: u32,
+    override_redirect: Option<bool>,
+    input_only: bool,
+) -> Result<(), String> {
+    let root = app.root;
+    wr_create(app, world, xid, root, override_redirect, input_only)
+}
+
+fn wr_create(
+    app: &mut App,
+    world: &mut World,
+    xid: u32,
+    parent: u32,
+    override_redirect: Option<bool>,
+    input_only: bool,
+) -> Result<(), String> {
+    let mut attributes = WindowAttributes::default();
+    attributes.override_redirect = override_redirect;
+    app.request(
+        world,
+        &core_wire::create_window(
+            Order::Le,
+            xid,
+            parent,
+            0,
+            0,
+            8,
+            8,
+            0,
+            if input_only { 2 } else { 1 },
+            &attributes,
+        ),
+    )
+    .map_err(|e| format!("create {xid:#x}: {e}"))
+}
+
+fn wr_configure_geometry(
+    order: Order,
+    window: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    Raw::new()
+        .u8(12)
+        .u8(0)
+        .u16(order, 7)
+        .u32(order, window)
+        .u16(order, 0x000f)
+        .pad(2)
+        .u32(order, u32::from(x as u16))
+        .u32(order, u32::from(y as u16))
+        .u32(order, u32::from(width))
+        .u32(order, u32::from(height))
+        .done()
+}
+
+fn wr_map_state(app: &mut App, world: &mut World, window: u32) -> Result<u8, String> {
+    let reply = app.reply(world, &core_wire::get_window_attributes(Order::Le, window))?;
+    Ok(core_wire::parse_window_attributes(Order::Le, &reply).map_state)
+}
+
+fn wr_window_request(world: &World) -> Result<xserver::XsvWindowRequestV2, String> {
+    let event = world.event(size_of::<XsvEventV2>())?;
+    if event.header.tag != TAG_WINDOW_REQUEST {
+        return Err(format!(
+            "expected WINDOW_REQUEST, got tag {}",
+            event.header.tag
+        ));
+    }
+    Ok(unsafe { event.payload.window_request })
+}
+
+fn wr_resolve(
+    world: &World,
+    request: xserver::XsvWindowRequestV2,
+    decision: u32,
+    width: u32,
+    height: u32,
+) -> u32 {
+    let result = XsvWindowResultV2 {
+        size: size_of::<XsvWindowResultV2>() as u32,
+        abi_version: 2,
+        decision,
+        state_mask: 0,
+        instance_generation: request.instance_generation,
+        request_id: request.request_id,
+        window_generation: request.window_generation,
+        xid: request.xid,
+        x: request.x,
+        y: request.y,
+        width,
+        height,
+        state: 0,
+        focus: 0,
+        reserved: 0,
+    };
+    xsv_resolve_window_v2(world.instance, &result)
+}
+
+fn wr_drain_all(world: &mut World) -> Result<Vec<XsvEventV2>, String> {
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let mut got = false;
+        loop {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code != OK {
+                break;
+            }
+            got = true;
+            match event.header.tag {
+                TAG_FRAME => world.settle(&event)?,
+                TAG_BUFFER => return Err("the software path delivered a BUFFER event".into()),
+                _ => out.push(event),
+            }
+        }
+        if !got {
+            return Ok(out);
+        }
+        world.pump();
+    }
+    Err("events did not drain".into())
+}
+
+fn wr_map_managed(app: &mut App, world: &mut World, window: u32) -> Result<(), String> {
+    app.pump_send(world, &core_wire::map_window(Order::Le, window));
+    let request = wr_window_request(world)?;
+    if request.xid != window || request.request_kind != 1 {
+        return Err(format!(
+            "map request for {window:#x} became kind {} xid {:#x}",
+            request.request_kind, request.xid
+        ));
+    }
+    if wr_resolve(world, request, 1, request.width, request.height) != OK {
+        return Err("mapping the managed window was rejected".into());
+    }
+    world.pump();
+    let _ = wr_drain_all(world)?;
+    Ok(())
+}
+
+/// Leave one unread `FRAME` of `window` at the queue head.
+fn wr_queue_frame(app: &mut App, world: &mut World, window: u32) -> Result<(), String> {
+    app.pump_send(world, &configure_size(Order::Le, window, 16, 16));
+    let request = wr_window_request(world)?;
+    if request.xid != window || request.request_kind != 2 {
+        return Err(format!(
+            "resize request for {window:#x} became kind {} xid {:#x}",
+            request.request_kind, request.xid
+        ));
+    }
+    if wr_resolve(world, request, 1, 16, 16) != OK {
+        return Err("resizing the managed window was rejected".into());
+    }
+    world.pump();
+    let upsert = world.event(size_of::<XsvEventV2>())?;
+    if upsert.header.tag != TAG_UPSERT || upsert.header.xid != window {
+        return Err(format!(
+            "resize opened with tag {} xid {:#x}",
+            upsert.header.tag, upsert.header.xid
+        ));
+    }
+    world.pump();
+    Ok(())
+}
+
+/// `N=1, W=2`, only unmapped managed A/B, empty queue: MapSubwindows commits
+/// Q=1 (A) and P=1 (B), keeps the P bound, and replies to the query.
+pub fn window_request__empty_queue_batch_keeps_p_bound() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 2);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let b = app.xid(0x10);
+    let a = app.xid(0x11);
+    wr_create_top(&mut app, &mut world, b, None, false)?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    let children = app.query_tree(&mut world)?;
+    if children != vec![b, a] {
+        return Err(format!(
+            "bottom-to-top children {children:?} do not put A above B"
+        ));
+    }
+    let mut batch = core_wire::map_subwindows(Order::Le, app.root);
+    batch.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    app.stream
+        .write_all(&batch)
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    if world.next(H).0 != LIMIT {
+        return Err("header-only read under Q=1/P=1 must be LIMIT".into());
+    }
+    let first = wr_window_request(&world)?;
+    if first.xid != a || first.request_kind != 1 {
+        return Err(format!(
+            "first policy event was kind {} xid {:#x}, expected map A",
+            first.request_kind, first.xid
+        ));
+    }
+    let second = wr_window_request(&world)?;
+    if second.xid != b || second.request_kind != 1 {
+        return Err(format!(
+            "second policy event was kind {} xid {:#x}, expected map B",
+            second.request_kind, second.xid
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the two-event batch did not end at AGAIN".into());
+    }
+    world.pump();
+    let reply = read_reply(&mut app.stream)?;
+    if reply[0] != 1 {
+        return Err(format!("GetInputFocus reply type {}", reply[0]));
+    }
+    if wr_map_state(&mut app, &mut world, a)? != 0 || wr_map_state(&mut app, &mut world, b)? != 0 {
+        return Err("a policy request mapped its window before the host decision".into());
+    }
+    Ok(())
+}
+
+/// `N=1, W=3`: a mapped F's unread FRAME occupies the only slot.  The batch
+/// pauses without BadAlloc, the original frame stays, and one readiness-driven
+/// dispatch after its dequeue delivers exactly the two unmapped children.
+pub fn window_request__full_queue_waits_for_a_real_slot() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 3);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let mut observer = App::adopt(&mut world);
+    let b = app.xid(0x10);
+    let a = app.xid(0x11);
+    let f = app.xid(0x12);
+    wr_create_top(&mut app, &mut world, b, None, false)?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    wr_create_top(&mut app, &mut world, f, None, false)?;
+    wr_map_managed(&mut app, &mut world, f)?;
+    wr_queue_frame(&mut app, &mut world, f)?;
+    if world.next(H).0 != LIMIT {
+        return Err("the setup did not leave F's FRAME at the queue head".into());
+    }
+    let children = app.query_tree(&mut world)?;
+    let expected: Vec<u32> = children
+        .iter()
+        .rev()
+        .copied()
+        .filter(|xid| *xid == a || *xid == b)
+        .collect();
+    if expected != vec![a, b] {
+        return Err(format!(
+            "QueryTree order {children:?} does not list A above B"
+        ));
+    }
+    let mut batch = core_wire::map_subwindows(Order::Le, app.root);
+    batch.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    app.stream
+        .write_all(&batch)
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    app.expect_silent()?;
+    if wr_map_state(&mut observer, &mut world, a)? != 0
+        || wr_map_state(&mut observer, &mut world, b)? != 0
+    {
+        return Err("the held batch mapped a child before its policy decision".into());
+    }
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != f {
+        return Err(format!(
+            "the original frame was not preserved: tag {} xid {:#x}",
+            frame.header.tag, frame.header.xid
+        ));
+    }
+    let token = unsafe { frame.payload.frame.token };
+    if !world.poll_readable() {
+        return Err("dequeuing the original frame left the readiness fd unreadable".into());
+    }
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "resume dispatch");
+    for want in [a, b] {
+        let request = wr_window_request(&world)?;
+        if request.xid != want || request.request_kind != 1 {
+            return Err(format!(
+                "recovery delivered kind {} xid {:#x}, expected map {want:#x}",
+                request.request_kind, request.xid
+            ));
+        }
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the recovered batch delivered more than A and B".into());
+    }
+    world.pump();
+    let reply = read_reply(&mut app.stream)?;
+    if reply[0] != 1 {
+        return Err(format!("GetInputFocus reply type {}", reply[0]));
+    }
+    if wr_map_state(&mut observer, &mut world, a)? != 0
+        || wr_map_state(&mut observer, &mut world, b)? != 0
+    {
+        return Err("the held batch mapped a child without a host decision".into());
+    }
+    let _ = world.buffer_done(token, 1, -1);
+    Ok(())
+}
+
+/// `N=2, W=3`: the batch commits before the first dequeue; one existing FRAME
+/// plus A fill Q and B waits in P, so the read order is frame, A, B.
+pub fn window_request__batch_commits_before_the_first_dequeue() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 2, 3);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let b = app.xid(0x10);
+    let a = app.xid(0x11);
+    let f = app.xid(0x12);
+    wr_create_top(&mut app, &mut world, b, None, false)?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    wr_create_top(&mut app, &mut world, f, None, false)?;
+    wr_map_managed(&mut app, &mut world, f)?;
+    wr_queue_frame(&mut app, &mut world, f)?;
+    let children = app.query_tree(&mut world)?;
+    let expected: Vec<u32> = children
+        .iter()
+        .rev()
+        .copied()
+        .filter(|xid| *xid == a || *xid == b)
+        .collect();
+    let mut batch = core_wire::map_subwindows(Order::Le, app.root);
+    batch.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    app.stream
+        .write_all(&batch)
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != f {
+        return Err("the first read was not F's original frame".into());
+    }
+    let token = unsafe { frame.payload.frame.token };
+    for want in expected {
+        let request = wr_window_request(&world)?;
+        if request.xid != want || request.request_kind != 1 {
+            return Err(format!(
+                "pre-dequeue batch delivered kind {} xid {:#x}, expected map {want:#x}",
+                request.request_kind, request.xid
+            ));
+        }
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the pre-dequeue batch did not stop at AGAIN".into());
+    }
+    world.pump();
+    let _ = read_reply(&mut app.stream)?;
+    let _ = world.buffer_done(token, 1, -1);
+    Ok(())
+}
+
+/// A single MapWindow or ConfigureWindow under the same full queue delivers one
+/// policy event and leaves P empty once the original frame is dequeued.
+pub fn window_request__single_requests_wait_for_policy_room() -> Result<(), String> {
+    for configure in [false, true] {
+        let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 3);
+        let _xwm = world.adopt_xwm();
+        let mut app = App::adopt(&mut world);
+        let mut observer = App::adopt(&mut world);
+        let b = app.xid(0x10);
+        let a = app.xid(0x11);
+        let f = app.xid(0x12);
+        wr_create_top(&mut app, &mut world, b, None, false)?;
+        wr_create_top(&mut app, &mut world, a, None, false)?;
+        wr_create_top(&mut app, &mut world, f, None, false)?;
+        wr_map_managed(&mut app, &mut world, f)?;
+        wr_queue_frame(&mut app, &mut world, f)?;
+        let mut request_bytes = if configure {
+            wr_configure_geometry(Order::Le, a, 0, 0, 12, 12)
+        } else {
+            core_wire::map_window(Order::Le, a)
+        };
+        request_bytes.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+        app.stream
+            .write_all(&request_bytes)
+            .map_err(|e| format!("write single request: {e}"))?;
+        assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+        app.expect_silent()?;
+        let frame = world.event(size_of::<XsvEventV2>())?;
+        if frame.header.tag != TAG_FRAME {
+            return Err("the single request lost the original frame".into());
+        }
+        let token = unsafe { frame.payload.frame.token };
+        assert_eq!(xsv_dispatch(world.instance, 4096), OK, "resume dispatch");
+        let request = wr_window_request(&world)?;
+        let want_kind = if configure { 2 } else { 1 };
+        if request.xid != a || request.request_kind != want_kind {
+            return Err(format!(
+                "single request delivered kind {} xid {:#x}, expected kind {want_kind} xid {a:#x}",
+                request.request_kind, request.xid
+            ));
+        }
+        if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+            return Err("a single policy request left a backlog remainder".into());
+        }
+        world.pump();
+        let _ = read_reply(&mut app.stream)?;
+        if wr_map_state(&mut observer, &mut world, a)? != 0 {
+            return Err("a single policy request mapped A before the host decision".into());
+        }
+        let _ = world.buffer_done(token, 1, -1);
+    }
+    Ok(())
+}
+
+/// `N=1, W=3`: B is destroyed after the batch paused but before the original
+/// frame is dequeued; the resumed attempt recomputes the live children and
+/// emits only A's policy request.
+pub fn window_request__resume_recomputes_destroyed_target() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 3);
+    let _xwm = world.adopt_xwm();
+    let mut initiator = App::adopt(&mut world);
+    let mut other = App::adopt(&mut world);
+    let b = other.xid(0x10);
+    let a = initiator.xid(0x11);
+    let f = initiator.xid(0x12);
+    wr_create_top(&mut other, &mut world, b, None, false)?;
+    wr_create_top(&mut initiator, &mut world, a, None, false)?;
+    wr_create_top(&mut initiator, &mut world, f, None, false)?;
+    wr_map_managed(&mut initiator, &mut world, f)?;
+    wr_queue_frame(&mut initiator, &mut world, f)?;
+    let children = other.query_tree(&mut world)?;
+    let expected: Vec<u32> = children
+        .iter()
+        .rev()
+        .copied()
+        .filter(|xid| *xid == a || *xid == b)
+        .collect();
+    if expected != vec![a, b] {
+        return Err(format!(
+            "QueryTree order {children:?} does not list A above B"
+        ));
+    }
+    let mut batch = core_wire::map_subwindows(Order::Le, initiator.root);
+    batch.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    initiator
+        .stream
+        .write_all(&batch)
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    initiator.expect_silent()?;
+    if wr_map_state(&mut other, &mut world, a)? != 0
+        || wr_map_state(&mut other, &mut world, b)? != 0
+    {
+        return Err("the full queue committed a map before any dequeue".into());
+    }
+
+    other.request(&mut world, &core_wire::destroy_window(Order::Le, b))?;
+    let after_destroy = other.query_tree(&mut world)?;
+    if after_destroy.contains(&b) || !after_destroy.contains(&a) || !after_destroy.contains(&f) {
+        return Err(format!("DestroyWindow(B) left QueryTree {after_destroy:?}"));
+    }
+
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != f {
+        return Err("the original FRAME was not at the queue head".into());
+    }
+    let token = unsafe { frame.payload.frame.token };
+    if !world.poll_readable() {
+        return Err("dequeue left the readiness fd unreadable".into());
+    }
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "resume dispatch");
+    let request = wr_window_request(&world)?;
+    if request.xid != a || request.request_kind != 1 {
+        return Err(format!(
+            "resume delivered kind {} xid {:#x}, expected only map A",
+            request.request_kind, request.xid
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("resume delivered a request for the destroyed target".into());
+    }
+    world.pump();
+    let reply = read_reply(&mut initiator.stream)?;
+    if reply[0] != 1 {
+        return Err(format!("GetInputFocus reply type {}", reply[0]));
+    }
+    if wr_map_state(&mut other, &mut world, a)? != 0 {
+        return Err("the recomputed batch mapped A before its decision".into());
+    }
+    let _ = world.buffer_done(token, 1, -1);
+    Ok(())
+}
+
+/// Same batch: C maps directly while A/B stay policy targets; policy events
+/// precede C's lifecycle pair, A's first decision is LIMIT, and the retry
+/// commits once the batch drained.
+pub fn window_request__mixed_batch_orders_policy_before_lifecycle() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 3);
+    let _xwm = world.adopt_xwm();
+    let mut app = App::adopt(&mut world);
+    let mut observer = App::adopt(&mut world);
+    let b = app.xid(0x10);
+    let a = app.xid(0x11);
+    let c = app.xid(0x12);
+    wr_create_top(&mut app, &mut world, b, None, false)?;
+    wr_create_top(&mut app, &mut world, a, None, false)?;
+    wr_create_top(&mut app, &mut world, c, Some(true), false)?;
+    let mut attributes = WindowAttributes::default();
+    attributes.event_mask = Some(SUBSTRUCTURE_NOTIFY);
+    app.request(
+        &mut world,
+        &core_wire::change_window_attributes(Order::Le, app.root, &attributes),
+    )?;
+    app.stream
+        .write_all(&core_wire::map_subwindows(Order::Le, app.root))
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    let notify = read_packet(&mut app.stream)?;
+    if notify[0] != 19 || Order::Le.u32(&notify[8..12]) != c {
+        return Err(format!(
+            "the direct child did not emit exactly one MapNotify: code {} window {:#x}",
+            notify[0],
+            Order::Le.u32(&notify[8..12])
+        ));
+    }
+    app.expect_silent()?;
+    if wr_map_state(&mut observer, &mut world, c)? != 2 {
+        return Err("C was not mapped before the first ABI read".into());
+    }
+    if wr_map_state(&mut observer, &mut world, a)? != 0
+        || wr_map_state(&mut observer, &mut world, b)? != 0
+    {
+        return Err("A or B was mapped by the batch itself".into());
+    }
+    let first = wr_window_request(&world)?;
+    if first.xid != a {
+        return Err(format!(
+            "first policy event xid {:#x}, expected A",
+            first.xid
+        ));
+    }
+    if wr_resolve(&world, first, 1, first.width, first.height) != LIMIT {
+        return Err("a decision under lifecycle back-pressure must answer LIMIT".into());
+    }
+    if wr_map_state(&mut observer, &mut world, a)? != 0 {
+        return Err("a LIMIT decision mapped A".into());
+    }
+    let second = wr_window_request(&world)?;
+    if second.xid != b {
+        return Err(format!(
+            "second policy event xid {:#x}, expected B",
+            second.xid
+        ));
+    }
+    let upsert = world.event(size_of::<XsvEventV2>())?;
+    if upsert.header.tag != TAG_UPSERT || upsert.header.xid != c {
+        return Err("C's UPSERT did not follow the policy events".into());
+    }
+    let surface = upsert.header.object_id;
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != c || frame.header.object_id != surface {
+        return Err("C's same-generation FRAME did not follow its UPSERT".into());
+    }
+    world.settle(&frame)?;
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the mixed batch delivered an unexpected extra event".into());
+    }
+    if wr_resolve(&world, first, 1, first.width, first.height) != OK {
+        return Err("the identical decision did not commit after the batch drained".into());
+    }
+    world.pump();
+    let mut upsert_a = false;
+    for _ in 0..8 {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code != OK {
+            break;
+        }
+        match event.header.tag {
+            TAG_UPSERT if event.header.xid == a => upsert_a = true,
+            TAG_FRAME => world.settle(&event)?,
+            _ => {}
+        }
+    }
+    if !upsert_a {
+        return Err("the retried decision produced no UPSERT(A)".into());
+    }
+    if wr_map_state(&mut observer, &mut world, a)? != 2 {
+        return Err("the accepted A decision did not map A".into());
+    }
+    Ok(())
+}
+
+/// Cross-batch: P from the first batch blocks a configure request and its
+/// query; the three policy events drain first, then one readiness dispatch
+/// emits exactly the configure request and the query reply.
+pub fn window_request__cross_batch_work_waits_for_p() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 3);
+    let mut first = App::adopt(&mut world);
+    let mut second = App::adopt(&mut world);
+    let c = first.xid(0x10);
+    let b = first.xid(0x11);
+    let a = first.xid(0x12);
+    wr_create_top(&mut first, &mut world, c, None, false)?;
+    wr_create_top(&mut first, &mut world, b, None, false)?;
+    wr_create_top(&mut first, &mut world, a, None, false)?;
+    let children = first.query_tree(&mut world)?;
+    let topdown: Vec<u32> = children.iter().rev().copied().collect();
+    if topdown != vec![a, b, c] {
+        return Err(format!("top-down children {topdown:?}, expected A, B, C"));
+    }
+    first
+        .stream
+        .write_all(&core_wire::map_subwindows(Order::Le, first.root))
+        .map_err(|e| format!("write batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    let mut blocked = wr_configure_geometry(Order::Le, a, 0, 0, 12, 12);
+    blocked.extend_from_slice(&core_wire::get_input_focus(Order::Le));
+    second
+        .stream
+        .write_all(&blocked)
+        .map_err(|e| format!("write cross-batch request: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    second.expect_silent()?;
+    for want in [a, b, c] {
+        let request = wr_window_request(&world)?;
+        if request.xid != want || request.request_kind != 1 {
+            return Err(format!(
+                "cross-batch drain delivered kind {} xid {:#x}, expected map {want:#x}",
+                request.request_kind, request.xid
+            ));
+        }
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the first batch did not stop at AGAIN".into());
+    }
+    if !world.poll_readable() {
+        return Err("draining the first batch did not restore readiness".into());
+    }
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "ready dispatch");
+    let configure = wr_window_request(&world)?;
+    if configure.xid != a || configure.request_kind != 2 {
+        return Err(format!(
+            "cross-batch delivered kind {} xid {:#x}, expected configure A",
+            configure.request_kind, configure.xid
+        ));
+    }
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the cross-batch configure was not the only policy event".into());
+    }
+    world.pump();
+    let reply = read_reply(&mut second.stream)?;
+    if reply[0] != 1 {
+        return Err(format!("cross-batch GetInputFocus reply type {}", reply[0]));
+    }
+    Ok(())
+}
+
+fn wr_expect_again_settling(world: &mut World) -> Result<(), String> {
+    loop {
+        let (code, event) = world.next(size_of::<XsvEventV2>());
+        if code == AGAIN {
+            return Ok(());
+        }
+        if code != OK {
+            return Err(format!("unexpected read status {code} before AGAIN"));
+        }
+        if event.header.tag == TAG_FRAME {
+            world.settle(&event)?;
+            continue;
+        }
+        return Err(format!(
+            "unexpected extra event tag {} xid {:#x}",
+            event.header.tag, event.header.xid
+        ));
+    }
+}
+
+/// A disconnect cancels only the unqueued P remainder while A's queued
+/// request stays deliverable and stale; C's UPSERT and the auxiliary InputOnly
+/// child's cleanup do not wait for lifecycle room.  Stop and fatal drop all
+/// remainders.
+pub fn window_request__disconnect_cancels_p_and_termination_drops_remainders() -> Result<(), String>
+{
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 4);
+    let _xwm = world.adopt_xwm();
+    let mut online = App::adopt(&mut world);
+    let mut initiator = App::adopt(&mut world);
+    let b = online.xid(0x10);
+    let a = online.xid(0x11);
+    let c = online.xid(0x12);
+    let aux = initiator.xid(0x10);
+    wr_create_top(&mut online, &mut world, b, None, false)?;
+    wr_create_top(&mut online, &mut world, a, None, false)?;
+    wr_create_top(&mut online, &mut world, c, Some(true), false)?;
+    wr_create(&mut initiator, &mut world, aux, a, None, true)?;
+    initiator
+        .stream
+        .write_all(&core_wire::map_subwindows(Order::Le, initiator.root))
+        .map_err(|e| format!("write mixed batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    if wr_map_state(&mut online, &mut world, c)? != 2 {
+        return Err("C was not mapped by the mixed batch".into());
+    }
+    if wr_map_state(&mut online, &mut world, a)? != 0
+        || wr_map_state(&mut online, &mut world, b)? != 0
+    {
+        return Err("the mixed batch mapped A or B".into());
+    }
+    initiator
+        .stream
+        .shutdown(Shutdown::Both)
+        .map_err(|e| format!("close initiator: {e}"))?;
+    assert_eq!(
+        xsv_dispatch(world.instance, 4096),
+        OK,
+        "disconnect dispatch"
+    );
+    let aux_reply = online.reply(&mut world, &query_tree(Order::Le, a))?;
+    if !parse_query_tree(Order::Le, &aux_reply).2.is_empty() {
+        return Err("the auxiliary InputOnly child was not cleaned on disconnect".into());
+    }
+    let first = world.event(size_of::<XsvEventV2>())?;
+    let a_request = match first.header.tag {
+        TAG_WINDOW_REQUEST => unsafe { first.payload.window_request },
+        other => {
+            return Err(format!(
+                "disconnect opened with tag {other}, expected policy A"
+            ))
+        }
+    };
+    if a_request.xid != a || a_request.request_kind != 1 {
+        return Err(format!(
+            "disconnect delivered kind {} xid {:#x}, expected map A",
+            a_request.request_kind, a_request.xid
+        ));
+    }
+    let second = world.event(size_of::<XsvEventV2>())?;
+    if second.header.tag != TAG_UPSERT || second.header.xid != c {
+        return Err(format!(
+            "disconnect delivered tag {} xid {:#x}, expected UPSERT(C)",
+            second.header.tag, second.header.xid
+        ));
+    }
+    wr_expect_again_settling(&mut world)?;
+    if wr_resolve(&world, a_request, 1, a_request.width, a_request.height) != STALE
+        || wr_resolve(&world, a_request, 1, a_request.width, a_request.height) != STALE
+    {
+        return Err("a cancelled request did not answer STALE on both attempts".into());
+    }
+    if wr_map_state(&mut online, &mut world, a)? != 0 {
+        return Err("resolving a cancelled request mapped A".into());
+    }
+    if wr_map_state(&mut online, &mut world, c)? != 2 {
+        return Err("C lost its mapping after the initiator disconnected".into());
+    }
+    let _ = wr_drain_all(&mut world)?;
+    online.pump_send(&mut world, &core_wire::map_window(Order::Le, a));
+    let fresh = wr_window_request(&world)?;
+    if fresh.xid != a || fresh.request_kind != 1 {
+        return Err("a fresh map of A did not produce its policy request".into());
+    }
+    if wr_resolve(&world, fresh, 1, fresh.width, fresh.height) != OK {
+        return Err("a fresh map of A was rejected after the old cancellation".into());
+    }
+    world.pump();
+    let _ = wr_drain_all(&mut world)?;
+    if wr_map_state(&mut online, &mut world, a)? != 2 {
+        return Err("the fresh map of A did not commit".into());
+    }
+    drop(online);
+    drop(initiator);
+    drop(world);
+
+    for fatal in [false, true] {
+        let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 4);
+        let _xwm = world.adopt_xwm();
+        let mut online = App::adopt(&mut world);
+        let mut initiator = App::adopt(&mut world);
+        let b = online.xid(0x10);
+        let a = online.xid(0x11);
+        let c = online.xid(0x12);
+        wr_create_top(&mut online, &mut world, b, None, false)?;
+        wr_create_top(&mut online, &mut world, a, None, false)?;
+        wr_create_top(&mut online, &mut world, c, Some(true), false)?;
+        initiator
+            .stream
+            .write_all(&core_wire::map_subwindows(Order::Le, initiator.root))
+            .map_err(|e| format!("write termination batch: {e}"))?;
+        assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+        if fatal {
+            let poll_fd = xsv_poll_fd(world.instance);
+            if poll_fd < 0 {
+                return Err("the instance publishes no readiness descriptor".into());
+            }
+            let owned = unsafe { open_quiet(c"/dev/null".as_ptr(), O_RDONLY) };
+            if owned < 0 || unsafe { dup2(owned, poll_fd) } < 0 {
+                return Err("the carrier could not replace the readiness descriptor".into());
+            }
+            unsafe { close(owned) };
+            if xsv_dispatch(world.instance, 16) != FATAL {
+                return Err("a failed readiness descriptor must dispatch as FATAL".into());
+            }
+        } else if world.stop() != OK {
+            return Err("stop failed with a mixed backlog".into());
+        }
+        for _ in 0..4 {
+            let (code, event) = world.next(size_of::<XsvEventV2>());
+            if code != AGAIN {
+                return Err(format!(
+                    "a terminated instance answered read with {code} (tag {})",
+                    event.header.tag
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A paused initiator that closes before its full request commits leaves no
+/// policy events; its auxiliary InputOnly child is cleaned on readiness and
+/// the original F frame remains the only delivered event.
+pub fn window_request__precommit_disconnect_generates_no_policy_events() -> Result<(), String> {
+    let mut world = World::create(PROFILE_CORE_MODERN | PROFILE_XWM_ICCCM_EWMH, 1, 4);
+    let _xwm = world.adopt_xwm();
+    let mut online = App::adopt(&mut world);
+    let mut initiator = App::adopt(&mut world);
+    let b = online.xid(0x10);
+    let a = online.xid(0x11);
+    let f = online.xid(0x12);
+    let aux = initiator.xid(0x10);
+    wr_create_top(&mut online, &mut world, b, None, false)?;
+    wr_create_top(&mut online, &mut world, a, None, false)?;
+    wr_create_top(&mut online, &mut world, f, None, false)?;
+    wr_map_managed(&mut online, &mut world, f)?;
+    wr_queue_frame(&mut online, &mut world, f)?;
+    wr_create(&mut initiator, &mut world, aux, a, None, true)?;
+    initiator
+        .stream
+        .write_all(&core_wire::map_subwindows(Order::Le, initiator.root))
+        .map_err(|e| format!("write uncommitted batch: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "dispatch");
+    initiator.expect_silent()?;
+    if wr_map_state(&mut online, &mut world, a)? != 0
+        || wr_map_state(&mut online, &mut world, b)? != 0
+    {
+        return Err("the paused pre-commit batch mapped A or B".into());
+    }
+    initiator
+        .stream
+        .shutdown(Shutdown::Both)
+        .map_err(|e| format!("close paused initiator: {e}"))?;
+    assert_eq!(xsv_dispatch(world.instance, 4096), OK, "EOF dispatch");
+    let aux_reply = online.reply(&mut world, &query_tree(Order::Le, a))?;
+    if !parse_query_tree(Order::Le, &aux_reply).2.is_empty() {
+        return Err("the auxiliary child survived the pre-commit disconnect".into());
+    }
+    let frame = world.event(size_of::<XsvEventV2>())?;
+    if frame.header.tag != TAG_FRAME || frame.header.xid != f {
+        return Err(format!(
+            "the original frame was not delivered after EOF: tag {} xid {:#x}",
+            frame.header.tag, frame.header.xid
+        ));
+    }
+    world.settle(&frame)?;
+    if world.next(size_of::<XsvEventV2>()).0 != AGAIN {
+        return Err("the uncommitted request generated a policy event after EOF".into());
+    }
+    if wr_map_state(&mut online, &mut world, a)? != 0
+        || wr_map_state(&mut online, &mut world, b)? != 0
+    {
+        return Err("the disconnected batch mapped A or B".into());
+    }
+    Ok(())
+}

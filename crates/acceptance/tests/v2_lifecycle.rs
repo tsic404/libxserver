@@ -46,3 +46,51 @@ fn unrelated_frame_is_not_capacity() {
 fn reparent_retires_old_and_reannounces_new() {
     lifecycle::reparent__retires_old_and_reannounces_new().expect("reparent retirement");
 }
+
+#[test]
+fn empty_queue_batch_keeps_p_bound() {
+    lifecycle::window_request__empty_queue_batch_keeps_p_bound().expect("empty batch");
+}
+
+#[test]
+fn full_queue_waits_for_a_real_slot() {
+    lifecycle::window_request__full_queue_waits_for_a_real_slot().expect("full queue");
+}
+
+#[test]
+fn batch_commits_before_the_first_dequeue() {
+    lifecycle::window_request__batch_commits_before_the_first_dequeue().expect("pre-dequeue batch");
+}
+
+#[test]
+fn single_requests_wait_for_policy_room() {
+    lifecycle::window_request__single_requests_wait_for_policy_room().expect("single requests");
+}
+
+#[test]
+fn resume_recomputes_destroyed_target() {
+    lifecycle::window_request__resume_recomputes_destroyed_target().expect("recompute target");
+}
+
+#[test]
+fn mixed_batch_orders_policy_before_lifecycle() {
+    lifecycle::window_request__mixed_batch_orders_policy_before_lifecycle()
+        .expect("mixed batch order");
+}
+
+#[test]
+fn cross_batch_work_waits_for_p() {
+    lifecycle::window_request__cross_batch_work_waits_for_p().expect("cross batch");
+}
+
+#[test]
+fn disconnect_cancels_p_and_termination_drops_remainders() {
+    lifecycle::window_request__disconnect_cancels_p_and_termination_drops_remainders()
+        .expect("disconnect cancellation");
+}
+
+#[test]
+fn precommit_disconnect_generates_no_policy_events() {
+    lifecycle::window_request__precommit_disconnect_generates_no_policy_events()
+        .expect("pre-commit disconnect");
+}
