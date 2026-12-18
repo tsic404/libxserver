@@ -70,7 +70,8 @@ declared at
 
 `CompositeGlyphs32` (minor 25) is declared at
 `tsic/lume-design@ece671e89cce59d5c3c5e3961ef5830f1779cd87`
-(ADR-020; C-62, C-208–C-210; AC-211–AC-212; TC-327–TC-329).
+(ADR-020; C-62, C-208–C-210; AC-211–AC-212; TC-327–TC-329). It is admitted
+only in the G1–G13 `render` profile; an X04 `render_argb` instance excludes it.
 
 The bounded RENDER Picture transform and two-stop gradient source are declared
 at `tsic/lume-design@026637b54fcd691fe75b479fc1cbe579964a04b3`
@@ -302,6 +303,10 @@ two descriptor-carrying minors. An ABI major 2 instance selects both through
 (RENDER, XFIXES, DAMAGE and SHAPE for `render_argb`; the MIT-SHM request set for
 `shm_fd`).
 
+- The `render_argb` RENDER set is the baseline request set without
+  `CompositeGlyphs32` (25), `SetPictureTransform` (28) and
+  `CreateLinearGradient` (34); those minors answer `BadRequest` on an X04
+  instance without reaching their handlers.
 - The depth-32 Visual is a TrueColor `InputOutput` visual with
   `alphaMask=0xff` and 8-bit channels: red `0x00ff0000`, green
   `0x0000ff00`, blue `0x000000ff`, alpha `0xff000000`. It is reported under
@@ -536,16 +541,19 @@ and `CreateLinearGradient` (34); other well-framed minors are `BadRequest`.
 and `SetPictureTransform` (28) require at least 0.6; `CreateLinearGradient`
 (34) requires at least 0.11, an intentional narrowing of upstream RENDER,
 which defines that request at 0.10. Without the required version they answer
-`BadRequest`, as they do on a connection that never negotiated. The glyph
-requests need prior negotiation at any supported version, and `FreeGlyphs`
-(22) needs at least 0.3.
+`BadRequest`, as on a connection that never negotiated. `Composite` (8)
+requires prior negotiation at any supported version; on the selected RENDER
+major its complete 36-byte frame is checked first (`BadLength`), then prior
+negotiation (`BadRequest`), before operator or operand checks (C-70). The
+glyph requests need prior negotiation at any supported version, and
+`FreeGlyphs` (22) needs at least 0.3.
 
-- `SetPictureFilter` (30) accepts the exact name `nearest` with no parameters
-  on a drawable Picture and explicitly selects the default sampler. On the
-  admitted gradient Picture it accepts `nearest` or `bilinear` with no
-  parameters; `bilinear` on any other Picture, a different name, extra
-  parameters or a solid Picture is `BadMatch`, and a missing, foreign or
-  wrong-type Picture uses the RENDER `Picture` error offset (C-204).
+- `SetPictureFilter` (30) accepts the exact names `nearest` and `bilinear`
+  with no parameters on a live caller-owned drawable Picture or the admitted
+  gradient Picture; `nearest` is the drawable default. Framing is `BadLength`
+  before the 0.6 gate, and a complete frame below 0.6 is `BadRequest`. Another
+  name, extra parameters or a solid Picture is `BadMatch`, and a missing,
+  foreign or wrong-type Picture uses the RENDER `Picture` error offset (C-204).
 - `SetPictureTransform` (28) replaces only the named Picture's transform with
   `[[sx, 0, tx], [0, sy, ty], [0, 0, 1]]`, where each scale is exactly `+1`
   or `-1` in 16.16 and both translations are any signed 16.16 value. It checks
@@ -555,9 +563,11 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   then the bounded subset (`BadRequest`). Identity is the default; `ChangePicture`
   and `SetPictureFilter` do not reset it, and freeing the Picture or its owner
   disconnecting discards it. Sampling maps each untransformed source sample
-  center through the matrix with exact signed fixed-point arithmetic and floors
-  the result; a source-clipped sample suppresses the destination write
-  (C-64–C-70).
+  center through the matrix once with exact signed fixed-point arithmetic;
+  `nearest` floors the mapped coordinate to select one source pixel, while
+  `bilinear` derives the four centered taps from the mapped point. Each tap is
+  checked against the source clip before `Repeat` and drawable bounds, and a
+  clipped tap suppresses the destination write (C-64–C-70).
 - `CreateLinearGradient` (34) claims a free XID for a source-only Picture with
   no drawable. It admits exactly two stops whose 16.16 positions lie in
   `[0,1]` and increase strictly; stop colors are four straight 16-bit channels.
@@ -595,14 +605,26 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   share drawable pixels while keeping separate attributes. `FreePixmap` keeps
   the pixels charged until the last picture of that pixmap is gone; destroying
   a window retires all its pictures. `Clear`, `Src`, `Over` and, for
-  `Composite` only, `Saturate` are supported; `Clear` zeroes every stored
-  channel including alpha and ignores source and fill colors, while
-  `Src`/`Over` use premultiplied 16-bit channels masked by the mask picture's
-  alpha with one rounding to the destination code. `Saturate` adds the masked
-  source scaled by `min(1, (1 - Ad) / As)` to the destination, keeps the
-  destination when the masked source alpha is zero, and leaves an opaque
-  destination unchanged. Source and mask reads snapshot before the destination
-  changes.
+  `Composite` only, `OutReverse`, `Add` and `Saturate` are supported (C-70).
+  `Clear` zeroes every stored channel including alpha and ignores source and
+  fill colors, while `Src`/`Over` use premultiplied 16-bit channels masked by
+  the mask picture's alpha with one rounding to the destination code.
+  `OutReverse` and `Add` require a live caller-owned drawable-backed source
+  and destination Picture in a C-63 format and either `mask=None` or a live
+  caller-owned drawable-backed A1/A8 Picture. With `S' = m x S` and
+  `As' = S'.alpha` over premultiplied channels including alpha, `OutReverse`
+  computes `D x (1 - As')` and `Add` computes `min(1, D + S')` independently
+  per channel (C-169). A1/A8 masks contribute scalar alpha with RGB zero,
+  XRGB24 has implicit opaque alpha, bilinear source and mask tap weights carry
+  into composition with one ties-up rounding to the destination code, and a
+  clipped source or mask tap suppresses both the write and its damage.
+  Operand validation resolves source, mask and destination in that order,
+  then checks destination (`BadMatch` if non-drawable), source and explicit
+  mask (`BadImplementation` if not drawable or not A1/A8), and applies C-25
+  limits before any write (C-70). `Saturate` adds the masked source scaled by
+  `min(1, (1 - Ad) / As)` to the destination, keeps the destination when the
+  masked source alpha is zero, and leaves an opaque destination unchanged.
+  Source and mask reads snapshot before the destination changes.
 - Picture clips are the rectangle union at their origin; `ChangePicture` can
   move the origin or remove the clip with `ClipMask=None`. `Repeat=None` and
   `Normal` are accepted on drawable pictures: window pictures sample `Normal`
@@ -635,7 +657,9 @@ requests need prior negotiation at any supported version, and `FreeGlyphs`
   sets are charged against the instance storage bound (C-208).
 - `CompositeGlyphs8`, `CompositeGlyphs16` and `CompositeGlyphs32` (23, 24, 25)
   draw the glyph-element stream with `Over` only, from a supported Picture
-  including a solid fill, to a live XRGB24 or ARGB32 Picture. A gradient
+  including a solid fill, to a live XRGB24 or ARGB32 Picture. Minor 25 is
+  admitted only in the G1–G13 `render` profile; an X04 `render_argb` instance
+  answers `BadRequest`. A gradient
   Picture is not a supported source or destination and gives `BadMatch`. The
   pen starts at the drawable origin, each element's signed deltas apply before
   drawing, a glyph is placed at the pen minus its bearings, and its signed

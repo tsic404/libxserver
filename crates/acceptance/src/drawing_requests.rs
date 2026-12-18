@@ -2086,11 +2086,31 @@ pub fn nearest_filter__keeps_the_default_sampler() -> Result<(), String> {
             after == before,
             "{order:?} nearest changed the sampled pixels"
         );
-        // Rejections: other names, extra parameters, unknown pictures and a
-        // name length outside the frame.
+        // `bilinear` is admitted on a drawable-backed Picture (C-204); at the
+        // identity registration the four-tap rule selects the same center tap.
+        client.send_and_pump(
+            &mut server,
+            &render_set_picture_filter(order, major, source_picture, b"bilinear", &[]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} SetPictureFilter(bilinear) answered with output"
+        );
+        client.send_and_pump(&mut server, &composite);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the bilinear Composite answered"
+        );
+        let bilinear_pixels = read_rect(&mut client, &mut server, destination, 4, 4);
+        ensure!(
+            bilinear_pixels == before,
+            "{order:?} bilinear at identity changed the sampled pixels"
+        );
+        // Rejections: other names, extra parameters and unknown pictures; a
+        // rejected filter preserves the earlier filter state.
         let rejections: [(Vec<u8>, u8); 3] = [
             (
-                render_set_picture_filter(order, major, source_picture, b"bilinear", &[]),
+                render_set_picture_filter(order, major, source_picture, b"linear", &[]),
                 ERROR_BAD_MATCH,
             ),
             (
@@ -2164,6 +2184,960 @@ pub fn nearest_filter__keeps_the_default_sampler() -> Result<(), String> {
         ensure!(
             final_pixels == before,
             "{order:?} rejected filter requests changed later pixels"
+        );
+
+        // Frozen TC-322 clip scenario: a three-pixel XRGB24 source, a green
+        // 2x1 XRGB24 destination clipped to (0,0), and tx=0.5 so nearest
+        // selects source (1,0) green while bilinear blends (0,0) and (1,0).
+        let clip_source = client.xid(10);
+        let clip_destination = client.xid(11);
+        let clip_source_picture = client.xid(12);
+        let clip_destination_picture = client.xid(13);
+        depth_24_pixmap(&mut client, &mut server, clip_source, 3, 1)?;
+        depth_24_pixmap(&mut client, &mut server, clip_destination, 2, 1)?;
+        for (picture, drawable) in [
+            (clip_source_picture, clip_source),
+            (clip_destination_picture, clip_destination),
+        ] {
+            client.send_and_pump(
+                &mut server,
+                &render::create_picture(
+                    order,
+                    major,
+                    picture,
+                    drawable,
+                    render::FORMAT_XRGB24,
+                    0,
+                    &[],
+                ),
+            );
+            ensure!(!client.has_pending(), "{order:?} the clip Picture answered");
+        }
+        let red = render::Color {
+            red: 0xFFFF,
+            green: 0,
+            blue: 0,
+            alpha: 0xFFFF,
+        };
+        let green = render::Color {
+            red: 0,
+            green: 0xFFFF,
+            blue: 0,
+            alpha: 0xFFFF,
+        };
+        let blue = render::Color {
+            red: 0,
+            green: 0,
+            blue: 0xFFFF,
+            alpha: 0xFFFF,
+        };
+        for (x, color) in [(0i16, red), (1, green), (2, blue)] {
+            client.send_and_pump(
+                &mut server,
+                &render::fill_rectangles(
+                    order,
+                    major,
+                    render::OP_SRC,
+                    clip_source_picture,
+                    color,
+                    &[(x, 0, 1, 1)],
+                ),
+            );
+            ensure!(
+                !client.has_pending(),
+                "{order:?} the clip source fill answered"
+            );
+        }
+        client.send_and_pump(
+            &mut server,
+            &render::fill_rectangles(
+                order,
+                major,
+                render::OP_SRC,
+                clip_destination_picture,
+                green,
+                &[(0, 0, 2, 1)],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the clip destination fill answered"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_transform(
+                order,
+                major,
+                clip_source_picture,
+                [1 << 16, 0, 1 << 15, 0, 1 << 16, 0, 0, 0, 1 << 16],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the clip transform answered"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_clip_rectangles(
+                order,
+                major,
+                clip_destination_picture,
+                0,
+                0,
+                &[(0, 0, 1, 1)],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the clip rectangle answered"
+        );
+        let clipped = render::composite(
+            order,
+            major,
+            render::OP_SRC,
+            clip_source_picture,
+            0,
+            clip_destination_picture,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+        );
+        let fill_inside = |client: &mut Client, server: &mut Server| {
+            client.send_and_pump(
+                server,
+                &render::fill_rectangles(
+                    order,
+                    major,
+                    render::OP_SRC,
+                    clip_destination_picture,
+                    blue,
+                    &[(0, 0, 1, 1)],
+                ),
+            );
+            assert!(!client.has_pending(), "{order:?} the inside fill answered");
+        };
+        // Default sampler is nearest: the transformed point (1.0, 0.5)
+        // selects the green source pixel at (1,0).
+        fill_inside(&mut client, &mut server);
+        client.send_and_pump(&mut server, &clipped);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the default clip draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0000_FF00,
+            "{order:?} the default nearest clip draw did not return green"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the default clip draw changed the sentinel"
+        );
+        // Explicit nearest keeps the same result.
+        client.send_and_pump(
+            &mut server,
+            &render_set_picture_filter(order, major, clip_source_picture, b"nearest", &[]),
+        );
+        ensure!(!client.has_pending(), "{order:?} the clip nearest answered");
+        fill_inside(&mut client, &mut server);
+        client.send_and_pump(&mut server, &clipped);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the nearest clip draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0000_FF00,
+            "{order:?} explicit nearest did not return green under the clip"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} nearest changed the clipped-out sentinel"
+        );
+        // A rejected request leaves the selected nearest sampler and both
+        // pixels unchanged; compositing directly, with no filter reset,
+        // must still take the nearest path.
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, clip_source_picture, b"linear", &[]),
+        );
+        ensure!(
+            error.code == ERROR_BAD_MATCH,
+            "{order:?} the clip rejection answered {}",
+            error.code
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0000_FF00,
+            "{order:?} the rejected request changed the clipped pixel"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the rejected request changed the clipped-out sentinel"
+        );
+        client.send_and_pump(&mut server, &clipped);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the post-rejection nearest draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0000_FF00,
+            "{order:?} the rejection reset nearest to bilinear"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the post-rejection nearest draw changed the sentinel"
+        );
+
+        // Select bilinear, then reject another request and composite again
+        // without resetting the filter: the bilinear result must persist.
+        client.send_and_pump(
+            &mut server,
+            &render_set_picture_filter(order, major, clip_source_picture, b"bilinear", &[]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the clip bilinear answered"
+        );
+        fill_inside(&mut client, &mut server);
+        client.send_and_pump(&mut server, &clipped);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the bilinear clip draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0080_8000,
+            "{order:?} the clipped bilinear draw did not blend to (128,128,0)"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the clipped bilinear draw changed the sentinel"
+        );
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, clip_source_picture, b"linear", &[1]),
+        );
+        ensure!(
+            error.code == ERROR_BAD_MATCH,
+            "{order:?} the bilinear rejection answered {}",
+            error.code
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0080_8000,
+            "{order:?} the rejected request changed the bilinear pixel"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the rejected request changed the bilinear sentinel"
+        );
+        client.send_and_pump(&mut server, &clipped);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the post-rejection bilinear draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0080_8000,
+            "{order:?} the rejection reset bilinear to nearest"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the post-rejection bilinear draw changed the sentinel"
+        );
+
+        // A legal name with nonzero parameters takes the same rejection path;
+        // the selected bilinear filter must survive it without being reset.
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, clip_source_picture, b"nearest", &[1]),
+        );
+        ensure!(
+            error.code == ERROR_BAD_MATCH,
+            "{order:?} the parameter rejection answered {}",
+            error.code
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0080_8000,
+            "{order:?} the parameter rejection changed the bilinear pixel"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the parameter rejection changed the bilinear sentinel"
+        );
+        client.send_and_pump(&mut server, &clipped);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the post-parameter rejection draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0080_8000,
+            "{order:?} a legal name with parameters reset bilinear to nearest"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} the post-parameter rejection draw changed the sentinel"
+        );
+
+        // A draw aimed at destination (1,0) is outside the destination clip
+        // and must leave the green sentinel; without the clip bilinear would
+        // paint (128,128,0) there.
+        let outside = render::composite(
+            order,
+            major,
+            render::OP_SRC,
+            clip_source_picture,
+            0,
+            clip_destination_picture,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            1,
+        );
+        client.send_and_pump(&mut server, &outside);
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the clipped-out draw answered"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 1, 0) == 0x0000_FF00,
+            "{order:?} a draw outside the destination clip overwrote the sentinel"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, clip_destination, 0, 0) == 0x0080_8000,
+            "{order:?} the clipped-out draw changed the inside pixel"
+        );
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ TC-346
+
+/// TC-346: a complete minor-30 frame whose declared name overruns it is
+/// `BadLength` even before RENDER 0.6 is negotiated, a well-framed one is
+/// `BadRequest`, and the stream stays synchronized so the later filter
+/// request and `GetImage` reply pair up (C-204).
+pub fn picture_filter_framing__precedes_the_version_gate() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = server_with_extensions(ENABLED_RENDER | ENABLED_XFIXES_DAMAGE);
+        let (mut client, major, error_base) = with_render(&mut server, order);
+        let source = client.xid(1);
+        depth_32_pixmap(&mut client, &mut server, source, 1, 1)?;
+
+        let (xfixes_major, _event, _error) =
+            extension_identity(&mut client, &mut server, order, b"XFIXES").expect("XFIXES present");
+        let (damage_major, _event, _error) =
+            extension_identity(&mut client, &mut server, order, b"DAMAGE").expect("DAMAGE present");
+        client.roundtrip(
+            &mut server,
+            &xfixes_damage_wire::query_version(
+                order,
+                xfixes_major,
+                xfixes_damage_wire::XFIXES_MINOR_QUERY_VERSION,
+                2,
+                0,
+            ),
+        );
+        client.roundtrip(
+            &mut server,
+            &xfixes_damage_wire::damage_query_version(order, damage_major, 1, 1),
+        );
+        let source_monitor = client.xid(8);
+        client.send_and_pump(
+            &mut server,
+            &xfixes_damage_wire::damage_create(order, damage_major, source_monitor, source, 0),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the source CreateDamage answered"
+        );
+
+        // `nameLen` declares eight padded name bytes in a four-unit frame, so
+        // the malformed complete frame is a length error before the version
+        // gate and the operand checks.
+        let overrun = Raw::new()
+            .u8(major)
+            .u8(30)
+            .u16(order, 4)
+            .u32(order, source)
+            .u16(order, 8)
+            .pad(2)
+            .raw(b"nea")
+            .pad(1)
+            .done();
+        let error = expect_error(&mut client, &mut server, &overrun);
+        ensure!(
+            error.code == ERROR_BAD_LENGTH,
+            "{order:?} an overrun filter name before negotiation answered {}",
+            error.code
+        );
+
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the malformed filter frame reported damage"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, source, 0, 0) == 0,
+            "{order:?} the malformed filter frame changed the pixmap"
+        );
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, source, b"bilinear", &[]),
+        );
+        ensure!(
+            error.code == ERROR_BAD_REQUEST,
+            "{order:?} a well-framed filter before negotiation answered {}",
+            error.code
+        );
+
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the pre-negotiation filter reported damage"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, source, 0, 0) == 0,
+            "{order:?} the pre-negotiation filter changed the pixmap"
+        );
+
+        let reply = client.roundtrip(&mut server, &render::query_version(order, major, 0, 6));
+        ensure!(
+            reply[0] == 1,
+            "{order:?} QueryVersion answered {:?}",
+            reply[0]
+        );
+        ensure!(
+            order.u16(&reply[2..4]) == client.sequence(),
+            "{order:?} QueryVersion reply skipped a sequence"
+        );
+        ensure!(
+            order.u32(&reply[8..12]) == 0 && order.u32(&reply[12..16]) == 6,
+            "{order:?} QueryVersion did not return 0.6"
+        );
+
+        let picture = client.xid(2);
+        client.send_and_pump(
+            &mut server,
+            &render::create_picture(order, major, picture, source, render::FORMAT_ARGB32, 0, &[]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the drawable-backed Picture answered"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render_set_picture_filter(order, major, picture, b"bilinear", &[]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} a valid filter request answered with output"
+        );
+
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the valid filter request reported damage"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, source, 0, 0) == 0,
+            "{order:?} the valid filter request changed the pixmap"
+        );
+        let reply = client.roundtrip(
+            &mut server,
+            &core_wire::get_image(order, 2, source, 0, 0, 1, 1, u32::MAX),
+        );
+        ensure!(
+            reply[0] == 1,
+            "{order:?} the post-filter GetImage answered {:?}",
+            reply[0]
+        );
+        ensure!(
+            order.u16(&reply[2..4]) == client.sequence(),
+            "{order:?} the post-filter GetImage reply sequence drifted"
+        );
+        let image = core_wire::parse_image(order, &reply);
+        ensure!(
+            render::zpixmap_pixel(&image, 1, 0, 0) == 0,
+            "{order:?} the filter request changed the pixmap"
+        );
+
+        // Target resolution precedes the name and parameter checks: a
+        // missing XID with an invalid name and parameters is `Picture`.
+        let missing = client.xid(90);
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, missing, b"linear", &[1, 2]),
+        );
+        ensure!(
+            error.code == error_base + 1,
+            "{order:?} a missing target with a bad name answered {}",
+            error.code
+        );
+
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the missing target reported damage"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, source, 0, 0) == 0,
+            "{order:?} the missing target changed the pixmap"
+        );
+        // A solid target with an invalid name and parameters is `BadMatch`.
+        let solid = client.xid(7);
+        client.send_and_pump(
+            &mut server,
+            &render::create_solid_fill(
+                order,
+                major,
+                solid,
+                render::Color {
+                    red: 0xFFFF,
+                    green: 0,
+                    blue: 0,
+                    alpha: 0xFFFF,
+                },
+            ),
+        );
+        ensure!(!client.has_pending(), "{order:?} solid fill answered");
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, solid, b"linear", &[1, 2]),
+        );
+        ensure!(
+            error.code == ERROR_BAD_MATCH,
+            "{order:?} a solid target with a bad name answered {}",
+            error.code
+        );
+
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the solid target reported damage"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, source, 0, 0) == 0,
+            "{order:?} the solid target changed the pixmap"
+        );
+
+        // A rejected filter request leaves the selected sampler in place and
+        // changes no pixel: the picture keeps its bilinear blend.
+        let filtered = client.xid(3);
+        let filtered_picture = client.xid(4);
+        depth_32_pixmap(&mut client, &mut server, filtered, 2, 1)?;
+        let destination = client.xid(5);
+        let destination_picture = client.xid(6);
+        depth_32_pixmap(&mut client, &mut server, destination, 1, 1)?;
+        client.send_and_pump(
+            &mut server,
+            &render::create_picture(
+                order,
+                major,
+                filtered_picture,
+                filtered,
+                render::FORMAT_ARGB32,
+                0,
+                &[],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the filtered Picture answered"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render::create_picture(
+                order,
+                major,
+                destination_picture,
+                destination,
+                render::FORMAT_ARGB32,
+                0,
+                &[],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the destination Picture answered"
+        );
+        for (rect, color) in [
+            (
+                (0, 0, 1, 1),
+                render::Color {
+                    red: 0xFFFF,
+                    green: 0,
+                    blue: 0,
+                    alpha: 0xFFFF,
+                },
+            ),
+            (
+                (1, 0, 1, 1),
+                render::Color {
+                    red: 0,
+                    green: 0xFFFF,
+                    blue: 0,
+                    alpha: 0xFFFF,
+                },
+            ),
+        ] {
+            client.send_and_pump(
+                &mut server,
+                &render::fill_rectangles(
+                    order,
+                    major,
+                    render::OP_SRC,
+                    filtered_picture,
+                    color,
+                    &[rect],
+                ),
+            );
+            ensure!(!client.has_pending(), "{order:?} the row fill answered");
+        }
+        client.send_and_pump(
+            &mut server,
+            &render::set_picture_transform(
+                order,
+                major,
+                filtered_picture,
+                [1 << 16, 0, 1 << 15, 0, 1 << 16, 0, 0, 0, 1 << 16],
+            ),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the Picture transform answered"
+        );
+        client.send_and_pump(
+            &mut server,
+            &render_set_picture_filter(order, major, filtered_picture, b"bilinear", &[]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the bilinear filter answered"
+        );
+        let composite = render::composite(
+            order,
+            major,
+            render::OP_SRC,
+            filtered_picture,
+            0,
+            destination_picture,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+        );
+        client.send_and_pump(&mut server, &composite);
+        ensure!(!client.has_pending(), "{order:?} the blend answered");
+        let blended = read_pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            blended == 0xFF80_8000,
+            "{order:?} the bilinear blend gave {blended:#010x}"
+        );
+        // Record the target drawable and watch both drawables for damage
+        // before the rejected request.
+        let source_before = read_rect(&mut client, &mut server, filtered, 2, 1);
+        let destination_monitor = client.xid(9);
+        client.send_and_pump(
+            &mut server,
+            &xfixes_damage_wire::damage_create(
+                order,
+                damage_major,
+                destination_monitor,
+                destination,
+                0,
+            ),
+        );
+        ensure!(!client.has_pending(), "{order:?} CreateDamage answered");
+        let filtered_monitor = client.xid(10);
+        client.send_and_pump(
+            &mut server,
+            &xfixes_damage_wire::damage_create(order, damage_major, filtered_monitor, filtered, 0),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the filtered CreateDamage answered"
+        );
+        let error = expect_error(
+            &mut client,
+            &mut server,
+            &render_set_picture_filter(order, major, filtered_picture, b"linear", &[1]),
+        );
+        ensure!(
+            error.code == ERROR_BAD_MATCH,
+            "{order:?} the rejected filter answered {}",
+            error.code
+        );
+        // Before any redraw the rejected request changed neither drawable
+        // nor reported damage.
+        let events = crate::damage_protocol::damage_events(&mut server, &mut client);
+        ensure!(
+            events.is_empty(),
+            "{order:?} the rejected filter reported damage {events:?}"
+        );
+        let rejected_destination = read_pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            rejected_destination == blended,
+            "{order:?} the rejected filter changed the destination to {rejected_destination:#010x}"
+        );
+        let source_after_rejection = read_rect(&mut client, &mut server, filtered, 2, 1);
+        ensure!(
+            source_after_rejection == source_before,
+            "{order:?} the rejected filter changed the target drawable"
+        );
+        // A later valid composite proves the selected sampler stayed bilinear.
+        client.send_and_pump(&mut server, &composite);
+        let events = crate::damage_protocol::damage_events(&mut server, &mut client);
+        ensure!(
+            !events.is_empty(),
+            "{order:?} the second blend reported no damage"
+        );
+        let after = read_pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            after == blended,
+            "{order:?} the rejected filter request reset the sampler to {after:#010x}"
+        );
+        let reply = client.roundtrip(&mut server, &render::query_version(order, major, 0, 6));
+        ensure!(
+            reply[0] == 1,
+            "{order:?} the post-rejection QueryVersion answered {:?}",
+            reply[0]
+        );
+    }
+    Ok(())
+}
+
+/// TC-322/AC-72: the sampled composite scratch is preflighted from the live
+/// arrays. A draw that fits the old 4 B/px estimate but not the real bytes is
+/// `BadAlloc` before writing or damage, while a 1x1 draw still fits (C-25).
+pub fn render_scratch_budget__refuses_before_writing() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let descriptors = xserver_core::profile::select(ENABLED_RENDER | ENABLED_XFIXES_DAMAGE)
+            .expect("RENDER and DAMAGE selection");
+        let mut registry = ExtensionRegistry::new();
+        for descriptor in descriptors {
+            registry.register(descriptor).expect("complete descriptor");
+        }
+        let mut config = ServerConfig::new(crate::session::COOKIE);
+        config.registry = registry;
+        config.root_width = 1;
+        config.root_height = 1;
+        // Two 4x4 depth-24 drawables fit. The previous 88 B/px estimate
+        // (1408 B) also fits, but the live 104/106 B/px arrays do not.
+        config.limits.max_pixmap_bytes = 1_500;
+        let mut server = Server::new(config).map_err(|error| error.to_string())?;
+        let (mut client, major, _) = with_render(&mut server, order);
+        client.roundtrip(&mut server, &render::query_version(order, major, 0, 6));
+        let source = client.xid(1);
+        let destination = client.xid(2);
+        depth_24_pixmap(&mut client, &mut server, source, 4, 4)?;
+        depth_24_pixmap(&mut client, &mut server, destination, 4, 4)?;
+        let source_gc = client.xid(3);
+        gc_with(
+            &mut client,
+            &mut server,
+            source_gc,
+            source,
+            3,
+            u32::MAX,
+            0x00FF_0000,
+        )?;
+        client.send_and_pump(
+            &mut server,
+            &core_wire::poly_fill_rectangles(order, source, source_gc, &[(0, 0, 4, 4)]),
+        );
+        ensure!(!client.has_pending(), "{order:?} the source fill answered");
+        let destination_gc = client.xid(4);
+        gc_with(
+            &mut client,
+            &mut server,
+            destination_gc,
+            destination,
+            3,
+            u32::MAX,
+            0x0000_FF00,
+        )?;
+        client.send_and_pump(
+            &mut server,
+            &core_wire::poly_fill_rectangles(order, destination, destination_gc, &[(0, 0, 4, 4)]),
+        );
+        ensure!(
+            !client.has_pending(),
+            "{order:?} the destination fill answered"
+        );
+        let source_picture = client.xid(5);
+        let destination_picture = client.xid(6);
+        for (picture, drawable) in [(source_picture, source), (destination_picture, destination)] {
+            client.send_and_pump(
+                &mut server,
+                &render::create_picture(
+                    order,
+                    major,
+                    picture,
+                    drawable,
+                    render::FORMAT_XRGB24,
+                    0,
+                    &[],
+                ),
+            );
+            ensure!(!client.has_pending(), "{order:?} the Picture answered");
+        }
+        let (xfixes_major, _, _) =
+            extension_identity(&mut client, &mut server, order, b"XFIXES").expect("XFIXES present");
+        let (damage_major, _, _) =
+            extension_identity(&mut client, &mut server, order, b"DAMAGE").expect("DAMAGE present");
+        client.roundtrip(
+            &mut server,
+            &xfixes_damage_wire::query_version(
+                order,
+                xfixes_major,
+                xfixes_damage_wire::XFIXES_MINOR_QUERY_VERSION,
+                2,
+                0,
+            ),
+        );
+        client.roundtrip(
+            &mut server,
+            &xfixes_damage_wire::damage_query_version(order, damage_major, 1, 1),
+        );
+        let monitor = client.xid(7);
+        client.send_and_pump(
+            &mut server,
+            &xfixes_damage_wire::damage_create(order, damage_major, monitor, destination, 0),
+        );
+        ensure!(!client.has_pending(), "{order:?} CreateDamage answered");
+        let sentinel = read_pixel(&mut client, &mut server, destination, 0, 0);
+        ensure!(
+            sentinel == 0x0000_FF00,
+            "{order:?} the destination sentinel is {sentinel:#010x}"
+        );
+
+        let composite = render::composite(
+            order,
+            major,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            4,
+            4,
+        );
+        let error = expect_error(&mut client, &mut server, &composite);
+        ensure!(
+            error.code == ERROR_ALLOC,
+            "{order:?} the 4x4 Composite answered {}",
+            error.code
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, destination, 0, 0) == sentinel,
+            "{order:?} the refused Composite wrote a pixel"
+        );
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the refused Composite reported damage"
+        );
+
+        let fill = render::fill_rectangles(
+            order,
+            major,
+            render::OP_SRC,
+            destination_picture,
+            render::Color {
+                red: 0xFFFF,
+                green: 0,
+                blue: 0,
+                alpha: 0xFFFF,
+            },
+            &[(0, 0, 4, 4)],
+        );
+        let error = expect_error(&mut client, &mut server, &fill);
+        ensure!(
+            error.code == ERROR_ALLOC,
+            "{order:?} the 4x4 FillRectangles answered {}",
+            error.code
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, destination, 0, 0) == sentinel,
+            "{order:?} the refused FillRectangles wrote a pixel"
+        );
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the refused FillRectangles reported damage"
+        );
+
+        let trap = render::Trap {
+            top: 0,
+            bottom: 4 << 16,
+            left: (0, 0, 0, 4 << 16),
+            right: (4 << 16, 0, 4 << 16, 4 << 16),
+        };
+        let trapezoids = render::trapezoids(
+            order,
+            major,
+            render::OP_SRC,
+            source_picture,
+            destination_picture,
+            0,
+            0,
+            0,
+            &[trap],
+        );
+        let error = expect_error(&mut client, &mut server, &trapezoids);
+        ensure!(
+            error.code == ERROR_ALLOC,
+            "{order:?} the 4x4 Trapezoids answered {}",
+            error.code
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, destination, 0, 0) == sentinel,
+            "{order:?} the refused Trapezoids wrote a pixel"
+        );
+        ensure!(
+            crate::damage_protocol::damage_events(&mut server, &mut client).is_empty(),
+            "{order:?} the refused Trapezoids reported damage"
+        );
+
+        // One pixel fits the live 88 B/px scratch and writes the source.
+        let one = render::composite(
+            order,
+            major,
+            render::OP_SRC,
+            source_picture,
+            0,
+            destination_picture,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+        );
+        client.send_and_pump(&mut server, &one);
+        let events = crate::damage_protocol::damage_events(&mut server, &mut client);
+        ensure!(
+            !events.is_empty(),
+            "{order:?} the 1x1 Composite reported no damage"
+        );
+        ensure!(
+            read_pixel(&mut client, &mut server, destination, 0, 0) == 0x00FF_0000,
+            "{order:?} the 1x1 Composite did not write the source"
         );
     }
     Ok(())
