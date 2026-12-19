@@ -5,6 +5,7 @@
 //! machine and G2 session drive unchanged.  The store is inert unless the
 //! instance was created in embedded mode.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use xserver_wire::generated::core::{
     decode_get_input_focus_request, decode_get_keyboard_mapping_request,
@@ -28,6 +29,7 @@ use crate::input::{
     FOCUS_CHANGE_MASK, KEY_PRESS_MASK, KEY_RELEASE_MASK, LEAVE_WINDOW_MASK, NOTIFY_NONLINEAR,
     NOTIFY_NORMAL, POINTER_MOTION_MASK,
 };
+use crate::pairing::{PressControl, PressFamily, PressLocation};
 use crate::server::{ClientId, ClientState, Server};
 use crate::wm::V2Event;
 
@@ -179,6 +181,7 @@ impl Server {
     }
 
     pub(crate) fn host_unmapped_window(&mut self, xid: u32) {
+        self.invalidate_unviewable_press_proofs();
         if !self.host.embedded {
             return;
         }
@@ -202,6 +205,7 @@ impl Server {
         if let Some(window) = self.windows.get_mut(&xid) {
             window.mapped = false;
         }
+        self.invalidate_unviewable_press_proofs();
         self.recompute_pointer();
         self.revalidate_focus();
         self.drop_grabs_on(xid);
@@ -236,6 +240,7 @@ impl Server {
         self.recompute_pointer();
         self.revalidate_focus();
         self.drop_unviewable_grabs();
+        self.invalidate_unviewable_press_proofs();
     }
 
     /// Release the grabs a closing client owned (C-11).
@@ -250,7 +255,7 @@ impl Server {
             .map(|grab| grab.owner == id)
             .unwrap_or(false)
         {
-            self.host.seat.pointer_grab = None;
+            self.host.seat.set_pointer_grab(None);
         }
         if self
             .host
@@ -259,7 +264,7 @@ impl Server {
             .map(|grab| grab.owner == id)
             .unwrap_or(false)
         {
-            self.host.seat.keyboard_grab = None;
+            self.host.seat.set_keyboard_grab(None);
         }
         self.host_tree_changed();
     }
@@ -268,12 +273,12 @@ impl Server {
     fn drop_unviewable_grabs(&mut self) {
         if let Some(grab) = self.host.seat.pointer_grab {
             if !self.window_viewable(grab.window) {
-                self.host.seat.pointer_grab = None;
+                self.host.seat.set_pointer_grab(None);
             }
         }
         if let Some(grab) = self.host.seat.keyboard_grab {
             if !self.window_viewable(grab.window) {
-                self.host.seat.keyboard_grab = None;
+                self.host.seat.set_keyboard_grab(None);
             }
         }
     }
@@ -803,8 +808,8 @@ impl Server {
                 used += 1;
                 continue;
             }
-            if let Some(record) = self.host.seat.queue.pop_front() {
-                self.apply_input(record);
+            if let Some(record) = self.next_seat_record() {
+                self.apply_seat_record(record);
                 used += 1;
                 continue;
             }
@@ -999,10 +1004,29 @@ impl Server {
     }
 
     pub(crate) fn has_runnable_work(&self) -> bool {
-        if !self.host.seat.queue.is_empty()
-            || self.host.seat.cancel_pending
-            || self.host.seat.activate_pending
-        {
+        if self.host.seat.cancel_pending || self.host.seat.activate_pending {
+            return true;
+        }
+        let seat = &self.host.seat;
+        if self.input_pairing || self.host_input_enabled() {
+            if seat
+                .frozen
+                .iter()
+                .any(|record| !self.seat_record_is_frozen(*record))
+            {
+                return true;
+            }
+            if seat
+                .queue
+                .iter()
+                .any(|record| !self.seat_record_is_frozen(*record))
+            {
+                return true;
+            }
+            if self.host_input_pending_scroll_runnable() {
+                return true;
+            }
+        } else if !seat.queue.is_empty() {
             return true;
         }
         if !self.wm.events.is_empty() || self.event_work_pending() {
@@ -1092,7 +1116,7 @@ impl Server {
         if self.host.stopped {
             return Status::Invalid;
         }
-        self.host.seat.time_ms = time_ms.min(u32::MAX as u64) as u32;
+        let time = time_ms as u32;
         match kind {
             INPUT_ACTIVATE => {
                 if self.host.seat.active
@@ -1101,6 +1125,7 @@ impl Server {
                 {
                     return Status::Busy;
                 }
+                self.host.seat.set_host_time(time_ms);
                 self.host.seat.pointer_x = x;
                 self.host.seat.pointer_y = y;
                 self.host.seat.activate_pending = true;
@@ -1108,9 +1133,11 @@ impl Server {
                 Status::Ok
             }
             INPUT_DEACTIVATE => {
+                self.host.seat.set_host_time(time_ms);
                 self.host.seat.cancel_pending = true;
                 self.host.seat.activate_pending = false;
                 self.host.seat.queue.clear();
+                self.host.seat.frozen.clear();
                 self.wake();
                 Status::Ok
             }
@@ -1122,11 +1149,18 @@ impl Server {
                 {
                     return Status::Busy;
                 }
-                if self.host.seat.queue.len() >= self.host.limits.max_queued_input {
+                if self.host.seat.queue.len() + self.host.seat.frozen.len()
+                    >= self.host.limits.max_queued_input
+                {
                     return Status::Limit;
                 }
                 let record = match kind {
-                    INPUT_MOTION => InputRecord::Motion { x, y },
+                    INPUT_MOTION => InputRecord::Motion {
+                        x,
+                        y,
+                        time,
+                        host_time_ms: time_ms,
+                    },
                     INPUT_BUTTON_PRESS => {
                         let Ok(button) = u8::try_from(button) else {
                             return Status::Invalid;
@@ -1134,13 +1168,25 @@ impl Server {
                         if button == 0 {
                             return Status::Invalid;
                         }
-                        InputRecord::ButtonPress { button, x, y }
+                        InputRecord::ButtonPress {
+                            button,
+                            x,
+                            y,
+                            time,
+                            host_time_ms: time_ms,
+                        }
                     }
                     INPUT_BUTTON_RELEASE => {
                         let Ok(button) = u8::try_from(button) else {
                             return Status::Invalid;
                         };
-                        InputRecord::ButtonRelease { button, x, y }
+                        InputRecord::ButtonRelease {
+                            button,
+                            x,
+                            y,
+                            time,
+                            host_time_ms: time_ms,
+                        }
                     }
                     INPUT_KEY_PRESS => {
                         let Ok(keycode) = u8::try_from(keycode) else {
@@ -1149,13 +1195,25 @@ impl Server {
                         if keycode == 0 {
                             return Status::Invalid;
                         }
-                        InputRecord::KeyPress { keycode, x, y }
+                        InputRecord::KeyPress {
+                            keycode,
+                            x,
+                            y,
+                            time,
+                            host_time_ms: time_ms,
+                        }
                     }
                     _ => {
                         let Ok(keycode) = u8::try_from(keycode) else {
                             return Status::Invalid;
                         };
-                        InputRecord::KeyRelease { keycode, x, y }
+                        InputRecord::KeyRelease {
+                            keycode,
+                            x,
+                            y,
+                            time,
+                            host_time_ms: time_ms,
+                        }
                     }
                 };
                 self.host.seat.queue.push_back(record);
@@ -1166,7 +1224,7 @@ impl Server {
         }
     }
 
-    fn wake(&mut self) {
+    pub(crate) fn wake(&mut self) {
         if let Some(poll) = self.poll.as_mut() {
             let _ = poll.arm();
         }
@@ -1176,6 +1234,11 @@ impl Server {
         self.host.seat.activate_pending = false;
         self.host.seat.cancel_pending = false;
         self.host.seat.active = true;
+        self.host.seat.period = self.host.seat.period.wrapping_add(1).max(1);
+        self.host.seat.device_generation = self.host.seat.device_generation.wrapping_add(1).max(1);
+        self.host.seat.queue.clear();
+        self.host.seat.frozen.clear();
+        self.host_input_activation_reset();
         self.host.seat.pointer_path.clear();
         self.recompute_pointer();
     }
@@ -1185,22 +1248,27 @@ impl Server {
         if !self.host.seat.active {
             self.host.seat.activate_pending = false;
             self.host.seat.queue.clear();
+            self.host.seat.frozen.clear();
+            self.host_input_finalize_cancel();
+            self.clear_presses();
             return;
         }
-        let state = self.host.seat.state_mask();
+        let cancel_time = self.host.seat.time_ms;
         let previous = self.xkb_snapshot();
+        self.host_input_precancel(cancel_time);
+        let state = self.host.seat.state_mask();
         let buttons: Vec<u8> = self.host.seat.buttons.iter().copied().collect();
         let keys: Vec<u8> = self.host.seat.keys.iter().copied().collect();
         for button in buttons {
-            self.emit_button(button, false, state);
+            self.emit_button(button, false, state, None);
         }
         for keycode in keys {
-            self.emit_key(keycode, false, state);
+            self.emit_key(keycode, false, state, None);
         }
-        self.host.seat.pointer_grab = None;
-        self.host.seat.keyboard_grab = None;
+        self.host.seat.set_pointer_grab(None);
+        self.host.seat.set_keyboard_grab(None);
         // A cancelled seat releases the XI2 grab with the core grabs (C-178).
-        self.xi2_grab = None;
+        self.clear_xi2_grab();
         let path = std::mem::take(&mut self.host.seat.pointer_path);
         for window in path.iter().rev().copied() {
             if self.windows.contains_key(&window) {
@@ -1219,9 +1287,122 @@ impl Server {
         self.host.seat.active = false;
         self.host.seat.activate_pending = false;
         self.host.seat.queue.clear();
+        self.host.seat.frozen.clear();
+        self.host.seat.device_generation = self.host.seat.device_generation.wrapping_add(1).max(1);
         // A cancellation is a committed state change with no input cause
-        // (C-94, C-99).
+        // (C-94, C-99); state notifies precede device/hierarchy changes.
         self.xkb_notify_state(previous, 0, 0);
+        self.host_input_finalize_cancel();
+        self.clear_presses();
+    }
+
+    fn seat_record_is_frozen(&self, record: InputRecord) -> bool {
+        if !self.input_pairing && !self.host_input_enabled() {
+            return false;
+        }
+        if matches!(record, InputRecord::X05Touch { .. }) {
+            return false;
+        }
+        self.host_record_is_frozen(record)
+    }
+
+    fn next_seat_record(&mut self) -> Option<InputRecord> {
+        if let Some(index) = self
+            .host
+            .seat
+            .frozen
+            .iter()
+            .position(|record| !self.seat_record_is_frozen(*record))
+        {
+            return self.host.seat.frozen.remove(index);
+        }
+        if let Some(record) = self.host_input_take_scroll_record() {
+            return Some(record);
+        }
+        while let Some(record) = self.host.seat.queue.pop_front() {
+            if self.seat_record_is_frozen(record) {
+                if let Some(press_id) = record.press_id() {
+                    if let Some(press) = self.pressing.presses.get_mut(&press_id) {
+                        if press.location == PressLocation::Queued {
+                            press.location = PressLocation::Frozen;
+                        }
+                    }
+                }
+                self.host.seat.frozen.push_back(record);
+                continue;
+            }
+            return Some(record);
+        }
+        None
+    }
+
+    fn apply_seat_record(&mut self, record: InputRecord) {
+        let pointer_button = matches!(
+            record,
+            InputRecord::ButtonPress { .. }
+                | InputRecord::ButtonRelease { .. }
+                | InputRecord::TrackedButtonPress { .. }
+                | InputRecord::X05ButtonPress { .. }
+                | InputRecord::HostButtonRelease { .. }
+        );
+        let keyboard_transition = matches!(
+            record,
+            InputRecord::KeyPress { .. }
+                | InputRecord::KeyRelease { .. }
+                | InputRecord::TrackedKeyPress { .. }
+                | InputRecord::X05KeyPress { .. }
+                | InputRecord::X05KeyRelease { .. }
+        );
+        let pointer_allow_one = self.host.seat.pointer_allow_one;
+        let keyboard_allow_one = self.host.seat.keyboard_allow_one;
+        let pointer_grab_generation = self.host.seat.pointer_grab.map(|grab| grab.generation);
+        let keyboard_grab_generation = self.host.seat.keyboard_grab.map(|grab| grab.generation);
+        self.apply_input(record);
+        if pointer_button {
+            let reported = self.pointer_reported_generation;
+            let mut latch = false;
+            if let Some(grab) = self.host.seat.pointer_grab.as_mut() {
+                if pointer_grab_generation == Some(grab.generation)
+                    && reported == Some(grab.generation)
+                    && (pointer_allow_one
+                        || (grab.passive
+                            && grab.pointer_mode == 0
+                            && grab.pointer_freeze_event.is_none()))
+                {
+                    grab.pointer_freeze_event = Some(record);
+                    latch = pointer_allow_one;
+                }
+            }
+            if latch {
+                self.host.seat.pointer_allow_one = false;
+            }
+        }
+        if keyboard_transition {
+            let reported = self.keyboard_reported_generation;
+            let mut latch = false;
+            if let Some(grab) = self.host.seat.keyboard_grab.as_mut() {
+                if keyboard_grab_generation == Some(grab.generation)
+                    && reported == Some(grab.generation)
+                    && (keyboard_allow_one
+                        || (grab.passive
+                            && grab.keyboard_mode == 0
+                            && grab.keyboard_freeze_event.is_none()))
+                {
+                    grab.keyboard_freeze_event = Some(record);
+                    latch = keyboard_allow_one;
+                }
+            }
+            if latch {
+                self.host.seat.keyboard_allow_one = false;
+            }
+        }
+    }
+
+    fn clamp_root(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            x.clamp(0, i32::from(self.root_width.saturating_sub(1))),
+            y.clamp(0, i32::from(self.root_height.saturating_sub(1))),
+        )
     }
 
     /// Apply the input-visible part of an X06 topology commit (C-X06-COMMIT):
@@ -1235,22 +1416,26 @@ impl Server {
         became_active: bool,
     ) {
         if became_no_active {
-            self.host.seat.queue.clear();
             let state = self.host.seat.state_mask();
             let previous = self.xkb_snapshot();
+            let time = self.host.seat.time_ms;
+            self.host_input_precancel(time);
+            self.x05.input_touches.clear();
+            self.host.seat.queue.clear();
+            self.host.seat.frozen.clear();
             let buttons: Vec<u8> = self.host.seat.buttons.iter().copied().collect();
             let keys: Vec<u8> = self.host.seat.keys.iter().copied().collect();
             for button in buttons {
-                self.emit_button(button, false, state);
+                self.emit_button(button, false, state, None);
             }
             for keycode in keys {
-                self.emit_key(keycode, false, state);
+                self.emit_key(keycode, false, state, None);
             }
             self.host.seat.buttons.clear();
             self.host.seat.keys.clear();
-            self.host.seat.pointer_grab = None;
-            self.host.seat.keyboard_grab = None;
-            self.xi2_grab = None;
+            self.host.seat.set_pointer_grab(None);
+            self.host.seat.set_keyboard_grab(None);
+            self.clear_xi2_grab();
             let path = std::mem::take(&mut self.host.seat.pointer_path);
             for window in path.iter().rev().copied() {
                 if self.windows.contains_key(&window) {
@@ -1258,9 +1443,48 @@ impl Server {
                 }
             }
             self.xkb_notify_state(previous, 0, 0);
+            self.clear_presses();
         } else if mapping_changed {
             // Unsubmitted pointer/key records referenced the old mapping.
+            let dropped: Vec<InputRecord> = self
+                .host
+                .seat
+                .queue
+                .iter()
+                .chain(self.host.seat.frozen.iter())
+                .copied()
+                .collect();
+            let dropped_presses: BTreeSet<u64> = dropped
+                .iter()
+                .filter_map(|record| record.press_id())
+                .collect();
+            let settlements = self.host_input_mapping_settlements(&dropped);
+            let mut dropped_touch_begins = BTreeSet::new();
+            let mut dropped_touch_ends = Vec::new();
+            for record in &dropped {
+                if let InputRecord::X05Touch {
+                    device,
+                    touchid,
+                    kind,
+                    time,
+                    ..
+                } = *record
+                {
+                    if kind == crate::host_input::X05_KIND_TOUCH_BEGIN as u8 {
+                        dropped_touch_begins.insert((device, touchid));
+                    } else if kind == crate::host_input::X05_KIND_TOUCH_END as u8 {
+                        dropped_touch_ends.push((device, touchid, time));
+                    }
+                }
+            }
             self.host.seat.queue.clear();
+            self.host.seat.frozen.clear();
+            self.x05.scroll_pending.clear();
+            self.discard_press_credentials(&dropped_presses);
+            self.host_input_settle_dropped_touches(&dropped_touch_begins, &dropped_touch_ends);
+            for record in settlements {
+                self.apply_seat_record(record);
+            }
         }
         if became_active && self.host.seat.active {
             self.recompute_pointer();
@@ -1268,64 +1492,267 @@ impl Server {
     }
 
     pub(crate) fn apply_input(&mut self, record: InputRecord) {
+        self.pointer_reported_generation = None;
+        self.keyboard_reported_generation = None;
         if !self.host.seat.active {
             return;
         }
+        let wire_time = record.time();
+        self.host.seat.host_time_ms = self.host.seat.host_time_ms.max(record.host_time_ms());
+        self.host.seat.time_ms = wire_time;
         let previous = self.xkb_snapshot();
+        if self.host_input_enabled() {
+            match record {
+                InputRecord::Motion { .. }
+                | InputRecord::ButtonPress { .. }
+                | InputRecord::ButtonRelease { .. }
+                | InputRecord::TrackedButtonPress { .. } => {
+                    self.host_input_ensure_builtin_source(true);
+                }
+                InputRecord::KeyPress { .. }
+                | InputRecord::KeyRelease { .. }
+                | InputRecord::TrackedKeyPress { .. } => {
+                    self.host_input_ensure_builtin_source(false);
+                }
+                _ => {}
+            }
+        }
         match record {
-            InputRecord::Motion { x, y } => {
+            InputRecord::Motion { x, y, .. } => {
+                let (x, y) = self.clamp_root(x, y);
                 self.host.seat.pointer_x = x;
                 self.host.seat.pointer_y = y;
                 self.recompute_pointer();
                 self.emit_pointer_event(MOTION_NOTIFY, 0, POINTER_MOTION_MASK);
             }
-            InputRecord::ButtonPress { button, x, y } => {
+            InputRecord::ButtonPress { button, x, y, .. } => {
+                let (x, y) = self.clamp_root(x, y);
                 self.host.seat.pointer_x = x;
                 self.host.seat.pointer_y = y;
                 self.recompute_pointer();
-                self.host.seat.buttons.insert(button);
-                self.emit_button(button, true, self.host.seat.state_mask());
+                if self.host_input_enabled() {
+                    if self.host_input_held_source(true, button).is_some()
+                        || self.host.seat.buttons.contains(&button)
+                    {
+                        return;
+                    }
+                    let state = self.host.seat.state_mask();
+                    self.emit_button(button, true, state, None);
+                    self.host.seat.buttons.insert(button);
+                    self.host_input_record_held(true, button, crate::xinput::MASTER_POINTER);
+                } else {
+                    self.host.seat.buttons.insert(button);
+                    self.emit_button(button, true, self.host.seat.state_mask(), None);
+                }
             }
-            InputRecord::ButtonRelease { button, x, y } => {
+            InputRecord::TrackedButtonPress {
+                press_id,
+                button,
+                x,
+                y,
+                ..
+            } => {
+                let (x, y) = self.clamp_root(x, y);
+                if !self.pressing.presses.contains_key(&press_id) {
+                    return;
+                }
+                if (self.host_input_enabled()
+                    && self.host_input_held_source(true, button).is_some())
+                    || self.host.seat.buttons.contains(&button)
+                {
+                    self.pressing.presses.remove(&press_id);
+                    return;
+                }
                 self.host.seat.pointer_x = x;
                 self.host.seat.pointer_y = y;
                 self.recompute_pointer();
-                if self.host.seat.buttons.remove(&button) {
-                    self.emit_button(button, false, self.host.seat.state_mask());
+                if self.host_input_enabled() {
+                    if let Some(press) = self.pressing.presses.get_mut(&press_id) {
+                        press.location = PressLocation::Down;
+                    }
+                    self.pressing.controls.insert(
+                        PressControl::button(crate::xinput::MASTER_POINTER, button),
+                        press_id,
+                    );
+                    let state = self.host.seat.state_mask();
+                    self.emit_button(button, true, state, Some(press_id));
+                    self.host.seat.buttons.insert(button);
+                    self.host_input_record_held(true, button, crate::xinput::MASTER_POINTER);
+                } else {
+                    self.host.seat.buttons.insert(button);
+                    if let Some(press) = self.pressing.presses.get_mut(&press_id) {
+                        press.location = PressLocation::Down;
+                    }
+                    self.pressing.controls.insert(
+                        PressControl::button(crate::xinput::MASTER_POINTER, button),
+                        press_id,
+                    );
+                    self.emit_button(button, true, self.host.seat.state_mask(), Some(press_id));
                 }
             }
-            InputRecord::KeyPress { keycode, x, y } => {
+            InputRecord::ButtonRelease { button, x, y, .. } => {
+                let (x, y) = self.clamp_root(x, y);
                 self.host.seat.pointer_x = x;
                 self.host.seat.pointer_y = y;
-                self.host.seat.keys.insert(keycode);
-                self.emit_key(keycode, true, self.host.seat.state_mask());
-            }
-            InputRecord::KeyRelease { keycode, x, y } => {
-                self.host.seat.pointer_x = x;
-                self.host.seat.pointer_y = y;
-                if self.host.seat.keys.remove(&keycode) {
-                    self.emit_key(keycode, false, self.host.seat.state_mask());
+                self.recompute_pointer();
+                if self.host_input_enabled() {
+                    if self.host_input_held_source(true, button)
+                        != Some(crate::xinput::MASTER_POINTER)
+                    {
+                        return;
+                    }
+                    let state = self.host.seat.state_mask();
+                    self.emit_button(button, false, state, None);
+                    self.close_press_on_control_release(PressControl::button(
+                        crate::xinput::MASTER_POINTER,
+                        button,
+                    ));
+                    self.host.seat.buttons.remove(&button);
+                    self.host_input_clear_held(true, button);
+                    self.host_end_core_pointer_grab_if_released();
+                } else if self.host.seat.buttons.remove(&button) {
+                    self.close_press_on_control_release(PressControl::button(
+                        crate::xinput::MASTER_POINTER,
+                        button,
+                    ));
+                    self.emit_button(button, false, self.host.seat.state_mask(), None);
                 }
+            }
+            InputRecord::KeyPress { keycode, x, y, .. } => {
+                let (x, y) = self.clamp_root(x, y);
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                if self.host_input_enabled() {
+                    if self.host_input_held_source(false, keycode).is_some()
+                        || self.host.seat.keys.contains(&keycode)
+                    {
+                        return;
+                    }
+                    let state = self.host.seat.state_mask();
+                    self.emit_key(keycode, true, state, None);
+                    self.host.seat.keys.insert(keycode);
+                    self.host_input_record_held(false, keycode, crate::xinput::MASTER_KEYBOARD);
+                } else {
+                    self.host.seat.keys.insert(keycode);
+                    self.emit_key(keycode, true, self.host.seat.state_mask(), None);
+                }
+            }
+            InputRecord::TrackedKeyPress {
+                press_id,
+                keycode,
+                x,
+                y,
+                ..
+            } => {
+                let (x, y) = self.clamp_root(x, y);
+                if !self.pressing.presses.contains_key(&press_id) {
+                    return;
+                }
+                if (self.host_input_enabled()
+                    && self.host_input_held_source(false, keycode).is_some())
+                    || self.host.seat.keys.contains(&keycode)
+                {
+                    self.pressing.presses.remove(&press_id);
+                    return;
+                }
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                if self.host_input_enabled() {
+                    if let Some(press) = self.pressing.presses.get_mut(&press_id) {
+                        press.location = PressLocation::Down;
+                    }
+                    self.pressing.controls.insert(
+                        PressControl::key(crate::xinput::MASTER_KEYBOARD, keycode),
+                        press_id,
+                    );
+                    let state = self.host.seat.state_mask();
+                    self.emit_key(keycode, true, state, Some(press_id));
+                    self.host.seat.keys.insert(keycode);
+                    self.host_input_record_held(false, keycode, crate::xinput::MASTER_KEYBOARD);
+                } else {
+                    self.host.seat.keys.insert(keycode);
+                    if let Some(press) = self.pressing.presses.get_mut(&press_id) {
+                        press.location = PressLocation::Down;
+                    }
+                    self.pressing.controls.insert(
+                        PressControl::key(crate::xinput::MASTER_KEYBOARD, keycode),
+                        press_id,
+                    );
+                    self.emit_key(keycode, true, self.host.seat.state_mask(), Some(press_id));
+                }
+            }
+            InputRecord::KeyRelease { keycode, x, y, .. } => {
+                let (x, y) = self.clamp_root(x, y);
+                self.host.seat.pointer_x = x;
+                self.host.seat.pointer_y = y;
+                if self.host_input_enabled() {
+                    if self.host_input_held_source(false, keycode)
+                        != Some(crate::xinput::MASTER_KEYBOARD)
+                    {
+                        return;
+                    }
+                    let state = self.host.seat.state_mask();
+                    self.emit_key(keycode, false, state, None);
+                    self.close_press_on_control_release(PressControl::key(
+                        crate::xinput::MASTER_KEYBOARD,
+                        keycode,
+                    ));
+                    self.host.seat.keys.remove(&keycode);
+                    self.host_input_clear_held(false, keycode);
+                    self.host_end_core_keyboard_grab_if_released();
+                } else if self.host.seat.keys.remove(&keycode) {
+                    self.close_press_on_control_release(PressControl::key(
+                        crate::xinput::MASTER_KEYBOARD,
+                        keycode,
+                    ));
+                    self.emit_key(keycode, false, self.host.seat.state_mask(), None);
+                }
+            }
+            InputRecord::X05Motion { .. }
+            | InputRecord::X05ButtonPress { .. }
+            | InputRecord::HostButtonRelease { .. }
+            | InputRecord::X05KeyPress { .. }
+            | InputRecord::X05KeyRelease { .. }
+            | InputRecord::X05Scroll { .. }
+            | InputRecord::X05ScrollButton { .. }
+            | InputRecord::X05Touch { .. }
+            | InputRecord::X05SetGroup { .. } => {
+                self.apply_host_input_record(record);
             }
         }
         // Key and button commits drive the XKB snapshot independently of
         // which client, if any, received the core event (C-94, C-99).
         let (event_type, detail) = match record {
-            InputRecord::Motion { .. } => (0, 0),
-            InputRecord::ButtonPress { button, .. } => (4, button),
-            InputRecord::ButtonRelease { button, .. } => (5, button),
-            InputRecord::KeyPress { keycode, .. } => (2, keycode),
-            InputRecord::KeyRelease { keycode, .. } => (3, keycode),
+            InputRecord::Motion { .. }
+            | InputRecord::X05Motion { .. }
+            | InputRecord::X05Scroll { .. }
+            | InputRecord::X05ScrollButton { .. }
+            | InputRecord::X05Touch { .. } => (0, 0),
+            InputRecord::ButtonPress { button, .. }
+            | InputRecord::TrackedButtonPress { button, .. }
+            | InputRecord::X05ButtonPress { button, .. } => (4, button),
+            InputRecord::ButtonRelease { button, .. }
+            | InputRecord::HostButtonRelease { button, .. } => (5, button),
+            InputRecord::KeyPress { keycode, .. }
+            | InputRecord::TrackedKeyPress { keycode, .. }
+            | InputRecord::X05KeyPress { keycode, .. } => (2, keycode),
+            InputRecord::KeyRelease { keycode, .. }
+            | InputRecord::X05KeyRelease { keycode, .. } => (3, keycode),
+            InputRecord::X05SetGroup { .. } => (0, 0),
         };
         self.xkb_notify_state(previous, event_type, detail);
     }
 
-    fn pointer_target(&self) -> u32 {
+    pub(crate) fn pointer_target(&self) -> u32 {
         let root = self.windows.get(&self.root);
         if root.is_none() {
             return self.root;
         }
         self.hit_test(self.host.seat.pointer_x, self.host.seat.pointer_y)
+    }
+
+    pub(crate) fn hit_test_at(&self, x: i32, y: i32) -> u32 {
+        self.hit_test(x, y)
     }
 
     /// The window under the logical pointer, for passive-grab lookup (X01).
@@ -1339,6 +1766,18 @@ impl Server {
             FocusTarget::None => self.root,
             FocusTarget::PointerRoot => self.pointer_target(),
             FocusTarget::Window(window) => window,
+        }
+    }
+
+    /// Actual window an XI2 record would target for release routing.
+    pub(crate) fn xi2_event_target(&self, pointer: bool) -> Option<u32> {
+        if pointer {
+            return Some(self.pointer_target());
+        }
+        match self.host.seat.focus {
+            FocusTarget::None => None,
+            FocusTarget::PointerRoot => Some(self.pointer_target()),
+            FocusTarget::Window(window) => Some(window),
         }
     }
 
@@ -1519,6 +1958,7 @@ impl Server {
             crate::xinput::MASTER_POINTER,
             xi2_window,
             vec![0, 0],
+            None,
         );
         let Some((window, owner)) = self.pointer_route(mask) else {
             return;
@@ -1550,164 +1990,90 @@ impl Server {
     /// Active pointer grab chooses between the pointer window and the grab
     /// window, honoring the grab's own event mask; a released grab restores
     /// ordinary hit-based routing (C-20).
-    fn pointer_route(&self, mask: u32) -> Option<(u32, Option<ClientId>)> {
-        let pointer_window = self.pointer_target();
+    pub(crate) fn pointer_route(&self, mask: u32) -> Option<(u32, Option<ClientId>)> {
+        self.pointer_route_at(mask, self.pointer_target())
+    }
+
+    fn pointer_route_at(&self, mask: u32, pointer_window: u32) -> Option<(u32, Option<ClientId>)> {
+        if self.replay_ignore & 1 != 0 {
+            return self
+                .window_selects(pointer_window, mask)
+                .then_some((pointer_window, None));
+        }
         let Some(grab) = self.host.seat.pointer_grab else {
             return self
                 .window_selects(pointer_window, mask)
                 .then_some((pointer_window, None));
         };
+        if self.input_pairing {
+            if grab.owner_events && self.window_selects_for(grab.owner, pointer_window, mask) {
+                return Some((pointer_window, Some(grab.owner)));
+            }
+            return (grab.event_mask & mask != 0).then_some((grab.window, Some(grab.owner)));
+        }
         if grab.owner_events && self.window_selects_for(grab.owner, pointer_window, mask) {
             return Some((pointer_window, None));
         }
         if self.window_selects_for(grab.owner, grab.window, mask) {
             return Some((grab.window, None));
         }
-        if u32::from(grab.event_mask) & mask != 0 {
+        if grab.event_mask & mask != 0 {
             return Some((grab.window, Some(grab.owner)));
         }
         None
     }
 
-    fn deliver_targeted_event<F>(
-        &mut self,
-        window: u32,
-        owner: Option<ClientId>,
+    pub(crate) fn core_pointer_route_targets(
+        &self,
         mask: u32,
-        mut encode: F,
-    ) where
-        F: FnMut(ByteOrder, u16) -> [u8; 32],
-    {
-        if let Some(client) = owner {
-            self.send_event(client, None, |order, sequence| encode(order, sequence));
-        } else {
-            self.deliver_to_window(window, mask, |order, sequence| encode(order, sequence));
-        }
-    }
-
-    fn emit_button(&mut self, button: u8, press: bool, state: u16) {
-        // A matching passive grab becomes the active grab before routing, so
-        // the triggering ButtonPress goes to the grab window (X01).
-        if press && self.host.seat.pointer_grab.is_none() {
-            if let Some(grab) = self.passive_button_grab(button, state) {
-                self.host.seat.pointer_grab = Some(PointerGrab {
-                    owner: grab.owner,
-                    window: grab.window,
-                    owner_events: grab.owner_events,
-                    event_mask: grab.event_mask,
-                    passive: true,
-                });
-            }
-        }
-        if !press && self.host.seat.buttons.is_empty() {
-            if self
-                .host
-                .seat
-                .pointer_grab
-                .map(|grab| grab.passive)
-                .unwrap_or(false)
-            {
-                self.host.seat.pointer_grab = None;
-            }
-        }
-        let kind = if press { BUTTON_PRESS } else { BUTTON_RELEASE };
-        let mask = if press {
-            BUTTON_PRESS_MASK
-        } else {
-            BUTTON_RELEASE_MASK
-        };
-        let xi2_evtype = if press {
-            crate::xinput::BUTTON_PRESS
-        } else {
-            crate::xinput::BUTTON_RELEASE
-        };
-        let xi2_window = self.pointer_target();
-        self.emit_xi2_device(
-            xi2_evtype,
-            u32::from(button),
-            crate::xinput::MASTER_POINTER,
-            xi2_window,
-            Vec::new(),
-        );
+    ) -> std::collections::BTreeSet<(ClientId, u32)> {
         let Some((window, owner)) = self.pointer_route(mask) else {
-            return;
+            return std::collections::BTreeSet::new();
         };
-        let Some(origin) = self.window_root_origin(window) else {
-            return;
-        };
-        let root = self.root;
-        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
-        let time = self.host.seat.time_ms;
-        self.deliver_targeted_event(window, owner, mask, |order, sequence| {
-            key_button_motion_event(
-                order,
-                kind,
-                button,
-                sequence,
-                time,
-                root,
-                window,
-                0,
-                (pointer.0 as i16, pointer.1 as i16),
-                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
-                state,
-            )
-        });
+        match owner {
+            Some(client) => [(client, window)].into_iter().collect(),
+            None => self
+                .window_selectors(window, mask)
+                .into_iter()
+                .map(|client| (client, window))
+                .collect(),
+        }
     }
 
-    fn emit_key(&mut self, keycode: u8, press: bool, state: u16) {
-        // The same passive-grab activation for the keyboard (X01).
-        if press && self.host.seat.keyboard_grab.is_none() {
-            if let Some(grab) = self.passive_key_grab(keycode, state) {
-                self.host.seat.keyboard_grab = Some(KeyboardGrab {
-                    owner: grab.owner,
-                    window: grab.window,
-                    owner_events: grab.owner_events,
-                    passive: true,
-                });
-            }
-        }
-        if !press && self.host.seat.keys.is_empty() {
-            if self
-                .host
-                .seat
-                .keyboard_grab
-                .map(|grab| grab.passive)
-                .unwrap_or(false)
-            {
-                self.host.seat.keyboard_grab = None;
-            }
-        }
-        let kind = if press { KEY_PRESS } else { KEY_RELEASE };
-        let mask = if press {
-            KEY_PRESS_MASK
-        } else {
-            KEY_RELEASE_MASK
-        };
+    pub(crate) fn core_keyboard_route_targets(
+        &self,
+        mask: u32,
+    ) -> std::collections::BTreeSet<(ClientId, u32)> {
         let target = match self.host.seat.focus {
-            FocusTarget::None => return,
+            FocusTarget::None => return std::collections::BTreeSet::new(),
             FocusTarget::PointerRoot => self.pointer_target(),
             FocusTarget::Window(window) => window,
         };
-        let xi2_evtype = if press {
-            crate::xinput::KEY_PRESS
-        } else {
-            crate::xinput::KEY_RELEASE
+        let Some((window, owner)) = self.key_route(target, mask) else {
+            return std::collections::BTreeSet::new();
         };
-        self.emit_xi2_device(
-            xi2_evtype,
-            u32::from(keycode),
-            crate::xinput::MASTER_KEYBOARD,
-            target,
-            Vec::new(),
-        );
-        let grab = self.host.seat.keyboard_grab;
-        let (window, owner) = match grab {
+        match owner {
+            Some(client) => [(client, window)].into_iter().collect(),
+            None => self
+                .window_selectors(window, mask)
+                .into_iter()
+                .map(|client| (client, window))
+                .collect(),
+        }
+    }
+
+    fn key_route(&self, target: u32, mask: u32) -> Option<(u32, Option<ClientId>)> {
+        let grab = if self.replay_ignore & 2 != 0 {
+            None
+        } else {
+            self.host.seat.keyboard_grab
+        };
+        match grab {
             Some(grab) if !grab.owner_events => {
                 if self.window_selects_for(grab.owner, grab.window, mask) {
-                    (grab.window, Some(grab.owner))
+                    Some((grab.window, Some(grab.owner)))
                 } else {
-                    return;
+                    None
                 }
             }
             _ => {
@@ -1728,39 +2094,417 @@ impl Server {
                     current = self.windows.get(&window).map(|record| record.parent);
                 }
                 match (chosen, grab) {
-                    (Some(window), grab) => (window, grab.map(|grab| grab.owner)),
+                    (Some(window), grab) => Some((window, grab.map(|grab| grab.owner))),
                     (None, Some(grab)) => {
                         if self.window_selects_for(grab.owner, grab.window, mask) {
-                            (grab.window, Some(grab.owner))
+                            Some((grab.window, Some(grab.owner)))
                         } else {
-                            return;
+                            None
                         }
                     }
-                    (None, None) => return,
+                    (None, None) => None,
                 }
             }
+        }
+    }
+
+    fn deliver_targeted_event<F>(
+        &mut self,
+        window: u32,
+        owner: Option<ClientId>,
+        mask: u32,
+        mut encode: F,
+    ) where
+        F: FnMut(ByteOrder, u16) -> [u8; 32],
+    {
+        if let Some(client) = owner {
+            self.send_event(client, None, |order, sequence| encode(order, sequence));
+        } else {
+            self.deliver_to_window(window, mask, |order, sequence| encode(order, sequence));
+        }
+    }
+
+    pub(crate) fn emit_button(
+        &mut self,
+        button: u8,
+        press: bool,
+        state: u16,
+        press_id: Option<u64>,
+    ) {
+        let mut passive_activation: Option<u64> = None;
+        if press && self.replay_ignore & 1 == 0 && self.host.seat.pointer_grab.is_none() {
+            if let Some(grab) = self.passive_button_grab(button, state) {
+                let generation = self.next_grab_generation();
+                self.host.seat.set_pointer_grab(Some(PointerGrab {
+                    owner: grab.owner,
+                    window: grab.window,
+                    owner_events: grab.owner_events,
+                    event_mask: u32::from(grab.event_mask),
+                    passive: true,
+                    implicit: false,
+                    pointer_mode: grab.pointer_mode,
+                    keyboard_mode: grab.keyboard_mode,
+                    generation,
+                    grab_time: self.host.seat.host_time_ms,
+                    pointer_thawed: false,
+                    keyboard_thawed: false,
+                    pointer_freeze_event: None,
+                    keyboard_freeze_event: None,
+                }));
+                passive_activation = Some(generation);
+            }
+        }
+        if !press && !self.input_pairing && self.host.seat.buttons.is_empty() {
+            if self
+                .host
+                .seat
+                .pointer_grab
+                .map(|grab| grab.passive)
+                .unwrap_or(false)
+            {
+                self.host.seat.set_pointer_grab(None);
+            }
+        }
+        let kind = if press { BUTTON_PRESS } else { BUTTON_RELEASE };
+        let mask = if press {
+            BUTTON_PRESS_MASK
+        } else {
+            BUTTON_RELEASE_MASK
         };
-        let Some(origin) = self.window_root_origin(window) else {
-            return;
+        let xi2_evtype = if press {
+            crate::xinput::BUTTON_PRESS
+        } else {
+            crate::xinput::BUTTON_RELEASE
         };
-        let root = self.root;
-        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
-        let time = self.host.seat.time_ms;
-        self.deliver_targeted_event(window, owner, mask, |order, sequence| {
-            key_button_motion_event(
-                order,
-                kind,
-                keycode,
-                sequence,
-                time,
-                root,
-                window,
-                0,
-                (pointer.0 as i16, pointer.1 as i16),
-                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
-                state,
-            )
-        });
+        let xi2_window = self.pointer_target();
+        self.emit_xi2_device(
+            xi2_evtype,
+            u32::from(button),
+            crate::xinput::MASTER_POINTER,
+            xi2_window,
+            Vec::new(),
+            if press { press_id } else { None },
+        );
+        let grab_before = self.host.seat.pointer_grab;
+        let mut record_grab_generation = grab_before.map(|grab| grab.generation);
+        let mut delivered_passive = false;
+        if let Some((window, owner)) = self.pointer_route(mask) {
+            let recipients = match owner {
+                Some(client) => vec![client],
+                None => self.window_selectors(window, mask),
+            };
+            if !recipients.is_empty() {
+                if press
+                    && self.input_pairing
+                    && grab_before.is_none()
+                    && self.replay_ignore & 1 == 0
+                {
+                    let owner_client = recipients[0];
+                    let selection = self
+                        .windows
+                        .get(&window)
+                        .and_then(|record| record.selections.get(&owner_client))
+                        .copied()
+                        .unwrap_or(0);
+                    let generation = self.next_grab_generation();
+                    self.host.seat.set_pointer_grab(Some(PointerGrab {
+                        owner: owner_client,
+                        window,
+                        owner_events: selection & (1 << 24) != 0,
+                        event_mask: selection,
+                        passive: false,
+                        implicit: true,
+                        pointer_mode: 1,
+                        keyboard_mode: 1,
+                        generation,
+                        grab_time: self.host.seat.host_time_ms,
+                        pointer_thawed: false,
+                        keyboard_thawed: false,
+                        pointer_freeze_event: None,
+                        keyboard_freeze_event: None,
+                    }));
+                    record_grab_generation = Some(generation);
+                }
+                if let Some(origin) = self.window_root_origin(window) {
+                    let root = self.root;
+                    let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+                    let time = self.host.seat.time_ms;
+                    for target in recipients {
+                        self.send_event(target, None, |order, sequence| {
+                            key_button_motion_event(
+                                order,
+                                kind,
+                                button,
+                                sequence,
+                                time,
+                                root,
+                                window,
+                                0,
+                                (pointer.0 as i16, pointer.1 as i16),
+                                ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                                state,
+                            )
+                        });
+                        let delivered = self
+                            .clients
+                            .get(&target)
+                            .map(|client| client.state == ClientState::Active && !client.overflow)
+                            .unwrap_or(false);
+                        if delivered
+                            && self.replay_ignore & 1 == 0
+                            && grab_before.map(|grab| grab.owner) == Some(target)
+                        {
+                            self.pointer_reported_generation =
+                                grab_before.map(|grab| grab.generation);
+                        }
+                        if let Some(press_id) = press_id {
+                            if press && delivered {
+                                self.record_press_recipient(
+                                    press_id,
+                                    target,
+                                    window,
+                                    PressFamily::Core,
+                                    crate::xinput::MASTER_POINTER,
+                                    crate::xinput::MASTER_POINTER,
+                                    None,
+                                    record_grab_generation,
+                                );
+                            }
+                        }
+                        if press
+                            && delivered
+                            && passive_activation.is_some()
+                            && grab_before.map(|grab| grab.owner) == Some(target)
+                        {
+                            delivered_passive = true;
+                        }
+                    }
+                }
+            }
+        }
+        if press && delivered_passive {
+            if let Some(generation) = passive_activation {
+                let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+                let time = self.host.seat.time_ms;
+                let record = match press_id {
+                    Some(press_id) => InputRecord::TrackedButtonPress {
+                        press_id,
+                        button,
+                        x: pointer.0,
+                        y: pointer.1,
+                        time,
+                        host_time_ms: self.host.seat.host_time_ms,
+                    },
+                    None => InputRecord::ButtonPress {
+                        button,
+                        x: pointer.0,
+                        y: pointer.1,
+                        time,
+                        host_time_ms: self.host.seat.host_time_ms,
+                    },
+                };
+                if let Some(grab) = self.host.seat.pointer_grab.as_mut() {
+                    if grab.generation == generation && grab.pointer_mode == 0 {
+                        grab.pointer_freeze_event = Some(record);
+                    }
+                }
+            }
+        }
+        if !press && self.input_pairing && self.host.seat.buttons.is_empty() {
+            if self
+                .host
+                .seat
+                .pointer_grab
+                .map(|grab| grab.passive || grab.implicit)
+                .unwrap_or(false)
+            {
+                self.host.seat.set_pointer_grab(None);
+            }
+        }
+    }
+
+    pub(crate) fn emit_key(&mut self, keycode: u8, press: bool, state: u16, press_id: Option<u64>) {
+        let mut passive_activation: Option<u64> = None;
+        if press && self.replay_ignore & 2 == 0 && self.host.seat.keyboard_grab.is_none() {
+            if let Some(grab) = self.passive_key_grab(keycode, state) {
+                let generation = self.next_grab_generation();
+                self.host.seat.set_keyboard_grab(Some(KeyboardGrab {
+                    owner: grab.owner,
+                    window: grab.window,
+                    owner_events: grab.owner_events,
+                    passive: true,
+                    pointer_mode: grab.pointer_mode,
+                    keyboard_mode: grab.keyboard_mode,
+                    trigger_key: Some(keycode),
+                    generation,
+                    grab_time: self.host.seat.host_time_ms,
+                    pointer_thawed: false,
+                    keyboard_thawed: false,
+                    keyboard_freeze_event: None,
+                }));
+                passive_activation = Some(generation);
+            }
+        }
+        if !press && !self.input_pairing && self.host.seat.keys.is_empty() {
+            if self
+                .host
+                .seat
+                .keyboard_grab
+                .map(|grab| grab.passive)
+                .unwrap_or(false)
+            {
+                self.host.seat.set_keyboard_grab(None);
+            }
+        }
+        let kind = if press { KEY_PRESS } else { KEY_RELEASE };
+        let mask = if press {
+            KEY_PRESS_MASK
+        } else {
+            KEY_RELEASE_MASK
+        };
+        let target = match self.host.seat.focus {
+            FocusTarget::None => None,
+            FocusTarget::PointerRoot => Some(self.pointer_target()),
+            FocusTarget::Window(window) => Some(window),
+        };
+        let xi2_evtype = if press {
+            crate::xinput::KEY_PRESS
+        } else {
+            crate::xinput::KEY_RELEASE
+        };
+        let grab_before = if self.replay_ignore & 2 != 0 {
+            None
+        } else {
+            self.host.seat.keyboard_grab
+        };
+        let mut delivered_passive = false;
+        if let Some(target) = target {
+            let xi2_grab_before = self.xi2_grab_for(crate::xinput::MASTER_KEYBOARD).is_some();
+            self.emit_xi2_device(
+                xi2_evtype,
+                u32::from(keycode),
+                crate::xinput::MASTER_KEYBOARD,
+                target,
+                Vec::new(),
+                if press { press_id } else { None },
+            );
+            let xi2_grab_handled =
+                xi2_grab_before || self.xi2_grab_for(crate::xinput::MASTER_KEYBOARD).is_some();
+            let core_route = if xi2_grab_handled {
+                None
+            } else {
+                self.key_route(target, mask)
+            };
+            if let Some((window, owner)) = core_route {
+                let recipients = match owner {
+                    Some(client) => vec![client],
+                    None => self.window_selectors(window, mask),
+                };
+                if !recipients.is_empty() {
+                    if let Some(origin) = self.window_root_origin(window) {
+                        let record_grab_generation = grab_before.map(|grab| grab.generation);
+                        let root = self.root;
+                        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+                        let time = self.host.seat.time_ms;
+                        for target in recipients {
+                            self.send_event(target, None, |order, sequence| {
+                                key_button_motion_event(
+                                    order,
+                                    kind,
+                                    keycode,
+                                    sequence,
+                                    time,
+                                    root,
+                                    window,
+                                    0,
+                                    (pointer.0 as i16, pointer.1 as i16),
+                                    ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                                    state,
+                                )
+                            });
+                            let delivered = self
+                                .clients
+                                .get(&target)
+                                .map(|client| {
+                                    client.state == ClientState::Active && !client.overflow
+                                })
+                                .unwrap_or(false);
+                            if delivered
+                                && self.replay_ignore & 2 == 0
+                                && grab_before.map(|grab| grab.owner) == Some(target)
+                            {
+                                self.keyboard_reported_generation =
+                                    grab_before.map(|grab| grab.generation);
+                            }
+                            if let Some(press_id) = press_id {
+                                if press && delivered {
+                                    self.record_press_recipient(
+                                        press_id,
+                                        target,
+                                        window,
+                                        PressFamily::Core,
+                                        crate::xinput::MASTER_KEYBOARD,
+                                        crate::xinput::MASTER_KEYBOARD,
+                                        None,
+                                        record_grab_generation,
+                                    );
+                                }
+                            }
+                            if press
+                                && delivered
+                                && passive_activation.is_some()
+                                && grab_before.map(|grab| grab.owner) == Some(target)
+                            {
+                                delivered_passive = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if press && delivered_passive {
+            if let Some(generation) = passive_activation {
+                let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+                let time = self.host.seat.time_ms;
+                let record = match press_id {
+                    Some(press_id) => InputRecord::TrackedKeyPress {
+                        press_id,
+                        keycode,
+                        x: pointer.0,
+                        y: pointer.1,
+                        time,
+                        host_time_ms: self.host.seat.host_time_ms,
+                    },
+                    None => InputRecord::KeyPress {
+                        keycode,
+                        x: pointer.0,
+                        y: pointer.1,
+                        time,
+                        host_time_ms: self.host.seat.host_time_ms,
+                    },
+                };
+                if let Some(grab) = self.host.seat.keyboard_grab.as_mut() {
+                    if grab.generation == generation && grab.keyboard_mode == 0 {
+                        grab.keyboard_freeze_event = Some(record);
+                    }
+                }
+            }
+        }
+        if !press && self.input_pairing {
+            let ends = self
+                .host
+                .seat
+                .keyboard_grab
+                .map(|grab| {
+                    grab.passive
+                        && (grab.trigger_key == Some(keycode)
+                            || (grab.trigger_key.is_none() && self.host.seat.keys.is_empty()))
+                })
+                .unwrap_or(false);
+            if ends {
+                self.host.seat.set_keyboard_grab(None);
+            }
+        }
     }
 
     fn window_selects(&self, window: u32, mask: u32) -> bool {
@@ -1771,12 +2515,33 @@ impl Server {
     }
 
     /// Selection of one client on one window, used for grab delivery.
-    fn window_selects_for(&self, client: ClientId, window: u32, mask: u32) -> bool {
+    pub(crate) fn window_selects_for(&self, client: ClientId, window: u32, mask: u32) -> bool {
         self.windows
             .get(&window)
             .and_then(|record| record.selections.get(&client))
             .map(|value| value & mask != 0)
             .unwrap_or(false)
+    }
+
+    pub(crate) fn window_selectors(&self, window: u32, mask: u32) -> Vec<ClientId> {
+        self.windows
+            .get(&window)
+            .map(|record| {
+                record
+                    .selections
+                    .iter()
+                    .filter(|(client, value)| {
+                        **value & mask != 0
+                            && self
+                                .clients
+                                .get(client)
+                                .map(|entry| entry.state == ClientState::Active)
+                                .unwrap_or(false)
+                    })
+                    .map(|(client, _)| *client)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn deliver_to_window<F>(&mut self, window: u32, mask: u32, mut encode: F)
@@ -1877,6 +2642,7 @@ impl Server {
             .unwrap_or(false)
         {
             self.host.seat.pointer_grab = None;
+            self.host.seat.pointer_allow_one = false;
         }
         if self
             .host
@@ -1886,6 +2652,7 @@ impl Server {
             .unwrap_or(false)
         {
             self.host.seat.keyboard_grab = None;
+            self.host.seat.keyboard_allow_one = false;
         }
     }
 
@@ -2050,7 +2817,11 @@ impl Server {
         sequence: u16,
         frame: &[u8],
     ) {
-        const KEYSYMS_PER_KEYCODE: u8 = 2;
+        let width = if self.host_input_enabled() {
+            self.x05.keymap.num_groups.saturating_mul(2)
+        } else {
+            2
+        };
         let request = match decode_get_keyboard_mapping_request(order, frame) {
             Ok(request) => request,
             Err(error) => {
@@ -2078,12 +2849,19 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.count as u32, 101, 0);
             return;
         }
-        let mut keysyms = Vec::with_capacity(request.count as usize * KEYSYMS_PER_KEYCODE as usize);
+        let mut keysyms = Vec::with_capacity(request.count as usize * usize::from(width));
         for offset in 0..request.count {
-            keysyms.extend_from_slice(&crate::xkb::core_keysyms(request.first_keycode + offset));
+            let keycode = request.first_keycode + offset;
+            if self.host_input_enabled() {
+                for group in 0..self.x05.keymap.num_groups {
+                    keysyms.extend_from_slice(&self.x05.keymap.level_symbols(keycode, group));
+                }
+            } else {
+                keysyms.extend_from_slice(&crate::xkb::core_keysyms(keycode));
+            }
         }
         let reply = GetKeyboardMappingReply {
-            keysyms_per_keycode: KEYSYMS_PER_KEYCODE,
+            keysyms_per_keycode: width,
             keysyms,
         };
         match encode_get_keyboard_mapping_reply(order, sequence, &reply) {
@@ -2102,9 +2880,35 @@ impl Server {
         sequence: u16,
         frame: &[u8],
     ) {
-        const KEYCODES_PER_MODIFIER: u8 = 2;
         if let Err(error) = decode_get_modifier_mapping_request(order, frame) {
             self.send_wire_error(id, order, sequence, 119, 0, error);
+            return;
+        }
+        if self.host_input_enabled() {
+            let mut rows = vec![Vec::new(); 8];
+            for keycode in crate::xkb::MIN_KEYCODE..=crate::xkb::MAX_KEYCODE {
+                let real_mods = self.x05.keymap.real_mods(keycode);
+                for (index, row) in rows.iter_mut().enumerate() {
+                    if real_mods & (1 << index) != 0 {
+                        row.push(keycode);
+                    }
+                }
+            }
+            let width = rows.iter().map(Vec::len).max().unwrap_or(0) as u8;
+            let mut keycodes = Vec::with_capacity(rows.len() * usize::from(width));
+            for row in rows {
+                let padding = usize::from(width) - row.len();
+                keycodes.extend_from_slice(&row);
+                keycodes.resize(keycodes.len() + padding, 0);
+            }
+            let reply = GetModifierMappingReply {
+                keycodes_per_modifier: width,
+                keycodes,
+            };
+            match encode_get_modifier_mapping_reply(order, sequence, &reply) {
+                Ok(bytes) => self.queue(id, bytes),
+                Err(error) => self.send_wire_error(id, order, sequence, 119, 0, error),
+            }
             return;
         }
         let keycodes = crate::input::modifier_keycodes()
@@ -2112,7 +2916,7 @@ impl Server {
             .flatten()
             .collect();
         let reply = GetModifierMappingReply {
-            keycodes_per_modifier: KEYCODES_PER_MODIFIER,
+            keycodes_per_modifier: 2,
             keycodes,
         };
         match encode_get_modifier_mapping_reply(order, sequence, &reply) {
@@ -2168,19 +2972,36 @@ impl Server {
             self.send_error(id, ERROR_IMPLEMENTATION, sequence, 0, 26, 0);
             return;
         }
-        let status =
-            if self.host.seat.pointer_grab.is_some() || self.host.seat.keyboard_grab.is_some() {
-                GRAB_ALREADY_GRABBED
+        let status = if self.host.seat.pointer_grab.is_some()
+            || self.host.seat.keyboard_grab.is_some()
+            || self.xi2_grab_for(crate::xinput::MASTER_POINTER).is_some()
+        {
+            GRAB_ALREADY_GRABBED
+        } else {
+            let generation = self.next_grab_generation();
+            let grab_time = if request.time == 0 {
+                self.host.seat.host_time_ms
             } else {
-                self.host.seat.pointer_grab = Some(PointerGrab {
-                    owner: id,
-                    window: request.grab_window,
-                    owner_events: request.owner_events != 0,
-                    event_mask: request.event_mask,
-                    passive: false,
-                });
-                GRAB_SUCCESS
+                self.host.seat.host_time_for_wire(request.time)
             };
+            self.host.seat.set_pointer_grab(Some(PointerGrab {
+                owner: id,
+                window: request.grab_window,
+                owner_events: request.owner_events != 0,
+                event_mask: u32::from(request.event_mask),
+                passive: false,
+                implicit: false,
+                pointer_mode: request.pointer_mode,
+                keyboard_mode: request.keyboard_mode,
+                generation,
+                grab_time,
+                pointer_thawed: false,
+                keyboard_thawed: false,
+                pointer_freeze_event: None,
+                keyboard_freeze_event: None,
+            }));
+            GRAB_SUCCESS
+        };
         match encode_grab_pointer_reply(order, sequence, &GrabPointerReply { status }) {
             Ok(bytes) => self.queue(id, bytes),
             Err(error) => self.send_wire_error(id, order, sequence, 26, 0, error),
@@ -2205,7 +3026,7 @@ impl Server {
             .map(|grab| grab.owner == id)
             .unwrap_or(false)
         {
-            self.host.seat.pointer_grab = None;
+            self.host.seat.set_pointer_grab(None);
         }
     }
 
@@ -2246,16 +3067,32 @@ impl Server {
             );
             return;
         }
-        if self.host.seat.keyboard_grab.is_some() {
+        if self.host.seat.keyboard_grab.is_some()
+            || self.xi2_grab_for(crate::xinput::MASTER_KEYBOARD).is_some()
+        {
             self.send_error(id, ERROR_ACCESS, sequence, 0, 31, 0);
             return;
         }
-        self.host.seat.keyboard_grab = Some(KeyboardGrab {
+        let generation = self.next_grab_generation();
+        let grab_time = if request.time == 0 {
+            self.host.seat.host_time_ms
+        } else {
+            self.host.seat.host_time_for_wire(request.time)
+        };
+        self.host.seat.set_keyboard_grab(Some(KeyboardGrab {
             owner: id,
             window: request.grab_window,
             owner_events: request.owner_events != 0,
             passive: false,
-        });
+            pointer_mode: request.pointer_mode,
+            keyboard_mode: request.keyboard_mode,
+            trigger_key: None,
+            generation,
+            grab_time,
+            pointer_thawed: false,
+            keyboard_thawed: false,
+            keyboard_freeze_event: None,
+        }));
     }
 
     pub(crate) fn ungrab_keyboard(
@@ -2276,7 +3113,7 @@ impl Server {
             .map(|grab| grab.owner == id)
             .unwrap_or(false)
         {
-            self.host.seat.keyboard_grab = None;
+            self.host.seat.set_keyboard_grab(None);
         }
     }
 
@@ -2373,6 +3210,8 @@ impl Server {
         self.clear_pending_lifecycle();
         self.host.retire_all();
         self.host.seat = Default::default();
+        self.clear_presses();
+        self.replay_ignore = 0;
         self.host.stopped = true;
         Status::Ok
     }
@@ -2386,6 +3225,8 @@ impl Server {
         self.clear_pending_lifecycle();
         self.host.retire_all();
         self.host.seat = Default::default();
+        self.clear_presses();
+        self.replay_ignore = 0;
         self.host.fatal = true;
         self.host.stopped = false;
     }
@@ -2446,6 +3287,252 @@ fn premultiply_export(pixels: &mut [u8]) {
                     *channel = alpha;
                 }
             }
+        }
+    }
+}
+
+impl Server {
+    pub(crate) fn emit_host_core_pointer(
+        &mut self,
+        kind: u8,
+        detail: u8,
+        mask: u32,
+    ) -> Vec<(ClientId, u32)> {
+        let target = self.pointer_target();
+        let state = self.host.seat.state_mask();
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        self.emit_host_core_pointer_at(kind, detail, mask, target, state, pointer)
+    }
+
+    pub(crate) fn emit_host_core_pointer_at(
+        &mut self,
+        kind: u8,
+        detail: u8,
+        mask: u32,
+        pointer_window: u32,
+        state: u16,
+        pointer: (i32, i32),
+    ) -> Vec<(ClientId, u32)> {
+        let mut delivered = Vec::new();
+        let grab_before = self.host.seat.pointer_grab;
+        let mut passive_generation = None;
+        if kind == 4 && self.replay_ignore & 1 == 0 && grab_before.is_none() {
+            if let Some(grab) = self.passive_button_grab_at(detail, state, pointer_window) {
+                let generation = self.next_grab_generation();
+                self.host.seat.set_pointer_grab(Some(PointerGrab {
+                    owner: grab.owner,
+                    window: grab.window,
+                    owner_events: grab.owner_events,
+                    event_mask: u32::from(grab.event_mask),
+                    passive: true,
+                    implicit: false,
+                    pointer_mode: grab.pointer_mode,
+                    keyboard_mode: grab.keyboard_mode,
+                    generation,
+                    grab_time: self.host.seat.host_time_ms,
+                    pointer_thawed: false,
+                    keyboard_thawed: false,
+                    pointer_freeze_event: None,
+                    keyboard_freeze_event: None,
+                }));
+                passive_generation = Some(generation);
+            }
+        }
+        let Some((window, owner)) = self.pointer_route_at(mask, pointer_window) else {
+            return delivered;
+        };
+        let recipients = match owner {
+            Some(client) => vec![client],
+            None => self.window_selectors(window, mask),
+        };
+        if kind == 4
+            && (self.input_pairing || self.host_input_enabled())
+            && self.replay_ignore & 1 == 0
+            && self.host.seat.pointer_grab.is_none()
+            && !recipients.is_empty()
+        {
+            let owner_client = recipients[0];
+            let selection = self
+                .windows
+                .get(&window)
+                .and_then(|record| record.selections.get(&owner_client))
+                .copied()
+                .unwrap_or(0);
+            let generation = self.next_grab_generation();
+            self.host.seat.set_pointer_grab(Some(PointerGrab {
+                owner: owner_client,
+                window,
+                owner_events: selection & (1 << 24) != 0,
+                event_mask: selection,
+                passive: false,
+                implicit: true,
+                pointer_mode: 1,
+                keyboard_mode: 1,
+                generation,
+                grab_time: self.host.seat.host_time_ms,
+                pointer_thawed: false,
+                keyboard_thawed: false,
+                pointer_freeze_event: None,
+                keyboard_freeze_event: None,
+            }));
+        }
+        let Some(origin) = self.window_root_origin(window) else {
+            return delivered;
+        };
+        let root = self.root;
+        let time = self.host.seat.time_ms;
+        for target in recipients {
+            self.send_event(target, None, |order, sequence| {
+                key_button_motion_event(
+                    order,
+                    kind,
+                    detail,
+                    sequence,
+                    time,
+                    root,
+                    window,
+                    0,
+                    (pointer.0 as i16, pointer.1 as i16),
+                    ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                    state,
+                )
+            });
+            let ok = self
+                .clients
+                .get(&target)
+                .map(|client| client.state == ClientState::Active && !client.overflow)
+                .unwrap_or(false);
+            if ok {
+                if passive_generation.is_some() && owner == Some(target) {
+                    self.pointer_reported_generation = passive_generation;
+                }
+                delivered.push((target, window));
+            }
+        }
+        delivered
+    }
+
+    pub(crate) fn emit_host_core_key(
+        &mut self,
+        keycode: u8,
+        press: bool,
+        state: u16,
+    ) -> Vec<(ClientId, u32)> {
+        let target = match self.host.seat.focus {
+            FocusTarget::None => return Vec::new(),
+            FocusTarget::PointerRoot => self.pointer_target(),
+            FocusTarget::Window(window) => window,
+        };
+        let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        self.emit_host_core_key_at(keycode, press, state, target, pointer)
+    }
+
+    pub(crate) fn emit_host_core_key_at(
+        &mut self,
+        keycode: u8,
+        press: bool,
+        state: u16,
+        target: u32,
+        pointer: (i32, i32),
+    ) -> Vec<(ClientId, u32)> {
+        let mut delivered = Vec::new();
+        let kind = if press { KEY_PRESS } else { KEY_RELEASE };
+        let mask = if press {
+            KEY_PRESS_MASK
+        } else {
+            KEY_RELEASE_MASK
+        };
+        let grab_before = self.host.seat.keyboard_grab;
+        let mut passive_generation = None;
+        if press && self.replay_ignore & 2 == 0 && grab_before.is_none() {
+            if let Some(grab) = self.passive_key_grab_at(keycode, state, target) {
+                let generation = self.next_grab_generation();
+                self.host.seat.set_keyboard_grab(Some(KeyboardGrab {
+                    owner: grab.owner,
+                    window: grab.window,
+                    owner_events: grab.owner_events,
+                    passive: true,
+                    pointer_mode: grab.pointer_mode,
+                    keyboard_mode: grab.keyboard_mode,
+                    trigger_key: Some(keycode),
+                    generation,
+                    grab_time: self.host.seat.host_time_ms,
+                    pointer_thawed: false,
+                    keyboard_thawed: false,
+                    keyboard_freeze_event: None,
+                }));
+                passive_generation = Some(generation);
+            }
+        }
+        let Some((window, owner)) = self.key_route(target, mask) else {
+            return delivered;
+        };
+        let recipients = match owner {
+            Some(client) => vec![client],
+            None => self.window_selectors(window, mask),
+        };
+        let Some(origin) = self.window_root_origin(window) else {
+            return delivered;
+        };
+        let root = self.root;
+        let time = self.host.seat.time_ms;
+        for target in recipients {
+            self.send_event(target, None, |order, sequence| {
+                key_button_motion_event(
+                    order,
+                    kind,
+                    keycode,
+                    sequence,
+                    time,
+                    root,
+                    window,
+                    0,
+                    (pointer.0 as i16, pointer.1 as i16),
+                    ((pointer.0 - origin.0) as i16, (pointer.1 - origin.1) as i16),
+                    state,
+                )
+            });
+            let ok = self
+                .clients
+                .get(&target)
+                .map(|client| client.state == ClientState::Active && !client.overflow)
+                .unwrap_or(false);
+            if ok {
+                if passive_generation.is_some() && owner == Some(target) {
+                    self.keyboard_reported_generation = passive_generation;
+                }
+                delivered.push((target, window));
+            }
+        }
+        delivered
+    }
+    pub(crate) fn host_end_core_pointer_grab_if_released(&mut self) {
+        if !self.host.seat.buttons.is_empty() {
+            return;
+        }
+        if self
+            .host
+            .seat
+            .pointer_grab
+            .map(|grab| grab.passive || grab.implicit)
+            .unwrap_or(false)
+        {
+            self.host.seat.set_pointer_grab(None);
+        }
+    }
+
+    pub(crate) fn host_end_core_keyboard_grab_if_released(&mut self) {
+        if !self.host.seat.keys.is_empty() {
+            return;
+        }
+        if self
+            .host
+            .seat
+            .keyboard_grab
+            .map(|grab| grab.passive)
+            .unwrap_or(false)
+        {
+            self.host.seat.set_keyboard_grab(None);
         }
     }
 }

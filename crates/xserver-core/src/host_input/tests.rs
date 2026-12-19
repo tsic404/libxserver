@@ -1,0 +1,1060 @@
+//! Unit tests for the enclosing X05 host-input module.
+
+use super::*;
+use crate::host::Status;
+use crate::server::{ClientState, Server, ServerConfig, Window};
+use crate::xinput::Xi2Grab;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+
+fn test_server() -> Server {
+    let mut config = ServerConfig::new(b"x05 unit".to_vec());
+    config.profiles = crate::profile::PROFILE_XI2_MODERN;
+    config.abi_major = 2;
+    config
+        .registry
+        .register(crate::registry::xinput_modern_extension())
+        .expect("XInputExtension descriptor");
+    config
+        .registry
+        .register(crate::registry::generic_event_extension())
+        .expect("Generic Event descriptor");
+    config
+        .registry
+        .register(crate::registry::xkb_extension())
+        .expect("XKEYBOARD descriptor");
+    let mut server = Server::new(config).expect("X05 server starts");
+    server.host.seat.active = true;
+    server.host.seat.set_host_time(10);
+    server
+}
+
+fn grant(server: &mut Server, device: u32, detail: u32) {
+    assert_eq!(
+        server.submit_host_input(X05_KIND_GRANT_DEVICE, device, 10, 0, 0, detail, 0, 0, None,),
+        Ok(None)
+    );
+}
+
+fn submit(server: &mut Server, kind: u32, device: u32, detail: u32, delta: i64) -> Status {
+    let (x, y) = if matches!(
+        kind,
+        X05_KIND_MOTION
+            | X05_KIND_BUTTON_PRESS
+            | X05_KIND_BUTTON_RELEASE
+            | X05_KIND_TOUCH_BEGIN
+            | X05_KIND_TOUCH_UPDATE
+            | X05_KIND_TOUCH_END
+    ) {
+        (1, 1)
+    } else {
+        (0, 0)
+    };
+    match server.submit_host_input(kind, device, 10, x, y, detail, 0, delta, None) {
+        Ok(_) => Status::Ok,
+        Err(status) => status,
+    }
+}
+
+fn apply_last(server: &mut Server) {
+    let record = server.host.seat.queue.pop_back().expect("queued record");
+    server.host.seat.time_ms = record.time();
+    server.apply_input(record);
+}
+
+fn two_group_keymap() -> X05KeymapData {
+    let mut keymap = X05KeymapData {
+        revision: 1,
+        num_groups: 2,
+        group_names: [[0u8; 32]; 4],
+        keys: std::array::from_fn(|_| X05KeyData::default()),
+    };
+    keymap.group_names[0][..12].copy_from_slice(b"English (US)");
+    keymap.group_names[1][..6].copy_from_slice(b"Second");
+    let a = &mut keymap.keys[38 - 8];
+    a.groups[0].kind = 0;
+    a.groups[0].symbols[0] = b'a' as u32;
+    a.groups[1].kind = 0;
+    a.groups[1].symbols[0] = b'q' as u32;
+    let shift = &mut keymap.keys[50 - 8];
+    shift.real_mods = 1;
+    shift.groups[0].kind = 0;
+    shift.groups[0].symbols[0] = 0xFFE1;
+    keymap
+}
+
+fn add_host_client(server: &mut Server) -> (ClientId, UnixStream) {
+    let (stream, peer) = UnixStream::pair().expect("stream pair");
+    let client = server.adopt(stream).expect("adopt");
+    let record = server.clients.get_mut(&client).expect("client");
+    record.state = ClientState::Active;
+    record.order = Some(xserver_wire::ByteOrder::Little);
+    record.xi2.version = Some((2, 3));
+    record.output.clear();
+    (client, peer)
+}
+
+fn drain_peer(peer: &mut UnixStream) -> Vec<u8> {
+    peer.set_nonblocking(true).expect("nonblocking peer");
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match peer.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("peer read failed: {error}"),
+        }
+    }
+    peer.set_nonblocking(false).expect("blocking peer");
+    bytes
+}
+
+fn wire_events(mut bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut events = Vec::new();
+    while let Some(event) = take_wire_event(&mut bytes) {
+        events.push(event);
+    }
+    events
+}
+
+fn add_test_window(
+    server: &mut Server,
+    id: u32,
+    parent: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+    owner: ClientId,
+) {
+    let pixels = usize::from(width) * usize::from(height) * 4;
+    server.windows.insert(
+        id,
+        Window {
+            identity: u64::from(id),
+            parent,
+            owner: Some(owner),
+            x,
+            y,
+            width,
+            height,
+            border_width: 0,
+            depth: 24,
+            visual: crate::setup::ROOT_VISUAL,
+            input_only: false,
+            mapped: true,
+            override_redirect: false,
+            save_under: false,
+            bit_gravity: 0,
+            pixels: crate::pixels::WindowPixels::dense(vec![0; pixels]),
+            background_pixel: 0,
+            border_pixel: 0,
+            background_none: false,
+            properties: BTreeMap::new(),
+            selections: BTreeMap::new(),
+            children: Vec::new(),
+            border_pixels: BTreeMap::new(),
+            surface: None,
+            shape: crate::shape::ShapeState::default(),
+            colormap: 0,
+            cursor: None,
+        },
+    );
+    server
+        .windows
+        .get_mut(&parent)
+        .expect("parent")
+        .children
+        .push(id);
+}
+
+fn select_test_events(
+    server: &mut Server,
+    client: ClientId,
+    window: u32,
+    device: u16,
+    evtypes: &[u16],
+) {
+    let mut words = Vec::new();
+    for evtype in evtypes {
+        let index = usize::from(*evtype) / 32;
+        if words.len() <= index {
+            words.resize(index + 1, 0u32);
+        }
+        words[index] |= 1u32 << (usize::from(*evtype) % 32);
+    }
+    server
+        .clients
+        .get_mut(&client)
+        .expect("client")
+        .xi2
+        .selections
+        .insert((window, device), words);
+}
+
+fn take_wire_event(output: &mut Vec<u8>) -> Option<Vec<u8>> {
+    if output.is_empty() {
+        return None;
+    }
+    let length = if output[0] == 35 {
+        let units = u32::from_le_bytes(output[4..8].try_into().expect("event units")) as usize;
+        32 + units * 4
+    } else {
+        32
+    };
+    assert!(output.len() >= length, "truncated wire event");
+    Some(output.drain(..length).collect())
+}
+
+fn wire_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("wire u32"))
+}
+
+#[test]
+fn grant_and_revoke_track_slave_identities_and_capabilities() {
+    let mut server = test_server();
+    assert_eq!(
+        server.host_input_device_ids(0),
+        Some(vec![MASTER_POINTER, MASTER_KEYBOARD])
+    );
+    grant(&mut server, 4, 1 | 8 | 16);
+    grant(&mut server, 5, 2);
+    grant(&mut server, 6, 4);
+    assert_eq!(
+        server.host_input_device_ids(0),
+        Some(vec![MASTER_POINTER, MASTER_KEYBOARD, 4, 5, 6])
+    );
+    assert_eq!(
+        server.host_input_device_kind(4),
+        Some(X05DeviceKind::Pointer {
+            vertical: true,
+            horizontal: true
+        })
+    );
+    assert_eq!(
+        server.host_input_device_kind(5),
+        Some(X05DeviceKind::Keyboard)
+    );
+    assert_eq!(server.host_input_device_kind(6), Some(X05DeviceKind::Touch));
+    assert_eq!(
+        server
+            .host_input_device_classes(4)
+            .iter()
+            .filter(|class| matches!(class, XiClass::Scroll { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(
+        server
+            .host_input_device_classes(6)
+            .iter()
+            .filter(|class| matches!(class, XiClass::Touch { .. }))
+            .count(),
+        1
+    );
+
+    // IDs must strictly increase and capabilities must name a legal device.
+    assert_eq!(
+        submit(&mut server, X05_KIND_GRANT_DEVICE, 6, 1, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_GRANT_DEVICE, 7, 3, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_GRANT_DEVICE, 7, 1 | 2, 0),
+        Status::Invalid
+    );
+
+    assert_eq!(
+        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 20, 0, 0, 0, 0, 0, None),
+        Ok(None)
+    );
+    assert_eq!(server.host_input_device_kind(4), None);
+    assert_eq!(
+        server.host_input_device_ids(0),
+        Some(vec![MASTER_POINTER, MASTER_KEYBOARD, 5, 6])
+    );
+    assert_eq!(
+        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 21, 0, 0, 0, 0, 0, None),
+        Err(Status::NotFound)
+    );
+}
+
+#[test]
+fn records_validate_static_fields_and_fifo_boundaries() {
+    let mut server = test_server();
+    server.host.seat.active = false;
+    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Busy);
+    assert_eq!(
+        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 10, 0, 0, 0, 0, 0, None),
+        Err(Status::NotFound)
+    );
+    server.host.seat.active = true;
+
+    assert_eq!(submit(&mut server, 0, 4, 0, 0), Status::Invalid);
+    assert_eq!(submit(&mut server, 99, 4, 0, 0), Status::Invalid);
+    assert_eq!(
+        submit(&mut server, X05_KIND_MOTION, 0, 0, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_MOTION, 4, 1, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_MOTION, 4, 0, 1),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_MAX + 1),
+        Status::Invalid
+    );
+    assert_eq!(
+        server.submit_host_input(
+            X05_KIND_BUTTON_PRESS,
+            MASTER_POINTER as u32,
+            10,
+            0,
+            0,
+            1,
+            0,
+            0,
+            Some(1)
+        ),
+        Err(Status::Invalid)
+    );
+
+    grant(&mut server, 4, 1);
+    grant(&mut server, 5, 2);
+    grant(&mut server, 6, 4);
+    assert_eq!(server.host.limits.max_queued_input, 64);
+    server.host.limits.max_queued_input = 1;
+    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Ok);
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        Status::Limit
+    );
+    assert_eq!(
+        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 11, 0, 0, 0, 0, 0, None),
+        Ok(None)
+    );
+
+    server.host.limits.max_queued_input = 64;
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 0, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 10, 0),
+        Status::Ok
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 9, 0),
+        Status::Invalid
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_UPDATE, 6, 11, 0),
+        Status::NotFound
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_END, 6, 10, 0),
+        Status::Ok
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_UPDATE, 6, 10, 0),
+        Status::NotFound
+    );
+    server.x05.max_begin = u32::MAX;
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 11, 0),
+        Status::Limit
+    );
+}
+
+#[test]
+fn scroll_accumulates_fixed_units_and_updates_native_axis_on_press() {
+    let mut server = test_server();
+    grant(&mut server, 4, 1 | 8 | 16);
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT / 2),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.scroll[&(4, 2)].value, X05_SCROLL_UNIT / 2);
+    assert_eq!(server.x05.scroll[&(4, 2)].remainder, X05_SCROLL_UNIT / 2);
+
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT / 2),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.scroll[&(4, 2)].value, X05_SCROLL_UNIT);
+    assert_eq!(server.x05.scroll[&(4, 2)].remainder, 0);
+
+    // A native wheel button moves the axis after delivering the button, and
+    // the matching up does not add another unit.
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.scroll[&(4, 2)].value, 2 * X05_SCROLL_UNIT);
+    assert_eq!(server.host_input_held_source(true, 5), Some(4));
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_RELEASE, 4, 5, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.scroll[&(4, 2)].value, 2 * X05_SCROLL_UNIT);
+    assert_eq!(server.host_input_held_source(true, 5), None);
+
+    // Bounds use the committed value independently for both directions.
+    server.x05.scroll.insert(
+        (4, 2),
+        X05ScrollAxis {
+            value: i64::MAX - X05_SCROLL_UNIT,
+            remainder: 0,
+        },
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        Status::Ok
+    );
+    assert_eq!(submit(&mut server, X05_KIND_SCROLL, 4, 2, 1), Status::Limit);
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        Status::Ok
+    );
+}
+
+#[test]
+fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
+    let mut server = test_server();
+    let keymap = two_group_keymap();
+    assert_eq!(server.set_host_input_keymap(keymap.clone()), Status::Ok);
+    assert_eq!(server.x05.keymap.revision, 1);
+    assert_eq!(server.x05.keymap.level_symbols(38, 0), [b'a' as u32, 0]);
+    assert_eq!(server.x05.keymap.level_symbols(38, 1), [b'q' as u32, 0]);
+    assert_eq!(
+        server.set_host_input_keymap(keymap.clone()),
+        Status::Invalid
+    );
+    let mut bad = keymap.clone();
+    bad.revision = 2;
+    bad.group_names[1][0] = 0;
+    assert_eq!(server.set_host_input_keymap(bad), Status::Invalid);
+
+    assert_eq!(
+        server.submit_host_input(
+            X05_KIND_SET_GROUP,
+            MASTER_KEYBOARD as u32,
+            10,
+            0,
+            0,
+            1,
+            0,
+            0,
+            None
+        ),
+        Ok(None)
+    );
+    apply_last(&mut server);
+    assert_eq!(server.host_input_group_state(), (0, 1, 1));
+
+    // Latch back to group 0 while the lock stays at 1.
+    assert_eq!(
+        server.submit_host_input(
+            X05_KIND_SET_GROUP,
+            MASTER_KEYBOARD as u32,
+            10,
+            0,
+            0,
+            0x100,
+            0,
+            0,
+            None
+        ),
+        Ok(None)
+    );
+    apply_last(&mut server);
+    assert_eq!(server.host_input_group_state(), (1, 1, 0));
+
+    grant(&mut server, 5, 2);
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.latched_group, 0);
+    assert_eq!(server.host_input_group_state(), (0, 1, 1));
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_RELEASE, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+
+    // A modifier-only down does not consume the latch.
+    assert_eq!(
+        server.submit_host_input(
+            X05_KIND_SET_GROUP,
+            MASTER_KEYBOARD as u32,
+            10,
+            0,
+            0,
+            0x100,
+            0,
+            0,
+            None
+        ),
+        Ok(None)
+    );
+    apply_last(&mut server);
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_PRESS, 5, 50, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.latched_group, 1);
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_RELEASE, 5, 50, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+
+    let mut invalid = two_group_keymap();
+    invalid.revision = 3;
+    invalid.keys[0].groups[2].symbols[0] = 1;
+    assert_eq!(server.set_host_input_keymap(invalid), Status::Invalid);
+}
+
+#[test]
+fn touch_sequences_record_begin_update_end_and_revoke_ends_them() {
+    let mut server = test_server();
+    grant(&mut server, 6, 4);
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 10, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert!(server.x05.touches.contains_key(&(6, 10)));
+    assert_eq!(server.x05.input_touches.get(&(6, 10)), Some(&true));
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_UPDATE, 6, 10, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.touches[&(6, 10)].x, 1);
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_END, 6, 10, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert!(!server.x05.touches.contains_key(&(6, 10)));
+    assert!(!server.x05.input_touches.contains_key(&(6, 10)));
+
+    // A revoke ends a still-open sequence and clears its device generation.
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 11, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(
+        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 6, 12, 0, 0, 0, 0, 0, None),
+        Ok(None)
+    );
+    assert!(!server.x05.touches.contains_key(&(6, 11)));
+    assert!(!server.x05.input_touches.contains_key(&(6, 11)));
+    assert_eq!(server.host_input_device_kind(6), None);
+}
+
+#[test]
+fn cancel_releases_host_input_state_and_preserves_the_keymap() {
+    let mut server = test_server();
+    let keymap = two_group_keymap();
+    assert_eq!(server.set_host_input_keymap(keymap.clone()), Status::Ok);
+    grant(&mut server, 4, 1);
+    grant(&mut server, 5, 2);
+    grant(&mut server, 6, 4);
+    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Ok);
+    apply_last(&mut server);
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 1, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 20, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert!(server.host_input_held_source(true, 1).is_some());
+
+    server.host_input_precancel(30);
+    assert!(!server.host.seat.buttons.contains(&1));
+    assert!(!server.host.seat.keys.contains(&38));
+    assert!(!server.x05.touches.contains_key(&(6, 20)));
+    server.host_input_finalize_cancel();
+    assert!(server.x05.devices.is_empty());
+    assert!(server.x05.scroll.is_empty());
+    assert!(server.x05.touches.is_empty());
+    assert_eq!(server.x05.locked_group, 0);
+    assert_eq!(server.x05.latched_group, 0);
+    assert_eq!(server.x05.keymap.revision, 1);
+    assert!(server.x05.master_pointer_source.is_none());
+    assert!(server.x05.master_keyboard_source.is_none());
+}
+
+#[test]
+fn master_source_switch_emits_no_event_without_clients_but_tracks_state() {
+    let mut server = test_server();
+    grant(&mut server, 4, 1);
+    grant(&mut server, 5, 2);
+    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Ok);
+    apply_last(&mut server);
+    assert_eq!(server.x05.master_pointer_source, Some(4));
+    assert_eq!(server.x05.master_keyboard_source, None);
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.x05.master_keyboard_source, Some(5));
+    assert_eq!(
+        submit(&mut server, X05_KIND_KEY_RELEASE, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+}
+
+#[test]
+fn grant_reuse_reports_invalid_before_device_capacity() {
+    let mut server = test_server();
+    for device in 4..=35u32 {
+        grant(&mut server, device, 2);
+    }
+    assert_eq!(
+        server.submit_host_input(X05_KIND_GRANT_DEVICE, 4, 10, 0, 0, 2, 0, 0, None),
+        Err(Status::Invalid)
+    );
+    assert_eq!(
+        server.submit_host_input(X05_KIND_GRANT_DEVICE, 36, 10, 0, 0, 2, 0, 0, None),
+        Err(Status::Limit)
+    );
+}
+
+#[test]
+fn touch_capacity_frees_fully_ended_sequences_and_limits_live_ones() {
+    let mut server = test_server();
+    grant(&mut server, 6, 4);
+    for touch in 1..=33u32 {
+        assert_eq!(
+            submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, touch, 0),
+            Status::Ok
+        );
+        apply_last(&mut server);
+        assert_eq!(
+            submit(&mut server, X05_KIND_TOUCH_END, 6, touch, 0),
+            Status::Ok
+        );
+        apply_last(&mut server);
+    }
+    assert!(server.x05.input_touches.is_empty());
+    for touch in 100..132u32 {
+        assert_eq!(
+            submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, touch, 0),
+            Status::Ok
+        );
+    }
+    assert_eq!(
+        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 132, 0),
+        Status::Limit
+    );
+}
+
+#[test]
+fn native_scroll_and_scroll_reserve_axis_bounds_before_queueing() {
+    let mut server = test_server();
+    grant(&mut server, 4, 9);
+    server.x05.scroll.insert(
+        (4, 2),
+        X05ScrollAxis {
+            value: i64::MAX - X05_SCROLL_UNIT / 2,
+            remainder: 0,
+        },
+    );
+    let before = server.host.seat.queue.len();
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        Status::Limit
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        Status::Limit
+    );
+    assert_eq!(server.host.seat.queue.len(), before);
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 4, 0),
+        Status::Ok
+    );
+}
+
+#[test]
+fn queued_coordinates_clamp_at_dispatch_with_hit_and_wire_fp1616() {
+    let mut server = test_server();
+    server.root_width = 80;
+    server.root_height = 60;
+    let (client, mut peer) = add_host_client(&mut server);
+    let root = server.root;
+    add_test_window(&mut server, 0x400, root, 19, 0, 1, 1, client);
+    add_test_window(&mut server, 0x401, root, 79, 0, 1, 1, client);
+    select_test_events(&mut server, client, 0x400, 4, &[6]);
+    select_test_events(&mut server, client, 0x401, 4, &[6]);
+    select_test_events(&mut server, client, 0x400, 6, &[18, 19, 20]);
+    grant(&mut server, 4, 25);
+    grant(&mut server, 6, 4);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let _ = drain_peer(&mut peer);
+
+    assert_eq!(
+        server.submit_host_input(X05_KIND_MOTION, 4, 10, 1000, -50, 0, 0, 0, None),
+        Ok(None)
+    );
+    match server.host.seat.queue.back().expect("motion queued") {
+        InputRecord::X05Motion { x, y, .. } => assert_eq!((*x, *y), (1000, -50)),
+        other => panic!("unexpected motion record {other:?}"),
+    }
+    server.root_width = 20;
+    server.root_height = 20;
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    assert_eq!(
+        (server.host.seat.pointer_x, server.host.seat.pointer_y),
+        (19, 0)
+    );
+    assert_eq!(server.pointer_target(), 0x400);
+    let mut motion_bytes = drain_peer(&mut peer);
+    let motion = take_wire_event(&mut motion_bytes).expect("motion wire event");
+    assert_eq!(motion[0], 35, "XI2 GenericEvent");
+    assert_eq!(u16::from_le_bytes(motion[8..10].try_into().unwrap()), 6);
+    assert_eq!(wire_u32(&motion, 24), 0x400);
+    assert_eq!(wire_u32(&motion, 32) as i32, 19 << 16);
+    assert_eq!(wire_u32(&motion, 36) as i32, 0);
+
+    assert_eq!(
+        server.submit_host_input(X05_KIND_TOUCH_BEGIN, 6, 20, 1000, -50, 1, 0, 0, None),
+        Ok(None)
+    );
+    match server.host.seat.queue.back().expect("touch queued") {
+        InputRecord::X05Touch { x, y, .. } => assert_eq!((*x, *y), (1000, -50)),
+        other => panic!("unexpected touch record {other:?}"),
+    }
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let mut touch_bytes = drain_peer(&mut peer);
+    let touch = take_wire_event(&mut touch_bytes).expect("touch wire event");
+    assert_eq!(u16::from_le_bytes(touch[8..10].try_into().unwrap()), 18);
+    assert_eq!(wire_u32(&touch, 24), 0x400);
+    assert_eq!(wire_u32(&touch, 32) as i32, 19 << 16);
+
+    let mut server = test_server();
+    server.root_width = u16::MAX;
+    server.root_height = u16::MAX;
+    let (client, mut peer) = add_host_client(&mut server);
+    let root = server.root;
+    add_test_window(&mut server, 0x410, root, 32_767, 0, 32_768, 1, client);
+    select_test_events(&mut server, client, 0x410, 4, &[6]);
+    grant(&mut server, 4, 25);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let _ = drain_peer(&mut peer);
+    assert_eq!(
+        server.submit_host_input(X05_KIND_MOTION, 4, 10, 100_000, -7, 0, 0, 0, None),
+        Ok(None)
+    );
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    assert_eq!(
+        (server.host.seat.pointer_x, server.host.seat.pointer_y),
+        (65_534, 0)
+    );
+    assert_eq!(server.pointer_target(), 0x410);
+    let mut motion_bytes = drain_peer(&mut peer);
+    let motion = take_wire_event(&mut motion_bytes).expect("saturated wire event");
+    assert_eq!(wire_u32(&motion, 24), 0x410);
+    assert_eq!(wire_u32(&motion, 32) as i32, i32::MAX);
+    assert_eq!(wire_u32(&motion, 36) as i32, 0);
+    assert_eq!(wire_u32(&motion, 40) as i32, 32_767 << 16);
+}
+
+#[test]
+fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
+    let mut server = test_server();
+    grant(&mut server, 4, 25);
+    server.x05.scroll.insert(
+        (4, 2),
+        X05ScrollAxis {
+            value: i64::MAX,
+            remainder: 0,
+        },
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        Status::Ok
+    );
+    let before = server.host.seat.queue.len();
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        Status::Limit
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        Status::Limit
+    );
+    assert_eq!(server.host.seat.queue.len(), before);
+
+    let mut server = test_server();
+    grant(&mut server, 4, 25);
+    server.x05.scroll.insert(
+        (4, 2),
+        X05ScrollAxis {
+            value: i64::MIN + X05_SCROLL_UNIT / 2,
+            remainder: 0,
+        },
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        Status::Limit
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 4, 0),
+        Status::Limit
+    );
+    assert_eq!(
+        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        Status::Ok
+    );
+
+    let mut server = test_server();
+    let (client, mut peer) = add_host_client(&mut server);
+    let root = server.root;
+    select_test_events(&mut server, client, root, 4, &[4, 5, 6]);
+    grant(&mut server, 4, 25);
+    grant(&mut server, 5, 25);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let _ = drain_peer(&mut peer);
+    let unrelated_generation: u64 =
+        u64::from(server.xi2_grabs.keys().copied().max().unwrap_or(0) + 100);
+    server.xi2_grabs.insert(
+        5,
+        Xi2Grab {
+            owner: client,
+            window: root,
+            device: 5,
+            mask: vec![1u32 << 6],
+            generation: unrelated_generation,
+            owner_events: false,
+            mode: 1,
+            paired_mode: 1,
+            grab_time: 0,
+            passive_trigger: None,
+            trigger_source: None,
+            freeze_event: None,
+            thawed: false,
+            paired_thawed: false,
+            allow_one: false,
+        },
+    );
+    server.host.seat.pointer_grab = Some(crate::input::PointerGrab {
+        owner: client,
+        window: root,
+        owner_events: false,
+        event_mask: 0,
+        passive: false,
+        implicit: false,
+        pointer_mode: 0,
+        keyboard_mode: 1,
+        generation: 1,
+        grab_time: 0,
+        pointer_thawed: false,
+        keyboard_thawed: false,
+        pointer_freeze_event: None,
+        keyboard_freeze_event: None,
+    });
+    assert_eq!(
+        submit(&mut server, X05_KIND_SCROLL, 4, 2, 3 * X05_SCROLL_UNIT),
+        Status::Ok
+    );
+    assert_eq!(
+        server.submit_host_input(X05_KIND_MOTION, 4, 11, 5, 5, 0, 0, 0, None),
+        Ok(None)
+    );
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    assert_eq!(
+        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        None,
+        "frozen scroll committed before unfreeze"
+    );
+    assert_eq!(
+        server.host.seat.frozen.len(),
+        2,
+        "FIFO records stayed frozen"
+    );
+    assert!(
+        drain_peer(&mut peer).is_empty(),
+        "frozen scroll emitted wire events"
+    );
+    server.host.seat.set_pointer_grab(None);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    assert_eq!(
+        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(3 * X05_SCROLL_UNIT)
+    );
+    assert_eq!(
+        server.xi2_grabs.get(&5).map(|grab| grab.generation),
+        Some(unrelated_generation),
+        "unrelated grab did not survive scroll settlement"
+    );
+    let events = wire_events(drain_peer(&mut peer));
+    assert_eq!(events.len(), 8, "scroll wire events {:?}", events.len());
+    let scroll_motion = &events[0];
+    assert_eq!(
+        u16::from_le_bytes(scroll_motion[8..10].try_into().unwrap()),
+        6
+    );
+    assert_eq!(wire_u32(scroll_motion, 12), 10);
+    assert_eq!(wire_u32(scroll_motion, 56), 0, "cooked scroll flags");
+    assert_eq!(wire_u32(scroll_motion, 84), 1 << 2, "axis 2 mask");
+    assert_eq!(wire_u32(scroll_motion, 88) as i32, 3);
+    assert_eq!(wire_u32(scroll_motion, 92), 0);
+    for (index, event) in events[1..7].iter().enumerate() {
+        let press = index % 2 == 0;
+        let expected_type = if press { 4 } else { 5 };
+        assert_eq!(
+            u16::from_le_bytes(event[8..10].try_into().unwrap()),
+            expected_type
+        );
+        assert_eq!(wire_u32(event, 16), 5, "derived scroll button");
+        assert_ne!(wire_u32(event, 56) & (1 << 16), 0, "PointerEmulated");
+    }
+    let fifo_motion = &events[7];
+    assert_eq!(
+        u16::from_le_bytes(fifo_motion[8..10].try_into().unwrap()),
+        6
+    );
+    assert_eq!(wire_u32(fifo_motion, 12), 11);
+    assert_eq!(wire_u32(fifo_motion, 24), root);
+}
+
+fn xkb_group_atoms(server: &mut Server, peer: &mut UnixStream, major: u8) -> Vec<u32> {
+    let request = [major, 17, 3, 0, 0, 1, 0, 0, 0, 0x10, 0, 0];
+    peer.write_all(&request).expect("write XKB GetNames");
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let reply = drain_peer(peer);
+    assert_eq!(reply[0], 1, "XKB GetNames did not reply");
+    assert_eq!(&reply[8..12], &[0, 0x10, 0, 0], "names mask changed");
+    let count = reply[15].count_ones() as usize;
+    (0..count)
+        .map(|index| {
+            let offset = 32 + index * 4;
+            u32::from_le_bytes(reply[offset..offset + 4].try_into().expect("atom"))
+        })
+        .collect()
+}
+
+#[test]
+fn keymap_atom_limit_leaves_map_revision_and_atom_table_unchanged() {
+    let mut server = test_server();
+    let extension = server
+        .registry
+        .find_name(b"XKEYBOARD")
+        .expect("registered XKEYBOARD");
+    let xkb_major = extension.major_opcode;
+    let xkb_event = extension.event_base.expect("XKEYBOARD event base");
+    let (client, mut peer) = add_host_client(&mut server);
+    {
+        let client = server.clients.get_mut(&client).expect("client");
+        client.xkb.negotiated = true;
+        client.xkb.map_details = (1 << 1) | (1 << 2);
+        client.xkb.names_details = 1 << 12;
+        client.xkb.state_details = 0x3fff;
+    }
+    let first = two_group_keymap();
+    let first_snapshot = first.clone();
+    assert_eq!(server.set_host_input_keymap(first), Status::Ok);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let events = wire_events(drain_peer(&mut peer));
+    assert!(
+        events.iter().any(|event| event[0] == 34),
+        "successful keymap change did not emit MappingNotify"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event[0] == xkb_event && event[1] == 1),
+        "selected MapNotify was not delivered"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event[0] == xkb_event && event[1] == 6),
+        "selected NamesNotify was not delivered"
+    );
+    assert_eq!(
+        server.submit_host_input(X05_KIND_SET_GROUP, 3, 20, 0, 0, 1, 0, 0, None),
+        Ok(None)
+    );
+    apply_last(&mut server);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    let events = wire_events(drain_peer(&mut peer));
+    assert!(
+        events
+            .iter()
+            .any(|event| event[0] == xkb_event && event[1] == 2),
+        "selected StateNotify was not delivered"
+    );
+    let old_names = xkb_group_atoms(&mut server, &mut peer, xkb_major);
+    let old_atoms = server.atoms.id(b"English (US)");
+    let second_atom = server.atoms.id(b"Second").expect("installed group atom");
+    let mut next = two_group_keymap();
+    next.revision = 2;
+    next.num_groups = 3;
+    next.group_names[1] = [0u8; 32];
+    next.group_names[1][..5].copy_from_slice(b"Third");
+    next.group_names[2] = [0u8; 32];
+    next.group_names[2][..6].copy_from_slice(b"Fourth");
+    // Exactly one Atom ID can be allocated: a per-name implementation would
+    // leak `Third` before `Fourth` fails, while the atomic transaction leaves
+    // neither new name in the table and sends no keymap notification.
+    server.atoms.leave_one_atom_for_test();
+    assert_eq!(server.set_host_input_keymap(next), Status::Limit);
+    assert_eq!(server.dispatch(4096), Status::Ok);
+    assert!(
+        wire_events(drain_peer(&mut peer)).is_empty(),
+        "failed keymap replacement emitted notifications"
+    );
+    assert_eq!(
+        xkb_group_atoms(&mut server, &mut peer, xkb_major),
+        old_names,
+        "clients did not read the old group-name snapshot"
+    );
+    assert_eq!(server.x05.keymap, first_snapshot);
+    assert_eq!(server.x05.keymap.revision, 1);
+    assert_eq!(server.x05.keymap.group_name(0), b"English (US)");
+    assert_eq!(server.x05.keymap.group_name(1), b"Second");
+    assert_eq!(server.atoms.id(b"English (US)"), old_atoms);
+    assert_eq!(server.atoms.id(b"Second"), Some(second_atom));
+    assert_eq!(server.atoms.id(b"Third"), None);
+    assert_eq!(server.atoms.id(b"Fourth"), None);
+    assert!(
+        server.clients[&client].output.is_empty(),
+        "failed keymap replacement left queued notifications"
+    );
+}

@@ -69,6 +69,8 @@ const MAX_QUEUED_INPUT_LIMIT: u32 = 65_536;
 
 const CONFIG_V1_BYTES: usize = 64;
 const CONFIG_V2_BYTES: usize = 68;
+const PRESS_FINISH_V2_BYTES: usize = 32;
+const PRESS_RESULT_V2_BYTES: usize = 24;
 const CONFIG_VERSION: u32 = 1;
 const CONFIG_VERSION_EXTENSIONS: u32 = 2;
 const INPUT_BYTES: usize = std::mem::size_of::<XsvInput>();
@@ -429,6 +431,70 @@ pub struct XsvDisplayConfigV2 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvPressFinishV2 {
+    size: u32,
+    abi_version: u32,
+    press_id: u64,
+    time_ms: u64,
+    mode: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvPressResultV2 {
+    size: u32,
+    abi_version: u32,
+    outcome: u32,
+    reason: u32,
+    release_count: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvX05KeyGroupV2 {
+    kind: u32,
+    symbols: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvX05KeyV2 {
+    real_mods: u8,
+    reserved: [u8; 3],
+    groups: [XsvX05KeyGroupV2; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvX05InputV2 {
+    size: u32,
+    abi_version: u32,
+    kind: u32,
+    device_id: u32,
+    time_ms: u64,
+    root_x: i32,
+    root_y: i32,
+    detail: u32,
+    reserved: u32,
+    delta: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvX05KeymapV2 {
+    size: u32,
+    abi_version: u32,
+    num_groups: u32,
+    reserved: u32,
+    revision: u64,
+    group_names: [[u8; 32]; 4],
+    keys: [XsvX05KeyV2; 248],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub union XsvEventPayloadV2 {
     pub window_request: XsvWindowRequestV2,
@@ -507,6 +573,7 @@ pub struct XsvInstance {
     /// this owner thread only (ABI v2 event capacity); a call from another
     /// thread is rejected before it touches the queue or a lease.
     owner: std::thread::ThreadId,
+    input_pairing: bool,
     _formats: Vec<XsvFormatV2>,
     /// Event-owned output array for the last delivered tag 3/4, valid until
     /// the next ABI call on this instance (C-X06-ABI).
@@ -739,6 +806,7 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
         server,
         v2: false,
         owner: std::thread::current().id(),
+        input_pairing: false,
         _formats: Vec::new(),
         event_outputs: Vec::new(),
     });
@@ -1032,6 +1100,23 @@ pub extern "C" fn xsv_abi_version_v2() -> u32 {
 /// field is validated before any resource is reserved.
 #[no_mangle]
 pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvInstance) -> u32 {
+    create_v2_instance(config, out, false)
+}
+
+/// Create an ABI major 2 instance that also exports `input_pairing_v2`.
+#[no_mangle]
+pub extern "C" fn xsv_create_input_pairing_v2(
+    config: *const XsvConfigV2,
+    out: *mut *mut XsvInstance,
+) -> u32 {
+    create_v2_instance(config, out, true)
+}
+
+fn create_v2_instance(
+    config: *const XsvConfigV2,
+    out: *mut *mut XsvInstance,
+    input_pairing: bool,
+) -> u32 {
     if out.is_null() {
         return V2_INVALID;
     }
@@ -1107,6 +1192,12 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
     let Ok(profiles) = xserver_core::profile::admit_profiles(raw.enabled_profiles) else {
         return V2_INVALID;
     };
+    if input_pairing
+        && profiles & (xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_XWM_ICCCM_EWMH)
+            != (xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_XWM_ICCCM_EWMH)
+    {
+        return V2_INVALID;
+    }
     let mut formats = Vec::new();
     if raw.format_count > 0 {
         if raw.formats.is_null() || raw.format_count > HARD_MAX_FORMATS {
@@ -1149,6 +1240,23 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
             return V2_INVALID;
         }
     }
+    if profiles & xserver_core::PROFILE_XI2_MODERN != 0 {
+        if server_config
+            .registry
+            .register(xserver_core::xinput_modern_extension())
+            .is_err()
+            || server_config
+                .registry
+                .register(xserver_core::generic_event_extension())
+                .is_err()
+            || server_config
+                .registry
+                .register(xserver_core::xkb_extension_with_latch_lock_state())
+                .is_err()
+        {
+            return V2_INVALID;
+        }
+    }
     let width = raw.root_width as u16;
     let height = raw.root_height as u16;
     server_config.root_width = width;
@@ -1168,6 +1276,7 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
     server_config.profiles = profiles;
     server_config.abi_major = 2;
     server_config.embedded = true;
+    server_config.input_pairing = input_pairing;
     server_config.xwm_max_resources = raw.max_xwm_resources as usize;
     server_config.max_windows = raw.max_windows as usize;
     server_config.max_pixmaps = raw.max_pixmaps as usize;
@@ -1191,12 +1300,203 @@ pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvIn
         server,
         v2: true,
         owner: std::thread::current().id(),
+        input_pairing,
         _formats: formats,
         event_outputs: Vec::new(),
     });
     // SAFETY: `out` is writable per the caller contract.
     unsafe { *out = Box::into_raw(instance) };
     V2_OK
+}
+
+/// Queue one tracked button or key press and return its process-unique
+/// credential (C-XINPUT-PRESS).
+#[no_mangle]
+pub extern "C" fn xsv_inject_tracked_press_v2(
+    instance: *mut XsvInstance,
+    input: *const XsvInput,
+    press_id: *mut u64,
+) -> u32 {
+    if instance.is_null() || input.is_null() || press_id.is_null() {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the instance pointer is valid for this owner thread.
+    let inst = unsafe { &mut *instance };
+    if !inst.input_pairing {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the caller provides the full record for this version.
+    let raw = unsafe { &*input };
+    if raw.size < INPUT_BYTES as u32 || raw.abi_version != ABI_VERSION || raw.flags != 0 {
+        return status(Status::Invalid);
+    }
+    match inst.server.inject_tracked_press(
+        raw.kind,
+        raw.x,
+        raw.y,
+        raw.keycode,
+        raw.button,
+        raw.time,
+    ) {
+        Ok(id) => {
+            // SAFETY: `press_id` was checked non-null above.
+            unsafe { *press_id = id };
+            status(Status::Ok)
+        }
+        Err(error) => status(error),
+    }
+}
+
+/// Finish or cancel one tracked press (C-XINPUT-END).
+#[no_mangle]
+pub extern "C" fn xsv_finish_tracked_press_v2(
+    instance: *mut XsvInstance,
+    finish: *const XsvPressFinishV2,
+    result: *mut XsvPressResultV2,
+) -> u32 {
+    if instance.is_null() || finish.is_null() || result.is_null() {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the instance pointer is valid for this owner thread.
+    let inst = unsafe { &mut *instance };
+    if !inst.input_pairing {
+        return status(Status::Invalid);
+    }
+    let finish_ptr = finish.cast::<u8>();
+    if read_u32(finish_ptr, 0) < PRESS_FINISH_V2_BYTES as u32
+        || read_u32(finish_ptr, 4) != ABI_VERSION_V2
+    {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the declared size covers the full fixed record.
+    let raw = unsafe { std::ptr::read_unaligned(finish) };
+    if raw.press_id == 0 || raw.reserved != 0 || (raw.mode != 1 && raw.mode != 2) {
+        return status(Status::Invalid);
+    }
+    let result_ptr = result.cast::<u8>();
+    if read_u32(result_ptr, 0) < PRESS_RESULT_V2_BYTES as u32
+        || read_u32(result_ptr, 4) != ABI_VERSION_V2
+    {
+        return status(Status::Invalid);
+    }
+    match inst
+        .server
+        .finish_tracked_press(raw.press_id, raw.time_ms, raw.mode)
+    {
+        Ok(outcome) => {
+            // SAFETY: `result` was validated and is writable on success.
+            let target = unsafe { &mut *result };
+            target.outcome = outcome.outcome;
+            target.reason = outcome.reason;
+            target.release_count = outcome.release_count;
+            target.reserved = 0;
+            status(Status::Ok)
+        }
+        Err(error) => status(error),
+    }
+}
+
+const X05_INPUT_V2_BYTES: usize = 48;
+const X05_KEYMAP_V2_BYTES: usize = 20_984;
+
+/// Submit one X05 host input record (C-X05-ABI, C-X05-ADMIT).
+#[no_mangle]
+pub extern "C" fn xsv_submit_x05_input_v2(
+    instance: *mut XsvInstance,
+    input: *const XsvX05InputV2,
+    press_id: *mut u64,
+) -> u32 {
+    if instance.is_null() || input.is_null() {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the instance pointer is valid for this owner thread.
+    let inst = unsafe { &mut *instance };
+    if !inst.v2 || !inst.server.host_input_enabled() {
+        return status(Status::Invalid);
+    }
+    let ptr = input.cast::<u8>();
+    if read_u32(ptr, 0) < X05_INPUT_V2_BYTES as u32 || read_u32(ptr, 4) != ABI_VERSION_V2 {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the declared size covers the full fixed record.
+    let raw = unsafe { std::ptr::read_unaligned(input) };
+    let tracked = !press_id.is_null();
+    match inst.server.submit_host_input(
+        raw.kind,
+        raw.device_id,
+        raw.time_ms,
+        raw.root_x,
+        raw.root_y,
+        raw.detail,
+        raw.reserved,
+        raw.delta,
+        if tracked { Some(0) } else { None },
+    ) {
+        Ok(id) => {
+            if !tracked {
+                return status(Status::Ok);
+            }
+            let Some(id) = id else {
+                return status(Status::Limit);
+            };
+            // SAFETY: `press_id` was checked non-null above.
+            unsafe { *press_id = id };
+            status(Status::Ok)
+        }
+        Err(error) => status(error),
+    }
+}
+
+/// Replace the host X05 keymap snapshot (C-X05-XKB).
+#[no_mangle]
+pub extern "C" fn xsv_set_x05_keymap_v2(
+    instance: *mut XsvInstance,
+    keymap: *const XsvX05KeymapV2,
+) -> u32 {
+    if instance.is_null() || keymap.is_null() {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the instance pointer is valid for this owner thread.
+    let inst = unsafe { &mut *instance };
+    if !inst.v2 || !inst.server.host_input_enabled() {
+        return status(Status::Invalid);
+    }
+    let ptr = keymap.cast::<u8>();
+    if read_u32(ptr, 0) < X05_KEYMAP_V2_BYTES as u32 || read_u32(ptr, 4) != ABI_VERSION_V2 {
+        return status(Status::Invalid);
+    }
+    // SAFETY: the declared size covers the full fixed record.
+    let raw = unsafe { std::ptr::read_unaligned(keymap) };
+    if raw.reserved != 0
+        || raw.num_groups == 0
+        || raw.num_groups > 4
+        || raw.keys.iter().any(|key| key.reserved != [0; 3])
+    {
+        return status(Status::Invalid);
+    }
+    let keys = std::array::from_fn(|index| {
+        let key = raw.keys[index];
+        xserver_core::X05KeyData {
+            real_mods: key.real_mods,
+            groups: std::array::from_fn(|group| {
+                let entry = key.groups[group];
+                xserver_core::X05KeyGroupData {
+                    kind: entry.kind.min(u32::from(u8::MAX)) as u8,
+                    symbols: entry.symbols,
+                }
+            }),
+        }
+    });
+    let data = xserver_core::X05KeymapData {
+        revision: raw.revision,
+        num_groups: raw.num_groups as u8,
+        group_names: raw.group_names,
+        keys,
+    };
+    match inst.server.set_host_input_keymap(data) {
+        Status::Ok => status(Status::Ok),
+        error => status(error),
+    }
 }
 
 /// Adopt one already-connected `AF_UNIX` stream into a v2 instance.  Version,

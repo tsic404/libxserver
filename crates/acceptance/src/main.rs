@@ -26,7 +26,7 @@ fn main() -> ExitCode {
     let Some(case) = std::env::args().nth(1) else {
         eprintln!(
             "usage: acceptance <scenario>\n  C host: {}\n  demos: shape-demo|render-demo\n  \
-             fixed: xfixes-damage-uat|host-window-operations|xsettings-owner",
+             fixed: xfixes-damage-uat|host-window-operations|xsettings-owner|pairing-xcb",
             C_HOST_SCENARIOS.join("|")
         );
         return ExitCode::FAILURE;
@@ -37,6 +37,7 @@ fn main() -> ExitCode {
         match case.as_str() {
             "shape-demo" => acceptance::chost::run_shape_demo(),
             "render-demo" => acceptance::chost::run_render_demo(),
+            "pairing-xcb" => acceptance::chost::run_pairing_xcb(),
             "xfixes-damage-uat" => acceptance::xfixes_damage_uat::run(),
             "host-window-operations" => acceptance::host_window_operations::run(),
             "xsettings-owner" => acceptance::host_xsettings::run(),

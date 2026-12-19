@@ -167,6 +167,8 @@ pub(crate) struct PassiveGrab {
     pub window: u32,
     pub owner_events: bool,
     pub event_mask: u16,
+    pub pointer_mode: u8,
+    pub keyboard_mode: u8,
 }
 
 pub(crate) const PASSIVE_BUTTON: u8 = 0;
@@ -513,6 +515,8 @@ pub struct ServerConfig {
     /// surface free of a count bound.
     pub max_windows: usize,
     pub max_pixmaps: usize,
+    /// `input_pairing_v2` capability requested by the creating symbol.
+    pub input_pairing: bool,
 }
 
 impl ServerConfig {
@@ -534,6 +538,7 @@ impl ServerConfig {
             xwm_max_resources: 0,
             max_windows: 0,
             max_pixmaps: 0,
+            input_pairing: false,
         }
     }
 
@@ -676,15 +681,37 @@ pub struct Server {
     pub(crate) atoms: crate::atoms::Atoms,
     /// Logical X server time handed to events; one tick per request (C-50).
     pub(crate) now: u32,
-    /// The one admitted XI2 device grab, if any (C-178).
-    pub(crate) xi2_grab: Option<crate::xinput::Xi2Grab>,
+    /// Admitted per-device XI2 grabs (C-178).
+    pub(crate) xi2_grabs: BTreeMap<u16, crate::xinput::Xi2Grab>,
+    /// Last grab time per concrete device, including released grabs (XI2).
+    pub(crate) xi2_last_grab_time: BTreeMap<u16, u64>,
+    /// True while replaying an XI2 freeze trigger.
+    pub(crate) xi2_replaying: bool,
+    /// Original grab window whose ancestors must not re-arm passive grabs
+    /// during replay.
+    pub(crate) xi2_replay_skip_grab: Option<u32>,
+    /// Original modifier state during an XI2 replay for passive-grab matching.
+    pub(crate) xi2_replay_mods: Option<u8>,
+    pub(crate) xi2_passive_grabs: Vec<crate::xinput::Xi2PassiveGrab>,
     /// XI2 per-window cursor overrides keyed by `(X window, actual master
     /// device)`, shared by every connection (C-178, C-206).
     pub(crate) xi2_cursors: BTreeMap<(u32, u16), Rc<CursorImage>>,
+    /// `input_pairing_v2` capability on this instance.
+    pub(crate) input_pairing: bool,
+    pub(crate) pressing: crate::pairing::PressBook,
+    /// Bit 0 ignores the pointer grab, bit 1 the keyboard grab, during an
+    /// `AllowEvents` replay.
+    pub(crate) replay_ignore: u8,
+    /// Grab generation whose owner actually received the last pointer button
+    /// transition; used to gate `SyncPointer` freeze/replay latching.
+    pub(crate) pointer_reported_generation: Option<u64>,
+    /// Grab generation whose owner actually received the last key transition.
+    pub(crate) keyboard_reported_generation: Option<u64>,
     /// Re-entrancy guard for the overflow disconnect sweep: cleanup of one
     /// slow client may queue events for another, and the outer sweep picks
     /// that one up.
     draining_overflow: bool,
+    pub(crate) x05: crate::host_input::X05State,
 }
 
 impl Server {
@@ -723,7 +750,9 @@ impl Server {
         }
         // The rule is symmetric: a hand-built registry must not expose
         // `LatchLockState` without the XTEST control that admits it.
-        if registry.find_name(b"XTEST").is_none() {
+        if registry.find_name(b"XTEST").is_none()
+            && config.profiles & crate::profile::PROFILE_XI2_MODERN == 0
+        {
             if let Some(xkb) = registry.find_name(b"XKEYBOARD") {
                 if xkb.descriptor.request_minors.contains(&5) {
                     return Err(ServerError::Registry(
@@ -818,6 +847,12 @@ impl Server {
             xwm_max_resources: config.xwm_max_resources,
             max_windows: config.max_windows,
             max_pixmaps: config.max_pixmaps,
+            input_pairing: config.input_pairing,
+            pressing: crate::pairing::PressBook::default(),
+            x05: crate::host_input::X05State::default(),
+            replay_ignore: 0,
+            pointer_reported_generation: None,
+            keyboard_reported_generation: None,
             wm: crate::wm::WmState::new(),
             display,
             current_request_sequence: 0,
@@ -852,7 +887,12 @@ impl Server {
             present_next_order: 1,
             atoms: crate::atoms::Atoms::new(),
             now: 0,
-            xi2_grab: None,
+            xi2_grabs: BTreeMap::new(),
+            xi2_last_grab_time: BTreeMap::new(),
+            xi2_replaying: false,
+            xi2_replay_skip_grab: None,
+            xi2_replay_mods: None,
+            xi2_passive_grabs: Vec::new(),
             xi2_cursors: BTreeMap::new(),
             draining_overflow: false,
         })
@@ -1752,6 +1792,7 @@ impl Server {
             33 => self.grab_key(id, order, sequence, frame),
             34 => self.ungrab_key(id, order, sequence, frame),
             41 => self.warp_pointer(id, order, sequence, frame),
+            35 => self.allow_events(id, order, sequence, frame),
             other => self.send_error(id, ERROR_REQUEST, sequence, other as u32, other, 0),
         }
         self.close_request_fd();

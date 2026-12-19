@@ -2435,3 +2435,692 @@ fn software_frame__capacity_lease_and_teardown_matrix() {
     );
     assert_eq!(xsv_destroy(instance), 0, "destroy after settlement");
 }
+
+// --------------------------------------------------- input_pairing_v2 ABI
+
+fn pairing_config(x05: bool) -> XsvConfigV2 {
+    let mut config = base_config(COOKIE);
+    config.max_clients = 8;
+    config.max_pending_events = 64;
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN
+        | xserver_core::PROFILE_XWM_ICCCM_EWMH
+        | if x05 {
+            xserver_core::PROFILE_XI2_MODERN
+        } else {
+            0
+        };
+    config
+}
+
+fn create_pairing(config: &XsvConfigV2) -> *mut XsvInstance {
+    let mut out = std::ptr::null_mut();
+    let code = xsv_create_input_pairing_v2(config, &mut out);
+    assert_eq!(code, 0, "pairing create returned {code}");
+    assert!(!out.is_null(), "pairing create returned no instance");
+    out
+}
+
+fn pairing_input(kind: u32, x: i32, y: i32, keycode: u32, button: u32, time: u64) -> XsvInput {
+    XsvInput {
+        size: INPUT_BYTES as u32,
+        abi_version: 1,
+        kind,
+        flags: 0,
+        x,
+        y,
+        keycode,
+        button,
+        time,
+    }
+}
+
+#[test]
+fn pairing_abi_requires_profiles_and_rejects_non_extension_instances() {
+    let mut config = base_config(COOKIE);
+    for profiles in [
+        0,
+        xserver_core::PROFILE_CORE_MODERN,
+        xserver_core::PROFILE_XWM_ICCCM_EWMH,
+    ] {
+        config.enabled_profiles = profiles;
+        let mut out = std::ptr::null_mut();
+        assert_eq!(
+            xsv_create_input_pairing_v2(&config, &mut out),
+            3,
+            "profiles {profiles:#x} must return XSV_V2_INVALID"
+        );
+        assert!(out.is_null(), "rejected create returned an instance");
+    }
+    let config = pairing_config(false);
+    let pairing = create_pairing(&config);
+    // SAFETY: live instance for this owner thread.
+    assert!(unsafe { (*pairing).input_pairing });
+    teardown(pairing);
+    let config = pairing_config(true);
+    let pairing = create_pairing(&config);
+    // SAFETY: live instance for this owner thread.
+    assert!(unsafe { (*pairing).server.host_input_enabled() });
+    teardown(pairing);
+    // Existing v2/symbol instances are not extension instances.
+    let plain = create(&base_config(COOKIE));
+    let input = pairing_input(2, 1, 1, 0, 1, 1);
+    let mut id = 77u64;
+    // SAFETY: live instance and stack record for this owner thread.
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(plain, &input, &mut id) },
+        3
+    );
+    assert_eq!(id, 77);
+    let finish = XsvPressFinishV2 {
+        size: PRESS_FINISH_V2_BYTES as u32,
+        abi_version: 2,
+        press_id: 1,
+        time_ms: 0,
+        mode: 1,
+        reserved: 0,
+    };
+    let mut result = XsvPressResultV2 {
+        size: PRESS_RESULT_V2_BYTES as u32,
+        abi_version: 2,
+        outcome: 99,
+        reason: 99,
+        release_count: 99,
+        reserved: 99,
+    };
+    // SAFETY: live instance and stack records for this owner thread.
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(plain, &finish, &mut result) },
+        3
+    );
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (99, 99, 99, 99)
+    );
+    teardown(plain);
+}
+
+#[test]
+fn pairing_abi_null_and_malformed_records_are_invalid_without_side_effects() {
+    assert_eq!(
+        std::mem::size_of::<XsvPressFinishV2>(),
+        PRESS_FINISH_V2_BYTES
+    );
+    assert_eq!(
+        std::mem::size_of::<XsvPressResultV2>(),
+        PRESS_RESULT_V2_BYTES
+    );
+    let instance = create_pairing(&pairing_config(false));
+    let input = pairing_input(2, 1, 1, 0, 1, 1);
+    let mut id = 55u64;
+    // SAFETY: null combinations are safe by contract.
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(std::ptr::null_mut(), &input, &mut id) },
+        3
+    );
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, std::ptr::null(), &mut id) },
+        3
+    );
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, std::ptr::null_mut()) },
+        3
+    );
+    let bad_inputs = [
+        pairing_input(0, 1, 1, 0, 1, 1),
+        pairing_input(1, 1, 1, 0, 1, 1),
+        pairing_input(3, 1, 1, 0, 1, 1),
+        pairing_input(5, 1, 1, 0, 1, 1),
+        pairing_input(6, 1, 1, 0, 1, 1),
+        pairing_input(7, 1, 1, 0, 1, 1),
+        pairing_input(99, 1, 1, 0, 1, 1),
+        pairing_input(2, 1, 1, 0, 0, 1),
+        pairing_input(2, 1, 1, 0, 256, 1),
+        pairing_input(4, 1, 1, 0, 0, 1),
+        pairing_input(4, 1, 1, 256, 0, 1),
+        XsvInput {
+            size: 8,
+            ..pairing_input(2, 1, 1, 0, 1, 1)
+        },
+        XsvInput {
+            abi_version: 2,
+            ..pairing_input(2, 1, 1, 0, 1, 1)
+        },
+        XsvInput {
+            flags: 1,
+            ..pairing_input(2, 1, 1, 0, 1, 1)
+        },
+    ];
+    for (index, bad) in bad_inputs.iter().enumerate() {
+        // SAFETY: live instance and stack record for this owner thread.
+        assert_eq!(
+            unsafe { xsv_inject_tracked_press_v2(instance, bad, &mut id) },
+            3,
+            "malformed tracked input {index} was not XSV_INVALID"
+        );
+        assert_eq!(id, 55, "malformed input {index} changed press_id");
+    }
+    let finish = XsvPressFinishV2 {
+        size: PRESS_FINISH_V2_BYTES as u32,
+        abi_version: 2,
+        press_id: 1,
+        time_ms: 0,
+        mode: 1,
+        reserved: 0,
+    };
+    let mut result = XsvPressResultV2 {
+        size: PRESS_RESULT_V2_BYTES as u32,
+        abi_version: 2,
+        outcome: 99,
+        reason: 99,
+        release_count: 99,
+        reserved: 99,
+    };
+    // SAFETY: null combinations are safe by contract.
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(std::ptr::null_mut(), &finish, &mut result,) },
+        3
+    );
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, std::ptr::null(), &mut result) },
+        3
+    );
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, &finish, std::ptr::null_mut()) },
+        3
+    );
+    let bad_finishes = [
+        XsvPressFinishV2 { size: 31, ..finish },
+        XsvPressFinishV2 {
+            abi_version: 1,
+            ..finish
+        },
+        XsvPressFinishV2 {
+            press_id: 0,
+            ..finish
+        },
+        XsvPressFinishV2 {
+            reserved: 1,
+            ..finish
+        },
+        XsvPressFinishV2 { mode: 0, ..finish },
+        XsvPressFinishV2 { mode: 3, ..finish },
+    ];
+    for (index, bad) in bad_finishes.iter().enumerate() {
+        // SAFETY: live instance and stack records for this owner thread.
+        assert_eq!(
+            unsafe { xsv_finish_tracked_press_v2(instance, bad, &mut result) },
+            3,
+            "malformed finish {index} was not XSV_INVALID"
+        );
+        assert_eq!(
+            (
+                result.outcome,
+                result.reason,
+                result.release_count,
+                result.reserved
+            ),
+            (99, 99, 99, 99),
+            "malformed finish {index} wrote result"
+        );
+    }
+    let bad_results = [
+        XsvPressResultV2 { size: 23, ..result },
+        XsvPressResultV2 {
+            abi_version: 1,
+            ..result
+        },
+    ];
+    for bad in &bad_results {
+        // SAFETY: live instance and stack records for this owner thread.
+        assert_eq!(
+            unsafe { xsv_finish_tracked_press_v2(instance, &finish, bad as *const _ as *mut _) },
+            3
+        );
+    }
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (99, 99, 99, 99)
+    );
+    teardown(instance);
+}
+
+#[test]
+fn pairing_abi_state_limits_cancel_duplicate_and_cross_instance_credentials() {
+    let mut config = pairing_config(false);
+    config.max_queued_input = 1;
+    let instance = create_pairing(&config);
+    let other = create_pairing(&pairing_config(false));
+    // SAFETY: live instances and stack records for this owner thread.
+    let mut id = 88u64;
+    let mut input = pairing_input(2, 10, 10, 0, 1, 1);
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, &mut id) },
+        4,
+        "inactive seat must be Busy"
+    );
+    assert_eq!(id, 88);
+    let activate = pairing_input(6, 10, 10, 0, 0, 1);
+    assert_eq!(unsafe { xsv_inject_input(instance, &activate) }, 0);
+    pump(instance);
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, &mut id) },
+        0
+    );
+    assert_ne!(id, 0);
+    let first = id;
+    let mut overflow_id = 99u64;
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, &mut overflow_id) },
+        2,
+        "full FIFO must be XSV_LIMIT"
+    );
+    assert_eq!(overflow_id, 99);
+    let mut result = XsvPressResultV2 {
+        size: PRESS_RESULT_V2_BYTES as u32,
+        abi_version: 2,
+        outcome: 99,
+        reason: 99,
+        release_count: 99,
+        reserved: 99,
+    };
+    let finish = |press_id, mode| XsvPressFinishV2 {
+        size: PRESS_FINISH_V2_BYTES as u32,
+        abi_version: 2,
+        press_id,
+        time_ms: 5,
+        mode,
+        reserved: 0,
+    };
+    // SAFETY: live instance and stack records for this owner thread.
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, &finish(first, 1), &mut result) },
+        1,
+        "undispatched press mode 1 must be XSV_AGAIN"
+    );
+    assert_eq!(
+        (result.outcome, result.reason, result.release_count),
+        (99, 99, 99)
+    );
+    // SAFETY: live instance and stack records for this owner thread.
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, &finish(first, 2), &mut result) },
+        0
+    );
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (2, 1, 0, 0)
+    );
+    assert_eq!(
+        (result.size, result.abi_version),
+        (PRESS_RESULT_V2_BYTES as u32, 2)
+    );
+    // Cross-instance credential lookup fails.
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(other, &finish(first, 1), &mut result) },
+        6
+    );
+    // A fresh press dispatches; a duplicate same-code press gets a credential
+    // that expires at commit while the original down remains finishable.
+    let mut second = 0u64;
+    input = pairing_input(2, 10, 10, 0, 1, 2);
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, &mut second) },
+        0
+    );
+    pump(instance);
+    let mut duplicate = 0u64;
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, &mut duplicate) },
+        0
+    );
+    assert_ne!(duplicate, second);
+    pump(instance);
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, &finish(duplicate, 1), &mut result) },
+        6,
+        "duplicate press credential did not expire at commit"
+    );
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, &finish(second, 1), &mut result) },
+        0
+    );
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (2, 3, 0, 0),
+        "unproven recipient count must cancel with reason 3"
+    );
+    assert_eq!(unsafe { xsv_stop(instance) }, 0);
+    assert_eq!(
+        unsafe { xsv_inject_tracked_press_v2(instance, &input, &mut id) },
+        3,
+        "stopped instance must reject tracked press"
+    );
+    assert_eq!(
+        unsafe { xsv_finish_tracked_press_v2(instance, &finish(second, 1), &mut result) },
+        3,
+        "stopped instance must reject finish"
+    );
+    assert_eq!(xsv_destroy(instance), 0);
+    teardown(other);
+}
+
+#[test]
+fn pairing_abi_live_cross_instance_rejects_and_duplicate_press_sends_no_second_event() {
+    let order = ByteOrder::Little;
+    let instance = create_pairing(&pairing_config(false));
+    let other = create_pairing(&pairing_config(false));
+    let (mut client, base) =
+        open_app(instance, ROLE_APPLICATION, order, COOKIE, false).expect("open app");
+    let window = base | 0x300;
+    send(
+        &mut client,
+        &create_window_request(order, window, 0x25, 10, 10, 80, 80, (1 << 0) | (1 << 1)),
+    );
+    let mut override_body = Vec::new();
+    override_body.extend_from_slice(&u32_bytes(order, window));
+    override_body.extend_from_slice(&u32_bytes(order, 1 << 9));
+    override_body.extend_from_slice(&u32_bytes(order, 1));
+    send(&mut client, &wire_request(order, 2, 0, &override_body));
+    send(&mut client, &map_request(order, window));
+    pump(instance);
+    let activate = pairing_input(6, 10, 10, 0, 0, 1);
+    assert_eq!(xsv_inject_input(instance, &activate), 0);
+    pump(instance);
+    let mut focus_body = Vec::new();
+    focus_body.extend_from_slice(&u32_bytes(order, window));
+    focus_body.extend_from_slice(&u32_bytes(order, 0));
+    send(&mut client, &wire_request(order, 42, 1, &focus_body));
+    pump(instance);
+
+    let input = pairing_input(4, 10, 10, 38, 0, 10);
+    let mut press_id = 0u64;
+    assert_eq!(
+        xsv_inject_tracked_press_v2(instance, &input, &mut press_id),
+        0
+    );
+    assert_ne!(press_id, 0);
+    pump(instance);
+    let press = read_event(&mut client, order).expect("KeyPress event");
+    assert_eq!(
+        (press[0], press[1]),
+        (2, 38),
+        "tracked press did not reach the independent client"
+    );
+
+    // A duplicate same-code press gets a credential that expires at commit and
+    // adds no second press event or recipient.
+    let mut duplicate = 0u64;
+    assert_eq!(
+        xsv_inject_tracked_press_v2(instance, &input, &mut duplicate),
+        0
+    );
+    assert_ne!(duplicate, press_id);
+    pump(instance);
+    send(&mut client, &get_geometry_request(order, 0x25));
+    pump(instance);
+    let barrier = read_packet(&mut client, order).expect("geometry barrier");
+    assert_eq!(
+        barrier[0], 1,
+        "duplicate press emitted a second event before the reply barrier"
+    );
+    let finish = |press_id, mode| XsvPressFinishV2 {
+        size: PRESS_FINISH_V2_BYTES as u32,
+        abi_version: 2,
+        press_id,
+        time_ms: 12,
+        mode,
+        reserved: 0,
+    };
+    let mut result = XsvPressResultV2 {
+        size: PRESS_RESULT_V2_BYTES as u32,
+        abi_version: 2,
+        outcome: 99,
+        reason: 99,
+        release_count: 99,
+        reserved: 99,
+    };
+    assert_eq!(
+        xsv_finish_tracked_press_v2(instance, &finish(duplicate, 1), &mut result),
+        6
+    );
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (99, 99, 99, 99)
+    );
+
+    // The other instance has its own live clients and still rejects this
+    // instance's still-valid credential without consuming it.
+    let (mut other_client, other_base) =
+        open_app(other, ROLE_APPLICATION, order, COOKIE, false).expect("open other app");
+    let other_window = other_base | 0x400;
+    send(
+        &mut other_client,
+        &create_window_request(
+            order,
+            other_window,
+            0x25,
+            10,
+            10,
+            80,
+            80,
+            (1 << 0) | (1 << 1),
+        ),
+    );
+    send(&mut other_client, &map_request(order, other_window));
+    pump(other);
+    assert_eq!(
+        xsv_finish_tracked_press_v2(other, &finish(press_id, 1), &mut result),
+        6,
+        "live credential from another instance must be XSV_NOT_FOUND"
+    );
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (99, 99, 99, 99)
+    );
+    send(&mut client, &get_geometry_request(order, 0x25));
+    pump(instance);
+    let barrier = read_packet(&mut client, order).expect("no release after foreign finish");
+    assert_eq!(
+        barrier[0], 1,
+        "foreign finish emitted an event on the original instance"
+    );
+
+    assert_eq!(
+        xsv_finish_tracked_press_v2(instance, &finish(press_id, 1), &mut result),
+        0
+    );
+    assert_eq!(
+        (
+            result.outcome,
+            result.reason,
+            result.release_count,
+            result.reserved
+        ),
+        (1, 0, 1, 0)
+    );
+    pump(instance);
+    let release = read_event(&mut client, order).expect("KeyRelease event");
+    assert_eq!(
+        (release[0], release[1]),
+        (3, 38),
+        "paired KeyRelease did not reach the original client"
+    );
+    send(&mut client, &get_geometry_request(order, 0x25));
+    pump(instance);
+    let barrier = read_packet(&mut client, order).expect("post-release barrier");
+    assert_eq!(
+        barrier[0], 1,
+        "a duplicate recipient or second release was queued"
+    );
+    drop(client);
+    drop(other_client);
+    teardown(instance);
+    teardown(other);
+}
+
+fn host_input_record(kind: u32, device_id: u32, detail: u32, delta: i64) -> XsvX05InputV2 {
+    XsvX05InputV2 {
+        size: 48,
+        abi_version: 2,
+        kind,
+        device_id,
+        time_ms: 10,
+        root_x: 0,
+        root_y: 0,
+        detail,
+        reserved: 0,
+        delta,
+    }
+}
+
+fn empty_host_input_keymap(revision: u64) -> XsvX05KeymapV2 {
+    let mut keymap: XsvX05KeymapV2 = unsafe { std::mem::zeroed() };
+    keymap.size = 20_984;
+    keymap.abi_version = 2;
+    keymap.num_groups = 1;
+    keymap.revision = revision;
+    keymap.group_names[0][..4].copy_from_slice(b"Test");
+    keymap
+}
+
+#[test]
+fn host_input_records_match_layout_and_validate_without_creating_state() {
+    assert_eq!(std::mem::size_of::<XsvX05InputV2>(), 48);
+    assert_eq!(std::mem::size_of::<XsvX05KeyGroupV2>(), 20);
+    assert_eq!(std::mem::size_of::<XsvX05KeyV2>(), 84);
+    assert_eq!(std::mem::size_of::<XsvX05KeymapV2>(), 20_984);
+
+    let instance = create_pairing(&pairing_config(true));
+    let plain = create_pairing(&pairing_config(false));
+    let motion = host_input_record(1, 4, 0, 0);
+    let revoke = host_input_record(11, 4, 0, 0);
+    let mut id = 77u64;
+    // SAFETY: null combinations are rejected before dereferencing.
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(std::ptr::null_mut(), &motion, &mut id) },
+        3
+    );
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, std::ptr::null(), &mut id) },
+        3
+    );
+    // SAFETY: valid instance and stack record; the seat is inactive.
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, &motion, std::ptr::null_mut()) },
+        4
+    );
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, &revoke, std::ptr::null_mut()) },
+        6
+    );
+    assert_eq!(id, 77);
+
+    let bad_records = [
+        XsvX05InputV2 { size: 47, ..motion },
+        XsvX05InputV2 {
+            abi_version: 1,
+            ..motion
+        },
+        XsvX05InputV2 { kind: 0, ..motion },
+        XsvX05InputV2 {
+            device_id: 0,
+            ..motion
+        },
+        XsvX05InputV2 {
+            reserved: 1,
+            ..motion
+        },
+        XsvX05InputV2 {
+            root_x: 1,
+            ..revoke
+        },
+        XsvX05InputV2 {
+            detail: 1,
+            ..motion
+        },
+    ];
+    for (index, bad) in bad_records.iter().enumerate() {
+        // SAFETY: live instance and stack records.
+        assert_eq!(
+            unsafe { xsv_submit_x05_input_v2(instance, bad, std::ptr::null_mut()) },
+            3,
+            "bad X05 record {index} was not XSV_INVALID"
+        );
+    }
+    let master_press = host_input_record(2, 2, 1, 0);
+    // SAFETY: a non-null credential on a fixed master is a parameter error.
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, &master_press, &mut id) },
+        3
+    );
+    assert_eq!(id, 77);
+
+    let mut keymap = empty_host_input_keymap(1);
+    // SAFETY: a non-active seat may preset the map.
+    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &keymap) }, 0);
+    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &keymap) }, 3);
+    let mut bad = keymap;
+    bad.revision = 2;
+    bad.reserved = 1;
+    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &bad) }, 3);
+    bad.reserved = 0;
+    bad.keys[0].reserved[0] = 1;
+    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &bad) }, 3);
+
+    // A valid record reaches state validation only on an X05 instance.
+    let keymap = empty_host_input_keymap(3);
+    // SAFETY: live instances and stack record.
+    assert_eq!(unsafe { xsv_set_x05_keymap_v2(plain, &keymap) }, 3);
+    // SAFETY: activate the seat, then exercise the record path.
+    let activate = pairing_input(6, 10, 10, 0, 0, 20);
+    assert_eq!(unsafe { xsv_inject_input(instance, &activate) }, 0);
+    pump(instance);
+    let mut grant = host_input_record(10, 4, 1, 0);
+    grant.time_ms = 21;
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, &grant, std::ptr::null_mut()) },
+        0
+    );
+    let mut move_pointer = host_input_record(1, 4, 0, 0);
+    move_pointer.time_ms = 22;
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, &move_pointer, std::ptr::null_mut()) },
+        0
+    );
+    assert_eq!(
+        unsafe { xsv_submit_x05_input_v2(instance, &revoke, std::ptr::null_mut()) },
+        0
+    );
+    teardown(instance);
+    teardown(plain);
+}

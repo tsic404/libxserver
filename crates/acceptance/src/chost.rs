@@ -279,3 +279,87 @@ pub fn run_render_demo() -> Result<(), String> {
     print!("{stdout}");
     Ok(())
 }
+
+/// Build and run the shared-library pairing host with an independently
+/// compiled XCB client over the adopted client socket.
+pub fn run_pairing_xcb() -> Result<(), String> {
+    let root = repo_root();
+    let case = "pairing-xcb";
+    let lib = library_path(&root);
+    ensure!(
+        lib.is_file(),
+        "{case}: {} is missing; build `-p xserver-abi` first",
+        lib.display()
+    );
+    let work = case_dir(&root, case);
+    reset_dir(&work);
+    fs::copy(&lib, work.join("libxserver.so"))
+        .map_err(|error| format!("{case}: install library: {error}"))?;
+    let client = work.join("xcb_pairing_client");
+    let client_build = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "cc -std=c11 -Wall -Wextra -o '{}' '{}' $(pkg-config --cflags --libs xcb)",
+            client.display(),
+            root.join("tests/c/xcb_pairing_client.c").display()
+        ))
+        .current_dir(&work)
+        .output()
+        .map_err(|error| format!("{case}: compile XCB client: {error}"))?;
+    ensure!(
+        client_build.status.success(),
+        "{case}: XCB client failed to build: {}",
+        String::from_utf8_lossy(&client_build.stderr)
+    );
+    let host = work.join("xsv_pairing_host");
+    let host_build = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-I"])
+        .arg(root.join("include"))
+        .arg(root.join("tests/c/xsv_pairing_host.c"))
+        .args(["-L"])
+        .arg(&work)
+        .args(["-lxserver", "-ldl", "-Wl,-rpath,$ORIGIN", "-o"])
+        .arg(&host)
+        .current_dir(&root)
+        .output()
+        .map_err(|error| format!("{case}: compile C host: {error}"))?;
+    let old_lib = work.join("libxserver_legacy.so");
+    let old_build = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&old_lib)
+        .arg(root.join("tests/c/old_library_stub.c"))
+        .output()
+        .map_err(|error| format!("{case}: compile legacy library: {error}"))?;
+    ensure!(
+        old_build.status.success(),
+        "{case}: legacy library failed to build: {}",
+        String::from_utf8_lossy(&old_build.stderr)
+    );
+    ensure!(
+        host_build.status.success(),
+        "{case}: C host failed to build: {}",
+        String::from_utf8_lossy(&host_build.stderr)
+    );
+    let output = Command::new(&host)
+        .arg(&client)
+        .arg(&old_lib)
+        .current_dir(&work)
+        .env("LD_LIBRARY_PATH", &work)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env("XDG_RUNTIME_DIR", work.join("runtime"))
+        .output()
+        .map_err(|error| format!("{case}: run host: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success(),
+        "{case}: C host failed: {stdout}{stderr}"
+    );
+    ensure!(
+        stdout.contains("PASS pairing-xcb"),
+        "{case}: host did not report a pass: {stdout}{stderr}"
+    );
+    print!("{stdout}");
+    Ok(())
+}
