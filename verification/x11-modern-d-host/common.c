@@ -192,6 +192,40 @@ int x_setup(xconn *client, int fd, int big_endian, const uint8_t *name,
     client->root = x_get32(client, packet + screens_start);
     client->width = x_get16(client, packet + screens_start + 20);
     client->height = x_get16(client, packet + screens_start + 22);
+    size_t setup_len = 8 + (size_t)units * 4;
+    if (screens_start + 40 > setup_len) {
+        x_fail("Setup screen record is truncated");
+    }
+    size_t depth_count = packet[screens_start + 39];
+    size_t offset = screens_start + 40;
+    for (size_t index = 0; index < depth_count; index++) {
+        if (offset + 8 > setup_len) {
+            x_fail("Setup depth list is truncated");
+        }
+        uint8_t depth = packet[offset];
+        uint16_t visual_count = x_get16(client, packet + offset + 2);
+        size_t cursor = offset + 8;
+        for (size_t visual_index = 0; visual_index < visual_count;
+             visual_index++) {
+            if (cursor + 24 > setup_len) {
+                x_fail("Setup visual list is truncated");
+            }
+            if (depth == 32 && !client->depth32_visual.present) {
+                xvisual *visual = &client->depth32_visual;
+                visual->present = 1;
+                visual->id = x_get32(client, packet + cursor);
+                visual->visual_class = packet[cursor + 4];
+                visual->bits_per_rgb = packet[cursor + 5];
+                visual->entries = x_get16(client, packet + cursor + 6);
+                visual->red_mask = x_get32(client, packet + cursor + 8);
+                visual->green_mask = x_get32(client, packet + cursor + 12);
+                visual->blue_mask = x_get32(client, packet + cursor + 16);
+                visual->alpha_mask = x_get32(client, packet + cursor + 20);
+            }
+            cursor += 24;
+        }
+        offset = cursor;
+    }
     free(body);
     free(packet);
     return 1;
@@ -326,6 +360,44 @@ void x_create_window(xconn *client, uint32_t wid, uint32_t parent, int depth,
     x_put32(client, request + 24, 0);
     x_put32(client, request + 28, X_CW_EVENT_MASK);
     x_put32(client, request + 32, event_mask);
+    x_send(client, request, sizeof(request));
+}
+
+void x_create_window_with_colormap(xconn *client, uint32_t wid, uint32_t parent,
+                                   int depth, int x, int y, unsigned width,
+                                   unsigned height, uint32_t visual,
+                                   uint32_t colormap)
+{
+    uint8_t request[36];
+    memset(request, 0, sizeof(request));
+    request[0] = 1;
+    request[1] = (uint8_t)depth;
+    x_put16(client, request + 2, 9);
+    x_put32(client, request + 4, wid);
+    x_put32(client, request + 8, parent);
+    x_put16(client, request + 12, (uint16_t)x);
+    x_put16(client, request + 14, (uint16_t)y);
+    x_put16(client, request + 16, (uint16_t)width);
+    x_put16(client, request + 18, (uint16_t)height);
+    x_put16(client, request + 20, 0);
+    x_put16(client, request + 22, 1); /* InputOutput */
+    x_put32(client, request + 24, visual);
+    x_put32(client, request + 28, 1u << 13); /* CWColormap */
+    x_put32(client, request + 32, colormap);
+    x_send(client, request, sizeof(request));
+}
+
+void x_create_colormap(xconn *client, uint32_t mid, uint32_t window,
+                       uint32_t visual)
+{
+    uint8_t request[16];
+    memset(request, 0, sizeof(request));
+    request[0] = 78;
+    request[1] = 0; /* AllocNone */
+    x_put16(client, request + 2, 4);
+    x_put32(client, request + 4, mid);
+    x_put32(client, request + 8, window);
+    x_put32(client, request + 12, visual);
     x_send(client, request, sizeof(request));
 }
 
