@@ -12,6 +12,8 @@ pub const OP_CLEAR: u8 = 0;
 pub const OP_SRC: u8 = 1;
 pub const OP_DST: u8 = 2;
 pub const OP_OVER: u8 = 3;
+pub const OP_IN: u8 = 5;
+pub const OP_OUT_REVERSE: u8 = 8;
 pub const OP_ADD: u8 = 12;
 pub const OP_SATURATE: u8 = 13;
 

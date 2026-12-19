@@ -61,6 +61,7 @@ pub mod randr_wire;
 pub mod rectangle_list;
 pub mod regeneration;
 pub mod region_oracle;
+pub mod render_composite;
 pub mod render_gradient;
 pub mod render_protocol;
 pub mod render_wire;

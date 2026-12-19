@@ -21,8 +21,8 @@ use xserver_wire::ByteOrder;
 
 use crate::region::RegionRect;
 use crate::render::{
-    operator_defined, Picture, PictureSource, RenderFormat, Sample, OP_OVER, PICT_FORMAT_OFFSET,
-    PICT_OP_OFFSET,
+    operator_defined, scale_channel, Picture, PictureSource, RenderFormat, Sample,
+    COVERAGE_COMPOSITE_SCRATCH_BYTES, OP_OVER, PICT_FORMAT_OFFSET, PICT_OP_OFFSET,
 };
 use crate::server::{owns_xid, ClientId, Server};
 
@@ -100,16 +100,9 @@ fn clip_rect(
     Some((left, top, right, bottom))
 }
 
-/// Temporary pixel storage one planned glyph holds: an 8-byte `Sample` and a
-/// 2-byte coverage value, charged as whole four-byte units (C-25).
-fn planned_pixel_units(pixels: u64) -> u64 {
-    // 8 + 2 bytes per pixel is 2.5 units of four bytes; round up to 3.
-    pixels.saturating_mul(3)
-}
-
 /// Whether the planned glyph scratch fits an instance byte bound (C-25).
 fn planned_scratch_allowed(pixels: u64, limit_bytes: usize) -> bool {
-    planned_pixel_units(pixels).saturating_mul(4) <= limit_bytes as u64
+    pixels.saturating_mul(COVERAGE_COMPOSITE_SCRATCH_BYTES) <= limit_bytes as u64
 }
 
 /// Destination rectangles a composition actually writes: nonzero coverage, a
@@ -811,8 +804,10 @@ impl Server {
                     if spans.is_empty() {
                         continue;
                     }
-                    let mask_alphas: Vec<Option<u16>> =
-                        coverage.iter().map(|value| Some(*value)).collect();
+                    let mask_alphas: Vec<Option<u64>> = coverage
+                        .iter()
+                        .map(|value| Some(scale_channel(*value)))
+                        .collect();
                     let _ = self.composite_into(
                         dst,
                         dst.format,
@@ -865,8 +860,13 @@ impl Server {
                 };
                 let width = (right - left) as u16;
                 let height = (bottom - top) as u16;
-                // Coverage and samples for the whole scratch area.
-                if !self.raster_bytes_allowed(u64::from(width) * u64::from(height) * 3) {
+                // Coverage, samples and mask alphas for the whole scratch
+                // area are reserved before the first write (C-25, C-210).
+                if !self.scratch_bytes_allowed(
+                    u64::from(width)
+                        .saturating_mul(u64::from(height))
+                        .saturating_mul(COVERAGE_COMPOSITE_SCRATCH_BYTES),
+                ) {
                     self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
                     return;
                 }
@@ -930,8 +930,10 @@ impl Server {
                 if written.is_empty() {
                     return;
                 }
-                let mask_alphas: Vec<Option<u16>> =
-                    coverage.iter().map(|value| Some(*value)).collect();
+                let mask_alphas: Vec<Option<u64>> = coverage
+                    .iter()
+                    .map(|value| Some(scale_channel(*value)))
+                    .collect();
                 let _ = self.composite_into(
                     dst,
                     dst.format,
@@ -1022,32 +1024,20 @@ mod tests {
     }
 
     #[test]
-    fn planned_scratch__charges_samples_and_coverage_together() {
-        // A sample is 8 bytes and a coverage value 2 bytes per pixel, so the
-        // preflight charges three four-byte units rather than the two the
-        // samples alone need.
-        assert_eq!(planned_pixel_units(1), 3);
-        assert_eq!(planned_pixel_units(400), 1200);
-        // A bound that fits the samples alone must not admit the request.
-        assert!(!planned_scratch_allowed(1000, 8_000));
-        assert!(!planned_scratch_allowed(1000, 11_999));
-        assert!(planned_scratch_allowed(1000, 12_000));
+    fn planned_scratch__charges_the_live_arrays_together() {
+        // Source sample, mask alpha, coverage, write buffers and one pending
+        // span per row total 106 bytes per pixel on this target (C-25).
+        assert_eq!(COVERAGE_COMPOSITE_SCRATCH_BYTES, 106);
+        assert!(!planned_scratch_allowed(1000, 105_999));
+        assert!(planned_scratch_allowed(1000, 106_000));
+        // The old 12-byte sample-and-coverage estimate would admit this.
+        assert!(!planned_scratch_allowed(1000, 20_000));
     }
 
     #[test]
     fn write_runs__require_coverage_sample_and_clip_together() {
-        let sample = Sample {
-            red: 0xFFFF,
-            green: 0,
-            blue: 0,
-            alpha: 0xFFFF,
-        };
-        let blank = Sample {
-            red: 0,
-            green: 0,
-            blue: 0,
-            alpha: 0,
-        };
+        let sample = Sample::exact(0xFFFF, 0, 0, 0xFFFF);
+        let blank = Sample::exact(0, 0, 0, 0);
         let coverage = vec![0xFFFF, 0, 0xFFFF, 0xFFFF];
         let samples = vec![Some(sample); 4];
         // The empty coverage pixel breaks the run; the second row is whole.

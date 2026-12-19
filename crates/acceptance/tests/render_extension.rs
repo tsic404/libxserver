@@ -168,6 +168,18 @@ fn drawable_transforms__sample_sources_and_masks_with_exact_mapping() -> Result<
 }
 
 #[test]
+fn drawable_bilinear_filters__sample_four_centered_taps() -> Result<(), String> {
+    // TC-344, TC-322 / AC-207.
+    acceptance::render_gradient::drawable_bilinear__samples_four_centered_taps()
+}
+
+#[test]
+fn drawable_bilinear__clips_the_original_tap() -> Result<(), String> {
+    // TC-344 / C-65–C-69.
+    acceptance::render_gradient::drawable_bilinear__clips_the_original_tap()
+}
+
+#[test]
 fn gradient_filters_and_attributes__follow_the_picture_matrix() -> Result<(), String> {
     // TC-346 / AC-69.
     acceptance::render_gradient::gradient_filters_and_attributes__follow_the_gradient_matrix()
@@ -190,4 +202,16 @@ fn gradient_composites__reject_forbidden_roles_masks_and_operators_in_order() ->
 {
     // TC-349 / AC-72.
     acceptance::render_gradient::gradient_composite__rejects_forbidden_forms_in_order()
+}
+
+#[test]
+fn composite_out_reverse_and_add__compose_premultiplied_channels() -> Result<(), String> {
+    // TC-350 / AC-172.
+    acceptance::render_composite::out_reverse_and_add__compose_premultiplied_channels()
+}
+
+#[test]
+fn composite_operands__reject_invalid_forms_in_order_and_recover() -> Result<(), String> {
+    // TC-349 / AC-72.
+    acceptance::render_composite::composite_operand_errors__follow_ordered_validation_and_recover()
 }

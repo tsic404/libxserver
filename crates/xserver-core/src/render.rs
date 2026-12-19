@@ -40,6 +40,8 @@ pub(crate) const PICT_OP_OFFSET: u8 = 2;
 const OP_CLEAR: u8 = 0;
 const OP_SRC: u8 = 1;
 pub(crate) const OP_OVER: u8 = 3;
+const OP_OUT_REVERSE: u8 = 8;
+const OP_ADD: u8 = 12;
 const OP_SATURATE: u8 = 13;
 
 const REPEAT_NONE: u32 = 0;
@@ -153,13 +155,23 @@ impl RenderFormat {
     }
 }
 
-/// One premultiplied sample with 16-bit channels (C-67).
+/// One premultiplied sample with 16-bit channels carried as numerators over
+/// `SAMPLE_SCALE` (C-67, C-69). Keeping the fraction lets C-69's four-tap
+/// weighted sum reach the destination code with one rounding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Sample {
-    pub(crate) red: u16,
-    pub(crate) green: u16,
-    pub(crate) blue: u16,
-    pub(crate) alpha: u16,
+    pub(crate) red: u64,
+    pub(crate) green: u64,
+    pub(crate) blue: u64,
+    pub(crate) alpha: u64,
+}
+
+/// One 16-bit channel code in the sample fixed-point scale.
+const SAMPLE_SCALE: u64 = 1 << 32;
+
+/// Scale a 16-bit channel code into the sample fixed-point domain.
+pub(crate) fn scale_channel(value: u16) -> u64 {
+    u64::from(value) * SAMPLE_SCALE
 }
 
 impl Sample {
@@ -170,29 +182,37 @@ impl Sample {
         alpha: 0,
     };
 
+    pub(crate) fn exact(red: u16, green: u16, blue: u16, alpha: u16) -> Self {
+        Self {
+            red: scale_channel(red),
+            green: scale_channel(green),
+            blue: scale_channel(blue),
+            alpha: scale_channel(alpha),
+        }
+    }
+
+    /// The exact 16-bit channel value of a sample without a fraction.
+    fn code(value: u64) -> u128 {
+        u128::from(value / SAMPLE_SCALE)
+    }
+
     fn decode(format: RenderFormat, pixel: u32) -> Self {
         let channel = |value: u32| (value as u16).wrapping_mul(0x101);
         match format {
-            RenderFormat::A1 => Self {
-                alpha: if pixel & 1 != 0 { 0xFFFF } else { 0 },
-                ..Self::TRANSPARENT
-            },
-            RenderFormat::A8 => Self {
-                alpha: channel(pixel & 0xFF),
-                ..Self::TRANSPARENT
-            },
-            RenderFormat::Xrgb24 => Self {
-                red: channel((pixel >> 16) & 0xFF),
-                green: channel((pixel >> 8) & 0xFF),
-                blue: channel(pixel & 0xFF),
-                alpha: 0xFFFF,
-            },
-            RenderFormat::Argb32 => Self {
-                red: channel((pixel >> 16) & 0xFF),
-                green: channel((pixel >> 8) & 0xFF),
-                blue: channel(pixel & 0xFF),
-                alpha: channel((pixel >> 24) & 0xFF),
-            },
+            RenderFormat::A1 => Self::exact(0, 0, 0, if pixel & 1 != 0 { 0xFFFF } else { 0 }),
+            RenderFormat::A8 => Self::exact(0, 0, 0, channel(pixel & 0xFF)),
+            RenderFormat::Xrgb24 => Self::exact(
+                channel((pixel >> 16) & 0xFF),
+                channel((pixel >> 8) & 0xFF),
+                channel(pixel & 0xFF),
+                0xFFFF,
+            ),
+            RenderFormat::Argb32 => Self::exact(
+                channel((pixel >> 16) & 0xFF),
+                channel((pixel >> 8) & 0xFF),
+                channel(pixel & 0xFF),
+                channel((pixel >> 24) & 0xFF),
+            ),
         }
     }
 
@@ -213,7 +233,24 @@ struct Wide {
     denominator: u128,
 }
 
-const WIDE_DENOMINATOR: u128 = 65535 * 65535 * 65535;
+/// `65535^3` widened by both samples' and the mask's `SAMPLE_SCALE`.
+const WIDE_DENOMINATOR: u128 = 65535u128 * 65535 * 65535 * (1u128 << 64);
+
+/// Bytes per pixel the live composite scratch holds (C-25): the source
+/// sample, the mask alpha, the destination write and damage buffers, and one
+/// pending write span per row of a single-column draw.
+pub(crate) const COMPOSITE_SCRATCH_BYTES: u64 = std::mem::size_of::<Option<Sample>>() as u64
+    + std::mem::size_of::<Option<u64>>() as u64
+    + std::mem::size_of::<(usize, i32, i32, u32)>() as u64
+    + std::mem::size_of::<(i32, i32)>() as u64
+    + std::mem::size_of::<RegionRect>() as u64;
+
+/// Extra coverage array a trapezoid or glyph draw holds while composing.
+pub(crate) const COVERAGE_SCRATCH_BYTES: u64 = std::mem::size_of::<u16>() as u64;
+
+/// Per-pixel scratch of the coverage-mask composite paths.
+pub(crate) const COVERAGE_COMPOSITE_SCRATCH_BYTES: u64 =
+    COMPOSITE_SCRATCH_BYTES + COVERAGE_SCRATCH_BYTES;
 
 impl Wide {
     fn encode(&self, format: RenderFormat) -> u32 {
@@ -235,21 +272,35 @@ impl Wide {
 }
 
 /// Apply `Clear`, `Src`, `Over` or `Saturate` to a masked source sample
-/// (C-67, C-169).
-fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
+/// (C-67, C-169). The source and mask keep their `SAMPLE_SCALE` fractions,
+/// so a four-tap sample is rounded once into the destination code.
+fn compose(op: u8, source: Sample, mask: u64, destination: Sample) -> Wide {
     let mask = u128::from(mask);
-    // A masked source channel over the `65535^3` scale.
-    let wide = |channel: u16| u128::from(channel) * mask * 65535;
-    // `src.a * mask` is the masked source alpha `As` over 65535^2.
-    let source_alpha = u128::from(source.alpha) * mask;
+    let scale_squared = 1u128 << 64;
     let squared = 65535u128 * 65535;
-    let inverse = squared - source_alpha;
-    let over = |channel: u16, destination: u16| wide(channel) + u128::from(destination) * inverse;
+    let destination = [
+        Sample::code(destination.red),
+        Sample::code(destination.green),
+        Sample::code(destination.blue),
+        Sample::code(destination.alpha),
+    ];
+    let source = [
+        u128::from(source.red),
+        u128::from(source.green),
+        u128::from(source.blue),
+        u128::from(source.alpha),
+    ];
+    // A masked source channel over the `65535^3 * SAMPLE_SCALE^2` scale.
+    let wide = |channel: u128| channel * mask * 65535;
+    // `src.a * mask` is the masked source alpha `As` over that same scale.
+    let source_alpha = source[3] * mask;
+    let inverse = squared * scale_squared - source_alpha;
+    let over = |channel: usize| wide(source[channel]) + destination[channel] * inverse;
     let destination_wide = || Wide {
-        red: u128::from(destination.red) * squared,
-        green: u128::from(destination.green) * squared,
-        blue: u128::from(destination.blue) * squared,
-        alpha: u128::from(destination.alpha) * squared,
+        red: destination[0] * squared * scale_squared,
+        green: destination[1] * squared * scale_squared,
+        blue: destination[2] * squared * scale_squared,
+        alpha: destination[3] * squared * scale_squared,
         denominator: WIDE_DENOMINATOR,
     };
     match op {
@@ -261,47 +312,70 @@ fn compose(op: u8, source: Sample, mask: u16, destination: Sample) -> Wide {
             denominator: WIDE_DENOMINATOR,
         },
         OP_SRC => Wide {
-            red: wide(source.red),
-            green: wide(source.green),
-            blue: wide(source.blue),
-            alpha: wide(source.alpha),
+            red: wide(source[0]),
+            green: wide(source[1]),
+            blue: wide(source[2]),
+            alpha: wide(source[3]),
             denominator: WIDE_DENOMINATOR,
         },
         OP_SATURATE => {
             if source_alpha == 0 {
                 return destination_wide();
             }
-            let uncovered = 65535 - u128::from(destination.alpha);
+            let uncovered = 65535 - destination[3];
             // `min(1, (1 - Ad) / As)` reaches one once the uncovered part of
             // the destination fits inside the masked source.
-            if uncovered * 65535 >= source_alpha {
+            if uncovered * 65535 * scale_squared >= source_alpha {
+                let destination_term = |channel: usize| {
+                    destination[channel] * squared * scale_squared + wide(source[channel])
+                };
                 return Wide {
-                    red: u128::from(destination.red) * squared + wide(source.red),
-                    green: u128::from(destination.green) * squared + wide(source.green),
-                    blue: u128::from(destination.blue) * squared + wide(source.blue),
-                    alpha: u128::from(destination.alpha) * squared + wide(source.alpha),
+                    red: destination_term(0),
+                    green: destination_term(1),
+                    blue: destination_term(2),
+                    alpha: destination_term(3),
                     denominator: WIDE_DENOMINATOR,
                 };
             }
             // Scaling by `(1 - Ad) / As` cancels the mask, leaving `src.a` as
             // the source denominator; the destination term takes it too so
             // the final code is rounded once.
-            let source_alpha_code = u128::from(source.alpha);
-            let source_term = |channel: u16| u128::from(channel) * uncovered * squared;
-            let destination_term = |channel: u16| u128::from(channel) * squared * source_alpha_code;
+            let source_alpha_code = source[3];
+            let source_term = |channel: usize| source[channel] * uncovered;
+            let destination_term = |channel: usize| destination[channel] * source_alpha_code;
             Wide {
-                red: destination_term(destination.red) + source_term(source.red),
-                green: destination_term(destination.green) + source_term(source.green),
-                blue: destination_term(destination.blue) + source_term(source.blue),
-                alpha: destination_term(destination.alpha) + source_term(source.alpha),
-                denominator: WIDE_DENOMINATOR * source_alpha_code,
+                red: destination_term(0) + source_term(0),
+                green: destination_term(1) + source_term(1),
+                blue: destination_term(2) + source_term(2),
+                alpha: destination_term(3) + source_term(3),
+                denominator: 65535 * source_alpha_code,
+            }
+        }
+        OP_OUT_REVERSE => Wide {
+            red: destination[0] * inverse,
+            green: destination[1] * inverse,
+            blue: destination[2] * inverse,
+            alpha: destination[3] * inverse,
+            denominator: WIDE_DENOMINATOR,
+        },
+        OP_ADD => {
+            let sum = |channel: usize| {
+                (destination[channel] * squared * scale_squared + wide(source[channel]))
+                    .min(WIDE_DENOMINATOR)
+            };
+            Wide {
+                red: sum(0),
+                green: sum(1),
+                blue: sum(2),
+                alpha: sum(3),
+                denominator: WIDE_DENOMINATOR,
             }
         }
         _ => Wide {
-            red: over(source.red, destination.red),
-            green: over(source.green, destination.green),
-            blue: over(source.blue, destination.blue),
-            alpha: over(source.alpha, destination.alpha),
+            red: over(0),
+            green: over(1),
+            blue: over(2),
+            alpha: over(3),
             denominator: WIDE_DENOMINATOR,
         },
     }
@@ -430,8 +504,8 @@ pub(crate) struct Picture {
     pub(crate) transform: PictureTransform,
     /// Set only for `PictureSource::Gradient`.
     pub(crate) gradient: Option<Rc<Gradient>>,
-    /// Selected sampler on a gradient Picture; drawable-backed Pictures stay
-    /// on nearest (C-69).
+    /// Selected sampler: `bilinear` selects C-69's four-tap rule on every
+    /// admitted Picture, `false` keeps the nearest default (C-69, C-204).
     pub(crate) bilinear: bool,
     /// `Repeat=Pad` on a gradient Picture; drawable repeats stay in
     /// `repeat_normal` (C-65).
@@ -569,57 +643,126 @@ impl Server {
     }
 
     /// One sample from a drawable-backed or solid source picture. `None`
-    /// suppresses the destination write when the source clip rejects the
-    /// selected sample (C-66, C-67). `None` repeat makes missing pixels
-    /// transparent; `Normal` tiles a pixmap (C-67).
+    /// suppresses the destination write when the source clip rejects a
+    /// selected tap (C-66, C-67).
     pub(crate) fn sample_picture(&self, picture: &Picture, x: i32, y: i32) -> Option<Sample> {
         match picture.source {
             PictureSource::Solid(sample) => Some(sample),
             // Gradient sampling uses the continuous source grid in
             // `sample_gradient`; other roles are rejected before sampling.
             PictureSource::Gradient => None,
-            PictureSource::Window(window) => {
-                let (px, py) = picture.transform.map_source_index(x, y);
-                if !picture_allows_clip(picture, px, py) {
-                    return None;
+            source @ (PictureSource::Window(_)
+            | PictureSource::LivePixmap(_)
+            | PictureSource::RetiredPixmap(_)) => {
+                if picture.bilinear {
+                    self.sample_drawable_bilinear(source, picture, x, y)
+                } else {
+                    let (px, py) = picture.transform.map_source_index(x, y);
+                    picture_allows_clip(picture, px, py)
+                        .then(|| self.sample_drawable_tap(source, picture, px, py))
                 }
-                let Some(record) = self.windows.get(&window) else {
-                    return Some(Sample::TRANSPARENT);
-                };
-                if px < 0 || py < 0 || px >= record.width as i32 || py >= record.height as i32 {
-                    return Some(Sample::TRANSPARENT);
-                }
-                Some(
-                    self.window_pixel(window, px, py)
-                        .map(|pixel| Sample::decode(RenderFormat::Xrgb24, pixel))
-                        .unwrap_or(Sample::TRANSPARENT),
-                )
             }
-            source @ (PictureSource::LivePixmap(_) | PictureSource::RetiredPixmap(_)) => {
-                let (px, py) = picture.transform.map_source_index(x, y);
-                if !picture_allows_clip(picture, px, py) {
-                    return None;
+        }
+    }
+
+    /// C-69's four-tap sampler for a drawable-backed source or mask: the
+    /// transform is applied once to the source pixel center, then every tap
+    /// must survive the source clip or the destination pixel is not written.
+    fn sample_drawable_bilinear(
+        &self,
+        source: PictureSource,
+        picture: &Picture,
+        x: i32,
+        y: i32,
+    ) -> Option<Sample> {
+        let center_x = i64::from(x) * FIXED_ONE + FIXED_HALF;
+        let center_y = i64::from(y) * FIXED_ONE + FIXED_HALF;
+        let mapped_x = i64::from(picture.transform.scale_x) * center_x
+            + i64::from(picture.transform.translate_x);
+        let mapped_y = i64::from(picture.transform.scale_y) * center_y
+            + i64::from(picture.transform.translate_y);
+        let u = mapped_x - FIXED_HALF;
+        let v = mapped_y - FIXED_HALF;
+        let i = floor_fixed(u);
+        let j = floor_fixed(v);
+        let fx = u - i64::from(i) * FIXED_ONE;
+        let fy = v - i64::from(j) * FIXED_ONE;
+        let taps = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)];
+        // One region per sample instead of one per tap.
+        let clip = picture.clip.as_ref().map(PictureClip::region);
+        let allows = |x: i32, y: i32| clip.as_ref().is_none_or(|region| region.contains(x, y));
+        if !taps.iter().all(|&(tap_x, tap_y)| allows(tap_x, tap_y)) {
+            return None;
+        }
+        let weights = [
+            (FIXED_ONE - fx) as u64 * (FIXED_ONE - fy) as u64,
+            fx as u64 * (FIXED_ONE - fy) as u64,
+            (FIXED_ONE - fx) as u64 * fy as u64,
+            fx as u64 * fy as u64,
+        ];
+        let channel = |pick: fn(&Sample) -> u64| -> u64 {
+            taps.iter()
+                .zip(weights)
+                .map(|(&(tap_x, tap_y), weight)| {
+                    let tap = self.sample_drawable_tap(source, picture, tap_x, tap_y);
+                    (pick(&tap) / SAMPLE_SCALE) * weight
+                })
+                .sum()
+        };
+        Some(Sample {
+            red: channel(|sample| sample.red),
+            green: channel(|sample| sample.green),
+            blue: channel(|sample| sample.blue),
+            alpha: channel(|sample| sample.alpha),
+        })
+    }
+
+    /// One resolved drawable-backed source-pixel index after the Picture's
+    /// repeat mode and the drawable's bounds (C-67).
+    fn sample_drawable_tap(
+        &self,
+        source: PictureSource,
+        picture: &Picture,
+        sample_x: i32,
+        sample_y: i32,
+    ) -> Sample {
+        match source {
+            PictureSource::Window(window) => {
+                let Some(record) = self.windows.get(&window) else {
+                    return Sample::TRANSPARENT;
+                };
+                // A window treats `Normal` as `None` (C-65).
+                if sample_x < 0
+                    || sample_y < 0
+                    || sample_x >= record.width as i32
+                    || sample_y >= record.height as i32
+                {
+                    return Sample::TRANSPARENT;
                 }
+                self.window_pixel(window, sample_x, sample_y)
+                    .map(|pixel| Sample::decode(RenderFormat::Xrgb24, pixel))
+                    .unwrap_or(Sample::TRANSPARENT)
+            }
+            _ => {
                 let Some(pixmap) = self.picture_pixmap(source) else {
-                    return Some(Sample::TRANSPARENT);
+                    return Sample::TRANSPARENT;
                 };
                 let (width, height) = (pixmap.width as i32, pixmap.height as i32);
-                let (mut sample_x, mut sample_y) = (px, py);
+                let (mut sample_x, mut sample_y) = (sample_x, sample_y);
                 if picture.repeat_normal {
                     sample_x = sample_x.rem_euclid(width.max(1));
                     sample_y = sample_y.rem_euclid(height.max(1));
                 } else if sample_x < 0 || sample_y < 0 || sample_x >= width || sample_y >= height {
-                    return Some(Sample::TRANSPARENT);
+                    return Sample::TRANSPARENT;
                 }
                 if let Some(bitmap) = pixmap.bitmap.as_ref() {
-                    return Some(Sample::decode(
+                    return Sample::decode(
                         RenderFormat::A1,
                         u32::from(bitmap.get(sample_x, sample_y)),
-                    ));
+                    );
                 }
                 let index = sample_y as usize * pixmap.width as usize + sample_x as usize;
-                let pixel = pixmap.read_pixel(index);
-                Some(Sample::decode(picture.format, pixel))
+                Sample::decode(picture.format, pixmap.read_pixel(index))
             }
         }
     }
@@ -663,10 +806,10 @@ impl Server {
         origin_y: i32,
         width: u16,
         height: u16,
-    ) -> Vec<Option<u16>> {
+    ) -> Vec<Option<u64>> {
         let count = width as usize * height as usize;
         let Some(picture) = picture else {
-            return vec![Some(0xFFFF); count];
+            return vec![Some(scale_channel(0xFFFF)); count];
         };
         let mut alphas = Vec::with_capacity(count);
         for y in 0..height as i32 {
@@ -689,7 +832,7 @@ impl Server {
         destination_rect: (i32, i32, u16, u16),
         op: u8,
         samples: &[Option<Sample>],
-        mask_alphas: &[Option<u16>],
+        mask_alphas: &[Option<u64>],
         clip: &F,
     ) -> Vec<crate::host::Damage>
     where
@@ -878,6 +1021,51 @@ impl Server {
     where
         F: Fn(i32, i32) -> bool,
     {
+        self.write_spans(
+            destination,
+            destination_rect,
+            clip,
+            |_px: i32, _py: i32, _slot: usize| true,
+        )
+    }
+
+    /// Pixels a `Composite` commits: the destination bounds and clip plus a
+    /// surviving source and mask sample.  A suppressed sample means no write
+    /// and no damage; a write with unchanged values still reports damage
+    /// (C-67, C-71, C-79).
+    pub(crate) fn composite_write_spans<F>(
+        &self,
+        destination: &Picture,
+        destination_rect: (i32, i32, u16, u16),
+        clip: &F,
+        samples: &[Option<Sample>],
+        mask_alphas: &[Option<u64>],
+    ) -> Vec<RegionRect>
+    where
+        F: Fn(i32, i32) -> bool,
+    {
+        self.write_spans(
+            destination,
+            destination_rect,
+            clip,
+            |_px: i32, _py: i32, slot: usize| {
+                matches!(samples.get(slot), Some(Some(_)))
+                    && matches!(mask_alphas.get(slot), Some(Some(_)))
+            },
+        )
+    }
+
+    fn write_spans<F, W>(
+        &self,
+        destination: &Picture,
+        destination_rect: (i32, i32, u16, u16),
+        clip: &F,
+        writable: W,
+    ) -> Vec<RegionRect>
+    where
+        F: Fn(i32, i32) -> bool,
+        W: Fn(i32, i32, usize) -> bool,
+    {
         let Some((width, height)) = self.destination_extent(destination) else {
             return Vec::new();
         };
@@ -888,10 +1076,12 @@ impl Server {
             if py < 0 || py >= height {
                 continue;
             }
+            let slot = y as usize * request_width as usize;
             let mut run: Option<i32> = None;
             for x in 0..request_width as i32 {
                 let px = dst_x + x;
-                if px >= 0 && px < width && clip(px, py) {
+                let index = slot + x as usize;
+                if px >= 0 && px < width && clip(px, py) && writable(px, py, index) {
                     if run.is_none() {
                         run = Some(px);
                     }
@@ -977,13 +1167,7 @@ impl Server {
                 }
                 self.render_set_transform(id, order, sequence, opcode, frame);
             }
-            30 => {
-                if !self.render_minor_ready(id, 6) {
-                    self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
-                    return;
-                }
-                self.render_set_filter(id, order, sequence, opcode, frame);
-            }
+            30 => self.render_set_filter(id, order, sequence, opcode, frame),
             33 => self.render_create_solid_fill(id, order, sequence, opcode, frame),
             34 => {
                 if !self.render_bounded_forms_admitted() {
@@ -1136,8 +1320,9 @@ impl Server {
         self.consume_grant(id, request.cid);
     }
 
-    /// RENDER `SetPictureFilter` (30): `nearest` on drawable-backed Pictures;
-    /// `nearest` or `bilinear` on the admitted gradient Picture (C-69, C-204).
+    /// RENDER `SetPictureFilter` (30): `nearest` or `bilinear` with zero
+    /// parameters on a drawable-backed or the admitted gradient Picture
+    /// (C-69, C-204). Framing is checked before the 0.6 version gate.
     fn render_set_filter(
         &mut self,
         id: ClientId,
@@ -1153,6 +1338,10 @@ impl Server {
                 return;
             }
         };
+        if !self.render_minor_ready(id, 6) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 30);
+            return;
+        }
         let Some(picture) = self.pictures.get(&request.picture) else {
             self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 30);
             return;
@@ -1161,24 +1350,16 @@ impl Server {
             self.render_error(id, sequence, PICTURE_OFFSET, request.picture, opcode, 30);
             return;
         }
-        let (selected, allowed) = match picture.source {
-            PictureSource::Gradient => match request.filter.as_slice() {
-                b"nearest" => (false, true),
-                b"bilinear" => (true, true),
-                _ => (false, false),
-            },
-            // A solid has no filter state; naming it is `BadMatch` (C-204).
-            PictureSource::Solid(_) => (false, false),
-            _ => (false, request.filter == b"nearest"),
-        };
-        if !allowed || !request.values.is_empty() {
+        let name_admitted = matches!(request.filter.as_slice(), b"nearest" | b"bilinear");
+        // A solid has no filter state; naming it is `BadMatch` (C-204).
+        let source_admitted = !matches!(picture.source, PictureSource::Solid(_));
+        if !name_admitted || !source_admitted || !request.values.is_empty() {
             self.send_error(id, ERROR_MATCH, sequence, request.picture, opcode, 30);
             return;
         }
-        if picture.source == PictureSource::Gradient {
-            if let Some(picture) = self.pictures.get_mut(&request.picture) {
-                picture.bilinear = selected;
-            }
+        let selected = request.filter == b"bilinear";
+        if let Some(picture) = self.pictures.get_mut(&request.picture) {
+            picture.bilinear = selected;
         }
     }
 
@@ -1904,6 +2085,11 @@ impl Server {
                 return;
             }
         };
+        // C-70 checks the complete 36-byte frame before prior negotiation.
+        if !self.render_negotiated(id) {
+            self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, 8);
+            return;
+        }
         self.composite(id, sequence, opcode, &request);
     }
 
@@ -1924,6 +2110,10 @@ impl Server {
         // operator checks; every other request keeps the earlier admission.
         if self.composite_names_gradient(request) {
             self.composite_gradient(id, sequence, opcode, request);
+            return;
+        }
+        if matches!(request.op, OP_OUT_REVERSE | OP_ADD) {
+            self.composite_drawable_operator(id, sequence, opcode, request);
             return;
         }
         let Some(op) = self.validate_operator(id, sequence, opcode, 8, request.op, true) else {
@@ -1959,6 +2149,67 @@ impl Server {
             return;
         }
         self.composite_draw(id, sequence, opcode, op, &src, mask.as_ref(), &dst, request);
+    }
+
+    fn drawable_backed(picture: &Picture) -> bool {
+        matches!(
+            picture.source,
+            PictureSource::Window(_)
+                | PictureSource::LivePixmap(_)
+                | PictureSource::RetiredPixmap(_)
+        )
+    }
+
+    /// C-70 step 5 for drawable-backed `OutReverse` and `Add`: resolve source,
+    /// mask and destination in order, then require a drawable destination,
+    /// source and explicit drawable A1/A8 mask (C-169).
+    fn composite_drawable_operator(
+        &mut self,
+        id: ClientId,
+        sequence: u16,
+        opcode: u8,
+        request: &CompositeRequest,
+    ) {
+        let Some(src) = self.owned_picture(id, sequence, opcode, 8, request.src) else {
+            return;
+        };
+        let mask = if request.mask == 0 {
+            None
+        } else {
+            match self.owned_picture(id, sequence, opcode, 8, request.mask) {
+                Some(picture) => Some(picture),
+                None => return,
+            }
+        };
+        let Some(dst) = self.owned_picture(id, sequence, opcode, 8, request.dst) else {
+            return;
+        };
+        if !Self::drawable_backed(&dst) {
+            self.send_error(id, ERROR_MATCH, sequence, request.dst, opcode, 8);
+            return;
+        }
+        if !Self::drawable_backed(&src) {
+            self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.src, opcode, 8);
+            return;
+        }
+        if let Some(mask) = mask.as_ref() {
+            if !Self::drawable_backed(mask)
+                || !matches!(mask.format, RenderFormat::A1 | RenderFormat::A8)
+            {
+                self.send_error(id, ERROR_IMPLEMENTATION, sequence, request.mask, opcode, 8);
+                return;
+            }
+        }
+        self.composite_draw(
+            id,
+            sequence,
+            opcode,
+            request.op,
+            &src,
+            mask.as_ref(),
+            &dst,
+            request,
+        );
     }
 
     /// Whether the request names a gradient Picture in any role, which selects
@@ -2052,7 +2303,8 @@ impl Server {
         if request.width == 0 || request.height == 0 {
             return;
         }
-        if !self.raster_allowed(request.width, request.height) {
+        let pixels = u64::from(request.width) * u64::from(request.height);
+        if !self.scratch_bytes_allowed(pixels.saturating_mul(COMPOSITE_SCRATCH_BYTES)) {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 8);
             return;
         }
@@ -2063,7 +2315,6 @@ impl Server {
             request.height,
         );
         let clip = self.destination_clip(dst);
-        let written = self.render_write_spans(dst, rect, &clip);
         let samples = if src.source == PictureSource::Gradient {
             self.gradient_composite_samples(src, dst, &clip, request)
         } else {
@@ -2082,6 +2333,7 @@ impl Server {
             request.width,
             request.height,
         );
+        let written = self.composite_write_spans(&dst, rect, &clip, &samples, &mask_alphas);
         let _ = self.composite_into(dst, dst.format, rect, op, &samples, &mask_alphas, &clip);
         self.report_render_damage(id, sequence, dst, written);
     }
@@ -2168,7 +2420,7 @@ impl Server {
         for rect in &request.rects {
             total_area = total_area.saturating_add(u64::from(rect.width) * u64::from(rect.height));
         }
-        if !self.raster_bytes_allowed(total_area) {
+        if !self.scratch_bytes_allowed(total_area.saturating_mul(COMPOSITE_SCRATCH_BYTES)) {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 26);
             return;
         }
@@ -2181,7 +2433,7 @@ impl Server {
             }
             let count = rect.width as usize * rect.height as usize;
             let samples = vec![Some(color); count];
-            let mask_alphas = vec![Some(0xFFFF); count];
+            let mask_alphas = vec![Some(scale_channel(0xFFFF)); count];
             written.extend(self.render_write_spans(
                 &dst,
                 (rect.x as i32, rect.y as i32, rect.width, rect.height),
@@ -2297,7 +2549,11 @@ impl Server {
         let Some(bounds) = bounds.intersect(drawable_bounds) else {
             return;
         };
-        if !self.raster_bytes_allowed(bounds.area()) {
+        if !self.scratch_bytes_allowed(
+            bounds
+                .area()
+                .saturating_mul(COVERAGE_COMPOSITE_SCRATCH_BYTES),
+        ) {
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, 10);
             return;
         }
@@ -2329,8 +2585,10 @@ impl Server {
                 for trap in &traps {
                     trap.accumulate(format, &bounds, width, &mut coverage);
                 }
-                let mask_alphas: Vec<Option<u16>> =
-                    coverage.iter().map(|value| Some(*value)).collect();
+                let mask_alphas: Vec<Option<u64>> = coverage
+                    .iter()
+                    .map(|value| Some(scale_channel(*value)))
+                    .collect();
                 let _ = self.composite_into(
                     &dst,
                     dst.format,
@@ -2352,8 +2610,10 @@ impl Server {
                 for trap in &traps {
                     let mut coverage = vec![0u16; width as usize * height as usize];
                     trap.accumulate(format, &bounds, width, &mut coverage);
-                    let mask_alphas: Vec<Option<u16>> =
-                        coverage.iter().map(|value| Some(*value)).collect();
+                    let mask_alphas: Vec<Option<u64>> = coverage
+                        .iter()
+                        .map(|value| Some(scale_channel(*value)))
+                        .collect();
                     let _ = self.composite_into(
                         &dst,
                         dst.format,
@@ -2460,10 +2720,11 @@ impl Server {
         }
     }
 
-    fn raster_allowed(&self, width: u16, height: u16) -> bool {
-        self.raster_bytes_allowed(u64::from(width) * u64::from(height))
+    pub(crate) fn scratch_bytes_allowed(&self, bytes: u64) -> bool {
+        bytes <= self.host.limits.max_pixmap_bytes as u64
     }
 
+    /// Drawing-work budget for glyph requests, charged per glyph pixel.
     pub(crate) fn raster_bytes_allowed(&self, pixels: u64) -> bool {
         pixels.saturating_mul(4) <= self.host.limits.max_pixmap_bytes as u64
     }
@@ -2606,12 +2867,12 @@ impl Gradient {
         let premultiply = |channel: u16| -> u16 {
             round_div(i128::from(channel) * i128::from(alpha), 65535).clamp(0, 0xFFFF) as u16
         };
-        Sample {
-            red: premultiply(interpolate(s0.red, s1.red)),
-            green: premultiply(interpolate(s0.green, s1.green)),
-            blue: premultiply(interpolate(s0.blue, s1.blue)),
+        Sample::exact(
+            premultiply(interpolate(s0.red, s1.red)),
+            premultiply(interpolate(s0.green, s1.green)),
+            premultiply(interpolate(s0.blue, s1.blue)),
             alpha,
-        }
+        )
     }
 
     /// Four-tap bilinear filtering of the generated gradient pixels (C-69).
@@ -2632,19 +2893,21 @@ impl Gradient {
             (self.sample_center(i + 1, j + 1, pad), fx * fy),
         ];
         let weight_den = i128::from(FIXED_ONE * FIXED_ONE);
-        let channel = |pick: fn(&Sample) -> u16| -> u16 {
+        let channel = |pick: fn(&Sample) -> u64| -> u16 {
             let sum: i128 = taps
                 .iter()
-                .map(|(sample, weight)| i128::from(pick(sample)) * i128::from(*weight))
+                .map(|(sample, weight)| {
+                    i128::from((pick(sample) / SAMPLE_SCALE) as u16) * i128::from(*weight)
+                })
                 .sum();
             round_div(sum, weight_den).clamp(0, 0xFFFF) as u16
         };
-        Sample {
-            red: channel(|sample| sample.red),
-            green: channel(|sample| sample.green),
-            blue: channel(|sample| sample.blue),
-            alpha: channel(|sample| sample.alpha),
-        }
+        Sample::exact(
+            channel(|sample| sample.red),
+            channel(|sample| sample.green),
+            channel(|sample| sample.blue),
+            channel(|sample| sample.alpha),
+        )
     }
 }
 
@@ -2665,12 +2928,7 @@ impl Default for PictureAttributes {
 }
 
 fn color_sample(color: &COLOR) -> Sample {
-    Sample {
-        red: color.red,
-        green: color.green,
-        blue: color.blue,
-        alpha: color.alpha,
-    }
+    Sample::exact(color.red, color.green, color.blue, color.alpha)
 }
 
 fn push_row_damage(damage: &mut Vec<crate::host::Damage>, changed: &[(i32, i32)]) {
