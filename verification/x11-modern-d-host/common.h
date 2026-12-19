@@ -11,6 +11,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* One VisualType record from the Setup reply.  X04 carries the alpha channel
+ * mask in the trailing VisualType word, which the core protocol leaves unused. */
+typedef struct {
+    int present;
+    uint32_t id;
+    uint8_t visual_class; /* 4 is TrueColor */
+    uint8_t bits_per_rgb;
+    uint16_t entries;
+    uint32_t red_mask;
+    uint32_t green_mask;
+    uint32_t blue_mask;
+    uint32_t alpha_mask;
+} xvisual;
+
 typedef struct {
     int fd;
     int big_endian;
@@ -19,6 +33,7 @@ typedef struct {
     uint32_t root;
     uint16_t width;
     uint16_t height;
+    xvisual depth32_visual; /* first VisualType advertised for depth 32 */
 } xconn;
 
 typedef void (*pump_proc)(void);
@@ -56,6 +71,12 @@ uint32_t x_get_input_focus(xconn *client);
 void x_create_window(xconn *client, uint32_t wid, uint32_t parent, int depth,
                      int x, int y, unsigned width, unsigned height,
                      uint32_t event_mask);
+void x_create_window_with_colormap(xconn *client, uint32_t wid, uint32_t parent,
+                                   int depth, int x, int y, unsigned width,
+                                   unsigned height, uint32_t visual,
+                                   uint32_t colormap);
+void x_create_colormap(xconn *client, uint32_t mid, uint32_t window,
+                       uint32_t visual);
 void x_map_window(xconn *client, uint32_t wid);
 void x_create_gc(xconn *client, uint32_t gc, uint32_t drawable,
                  uint32_t foreground);
