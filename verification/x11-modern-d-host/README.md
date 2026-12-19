@@ -23,6 +23,19 @@ Two builds share `common.c` and use only the installed package:
   root properties, checks the exact discovered set, and stops the XWM orderly
   while verifying the state is released. A present zero-item property counts
   as present; only an absent GetProperty reply (type None) counts as deleted.
+  It then starts a separate instance with `enabled_profiles=0x7`
+  (`core_modern | xwm_icccm_ewmh | render_argb`; both GPU profiles off), adopts
+  one cookie-authenticated application endpoint, checks the depth-32 TrueColor
+  ARGB visual in the Setup reply, maps a depth-32 ARGB top-level (resolving the
+  map `WINDOW_REQUEST` with `xsv_resolve_window_v2`), and checks its first
+  `FRAME` for that top-level XID: the `SURFACE_UPSERT` must precede it and both
+  records must report the size used at window creation. The frame must carry
+  `format=2`, stride, byte length, `fd_count=0`, a non-empty non-null damage
+  array and bounds inside the frame size. The live token is
+  returned through `xsv_buffer_done_v2` and must report `XSV_V2_OK`. The
+  `OBSERVED x04-v2-*` lines record the configured profile mask, the Setup
+  visual, the map decision and the first frame for the D record. A candidate
+  that cannot create the ARGB instance fails rather than skipping.
 
 ## Build and run by phase
 
