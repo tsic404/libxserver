@@ -194,9 +194,9 @@ bool host_x11_await_reply(struct host_x11 *x11, uint16_t sequence, uint8_t *repl
         }
         uint8_t kind = (uint8_t)(header[0] & 0x7fu);
         size_t extra = 0;
-        if (kind == 1) {
-            extra = (size_t)host_x11_get32(header + 4) * 4u;
-        } else if (kind != 0 && (header[0] & 0x80u) != 0) {
+        /* A high bit marks a synthetic event, not extra length; only a
+         * reply or GenericEvent carries trailing 4-byte units. */
+        if (kind == 1 || kind == 35) {
             extra = (size_t)host_x11_get32(header + 4) * 4u;
         }
         if (32u + extra > MESSAGE_LIMIT) {

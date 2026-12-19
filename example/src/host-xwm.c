@@ -31,6 +31,8 @@
 
 #define ATOM_ATOM 4u
 #define EVENT_CLIENT_MESSAGE 33
+#define CW_X 1u
+#define CW_Y 2u
 #define CW_WIDTH 4u
 #define CW_HEIGHT 8u
 #define CW_EVENT_MASK 11u
@@ -232,6 +234,35 @@ bool host_xwm_resize(struct host_xwm *xwm, uint32_t window, uint32_t width,
         return false;
     }
     /* One dispatch commits the configure and the resulting ConfigureNotify. */
+    host_x11_pump(xwm->x11);
+    return true;
+}
+
+bool host_xwm_configure(struct host_xwm *xwm, uint32_t window, int x, int y,
+                        uint32_t width, uint32_t height) {
+    if (!is_usable(xwm) || window == 0 || width == 0 || height == 0 ||
+        x < -32768 || x > 32767 || y < -32768 || y > 32767) {
+        return false;
+    }
+    if (xwm->in_request) {
+        return false;
+    }
+    /* Value list order follows the mask: x, y, width, height; every
+     * ConfigureWindow value is a 32-bit slot on the wire. */
+    uint8_t request[28];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_CONFIGURE_WINDOW;
+    host_x11_put16(request + 2, 7);
+    host_x11_put32(request + 4, window);
+    host_x11_put16(request + 8, (uint16_t)(CW_X | CW_Y | CW_WIDTH | CW_HEIGHT));
+    host_x11_put32(request + 12, (uint32_t)(int32_t)x);
+    host_x11_put32(request + 16, (uint32_t)(int32_t)y);
+    host_x11_put32(request + 20, width);
+    host_x11_put32(request + 24, height);
+    if (host_x11_send(xwm->x11, request, sizeof(request)) == 0) {
+        return false;
+    }
+    /* One dispatch commits the configure and its ordered notifications. */
     host_x11_pump(xwm->x11);
     return true;
 }
