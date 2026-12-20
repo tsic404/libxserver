@@ -21,6 +21,7 @@
 #include "libxserver.h"
 #include "host-control.h"
 #include "host-display.h"
+#include "host-input.h"
 #include "host-xwm.h"
 #include "host-xsettings.h"
 
@@ -29,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -47,6 +49,7 @@
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
 #include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/interfaces/wlr_touch.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/drm_format_set.h>
 #include <wlr/render/swapchain.h>
@@ -62,12 +65,14 @@
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_subcompositor.h>
+#include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_virtual_keyboard_v1.h>
 #include <wlr/types/wlr_virtual_pointer_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
 #include <xkbcommon/xkbcommon.h>
+#include "xsv-virtual-touch-v1-server-protocol.h"
 
 #define DEFAULT_WIDTH 1024
 #define DEFAULT_HEIGHT 600
@@ -105,10 +110,64 @@
 #define CHROME_CLOSE_WIDTH 24
 #define CHROME_CLOSE_INSET 4
 #define MIN_HOST_WINDOW 64
+/* X buttons are wire values 1..255; four 64-bit words cover every one of
+ * them, so a press of 1 and a press of 33 are tracked independently. */
+#define X_BUTTON_WORDS 4
+#define HOST_INPUT_MAX_SOURCES 32
+#define HOST_INPUT_MAX_ORPHANED_TOUCHES 32
 
 struct server;
 struct xsv_surface;
 struct tiny_toplevel;
+
+enum host_input_role {
+    HOST_INPUT_ROLE_POINTER,
+    HOST_INPUT_ROLE_KEYBOARD,
+    HOST_INPUT_ROLE_TOUCH,
+};
+
+struct host_input_touch_slot {
+    struct wl_list link;
+    int32_t wlr_id;
+    uint32_t touch_id;
+    uint32_t grant_id;
+    int32_t x;
+    int32_t y;
+};
+
+/* One physical or test input device and its current grant generation.  Grant
+ * IDs belong to this source: a device that disappears revokes only its own
+ * generation, and a re-grant gets a strictly larger ID. */
+struct host_input_source {
+    struct wl_list link;
+    struct server *server;
+    enum host_input_role role;
+    uint32_t capabilities;
+    uint32_t grant_id;
+    uint64_t keys_down[4];
+    uint64_t keys_held[4];
+    uint64_t keys_orphaned[4];
+    uint64_t buttons_held[X_BUTTON_WORDS];
+    uint64_t buttons_orphaned[X_BUTTON_WORDS];
+    struct wl_list touch_slots;
+    int32_t orphaned_touch_ids[HOST_INPUT_MAX_ORPHANED_TOUCHES];
+    size_t orphaned_touch_count;
+};
+
+struct host_pointer_source {
+    struct host_input_source source;
+    struct wlr_pointer *pointer;
+    struct wl_listener destroy;
+};
+
+struct host_touch_source {
+    struct host_input_source source;
+    struct wlr_touch *touch;
+    struct wlr_touch embedded_touch;
+    bool owns_touch;
+    struct wl_resource *resource;
+    struct wl_listener destroy;
+};
 
 /* Scene nodes carry a tag so input hit-testing can tell X11 subtrees from
  * native ones without guessing from pointers. */
@@ -131,8 +190,11 @@ struct tiny_keyboard {
     struct wl_list link;
     struct server *server;
     struct wlr_keyboard *wlr_keyboard;
+    struct host_input_source source;
+    xkb_layout_index_t last_layout_group;
     struct wl_listener modifiers;
     struct wl_listener key;
+    struct wl_listener keymap;
     struct wl_listener destroy;
 };
 
@@ -202,11 +264,6 @@ struct retired_lease {
     uint64_t token;
     struct wl_event_source *timer;
 };
-/* X buttons are wire values 1..255; four 64-bit words cover every one of
- * them, so a press of 1 and a press of 33 are tracked independently. */
-#define X_BUTTON_WORDS 4
-
-
 /* One delivered v2 WINDOW_REQUEST waiting for queue room after an
  * XSV_V2_LIMIT retry.  Delivery order is retained across retries. */
 struct pending_window_decision {
@@ -219,7 +276,6 @@ struct pending_window_decision {
 
 #define HOST_DISPLAY_OUTPUT_LIMIT 16
 #define HOST_FULLSCREEN_LIMIT 16
-
 struct host_fullscreen_window {
     uint32_t xid;
     uint64_t window_generation;
@@ -253,6 +309,11 @@ struct server {
     struct wl_listener cursor_button;
     struct wl_listener cursor_axis;
     struct wl_listener cursor_frame;
+    struct wl_listener cursor_touch_down;
+    struct wl_listener cursor_touch_motion;
+    struct wl_listener cursor_touch_up;
+    struct wl_listener cursor_touch_cancel;
+    struct wl_listener cursor_touch_frame;
 
     struct wlr_seat *seat;
     struct wl_listener new_input;
@@ -264,6 +325,8 @@ struct server {
     struct wl_listener new_output;
     struct wl_listener new_virtual_keyboard;
     struct wl_listener new_virtual_pointer;
+    bool test_input;
+    struct wl_list input_sources;
 
     /* libxserver embedding */
     xsv_instance *xsv;
@@ -291,6 +354,18 @@ struct server {
     uint64_t x_buttons_orphaned[X_BUTTON_WORDS];
     uint32_t consumed_shortcut_keys[16];
     size_t consumed_shortcut_key_count;
+
+    /* Host input state (C-X05-ABI, C-X05-ROUTE, C-X05-XKB). */
+    struct host_input_api input_api;
+    bool host_input_enabled;
+    bool input_locked;
+    uint64_t host_input_keymap_revision;
+    uint32_t host_input_next_grant_id;
+    uint32_t host_input_next_touch_id;
+    xsv_x05_keymap_v2 pending_keymap;
+    bool pending_keymap_valid;
+    uint32_t host_input_layout_group;
+    struct xkb_keymap *host_input_last_keymap;
 
     /* Host window operations (C-167): the host is its own authenticated X11
      * client, so it never needs an XID from the ABI (C-16). */
@@ -2237,6 +2312,1130 @@ static bool x_buttons_any(const uint64_t words[X_BUTTON_WORDS]) {
     return false;
 }
 
+/* ------------------------------------------------------------ host input */
+
+#define HOST_INPUT_CAP_POINTER UINT32_C(1)
+#define HOST_INPUT_CAP_KEYBOARD UINT32_C(2)
+#define HOST_INPUT_CAP_TOUCH UINT32_C(4)
+#define HOST_INPUT_CAP_SCROLL_VERTICAL UINT32_C(8)
+#define HOST_INPUT_CAP_SCROLL_HORIZONTAL UINT32_C(16)
+#define HOST_INPUT_CAP_POINTER_FULL \
+    (HOST_INPUT_CAP_POINTER | HOST_INPUT_CAP_SCROLL_VERTICAL | \
+     HOST_INPUT_CAP_SCROLL_HORIZONTAL)
+
+static bool input_key_has(const uint64_t words[4], uint32_t keycode) {
+    return keycode < 256 &&
+           (words[keycode / 64] & (UINT64_C(1) << (keycode % 64))) != 0;
+}
+
+static void input_key_put(uint64_t words[4], uint32_t keycode, bool down) {
+    if (keycode >= 256) {
+        return;
+    }
+    uint64_t bit = UINT64_C(1) << (keycode % 64);
+    if (down) {
+        words[keycode / 64] |= bit;
+    } else {
+        words[keycode / 64] &= ~bit;
+    }
+}
+
+static bool input_button_has(const uint64_t words[X_BUTTON_WORDS],
+                             uint32_t button) {
+    return button > 0 && button <= 255 &&
+           (words[(button - 1) / 64] &
+            (UINT64_C(1) << ((button - 1) % 64))) != 0;
+}
+
+static void input_button_put(uint64_t words[X_BUTTON_WORDS], uint32_t button,
+                             bool down) {
+    if (button == 0 || button > 255) {
+        return;
+    }
+    uint64_t bit = UINT64_C(1) << ((button - 1) % 64);
+    if (down) {
+        words[(button - 1) / 64] |= bit;
+    } else {
+        words[(button - 1) / 64] &= ~bit;
+    }
+}
+
+static bool input_buttons_any(const uint64_t words[X_BUTTON_WORDS]) {
+    for (size_t index = 0; index < X_BUTTON_WORDS; index++) {
+        if (words[index] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *input_role_name(enum host_input_role role) {
+    switch (role) {
+    case HOST_INPUT_ROLE_POINTER: return "pointer";
+    case HOST_INPUT_ROLE_KEYBOARD: return "keyboard";
+    case HOST_INPUT_ROLE_TOUCH: return "touch";
+    }
+    return "unknown";
+}
+
+static uint32_t input_role_capabilities(enum host_input_role role) {
+    switch (role) {
+    case HOST_INPUT_ROLE_POINTER: return HOST_INPUT_CAP_POINTER_FULL;
+    case HOST_INPUT_ROLE_KEYBOARD: return HOST_INPUT_CAP_KEYBOARD;
+    case HOST_INPUT_ROLE_TOUCH: return HOST_INPUT_CAP_TOUCH;
+    }
+    return 0;
+}
+
+static struct host_input_source *host_input_source_init(
+    struct host_input_source *source, struct server *server,
+    enum host_input_role role) {
+    memset(source, 0, sizeof(*source));
+    source->server = server;
+    source->role = role;
+    source->capabilities = input_role_capabilities(role);
+    wl_list_init(&source->touch_slots);
+    wl_list_insert(server->input_sources.prev, &source->link);
+    return source;
+}
+
+static void host_input_source_clear_touches(struct host_input_source *source) {
+    while (!wl_list_empty(&source->touch_slots)) {
+        struct wl_list *item = source->touch_slots.next;
+        struct host_input_touch_slot *slot =
+            wl_container_of(item, slot, link);
+        wl_list_remove(&slot->link);
+        free(slot);
+    }
+    source->orphaned_touch_count = 0;
+}
+
+static xsv_status host_input_revoke_source(struct server *server,
+                                           struct host_input_source *source);
+
+static void host_input_source_destroy(struct host_input_source *source) {
+    host_input_source_clear_touches(source);
+    wl_list_remove(&source->link);
+}
+
+static struct host_input_source *host_input_source_by_pointer(
+    struct server *server, struct wlr_pointer *pointer);
+static struct host_input_source *host_input_source_by_touch(
+    struct server *server, struct wlr_touch *touch);
+
+static void host_pointer_source_destroy(struct host_pointer_source *pointer_source) {
+    struct server *server = pointer_source->source.server;
+    if (pointer_source->source.grant_id != 0) {
+        (void)host_input_revoke_source(server, &pointer_source->source);
+    }
+    wl_list_remove(&pointer_source->destroy.link);
+    host_input_source_destroy(&pointer_source->source);
+    free(pointer_source);
+}
+
+static void host_pointer_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct host_pointer_source *pointer_source =
+        wl_container_of(listener, pointer_source, destroy);
+    host_pointer_source_destroy(pointer_source);
+}
+
+static void add_pointer_source(struct server *server, struct wlr_pointer *pointer) {
+    if (pointer == NULL || host_input_source_by_pointer(server, pointer) != NULL) {
+        return;
+    }
+    struct host_pointer_source *pointer_source =
+        calloc(1, sizeof(*pointer_source));
+    if (pointer_source == NULL) {
+        return;
+    }
+    pointer_source->pointer = pointer;
+    host_input_source_init(&pointer_source->source, server,
+                           HOST_INPUT_ROLE_POINTER);
+    pointer_source->destroy.notify = host_pointer_destroy;
+    wl_signal_add(&pointer->base.events.destroy, &pointer_source->destroy);
+}
+
+static void host_touch_destroy(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct host_touch_source *touch_source =
+        wl_container_of(listener, touch_source, destroy);
+    struct server *server = touch_source->source.server;
+    if (touch_source->source.grant_id != 0) {
+        (void)host_input_revoke_source(server, &touch_source->source);
+    }
+    host_input_source_destroy(&touch_source->source);
+    free(touch_source);
+}
+
+static void add_touch_source(struct server *server, struct wlr_touch *touch) {
+    if (touch == NULL || host_input_source_by_touch(server, touch) != NULL) {
+        return;
+    }
+    struct host_touch_source *touch_source =
+        calloc(1, sizeof(*touch_source));
+    if (touch_source == NULL) {
+        return;
+    }
+    touch_source->touch = touch;
+    touch_source->owns_touch = false;
+    host_input_source_init(&touch_source->source, server,
+                           HOST_INPUT_ROLE_TOUCH);
+    touch_source->destroy.notify = host_touch_destroy;
+    wl_signal_add(&touch->base.events.destroy, &touch_source->destroy);
+}
+
+static struct host_input_source *host_input_source_first(
+    struct server *server, enum host_input_role role) {
+    struct host_input_source *source;
+    wl_list_for_each(source, &server->input_sources, link) {
+        if (source->role == role) {
+            return source;
+        }
+    }
+    return NULL;
+}
+
+static struct host_input_source *host_input_source_by_pointer(
+    struct server *server, struct wlr_pointer *pointer) {
+    struct host_input_source *source;
+    wl_list_for_each(source, &server->input_sources, link) {
+        struct host_pointer_source *candidate =
+            wl_container_of(source, candidate, source);
+        if (candidate->source.role == HOST_INPUT_ROLE_POINTER &&
+            candidate->pointer == pointer) {
+            return &candidate->source;
+        }
+    }
+    return NULL;
+}
+
+static struct host_input_source *host_input_source_by_touch(
+    struct server *server, struct wlr_touch *touch) {
+    struct host_input_source *source;
+    wl_list_for_each(source, &server->input_sources, link) {
+        struct host_touch_source *candidate =
+            wl_container_of(source, candidate, source);
+        if (candidate->source.role == HOST_INPUT_ROLE_TOUCH &&
+            candidate->touch == touch) {
+            return &candidate->source;
+        }
+    }
+    return NULL;
+}
+
+static struct host_input_touch_slot *host_input_touch_find(
+    struct host_input_source *source, int32_t wlr_id) {
+    struct host_input_touch_slot *slot;
+    wl_list_for_each(slot, &source->touch_slots, link) {
+        if (slot->wlr_id == wlr_id) {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+static bool host_input_touch_is_orphaned(struct host_input_source *source,
+                                         int32_t wlr_id) {
+    for (size_t index = 0; index < source->orphaned_touch_count; index++) {
+        if (source->orphaned_touch_ids[index] == wlr_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void host_input_touch_mark_orphaned(struct host_input_source *source,
+                                           int32_t wlr_id) {
+    if (host_input_touch_is_orphaned(source, wlr_id)) {
+        return;
+    }
+    if (source->orphaned_touch_count < HOST_INPUT_MAX_ORPHANED_TOUCHES) {
+        source->orphaned_touch_ids[source->orphaned_touch_count++] = wlr_id;
+    }
+}
+
+static void host_input_touch_clear_orphaned(struct host_input_source *source,
+                                            int32_t wlr_id) {
+    for (size_t index = 0; index < source->orphaned_touch_count; index++) {
+        if (source->orphaned_touch_ids[index] == wlr_id) {
+            source->orphaned_touch_ids[index] =
+                source->orphaned_touch_ids[--source->orphaned_touch_count];
+            return;
+        }
+    }
+}
+
+static void host_input_trace_drop(struct server *server, uint32_t kind,
+                                  uint32_t device, uint32_t detail,
+                                  const char *reason) {
+    trace_json(server,
+               "\"event\":\"input_drop\",\"kind\":%u,\"device\":%u,"
+               "\"detail\":%u,\"reason\":\"%s\"",
+               kind, device, detail, reason);
+}
+
+static xsv_status host_input_submit_record(struct server *server,
+                                           const xsv_x05_input_v2 *input) {
+    if (!server->host_input_enabled || !server->input_api.available) {
+        return XSV_INVALID;
+    }
+    return server->input_api.submit(server->xsv, input, NULL);
+}
+
+static xsv_status host_input_install_keymap(struct server *server,
+                                            const xsv_x05_keymap_v2 *keymap) {
+    if (!server->host_input_enabled || !server->input_api.available ||
+        keymap->revision == 0 ||
+        (server->host_input_keymap_revision != 0 &&
+         keymap->revision <= server->host_input_keymap_revision)) {
+        return XSV_INVALID;
+    }
+    xsv_status status = server->input_api.set_keymap(server->xsv, keymap);
+    trace_json(server,
+               "\"event\":\"input_keymap\",\"revision\":%llu,\"groups\":%u,"
+               "\"status\":\"%s\"",
+               (unsigned long long)keymap->revision, keymap->num_groups,
+               status_name(status));
+    if (status == XSV_OK) {
+        server->host_input_keymap_revision = keymap->revision;
+        server->host_input_layout_group = 0;
+        struct tiny_keyboard *keyboard;
+        wl_list_for_each(keyboard, &server->keyboards, link) {
+            keyboard->last_layout_group = 0;
+        }
+        server->pending_keymap_valid = false;
+        xsv_pump(server);
+    } else if (status == XSV_BUSY) {
+        server->pending_keymap = *keymap;
+        server->pending_keymap_valid = true;
+    }
+    return status;
+}
+
+static void host_input_retry_pending_keymap(struct server *server) {
+    if (!server->pending_keymap_valid || !server->host_input_enabled) {
+        return;
+    }
+    bool any_down = false;
+    struct host_input_source *source;
+    wl_list_for_each(source, &server->input_sources, link) {
+        for (size_t index = 0; index < 4; index++) {
+            if (source->keys_down[index] != 0) {
+                any_down = true;
+                break;
+            }
+        }
+    }
+    if (any_down) {
+        return;
+    }
+    (void)host_input_install_keymap(server, &server->pending_keymap);
+}
+
+static xsv_status host_input_grant_source(struct server *server,
+                                          struct host_input_source *source) {
+    if (!server->host_input_enabled) {
+        return XSV_INVALID;
+    }
+    if (source->grant_id != 0) {
+        return XSV_OK;
+    }
+    if (!server->seat_active || server->input_locked) {
+        return XSV_BUSY;
+    }
+    uint32_t id = server->host_input_next_grant_id;
+    xsv_status status = XSV_LIMIT;
+    if (id >= 4 && id <= UINT16_MAX) {
+        xsv_x05_input_v2 input;
+        host_input_fill(&input, XSV_X05_KIND_GRANT_DEVICE, id, now_ms(),
+                        0, 0, source->capabilities, 0);
+        status = host_input_submit_record(server, &input);
+    }
+    trace_json(server,
+               "\"event\":\"input_grant\",\"role\":\"%s\",\"device\":%u,"
+               "\"capabilities\":%u,\"status\":\"%s\"",
+               input_role_name(source->role), id, source->capabilities,
+               status_name(status));
+    if (status == XSV_OK) {
+        source->grant_id = id;
+        server->host_input_next_grant_id = id + 1;
+        xsv_pump(server);
+    }
+    return status;
+}
+
+static xsv_status host_input_grant_devices(struct server *server) {
+    if (!server->host_input_enabled) {
+        return XSV_INVALID;
+    }
+    if (!server->seat_active || server->input_locked) {
+        return XSV_BUSY;
+    }
+    xsv_status first = XSV_OK;
+    for (int role = HOST_INPUT_ROLE_POINTER; role <= HOST_INPUT_ROLE_TOUCH;
+         role++) {
+        struct host_input_source *source;
+        wl_list_for_each(source, &server->input_sources, link) {
+            if ((int)source->role != role || source->grant_id != 0) {
+                continue;
+            }
+            xsv_status status = host_input_grant_source(server, source);
+            if (status != XSV_OK && first == XSV_OK) {
+                first = status;
+            }
+        }
+    }
+    return first;
+}
+
+static xsv_status host_input_revoke_source(struct server *server,
+                                           struct host_input_source *source) {
+    if (!server->host_input_enabled) {
+        return XSV_INVALID;
+    }
+    if (source == NULL) {
+        return XSV_NOT_FOUND;
+    }
+    uint32_t id = source->grant_id;
+    xsv_status status = XSV_OK;
+    if (id == 0) {
+        status = XSV_NOT_FOUND;
+    } else {
+        xsv_x05_input_v2 input;
+        host_input_fill(&input, XSV_X05_KIND_REVOKE_DEVICE, id,
+                        now_ms(), 0, 0, 0, 0);
+        status = host_input_submit_record(server, &input);
+    }
+    trace_json(server,
+               "\"event\":\"input_revoke\",\"role\":\"%s\",\"device\":%u,"
+               "\"status\":\"%s\"",
+               input_role_name(source->role), id, status_name(status));
+    if ((status == XSV_OK || status == XSV_NOT_FOUND) && id != 0) {
+        source->grant_id = 0;
+        if (source->role == HOST_INPUT_ROLE_POINTER) {
+            for (size_t i = 0; i < X_BUTTON_WORDS; i++) {
+                source->buttons_orphaned[i] |= source->buttons_held[i];
+                source->buttons_held[i] = 0;
+            }
+        } else if (source->role == HOST_INPUT_ROLE_KEYBOARD) {
+            for (size_t i = 0; i < 4; i++) {
+                source->keys_orphaned[i] |= source->keys_held[i];
+                source->keys_held[i] = 0;
+                source->keys_down[i] = 0;
+            }
+        } else if (source->role == HOST_INPUT_ROLE_TOUCH) {
+            struct host_input_touch_slot *slot;
+            wl_list_for_each(slot, &source->touch_slots, link) {
+                host_input_touch_mark_orphaned(source, slot->wlr_id);
+            }
+            while (!wl_list_empty(&source->touch_slots)) {
+                struct wl_list *item = source->touch_slots.next;
+                struct host_input_touch_slot *slot =
+                    wl_container_of(item, slot, link);
+                wl_list_remove(&slot->link);
+                free(slot);
+            }
+        }
+        if (status == XSV_OK) {
+            xsv_pump(server);
+        }
+    }
+    return status;
+}
+
+static void host_input_forget_all(struct server *server) {
+    if (!server->host_input_enabled) {
+        return;
+    }
+    server->host_input_layout_group = 0;
+    struct tiny_keyboard *keyboard;
+    wl_list_for_each(keyboard, &server->keyboards, link) {
+        keyboard->last_layout_group = 0;
+    }
+    struct host_input_source *source;
+    wl_list_for_each(source, &server->input_sources, link) {
+        source->grant_id = 0;
+        if (source->role == HOST_INPUT_ROLE_POINTER) {
+            for (size_t i = 0; i < X_BUTTON_WORDS; i++) {
+                source->buttons_orphaned[i] |= source->buttons_held[i];
+                source->buttons_held[i] = 0;
+            }
+        } else if (source->role == HOST_INPUT_ROLE_KEYBOARD) {
+            for (size_t i = 0; i < 4; i++) {
+                source->keys_orphaned[i] |= source->keys_held[i];
+                source->keys_held[i] = 0;
+                source->keys_down[i] = 0;
+            }
+        } else if (source->role == HOST_INPUT_ROLE_TOUCH) {
+            struct host_input_touch_slot *slot;
+            wl_list_for_each(slot, &source->touch_slots, link) {
+                host_input_touch_mark_orphaned(source, slot->wlr_id);
+            }
+            while (!wl_list_empty(&source->touch_slots)) {
+                struct wl_list *touch_item = source->touch_slots.next;
+                struct host_input_touch_slot *slot =
+                    wl_container_of(touch_item, slot, link);
+                wl_list_remove(&slot->link);
+                free(slot);
+            }
+        }
+    }
+}
+
+static xsv_status host_input_submit_pointer(struct server *server,
+                                            struct host_input_source *source,
+                                            uint32_t kind, uint32_t button,
+                                            uint64_t time_ms) {
+    if (server->input_locked) {
+        if (source != NULL) {
+            host_input_trace_drop(server, kind, source->grant_id, button,
+                                  "locked");
+            if (kind == XSV_X05_KIND_BUTTON_PRESS) {
+                input_button_put(source->buttons_orphaned, button, true);
+            }
+        }
+        return XSV_BUSY;
+    }
+    if (!server->seat_active) {
+        host_input_trace_drop(server, kind,
+                              source != NULL ? source->grant_id : 0,
+                              button, "inactive");
+        return XSV_BUSY;
+    }
+    if (source == NULL || source->grant_id == 0) {
+        host_input_trace_drop(server, kind,
+                              source != NULL ? source->grant_id : 0,
+                              button, "revoked");
+        return XSV_NOT_FOUND;
+    }
+    if (kind == XSV_X05_KIND_BUTTON_RELEASE &&
+        input_button_has(source->buttons_orphaned, button)) {
+        input_button_put(source->buttons_orphaned, button, false);
+        host_input_trace_drop(server, kind, source->grant_id, button,
+                              "orphaned");
+        return XSV_NOT_FOUND;
+    }
+    xsv_x05_input_v2 input;
+    int32_t x = (int32_t)server->cursor->x;
+    int32_t y = (int32_t)server->cursor->y;
+    uint32_t detail = (kind == XSV_X05_KIND_MOTION) ? 0 : button;
+    host_input_fill(&input, kind, source->grant_id, time_ms, x, y, detail, 0);
+    xsv_status status = host_input_submit_record(server, &input);
+    trace_json(server,
+               "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
+               "\"detail\":%u,\"x\":%d,\"y\":%d,\"delta\":0,\"status\":\"%s\"",
+               kind, input.device_id, input.detail, input.root_x, input.root_y,
+               status_name(status));
+    if (status == XSV_OK) {
+        input_button_put(source->buttons_orphaned, button, false);
+        if (kind == XSV_X05_KIND_BUTTON_PRESS) {
+            input_button_put(source->buttons_held, button, true);
+        } else if (kind == XSV_X05_KIND_BUTTON_RELEASE) {
+            input_button_put(source->buttons_held, button, false);
+        }
+        xsv_pump(server);
+    }
+    return status;
+}
+
+static xsv_status host_input_submit_scroll(struct server *server,
+                                           struct host_input_source *source,
+                                           uint32_t axis, int64_t delta,
+                                           uint64_t time_ms) {
+    if (server->input_locked) {
+        host_input_trace_drop(server, XSV_X05_KIND_SCROLL,
+                              source != NULL ? source->grant_id : 0, axis,
+                              "locked");
+        return XSV_BUSY;
+    }
+    if (!server->seat_active) {
+        host_input_trace_drop(server, XSV_X05_KIND_SCROLL,
+                              source != NULL ? source->grant_id : 0, axis,
+                              "inactive");
+        return XSV_BUSY;
+    }
+    if (source == NULL || source->grant_id == 0) {
+        host_input_trace_drop(server, XSV_X05_KIND_SCROLL,
+                              source != NULL ? source->grant_id : 0, axis,
+                              "revoked");
+        return XSV_NOT_FOUND;
+    }
+    xsv_status status = XSV_OK;
+    int64_t remaining = delta;
+    while (remaining != 0) {
+        int64_t chunk = remaining;
+        if (chunk > HOST_INPUT_SCROLL_MAX) {
+            chunk = HOST_INPUT_SCROLL_MAX;
+        } else if (chunk < -HOST_INPUT_SCROLL_MAX) {
+            chunk = -HOST_INPUT_SCROLL_MAX;
+        }
+        xsv_x05_input_v2 input;
+        host_input_fill(&input, XSV_X05_KIND_SCROLL, source->grant_id,
+                        time_ms, 0, 0, axis, chunk);
+        status = host_input_submit_record(server, &input);
+        trace_json(server,
+                   "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
+                   "\"detail\":%u,\"x\":0,\"y\":0,\"delta\":%lld,"
+                   "\"status\":\"%s\"",
+                   XSV_X05_KIND_SCROLL, input.device_id, input.detail,
+                   (long long)input.delta, status_name(status));
+        if (status != XSV_OK) {
+            break;
+        }
+        xsv_pump(server);
+        remaining -= chunk;
+    }
+    return status;
+}
+
+static xsv_status host_input_submit_key(struct server *server,
+                                        struct host_input_source *source,
+                                        uint32_t keycode, bool pressed,
+                                        uint64_t time_ms) {
+    uint32_t kind =
+        pressed ? XSV_X05_KIND_KEY_PRESS : XSV_X05_KIND_KEY_RELEASE;
+    if (source == NULL) {
+        host_input_trace_drop(server, kind, 0, keycode, "revoked");
+        return XSV_NOT_FOUND;
+    }
+    if (!pressed && input_key_has(source->keys_orphaned, keycode)) {
+        input_key_put(source->keys_orphaned, keycode, false);
+        host_input_trace_drop(server, kind, source->grant_id, keycode,
+                              "orphaned");
+        return XSV_NOT_FOUND;
+    }
+    if (server->input_locked) {
+        if (pressed) {
+            input_key_put(source->keys_orphaned, keycode, true);
+        }
+        host_input_trace_drop(server, kind, source->grant_id, keycode,
+                              "locked");
+        return XSV_BUSY;
+    }
+    if (!server->seat_active) {
+        host_input_trace_drop(server, kind, source->grant_id, keycode,
+                              "inactive");
+        return XSV_BUSY;
+    }
+    if (source->grant_id == 0) {
+        host_input_trace_drop(server, kind, 0, keycode, "revoked");
+        return XSV_NOT_FOUND;
+    }
+    bool repeat = pressed && input_key_has(source->keys_down, keycode);
+    if (pressed) {
+        input_key_put(source->keys_orphaned, keycode, false);
+    }
+    xsv_x05_input_v2 input;
+    host_input_fill(&input, kind, source->grant_id, time_ms, 0, 0,
+                    keycode, 0);
+    xsv_status status = host_input_submit_record(server, &input);
+    trace_json(server,
+               "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
+               "\"detail\":%u,\"x\":0,\"y\":0,\"delta\":0,\"status\":\"%s\"",
+               kind, input.device_id, input.detail, status_name(status));
+    if (status == XSV_OK) {
+        if (!repeat) {
+            input_key_put(source->keys_held, keycode, pressed);
+            input_key_put(source->keys_down, keycode, pressed);
+        }
+        if (!pressed) {
+            input_key_put(source->keys_down, keycode, false);
+        }
+        xsv_pump(server);
+        host_input_retry_pending_keymap(server);
+    }
+    return status;
+}
+
+static xsv_status host_input_set_group(struct server *server, uint32_t group,
+                                       bool latch, uint64_t time_ms) {
+    if (!server->host_input_enabled) {
+        return XSV_INVALID;
+    }
+    if (server->input_locked || !server->seat_active) {
+        trace_json(server,
+                   "\"event\":\"input_set_group\",\"group\":%u,\"latch\":%s,"
+                   "\"status\":\"%s\"",
+                   group, latch ? "true" : "false",
+                   status_name(XSV_BUSY));
+        return XSV_BUSY;
+    }
+    uint32_t detail = (group & 0xffu) | (latch ? 0x100u : 0u);
+    xsv_x05_input_v2 input;
+    host_input_fill(&input, XSV_X05_KIND_SET_GROUP, 3, time_ms, 0, 0,
+                    detail, 0);
+    xsv_status status = host_input_submit_record(server, &input);
+    trace_json(server,
+               "\"event\":\"input_set_group\",\"group\":%u,\"latch\":%s,"
+               "\"status\":\"%s\"",
+               group, latch ? "true" : "false", status_name(status));
+    if (status == XSV_OK) {
+        if (!latch) {
+            server->host_input_layout_group = group;
+        }
+        xsv_pump(server);
+    }
+    return status;
+}
+
+static xsv_status host_input_reload_keymap(struct server *server) {
+    if (!server->host_input_enabled) {
+        return XSV_INVALID;
+    }
+    if (server->host_input_keymap_revision == UINT64_MAX) {
+        return XSV_LIMIT;
+    }
+    xsv_x05_keymap_v2 keymap;
+    host_input_build_fixture_keymap(&keymap,
+                                    server->host_input_keymap_revision + 1);
+    return host_input_install_keymap(server, &keymap);
+}
+
+static void host_input_host_keymap_changed(struct server *server,
+                                           struct tiny_keyboard *keyboard) {
+    if (!server->host_input_enabled || keyboard == NULL ||
+        keyboard->wlr_keyboard == NULL ||
+        keyboard->wlr_keyboard->keymap == NULL) {
+        return;
+    }
+    if (server->host_input_keymap_revision == UINT64_MAX) {
+        return;
+    }
+    xsv_x05_keymap_v2 keymap;
+    if (!host_input_keymap_from_xkb(keyboard->wlr_keyboard->keymap,
+                                    server->host_input_keymap_revision + 1,
+                                    &keymap)) {
+        trace_json(server,
+                   "\"event\":\"input_keymap\",\"revision\":%llu,"
+                   "\"status\":\"UNSUPPORTED\"",
+                   (unsigned long long)(server->host_input_keymap_revision + 1));
+        return;
+    }
+    (void)host_input_install_keymap(server, &keymap);
+}
+
+static void host_input_sync_xkb_group(struct server *server,
+                                      struct tiny_keyboard *keyboard) {
+    if (!server->host_input_enabled || server->input_locked ||
+        !server->seat_active || keyboard == NULL ||
+        keyboard->wlr_keyboard == NULL ||
+        keyboard->wlr_keyboard->xkb_state == NULL ||
+        keyboard->source.grant_id == 0) {
+        return;
+    }
+    xkb_layout_index_t group = xkb_state_serialize_layout(
+        keyboard->wlr_keyboard->xkb_state, XKB_STATE_LAYOUT_LOCKED);
+    if (group == keyboard->last_layout_group) {
+        return;
+    }
+    keyboard->last_layout_group = group;
+    if (group != server->host_input_layout_group) {
+        (void)host_input_set_group(server, group, false, now_ms());
+    }
+}
+
+static void host_input_touch_root_coords(struct server *server,
+                                         struct wlr_touch *touch, double x,
+                                         double y, int32_t *root_x,
+                                         int32_t *root_y) {
+    double lx = 0;
+    double ly = 0;
+    wlr_cursor_absolute_to_layout_coords(server->cursor, &touch->base, x, y,
+                                         &lx, &ly);
+    int64_t rx = (int64_t)llround(lx);
+    int64_t ry = (int64_t)llround(ly);
+    if (server->output_width > 0) {
+        if (rx < 0) rx = 0;
+        if (rx >= server->output_width) rx = server->output_width - 1;
+    }
+    if (server->output_height > 0) {
+        if (ry < 0) ry = 0;
+        if (ry >= server->output_height) ry = server->output_height - 1;
+    }
+    *root_x = (int32_t)rx;
+    *root_y = (int32_t)ry;
+}
+
+static void host_input_touch_down(struct server *server,
+                                  struct host_input_source *source,
+                                  struct wlr_touch *touch, int32_t wlr_id,
+                                  double x, double y, uint64_t time_ms) {
+    if (!server->host_input_enabled || source == NULL) {
+        return;
+    }
+    if (server->input_locked) {
+        host_input_touch_mark_orphaned(source, wlr_id);
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "locked");
+        return;
+    }
+    if (!server->seat_active) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "inactive");
+        return;
+    }
+    if (source->grant_id == 0) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN, 0, 0,
+                              "revoked");
+        return;
+    }
+    if (host_input_touch_is_orphaned(source, wlr_id)) {
+        host_input_touch_clear_orphaned(source, wlr_id);
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "orphaned");
+        return;
+    }
+    if (host_input_touch_find(source, wlr_id) != NULL) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "duplicate_touch");
+        return;
+    }
+    if (wl_list_length(&source->touch_slots) >= 32) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "touch_limit");
+        return;
+    }
+    uint32_t touch_id = server->host_input_next_touch_id;
+    if (touch_id == 0) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "touch_id_limit");
+        return;
+    }
+    struct host_input_touch_slot *slot = calloc(1, sizeof(*slot));
+    if (slot == NULL) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+                              source->grant_id, 0, "touch_limit");
+        return;
+    }
+    int32_t root_x = 0;
+    int32_t root_y = 0;
+    host_input_touch_root_coords(server, touch, x, y, &root_x, &root_y);
+    xsv_x05_input_v2 input;
+    host_input_fill(&input, XSV_X05_KIND_TOUCH_BEGIN, source->grant_id,
+                    time_ms, root_x, root_y, touch_id, 0);
+    xsv_status status = host_input_submit_record(server, &input);
+    trace_json(server,
+               "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
+               "\"detail\":%u,\"wlr_touch\":%d,\"x\":%d,\"y\":%d,"
+               "\"delta\":0,\"status\":\"%s\"",
+               XSV_X05_KIND_TOUCH_BEGIN, input.device_id, input.detail, wlr_id,
+               input.root_x, input.root_y, status_name(status));
+    if (status == XSV_OK) {
+        slot->wlr_id = wlr_id;
+        slot->touch_id = touch_id;
+        slot->grant_id = source->grant_id;
+        slot->x = root_x;
+        slot->y = root_y;
+        wl_list_insert(source->touch_slots.prev, &slot->link);
+        server->host_input_next_touch_id = touch_id + 1;
+        xsv_pump(server);
+    } else {
+        free(slot);
+    }
+}
+
+static void host_input_touch_motion(struct server *server,
+                                    struct host_input_source *source,
+                                    struct wlr_touch *touch, int32_t wlr_id,
+                                    double x, double y, uint64_t time_ms) {
+    if (!server->host_input_enabled || source == NULL) {
+        return;
+    }
+    struct host_input_touch_slot *slot =
+        host_input_touch_find(source, wlr_id);
+    if (server->input_locked || !server->seat_active ||
+        source->grant_id == 0 || slot == NULL) {
+        const char *reason =
+            server->input_locked
+                ? "locked"
+                : !server->seat_active
+                      ? "inactive"
+                      : source->grant_id == 0 ? "revoked" : "unknown_touch";
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_UPDATE,
+                              source->grant_id,
+                              slot != NULL ? slot->touch_id : 0, reason);
+        return;
+    }
+    if (slot->grant_id != source->grant_id) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_UPDATE,
+                              source->grant_id, slot->touch_id, "revoked");
+        return;
+    }
+    int32_t root_x = 0;
+    int32_t root_y = 0;
+    host_input_touch_root_coords(server, touch, x, y, &root_x, &root_y);
+    xsv_x05_input_v2 input;
+    host_input_fill(&input, XSV_X05_KIND_TOUCH_UPDATE, source->grant_id,
+                    time_ms, root_x, root_y, slot->touch_id, 0);
+    xsv_status status = host_input_submit_record(server, &input);
+    trace_json(server,
+               "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
+               "\"detail\":%u,\"wlr_touch\":%d,\"x\":%d,\"y\":%d,"
+               "\"delta\":0,\"status\":\"%s\"",
+               XSV_X05_KIND_TOUCH_UPDATE, input.device_id, input.detail,
+               wlr_id, input.root_x, input.root_y, status_name(status));
+    if (status == XSV_OK) {
+        slot->x = root_x;
+        slot->y = root_y;
+        xsv_pump(server);
+    } else if (status == XSV_NOT_FOUND) {
+        wl_list_remove(&slot->link);
+        free(slot);
+    }
+}
+
+static void host_input_touch_end(struct server *server,
+                                 struct host_input_source *source,
+                                 int32_t wlr_id, uint64_t time_ms,
+                                 bool cancel) {
+    if (!server->host_input_enabled || source == NULL) {
+        return;
+    }
+    struct host_input_touch_slot *slot =
+        host_input_touch_find(source, wlr_id);
+    if (server->input_locked || !server->seat_active ||
+        source->grant_id == 0 || slot == NULL) {
+        if (slot == NULL && !cancel && !server->input_locked &&
+            server->seat_active && source->grant_id != 0 &&
+            host_input_touch_is_orphaned(source, wlr_id)) {
+            host_input_touch_clear_orphaned(source, wlr_id);
+            host_input_trace_drop(server, XSV_X05_KIND_TOUCH_END,
+                                  source->grant_id, 0, "orphaned");
+            return;
+        }
+        const char *reason =
+            cancel ? "cancel"
+                   : server->input_locked
+                         ? "locked"
+                         : !server->seat_active
+                               ? "inactive"
+                               : source->grant_id == 0 ? "revoked"
+                                                       : "unknown_touch";
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_END,
+                              source->grant_id,
+                              slot != NULL ? slot->touch_id : 0, reason);
+        if (slot != NULL) {
+            host_input_touch_mark_orphaned(source, wlr_id);
+            wl_list_remove(&slot->link);
+            free(slot);
+        }
+        return;
+    }
+    if (slot->grant_id != source->grant_id) {
+        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_END,
+                              source->grant_id, slot->touch_id, "revoked");
+        wl_list_remove(&slot->link);
+        free(slot);
+        return;
+    }
+    xsv_x05_input_v2 input;
+    host_input_fill(&input, XSV_X05_KIND_TOUCH_END, source->grant_id,
+                    time_ms, slot->x, slot->y, slot->touch_id, 0);
+    xsv_status status = host_input_submit_record(server, &input);
+    trace_json(server,
+               "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
+               "\"detail\":%u,\"wlr_touch\":%d,\"x\":%d,\"y\":%d,"
+               "\"delta\":0,\"status\":\"%s\"",
+               XSV_X05_KIND_TOUCH_END, input.device_id, input.detail, wlr_id,
+               input.root_x, input.root_y, status_name(status));
+    if (status == XSV_OK || status == XSV_NOT_FOUND) {
+        host_input_touch_mark_orphaned(source, wlr_id);
+        wl_list_remove(&slot->link);
+        free(slot);
+    }
+    if (status == XSV_OK) {
+        xsv_pump(server);
+    }
+}
+
+static void server_cursor_touch_down(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_down);
+    struct wlr_touch_down_event *event = data;
+    struct host_input_source *source =
+        host_input_source_by_touch(server, event->touch);
+    host_input_touch_down(server, source, event->touch, event->touch_id,
+                          event->x, event->y, event->time_msec);
+}
+
+static void server_cursor_touch_motion(struct wl_listener *listener,
+                                       void *data) {
+    struct server *server =
+        wl_container_of(listener, server, cursor_touch_motion);
+    struct wlr_touch_motion_event *event = data;
+    struct host_input_source *source =
+        host_input_source_by_touch(server, event->touch);
+    host_input_touch_motion(server, source, event->touch, event->touch_id,
+                            event->x, event->y, event->time_msec);
+}
+
+static void server_cursor_touch_up(struct wl_listener *listener, void *data) {
+    struct server *server = wl_container_of(listener, server, cursor_touch_up);
+    struct wlr_touch_up_event *event = data;
+    struct host_input_source *source =
+        host_input_source_by_touch(server, event->touch);
+    host_input_touch_end(server, source, event->touch_id, event->time_msec,
+                         false);
+}
+
+static void server_cursor_touch_cancel(struct wl_listener *listener,
+                                       void *data) {
+    struct server *server =
+        wl_container_of(listener, server, cursor_touch_cancel);
+    struct wlr_touch_cancel_event *event = data;
+    struct host_input_source *source =
+        host_input_source_by_touch(server, event->touch);
+    host_input_touch_end(server, source, event->touch_id, event->time_msec,
+                         true);
+}
+
+static void server_cursor_touch_frame(struct wl_listener *listener, void *data) {
+    (void)listener;
+    (void)data;
+}
+
+/* --------------------------------------------------- virtual touch device */
+
+static const struct wlr_touch_impl virtual_touch_device_impl = {
+    .name = "xsv-virtual-touch",
+};
+
+static void host_touch_source_destroy(struct host_touch_source *touch_source) {
+    struct server *server = touch_source->source.server;
+    if (touch_source->source.grant_id != 0) {
+        (void)host_input_revoke_source(server, &touch_source->source);
+    }
+    if (touch_source->owns_touch) {
+        wlr_cursor_detach_input_device(server->cursor,
+                                       &touch_source->embedded_touch.base);
+        wlr_touch_finish(&touch_source->embedded_touch);
+    } else if (touch_source->destroy.link.prev != NULL) {
+        wl_list_remove(&touch_source->destroy.link);
+    }
+    host_input_source_destroy(&touch_source->source);
+    free(touch_source);
+}
+
+static void virtual_touch_resource_destroy(struct wl_resource *resource) {
+    struct host_touch_source *touch_source =
+        wl_resource_get_user_data(resource);
+    if (touch_source != NULL) {
+        touch_source->resource = NULL;
+        host_touch_source_destroy(touch_source);
+    }
+}
+
+static void virtual_touch_handle_down(struct wl_client *client,
+                                      struct wl_resource *resource,
+                                      int32_t touch_id, wl_fixed_t x,
+                                      wl_fixed_t y) {
+    (void)client;
+    struct host_touch_source *touch_source =
+        wl_resource_get_user_data(resource);
+    if (touch_source == NULL) {
+        return;
+    }
+    struct wlr_touch_down_event event = {
+        .touch = &touch_source->embedded_touch,
+        .time_msec = (uint32_t)now_ms(),
+        .touch_id = touch_id,
+        .x = wl_fixed_to_double(x),
+        .y = wl_fixed_to_double(y),
+    };
+    wl_signal_emit_mutable(&touch_source->embedded_touch.events.down, &event);
+}
+
+static void virtual_touch_handle_motion(struct wl_client *client,
+                                        struct wl_resource *resource,
+                                        int32_t touch_id, wl_fixed_t x,
+                                        wl_fixed_t y) {
+    (void)client;
+    struct host_touch_source *touch_source =
+        wl_resource_get_user_data(resource);
+    if (touch_source == NULL) {
+        return;
+    }
+    struct wlr_touch_motion_event event = {
+        .touch = &touch_source->embedded_touch,
+        .time_msec = (uint32_t)now_ms(),
+        .touch_id = touch_id,
+        .x = wl_fixed_to_double(x),
+        .y = wl_fixed_to_double(y),
+    };
+    wl_signal_emit_mutable(&touch_source->embedded_touch.events.motion, &event);
+}
+
+static void virtual_touch_handle_up(struct wl_client *client,
+                                    struct wl_resource *resource,
+                                    int32_t touch_id) {
+    (void)client;
+    struct host_touch_source *touch_source =
+        wl_resource_get_user_data(resource);
+    if (touch_source == NULL) {
+        return;
+    }
+    struct wlr_touch_up_event event = {
+        .touch = &touch_source->embedded_touch,
+        .time_msec = (uint32_t)now_ms(),
+        .touch_id = touch_id,
+    };
+    wl_signal_emit_mutable(&touch_source->embedded_touch.events.up, &event);
+}
+
+static void virtual_touch_handle_frame(struct wl_client *client,
+                                       struct wl_resource *resource) {
+    (void)client;
+    struct host_touch_source *touch_source =
+        wl_resource_get_user_data(resource);
+    if (touch_source == NULL) {
+        return;
+    }
+    wl_signal_emit_mutable(&touch_source->embedded_touch.events.frame, NULL);
+}
+
+static void virtual_touch_handle_destroy(struct wl_client *client,
+                                         struct wl_resource *resource) {
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct xsv_virtual_touch_v1_interface virtual_touch_interface = {
+    .down = virtual_touch_handle_down,
+    .motion = virtual_touch_handle_motion,
+    .up = virtual_touch_handle_up,
+    .frame = virtual_touch_handle_frame,
+    .destroy = virtual_touch_handle_destroy,
+};
+
+static void virtual_touch_bind(struct wl_client *client, void *data,
+                               uint32_t version, uint32_t id) {
+    struct server *server = data;
+    struct wl_resource *resource =
+        wl_resource_create(client, &xsv_virtual_touch_v1_interface, version, id);
+    if (resource == NULL) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    struct host_touch_source *touch_source =
+        calloc(1, sizeof(*touch_source));
+    if (touch_source == NULL) {
+        wl_resource_destroy(resource);
+        wl_client_post_no_memory(client);
+        return;
+    }
+    touch_source->resource = resource;
+    touch_source->owns_touch = true;
+    host_input_source_init(&touch_source->source, server,
+                           HOST_INPUT_ROLE_TOUCH);
+    touch_source->touch = &touch_source->embedded_touch;
+    wlr_touch_init(&touch_source->embedded_touch, &virtual_touch_device_impl,
+                   "xsv-virtual-touch");
+    wlr_cursor_attach_input_device(server->cursor,
+                                   &touch_source->embedded_touch.base);
+    wl_resource_set_implementation(resource, &virtual_touch_interface,
+                                   touch_source, virtual_touch_resource_destroy);
+}
+
 /* --------------------------------------------------------- seat handoff */
 
 static void deactivate_seat(struct server *server) {
@@ -2260,6 +3459,7 @@ static void deactivate_seat(struct server *server) {
         server->x_buttons_orphaned[i] |= server->x_buttons_held[i];
         server->x_buttons_held[i] = 0;
     }
+    host_input_forget_all(server);
     /* The library has not committed the cancellation yet; a positive-budget
      * dispatch does that before anything else (C-21). */
     xsv_pump(server);
@@ -2270,7 +3470,7 @@ static void deactivate_seat(struct server *server) {
 }
 
 static void activate_seat(struct server *server, double x, double y) {
-    if (server->seat_active) {
+    if (server->seat_active || server->input_locked) {
         return;
     }
     xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
@@ -2286,12 +3486,30 @@ static void activate_seat(struct server *server, double x, double y) {
                (int)x, (int)y, status_name(status));
     /* Commit the activation before ordinary input is accepted (C-23). */
     xsv_pump(server);
+    if (server->host_input_enabled && !server->input_locked) {
+        (void)host_input_grant_devices(server);
+        xsv_pump(server);
+    }
     wlr_seat_keyboard_notify_clear_focus(server->seat);
     wlr_seat_pointer_clear_focus(server->seat);
 }
 
-static xsv_status inject_pointer(struct server *server, uint32_t kind,
+static xsv_status inject_pointer(struct server *server,
+                                 struct wlr_pointer *pointer, uint32_t kind,
                                  uint32_t button, uint32_t time) {
+    if (server->host_input_enabled) {
+        struct host_input_source *source =
+            pointer != NULL
+                ? host_input_source_by_pointer(server, pointer)
+                : host_input_source_first(server, HOST_INPUT_ROLE_POINTER);
+        uint32_t input_kind =
+            kind == XSV_INPUT_MOTION
+                ? XSV_X05_KIND_MOTION
+                : (kind == XSV_INPUT_BUTTON_PRESS ? XSV_X05_KIND_BUTTON_PRESS
+                                                  : XSV_X05_KIND_BUTTON_RELEASE);
+        return host_input_submit_pointer(server, source, input_kind, button,
+                                         time);
+    }
     xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
         .size = sizeof(xsv_input),
         .abi_version = xsv_abi_version(),
@@ -2312,6 +3530,12 @@ static xsv_status inject_pointer(struct server *server, uint32_t kind,
 
 static void inject_key(struct server *server, uint32_t keycode, bool pressed,
                        uint32_t time) {
+    if (server->host_input_enabled) {
+        struct host_input_source *source =
+            host_input_source_first(server, HOST_INPUT_ROLE_KEYBOARD);
+        (void)host_input_submit_key(server, source, keycode, pressed, time);
+        return;
+    }
     xsv_status status = xsv_inject_input(server->xsv, &(xsv_input){
         .size = sizeof(xsv_input),
         .abi_version = xsv_abi_version(),
@@ -2460,8 +3684,13 @@ static struct xsv_surface *chrome_surface_at(struct server *server,
     return tag->owner;
 }
 
-static void handle_cursor_motion(struct server *server, double lx, double ly,
-                                 uint32_t time) {
+static void handle_cursor_motion(struct server *server,
+                                 struct wlr_pointer *pointer, double lx,
+                                 double ly, uint32_t time) {
+    if (server->input_locked) {
+        host_input_trace_drop(server, XSV_X05_KIND_MOTION, 0, 0, "locked");
+        return;
+    }
     if (server->resize_active) {
         /* The host owns this drag: no X pointer event is produced, the client
          * only sees the resulting ConfigureNotify (C-167). */
@@ -2481,7 +3710,7 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
     }
     struct node_tag *tag = tag_at(server, lx, ly);
     if (tag != NULL && tag->kind == SURFACE_KIND_X) {
-        if (!server->seat_active) {
+        if (!server->seat_active && !server->input_locked) {
             activate_seat(server, lx, ly);
             /* Activation dispatch may retire the surface the old tag named;
              * resolve the target again before dereferencing it. */
@@ -2489,7 +3718,7 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
         }
         if (tag != NULL && tag->kind == SURFACE_KIND_X) {
             focus_x_surface(server, tag->owner);
-            inject_pointer(server, XSV_INPUT_MOTION, 0, time);
+            inject_pointer(server, pointer, XSV_INPUT_MOTION, 0, time);
             return;
         }
     }
@@ -2500,7 +3729,16 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
         return;
     }
     if (server->seat_active) {
-        if (!x_buttons_any(server->x_buttons_held) && tag != NULL &&
+        bool any_held = x_buttons_any(server->x_buttons_held);
+        struct host_input_source *source;
+        wl_list_for_each(source, &server->input_sources, link) {
+            if (source->role == HOST_INPUT_ROLE_POINTER &&
+                input_buttons_any(source->buttons_held)) {
+                any_held = true;
+                break;
+            }
+        }
+        if (!any_held && tag != NULL &&
             tag->kind == SURFACE_KIND_NATIVE) {
             /* No button held: hand the seat back to the native scene. */
             deactivate_seat(server);
@@ -2508,7 +3746,7 @@ static void handle_cursor_motion(struct server *server, double lx, double ly,
             /* An active grab keeps pointer motion with X even after the
              * pointer leaves the X subtree (AC-17); without a grab the X
              * subtree simply has no hit and X still owns the seat. */
-            inject_pointer(server, XSV_INPUT_MOTION, 0, time);
+            inject_pointer(server, pointer, XSV_INPUT_MOTION, 0, time);
             return;
         }
     }
@@ -2529,16 +3767,16 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
     struct wlr_pointer_motion_event *event = data;
     wlr_cursor_move(server->cursor, &event->pointer->base, event->delta_x,
                     event->delta_y);
-    handle_cursor_motion(server, server->cursor->x, server->cursor->y,
-                         event->time_msec);
+    handle_cursor_motion(server, event->pointer, server->cursor->x,
+                         server->cursor->y, event->time_msec);
 }
 
 static void server_cursor_motion_absolute(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_motion_absolute);
     struct wlr_pointer_motion_absolute_event *event = data;
     wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
-    handle_cursor_motion(server, server->cursor->x, server->cursor->y,
-                         event->time_msec);
+    handle_cursor_motion(server, event->pointer, server->cursor->x,
+                         server->cursor->y, event->time_msec);
 }
 
 /* Host chrome press: the resize ring starts a host drag, the close control
@@ -2630,6 +3868,31 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         release_native_press(server, event->time_msec, event->button);
         return;
     }
+    struct host_input_source *pointer_source =
+        host_input_source_by_pointer(server, event->pointer);
+    if (server->input_locked) {
+        bool orphaned_release =
+            pointer_source != NULL &&
+            event->state == WL_POINTER_BUTTON_STATE_RELEASED &&
+            input_button_has(pointer_source->buttons_orphaned, event->button);
+        if (pointer_source != NULL) {
+            if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+                input_button_put(pointer_source->buttons_orphaned,
+                                 event->button, true);
+            } else if (orphaned_release) {
+                input_button_put(pointer_source->buttons_orphaned,
+                                 event->button, false);
+            }
+        }
+        host_input_trace_drop(
+            server,
+            event->state == WL_POINTER_BUTTON_STATE_PRESSED
+                ? XSV_X05_KIND_BUTTON_PRESS
+                : XSV_X05_KIND_BUTTON_RELEASE,
+            pointer_source != NULL ? pointer_source->grant_id : 0,
+            event->button, orphaned_release ? "orphaned" : "locked");
+        return;
+    }
     struct node_tag *tag = tag_at(server, server->cursor->x, server->cursor->y);
     int part = 0;
     struct xsv_surface *chrome = chrome_surface_at(server, tag, &part);
@@ -2650,58 +3913,117 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         return;
     }
     uint32_t button = event->button;
-    if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-        /* A fresh press owns the button again. */
-        x_buttons_put(server->x_buttons_orphaned, button, false);
-    } else if (x_buttons_has(server->x_buttons_orphaned, button)) {
-        /* The press reached X before the seat retired; keep the release with
-         * that receiver instead of handing it to the native scene. */
-        x_buttons_put(server->x_buttons_orphaned, button, false);
-        trace_json(server,
-                   "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"none\",\"action\":3,"
-                   "\"x\":%d,\"y\":%d,\"button\":%u",
-                   (int)server->cursor->x, (int)server->cursor->y, event->button);
-        return;
-    }
-    if ((tag != NULL && tag->kind == SURFACE_KIND_X) || server->seat_active) {
-        if (!server->seat_active) {
-            activate_seat(server, server->cursor->x, server->cursor->y);
-            tag = tag_at(server, server->cursor->x, server->cursor->y);
-        }
-        if (tag != NULL && tag->kind == SURFACE_KIND_X) {
-            focus_x_surface(server, tag->owner);
-            /* DESTROY/HIDE produced by the focus requests may still be in the
-             * event queue; drain it before deciding the route. */
-            xsv_pump(server);
-        }
-        if (!server->seat_active) {
-            /* The focus roundtrip retired the X target. */
-            deliver_native_button(server, event);
+    if (server->host_input_enabled) {
+        if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            if (pointer_source != NULL) {
+                input_button_put(pointer_source->buttons_orphaned, button,
+                                 false);
+            }
+        } else if (pointer_source != NULL &&
+                   input_button_has(pointer_source->buttons_orphaned, button)) {
+            input_button_put(pointer_source->buttons_orphaned, button, false);
+            host_input_trace_drop(server, XSV_X05_KIND_BUTTON_RELEASE,
+                                  pointer_source->grant_id, button, "orphaned");
+            trace_json(server,
+                       "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"none\",\"action\":3,"
+                       "\"x\":%d,\"y\":%d,\"button\":%u",
+                       (int)server->cursor->x, (int)server->cursor->y,
+                       event->button);
             return;
         }
-        xsv_status injected = inject_pointer(
-            server, event->state == WL_POINTER_BUTTON_STATE_PRESSED
-                        ? XSV_INPUT_BUTTON_PRESS
-                        : XSV_INPUT_BUTTON_RELEASE,
-            event->button, event->time_msec);
-        if (!server->seat_active) {
-            if (injected == XSV_OK) {
-                /* embed applies the input before the retire, so X already
-                 * received this event; keep it with that receiver. */
-                x_buttons_put(server->x_buttons_orphaned, button,
-                              event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+        if ((tag != NULL && tag->kind == SURFACE_KIND_X) ||
+            server->seat_active) {
+            if (!server->seat_active && !server->input_locked) {
+                activate_seat(server, server->cursor->x, server->cursor->y);
+                tag = tag_at(server, server->cursor->x, server->cursor->y);
+                pointer_source =
+                    host_input_source_by_pointer(server, event->pointer);
+            }
+            if (tag != NULL && tag->kind == SURFACE_KIND_X) {
+                focus_x_surface(server, tag->owner);
+                xsv_pump(server);
+            }
+            if (!server->seat_active) {
+                deliver_native_button(server, event);
                 return;
             }
-            /* The injection was refused and the X target retired: nothing
-             * reached X, so this event belongs to the native scene. */
-            deliver_native_button(server, event);
+            xsv_status injected = host_input_submit_pointer(
+                server, pointer_source,
+                event->state == WL_POINTER_BUTTON_STATE_PRESSED
+                    ? XSV_X05_KIND_BUTTON_PRESS
+                    : XSV_X05_KIND_BUTTON_RELEASE,
+                button, event->time_msec);
+            if (!server->seat_active) {
+                if (injected == XSV_OK) {
+                    if (pointer_source != NULL) {
+                        input_button_put(
+                            pointer_source->buttons_orphaned, button,
+                            event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+                    }
+                    return;
+                }
+                deliver_native_button(server, event);
+                return;
+            }
             return;
         }
-        if (injected == XSV_OK) {
-            x_buttons_put(server->x_buttons_held, button,
-                          event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+    } else {
+        if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+            /* A fresh press owns the button again. */
+            x_buttons_put(server->x_buttons_orphaned, button, false);
+        } else if (x_buttons_has(server->x_buttons_orphaned, button)) {
+            /* The press reached X before the seat retired; keep the release with
+             * that receiver instead of handing it to the native scene. */
+            x_buttons_put(server->x_buttons_orphaned, button, false);
+            trace_json(server,
+                       "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"none\",\"action\":3,"
+                       "\"x\":%d,\"y\":%d,\"button\":%u",
+                       (int)server->cursor->x, (int)server->cursor->y,
+                       event->button);
+            return;
         }
-        return;
+        if ((tag != NULL && tag->kind == SURFACE_KIND_X) ||
+            server->seat_active) {
+            if (!server->seat_active) {
+                activate_seat(server, server->cursor->x, server->cursor->y);
+                tag = tag_at(server, server->cursor->x, server->cursor->y);
+            }
+            if (tag != NULL && tag->kind == SURFACE_KIND_X) {
+                focus_x_surface(server, tag->owner);
+                /* DESTROY/HIDE produced by the focus requests may still be in
+                 * the event queue; drain it before deciding the route. */
+                xsv_pump(server);
+            }
+            if (!server->seat_active) {
+                /* The focus roundtrip retired the X target. */
+                deliver_native_button(server, event);
+                return;
+            }
+            xsv_status injected = inject_pointer(
+                server, event->pointer,
+                event->state == WL_POINTER_BUTTON_STATE_PRESSED
+                            ? XSV_INPUT_BUTTON_PRESS
+                            : XSV_INPUT_BUTTON_RELEASE,
+                event->button, event->time_msec);
+            if (!server->seat_active) {
+                if (injected == XSV_OK) {
+                    /* embed applies the input before the retire, so X already
+                     * received this event; keep it with that receiver. */
+                    x_buttons_put(server->x_buttons_orphaned, button,
+                                  event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+                    return;
+                }
+                /* The injection was refused and the X target retired: nothing
+                 * reached X, so this event belongs to the native scene. */
+                deliver_native_button(server, event);
+                return;
+            }
+            if (injected == XSV_OK) {
+                x_buttons_put(server->x_buttons_held, button,
+                              event->state == WL_POINTER_BUTTON_STATE_PRESSED);
+            }
+            return;
+        }
     }
     if (server->seat->pointer_state.focused_surface == NULL) {
         /* A handoff from the X seat clears the native pointer focus; restore
@@ -2719,6 +4041,43 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 static void server_cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_axis);
     struct wlr_pointer_axis_event *event = data;
+    if (server->input_locked) {
+        host_input_trace_drop(server, XSV_X05_KIND_SCROLL, 0, 0, "locked");
+        return;
+    }
+    if (server->host_input_enabled) {
+        if (server->seat_active) {
+            struct host_input_source *source =
+                host_input_source_by_pointer(server, event->pointer);
+            uint32_t axis = 0;
+            if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+                axis = 2;
+            } else if (event->orientation == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+                axis = 3;
+            }
+            if (axis == 0) {
+                host_input_trace_drop(server, XSV_X05_KIND_SCROLL, 0, 0,
+                                      "unsupported_axis");
+                return;
+            }
+            double ticks =
+                host_input_axis_ticks(event->delta, event->delta_discrete);
+            int64_t delta = host_input_quantize_ticks(ticks);
+            if (delta == 0) {
+                host_input_trace_drop(server, XSV_X05_KIND_SCROLL, 0, axis,
+                                      "zero_delta");
+                return;
+            }
+            (void)host_input_submit_scroll(server, source, axis, delta,
+                                           event->time_msec);
+            return;
+        }
+        wlr_seat_pointer_notify_axis(server->seat, event->time_msec,
+                                     event->orientation, event->delta,
+                                     event->delta_discrete, event->source,
+                                     event->relative_direction);
+        return;
+    }
     if (server->seat_active) {
         return; /* X11 subset has no axis events */
     }
@@ -2768,9 +4127,23 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
     struct tiny_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
     struct server *server = keyboard->server;
     wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
-    if (!server->seat_active) {
+    host_input_sync_xkb_group(server, keyboard);
+    if (!server->seat_active && !server->input_locked) {
         wlr_seat_keyboard_notify_modifiers(server->seat,
                                            &keyboard->wlr_keyboard->modifiers);
+    }
+}
+
+static void keyboard_handle_keymap(struct wl_listener *listener, void *data) {
+    (void)data;
+    struct tiny_keyboard *keyboard =
+        wl_container_of(listener, keyboard, keymap);
+    struct server *server = keyboard->server;
+    if (server->host_input_enabled &&
+        keyboard->wlr_keyboard->keymap != NULL &&
+        keyboard->wlr_keyboard->keymap != server->host_input_last_keymap) {
+        server->host_input_last_keymap = keyboard->wlr_keyboard->keymap;
+        host_input_host_keymap_changed(server, keyboard);
     }
 }
 
@@ -2779,6 +4152,29 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
     struct server *server = keyboard->server;
     struct wlr_keyboard_key_event *event = data;
     uint32_t keycode = event->keycode + 8;
+    bool pressed = event->state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    if (server->host_input_enabled) {
+        if (input_key_has(keyboard->source.keys_orphaned, keycode)) {
+            if (!pressed) {
+                input_key_put(keyboard->source.keys_orphaned, keycode, false);
+            }
+            host_input_trace_drop(
+                server, pressed ? XSV_X05_KIND_KEY_PRESS
+                                : XSV_X05_KIND_KEY_RELEASE,
+                keyboard->source.grant_id, keycode, "orphaned");
+            return;
+        }
+        if (server->input_locked) {
+            if (pressed) {
+                input_key_put(keyboard->source.keys_orphaned, keycode, true);
+            }
+            host_input_trace_drop(
+                server, pressed ? XSV_X05_KIND_KEY_PRESS
+                                : XSV_X05_KIND_KEY_RELEASE,
+                keyboard->source.grant_id, keycode, "locked");
+            return;
+        }
+    }
     const xkb_keysym_t *syms = NULL;
     int nsyms = keyboard->wlr_keyboard->xkb_state != NULL
                     ? xkb_state_key_get_syms(keyboard->wlr_keyboard->xkb_state,
@@ -2786,8 +4182,8 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
                     : 0;
     uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
     bool handled = false;
-    if ((modifiers & WLR_MODIFIER_ALT) != 0 &&
-        event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+    if (!server->input_locked && (modifiers & WLR_MODIFIER_ALT) != 0 &&
+        pressed) {
         for (int i = 0; i < nsyms; i++) {
             if (handle_shortcut(server, syms[i])) {
                 handled = true;
@@ -2795,7 +4191,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
         }
     }
     if (handled) {
-        if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED &&
+        if (pressed &&
             server->consumed_shortcut_key_count <
                 sizeof(server->consumed_shortcut_keys) /
                     sizeof(server->consumed_shortcut_keys[0])) {
@@ -2804,7 +4200,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
         }
         return;
     }
-    if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+    if (!pressed) {
         /* A consumed shortcut chord releases nothing into X11 either. */
         for (size_t i = 0; i < server->consumed_shortcut_key_count; i++) {
             if (server->consumed_shortcut_keys[i] == keycode) {
@@ -2815,8 +4211,15 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
         }
     }
     if (server->seat_active) {
-        inject_key(server, keycode,
-                   event->state == WL_KEYBOARD_KEY_STATE_PRESSED, event->time_msec);
+        if (server->host_input_enabled) {
+            (void)host_input_submit_key(server, &keyboard->source, keycode,
+                                        pressed, event->time_msec);
+        } else {
+            inject_key(server, keycode, pressed, event->time_msec);
+        }
+        return;
+    }
+    if (server->input_locked) {
         return;
     }
     wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
@@ -2825,8 +4228,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
     trace_json(server,
                "\"event\":\"route\",\"kind\":\"key\",\"to\":\"native\","
                "\"keycode\":%u,\"state\":\"%s\"",
-               keycode,
-               event->state == WL_KEYBOARD_KEY_STATE_PRESSED ? "press" : "release");
+               keycode, pressed ? "press" : "release");
 }
 
 static void update_seat_capabilities(struct server *server) {
@@ -2841,8 +4243,14 @@ static void keyboard_handle_destroy(struct wl_listener *listener, void *data) {
     (void)data;
     struct tiny_keyboard *keyboard = wl_container_of(listener, keyboard, destroy);
     struct server *server = keyboard->server;
+    if (server->host_input_enabled &&
+        keyboard->source.grant_id != 0) {
+        (void)host_input_revoke_source(server, &keyboard->source);
+    }
+    host_input_source_destroy(&keyboard->source);
     wl_list_remove(&keyboard->modifiers.link);
     wl_list_remove(&keyboard->key.link);
+    wl_list_remove(&keyboard->keymap.link);
     wl_list_remove(&keyboard->destroy.link);
     wl_list_remove(&keyboard->link);
     free(keyboard);
@@ -2856,14 +4264,23 @@ static void add_keyboard(struct server *server, struct wlr_keyboard *wlr_keyboar
     }
     keyboard->server = server;
     keyboard->wlr_keyboard = wlr_keyboard;
+    keyboard->last_layout_group = wlr_keyboard->modifiers.group;
+    host_input_source_init(&keyboard->source, server, HOST_INPUT_ROLE_KEYBOARD);
     keyboard->modifiers.notify = keyboard_handle_modifiers;
     wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
     keyboard->key.notify = keyboard_handle_key;
     wl_signal_add(&wlr_keyboard->events.key, &keyboard->key);
+    keyboard->keymap.notify = keyboard_handle_keymap;
+    wl_signal_add(&wlr_keyboard->events.keymap, &keyboard->keymap);
     keyboard->destroy.notify = keyboard_handle_destroy;
     wl_signal_add(&wlr_keyboard->base.events.destroy, &keyboard->destroy);
     wlr_seat_set_keyboard(server->seat, wlr_keyboard);
     wl_list_insert(&server->keyboards, &keyboard->link);
+    if (server->host_input_enabled && wlr_keyboard->keymap != NULL &&
+        wlr_keyboard->keymap != server->host_input_last_keymap) {
+        server->host_input_last_keymap = wlr_keyboard->keymap;
+        host_input_host_keymap_changed(server, keyboard);
+    }
     update_seat_capabilities(server);
     /* A keyboard that appears after a native surface was focused must enter
      * that surface, unless X currently owns the seat. */
@@ -2895,7 +4312,9 @@ static void handle_new_virtual_keyboard(struct wl_listener *listener, void *data
 static void handle_new_virtual_pointer(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, new_virtual_pointer);
     struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
-    wlr_cursor_attach_input_device(server->cursor, &event->new_pointer->pointer.base);
+    wlr_cursor_attach_input_device(server->cursor,
+                                   &event->new_pointer->pointer.base);
+    add_pointer_source(server, &event->new_pointer->pointer);
 }
 
 static void server_new_input(struct wl_listener *listener, void *data) {
@@ -2907,6 +4326,11 @@ static void server_new_input(struct wl_listener *listener, void *data) {
         break;
     case WLR_INPUT_DEVICE_POINTER:
         wlr_cursor_attach_input_device(server->cursor, device);
+        add_pointer_source(server, wlr_pointer_from_input_device(device));
+        break;
+    case WLR_INPUT_DEVICE_TOUCH:
+        wlr_cursor_attach_input_device(server->cursor, device);
+        add_touch_source(server, wlr_touch_from_input_device(device));
         break;
     default:
         break;
@@ -3383,7 +4807,8 @@ static bool parse_extensions(const char *list, uint32_t *mask) {
 #define PROFILE_RANDR_LOGICAL_BIT (UINT64_C(1) << 7)
 #define HOST_PROFILE_MASK                                                    \
     (UINT64_C(1) << 0 /* core_modern */ | PROFILE_XWM_BIT |                  \
-     UINT64_C(1) << 2 /* render_argb */ | PROFILE_RANDR_LOGICAL_BIT |         \
+     UINT64_C(1) << 2 /* render_argb */ | HOST_INPUT_PROFILE_BIT |              \
+     PROFILE_RANDR_LOGICAL_BIT |                                              \
      UINT64_C(1) << 8 /* shm_fd */)
 
 static bool profile_bit(const char *name, uint64_t *bit) {
@@ -3440,7 +4865,7 @@ static bool parse_profiles(const char *list, uint64_t *mask) {
             fprintf(stderr,
                     "profile '%s' is not hosted by this example "
                     "(supported: core_modern, xwm_icccm_ewmh, render_argb, "
-                    "randr_logical, shm_fd)\n",
+                    "xi2_modern, randr_logical, shm_fd)\n",
                     cursor);
             return false;
         }
@@ -3534,6 +4959,11 @@ static bool create_xsv_v2(struct server *server, const char *cookie_hex,
     config.max_buffer_bytes = 64u * 1024u * 1024u;
     xsv_status_v2 status = xsv_create_v2(&config, &server->xsv);
     if (status != XSV_V2_OK) {
+        if (server->host_input_enabled) {
+            trace_json(server,
+                       "\"event\":\"host_input_capability\","
+                       "\"status\":\"UNSUPPORTED\",\"reason\":\"create\"");
+        }
         fprintf(stderr, "xsv_create_v2 failed: %s\n", status_name_v2(status));
         return false;
     }
@@ -3830,6 +5260,156 @@ static void host_control_command(struct server *server, char *line) {
                    server->display_target_height);
         return;
     }
+    if (strcmp(command, "input-status") == 0) {
+        char *tag = strtok(NULL, " \t");
+        struct host_input_source *pointer =
+            host_input_source_first(server, HOST_INPUT_ROLE_POINTER);
+        struct host_input_source *keyboard =
+            host_input_source_first(server, HOST_INPUT_ROLE_KEYBOARD);
+        struct host_input_source *touch =
+            host_input_source_first(server, HOST_INPUT_ROLE_TOUCH);
+        char pointers[256] = "";
+        size_t used = 0;
+        struct host_input_source *candidate;
+        wl_list_for_each(candidate, &server->input_sources, link) {
+            if (candidate->role != HOST_INPUT_ROLE_POINTER) {
+                continue;
+            }
+            int written = snprintf(pointers + used, sizeof(pointers) - used,
+                                   "%s%u", used == 0 ? "" : ",",
+                                   candidate->grant_id);
+            if (written < 0 || (size_t)written >= sizeof(pointers) - used) {
+                break;
+            }
+            used += (size_t)written;
+        }
+        trace_json(server,
+                   "\"event\":\"input_status\",\"enabled\":%s,"
+                   "\"seat_active\":%s,\"locked\":%s,"
+                   "\"keymap_revision\":%llu,\"pointer\":%u,"
+                   "\"pointers\":[%s],\"tag\":\"%s\","
+                   "\"keyboard\":%u,\"touch\":%u,\"next_grant\":%u",
+                   server->host_input_enabled ? "true" : "false",
+                   server->seat_active ? "true" : "false",
+                   server->input_locked ? "true" : "false",
+                   (unsigned long long)server->host_input_keymap_revision,
+                   pointer != NULL ? pointer->grant_id : 0, pointers,
+                   tag != NULL ? tag : "",
+                   keyboard != NULL ? keyboard->grant_id : 0,
+                   touch != NULL ? touch->grant_id : 0,
+                   server->host_input_next_grant_id);
+        return;
+    }
+    if (strcmp(command, "input-reload-keymap") == 0) {
+        xsv_status status = host_input_reload_keymap(server);
+        trace_json(server,
+                   "\"event\":\"host_control\","
+                   "\"command\":\"input-reload-keymap\",\"status\":\"%s\"",
+                   status_name(status));
+        return;
+    }
+    if (strcmp(command, "input-set-group") == 0) {
+        char *group_text = strtok(NULL, " \t");
+        char *mode = strtok(NULL, " \t");
+        uint32_t group = 0;
+        bool latch = false;
+        xsv_status status = XSV_INVALID;
+        if (group_text != NULL &&
+            sscanf(group_text, "%u", &group) == 1 && group < 4) {
+            latch = mode != NULL && strcmp(mode, "latch") == 0;
+            status = host_input_set_group(server, group, latch, now_ms());
+        }
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"input-set-group\","
+                   "\"status\":\"%s\"",
+                   status_name(status));
+        return;
+    }
+    if (strcmp(command, "input-grant") == 0) {
+        xsv_status status = host_input_grant_devices(server);
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"input-grant\","
+                   "\"status\":\"%s\"",
+                   status_name(status));
+        return;
+    }
+    if (strcmp(command, "input-regrant") == 0 ||
+        strcmp(command, "input-revoke") == 0) {
+        bool revoke = strcmp(command, "input-revoke") == 0;
+        char *role = strtok(NULL, " \t");
+        char *selector = strtok(NULL, " \t");
+        enum host_input_role parsed = HOST_INPUT_ROLE_POINTER;
+        bool valid_role = true;
+        if (role != NULL && strcmp(role, "pointer") == 0) {
+            parsed = HOST_INPUT_ROLE_POINTER;
+        } else if (role != NULL && strcmp(role, "keyboard") == 0) {
+            parsed = HOST_INPUT_ROLE_KEYBOARD;
+        } else if (role != NULL && strcmp(role, "touch") == 0) {
+            parsed = HOST_INPUT_ROLE_TOUCH;
+        } else {
+            valid_role = false;
+        }
+        struct host_input_source *source = NULL;
+        if (valid_role) {
+            unsigned long wanted = 0;
+            bool has_selector = selector != NULL &&
+                                sscanf(selector, "%lu", &wanted) == 1;
+            size_t ordinal = 0;
+            struct host_input_source *candidate;
+            wl_list_for_each(candidate, &server->input_sources, link) {
+                if (candidate->role != parsed) {
+                    continue;
+                }
+                if (!has_selector) {
+                    source = candidate;
+                    break;
+                }
+                if (revoke ? candidate->grant_id == wanted : ++ordinal == wanted) {
+                    source = candidate;
+                    break;
+                }
+            }
+        }
+        xsv_status status = XSV_INVALID;
+        if (!server->host_input_enabled) {
+            status = XSV_INVALID;
+        } else if (source == NULL) {
+            status = XSV_NOT_FOUND;
+        } else {
+            status = revoke ? host_input_revoke_source(server, source)
+                            : host_input_grant_source(server, source);
+        }
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"%s\","
+                   "\"status\":\"%s\"",
+                   command, status_name(status));
+        return;
+    }
+    if (strcmp(command, "lock") == 0 || strcmp(command, "unlock") == 0 ||
+        strcmp(command, "seat-switch") == 0) {
+        xsv_status status = XSV_OK;
+        if (!server->host_input_enabled) {
+            status = XSV_INVALID;
+        } else if (strcmp(command, "lock") == 0) {
+            server->input_locked = true;
+            deactivate_seat(server);
+            trace_json(server, "\"event\":\"phase\",\"name\":\"lock\"");
+        } else if (strcmp(command, "unlock") == 0) {
+            server->input_locked = false;
+            activate_seat(server, server->cursor->x, server->cursor->y);
+            trace_json(server, "\"event\":\"phase\",\"name\":\"unlock\"");
+        } else {
+            server->input_locked = false;
+            deactivate_seat(server);
+            activate_seat(server, server->cursor->x, server->cursor->y);
+            trace_json(server, "\"event\":\"phase\",\"name\":\"seat-switch\"");
+        }
+        trace_json(server,
+                   "\"event\":\"host_control\",\"command\":\"%s\","
+                   "\"status\":\"%s\"",
+                   command, status_name(status));
+        return;
+    }
     if (!host_control_is_submit(command)) {
         trace_json(server,
                    "\"event\":\"host_control\",\"command\":\"%s\","
@@ -3939,7 +5519,7 @@ static void usage(const char *program) {
             "                            xi2, xtest)\n"
             "  --profiles LIST          select ABI v2 profiles instead of v1:\n"
             "                           core_modern, xwm_icccm_ewmh, render_argb,\n"
-            "                           randr_logical, shm_fd\n"
+            "                           xi2_modern, randr_logical, shm_fd\n"
             "  --control-fifo PATH      host display control FIFO (randr_logical)\n"
             "  --max-pending-events N   ABI v2 event queue capacity (default 128)\n"
             "  --max-windows N          ABI v2 window quota (default 64)\n"
@@ -3948,6 +5528,7 @@ static void usage(const char *program) {
             "  --trace PATH             write JSON-lines transitions\n"
             "  --present-delay-ms N     hold presented X frames for N ms\n"
             "  --host-pump-delay-ms N   UAT: pause host X11 pump for N ms\n"
+            "  --test-input             expose the UAT virtual input protocols\n"
             "  --native-x N --native-y N  native toplevel placement\n",
             program, DEFAULT_WIDTH, DEFAULT_HEIGHT);
 }
@@ -3989,6 +5570,7 @@ int main(int argc, char *argv[]) {
         {"x11-above-native", no_argument, NULL, 'A'},
         {"present-delay-ms", required_argument, NULL, 'd'},
         {"host-pump-delay-ms", required_argument, NULL, 'H'},
+        {"test-input", no_argument, NULL, 'T'},
         {"native-x", required_argument, NULL, 'X'},
         {"native-y", required_argument, NULL, 'Y'},
         {"help", no_argument, NULL, '?'},
@@ -4037,6 +5619,7 @@ int main(int argc, char *argv[]) {
         case 'C': capture_dir = optarg; break;
         case 'd': server.presentation_delay_ms = atoi(optarg); break;
         case 'H': server.host_pump_delay_ms = atoi(optarg); break;
+        case 'T': server.test_input = true; break;
         case 'X': server.native_x = atoi(optarg); break;
         case 'Y': server.native_y = atoi(optarg); break;
         default: usage(argv[0]); return 2;
@@ -4050,6 +5633,10 @@ int main(int argc, char *argv[]) {
     server.enabled_profiles = profiles;
     server.logical_display =
         server.abi_v2 && (profiles & PROFILE_RANDR_LOGICAL_BIT) != 0;
+    server.host_input_enabled =
+        server.abi_v2 && (profiles & HOST_INPUT_PROFILE_BIT) != 0;
+    server.host_input_next_grant_id = 4;
+    server.host_input_next_touch_id = 1;
     if (server.x_socket[0] == '\0') {
         usage(argv[0]);
         return 2;
@@ -4063,6 +5650,20 @@ int main(int argc, char *argv[]) {
     }
     if (capture_dir != NULL) {
         snprintf(server.capture_dir, sizeof(server.capture_dir), "%s", capture_dir);
+    }
+    if (server.host_input_enabled) {
+        if (!host_input_resolve(&server.input_api)) {
+            trace_json(&server,
+                       "\"event\":\"host_input_capability\","
+                       "\"status\":\"UNSUPPORTED\",\"reason\":\"symbol\"");
+            fprintf(stderr,
+                    "modern input unsupported: libxserver lacks the host "
+                    "input symbols for xi2_modern\n");
+            return 1;
+        }
+        trace_json(&server,
+                   "\"event\":\"host_input_capability\",\"status\":\"OK\","
+                   "\"reason\":\"symbol\"");
     }
 
     server.wl_display = wl_display_create();
@@ -4120,8 +5721,22 @@ int main(int argc, char *argv[]) {
     wl_signal_add(&server.cursor->events.axis, &server.cursor_axis);
     server.cursor_frame.notify = server_cursor_frame;
     wl_signal_add(&server.cursor->events.frame, &server.cursor_frame);
+    server.cursor_touch_down.notify = server_cursor_touch_down;
+    wl_signal_add(&server.cursor->events.touch_down, &server.cursor_touch_down);
+    server.cursor_touch_motion.notify = server_cursor_touch_motion;
+    wl_signal_add(&server.cursor->events.touch_motion,
+                  &server.cursor_touch_motion);
+    server.cursor_touch_up.notify = server_cursor_touch_up;
+    wl_signal_add(&server.cursor->events.touch_up, &server.cursor_touch_up);
+    server.cursor_touch_cancel.notify = server_cursor_touch_cancel;
+    wl_signal_add(&server.cursor->events.touch_cancel,
+                  &server.cursor_touch_cancel);
+    server.cursor_touch_frame.notify = server_cursor_touch_frame;
+    wl_signal_add(&server.cursor->events.touch_frame,
+                  &server.cursor_touch_frame);
 
     wl_list_init(&server.keyboards);
+    wl_list_init(&server.input_sources);
     server.seat = wlr_seat_create(server.wl_display, "seat0");
     server.new_input.notify = server_new_input;
     wl_signal_add(&server.backend->events.new_input, &server.new_input);
@@ -4134,16 +5749,24 @@ int main(int argc, char *argv[]) {
     /* Real input devices come from the backend.  The virtual input protocols
      * let a headless UAT driver feed the same seat path with deterministic
      * events (the compositor's input handlers are identical for both). */
-    struct wlr_virtual_keyboard_manager_v1 *virtual_keyboards =
-        wlr_virtual_keyboard_manager_v1_create(server.wl_display);
-    server.new_virtual_keyboard.notify = handle_new_virtual_keyboard;
-    wl_signal_add(&virtual_keyboards->events.new_virtual_keyboard,
-                  &server.new_virtual_keyboard);
-    struct wlr_virtual_pointer_manager_v1 *virtual_pointers =
-        wlr_virtual_pointer_manager_v1_create(server.wl_display);
-    server.new_virtual_pointer.notify = handle_new_virtual_pointer;
-    wl_signal_add(&virtual_pointers->events.new_virtual_pointer,
-                  &server.new_virtual_pointer);
+    if (server.test_input) {
+        struct wlr_virtual_keyboard_manager_v1 *virtual_keyboards =
+            wlr_virtual_keyboard_manager_v1_create(server.wl_display);
+        server.new_virtual_keyboard.notify = handle_new_virtual_keyboard;
+        wl_signal_add(&virtual_keyboards->events.new_virtual_keyboard,
+                      &server.new_virtual_keyboard);
+        struct wlr_virtual_pointer_manager_v1 *virtual_pointers =
+            wlr_virtual_pointer_manager_v1_create(server.wl_display);
+        server.new_virtual_pointer.notify = handle_new_virtual_pointer;
+        wl_signal_add(&virtual_pointers->events.new_virtual_pointer,
+                      &server.new_virtual_pointer);
+        if (server.host_input_enabled &&
+            wl_global_create(server.wl_display, &xsv_virtual_touch_v1_interface,
+                             1, &server, virtual_touch_bind) == NULL) {
+            fprintf(stderr, "cannot create virtual touch global\n");
+            return 1;
+        }
+    }
 
     if (server.abi_v2) {
         if (!create_xsv_v2(&server, cookie_hex, profiles)) {
@@ -4151,6 +5774,20 @@ int main(int argc, char *argv[]) {
         }
     } else if (!create_xsv(&server, cookie_hex, extensions)) {
         return 1;
+    }
+    if (server.host_input_enabled) {
+        xsv_x05_keymap_v2 fixture;
+        host_input_build_fixture_keymap(&fixture, 1);
+        if (host_input_install_keymap(&server, &fixture) != XSV_OK) {
+            fprintf(stderr, "host input keymap installation failed\n");
+            xsv_stop(server.xsv);
+            xsv_destroy(server.xsv);
+            return 1;
+        }
+        trace_json(&server,
+                   "\"event\":\"host_input_capability\",\"status\":\"OK\","
+                   "\"profile_bit\":6,\"keymap_revision\":%llu",
+                   (unsigned long long)server.host_input_keymap_revision);
     }
     if (!host_display_initialize(&server)) {
         xsv_stop(server.xsv);
@@ -4352,13 +5989,22 @@ int main(int argc, char *argv[]) {
     }
     wl_display_destroy_clients(server.wl_display);
     wl_list_remove(&server.new_xdg_toplevel.link);
-    wl_list_remove(&server.new_virtual_keyboard.link);
-    wl_list_remove(&server.new_virtual_pointer.link);
+    if (server.new_virtual_keyboard.link.prev != NULL) {
+        wl_list_remove(&server.new_virtual_keyboard.link);
+    }
+    if (server.new_virtual_pointer.link.prev != NULL) {
+        wl_list_remove(&server.new_virtual_pointer.link);
+    }
     wl_list_remove(&server.cursor_motion.link);
     wl_list_remove(&server.cursor_motion_absolute.link);
     wl_list_remove(&server.cursor_button.link);
     wl_list_remove(&server.cursor_axis.link);
     wl_list_remove(&server.cursor_frame.link);
+    wl_list_remove(&server.cursor_touch_down.link);
+    wl_list_remove(&server.cursor_touch_motion.link);
+    wl_list_remove(&server.cursor_touch_up.link);
+    wl_list_remove(&server.cursor_touch_cancel.link);
+    wl_list_remove(&server.cursor_touch_frame.link);
     wl_list_remove(&server.new_input.link);
     wl_list_remove(&server.request_cursor.link);
     wl_list_remove(&server.pointer_focus_change.link);

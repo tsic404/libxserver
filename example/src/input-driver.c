@@ -26,6 +26,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "xsv-virtual-touch-v1-client-protocol.h"
 
 struct driver {
     struct wl_display *display;
@@ -34,9 +35,13 @@ struct driver {
     struct zwp_virtual_keyboard_manager_v1 *keyboard_manager;
     struct zwp_virtual_keyboard_v1 *keyboard;
     struct zwlr_virtual_pointer_manager_v1 *pointer_manager;
-    struct zwlr_virtual_pointer_v1 *pointer;
+    struct zwlr_virtual_pointer_v1 *pointers[4];
+    size_t pointer_count;
+    size_t active_pointer;
+    struct xsv_virtual_touch_v1 *touch;
     FILE *log;
     uint32_t depressed_modifiers;
+    uint32_t group;
     int extent_width;
     int extent_height;
 };
@@ -60,13 +65,116 @@ static void log_event(struct driver *driver, const char *format, ...) {
     fflush(driver->log);
 }
 
-static int create_keymap_fd(size_t *size_out) {
+static const char *keymap_text(const char *variant) {
+    if (strcmp(variant, "deep") == 0) {
+        return
+            "xkb_keymap {\n"
+            " xkb_keycodes { <ESC> = 9; <AC01> = 38; <LFSH> = 50;"
+            " <LALT> = 64; <CAPS> = 66; <FK01> = 67; };\n"
+            " xkb_types { include \"complete\" };\n"
+            " xkb_compat { include \"complete\" };\n"
+            " xkb_symbols {\n"
+            "  name[Group1]=\"English (US)\";\n"
+            "  name[Group2]=\"Second\";\n"
+            "  key <AC01> { type[Group1]=\"FOUR_LEVEL\", type[Group2]=\"ONE_LEVEL\","
+            " [ a, A, b, B ], [ q ] };\n"
+            "  key <LFSH> { [ Shift_L ] };\n"
+            "  key <CAPS> { [ ISO_Next_Group ] };\n"
+            "  key <LALT> { [ Alt_L ] };\n"
+            "  key <FK01> { [ F1 ] };\n"
+            "  key <ESC> { [ Escape ] };\n"
+            " };\n"
+            "};\n";
+    }
+    if (strcmp(variant, "multi") == 0) {
+        return
+            "xkb_keymap {\n"
+            " xkb_keycodes { <ESC> = 9; <AC01> = 38; <LFSH> = 50;"
+            " <LALT> = 64; <CAPS> = 66; <FK01> = 67; };\n"
+            " xkb_types { include \"complete\" };\n"
+            " xkb_compat { include \"complete\" };\n"
+            " xkb_symbols {\n"
+            "  name[Group1]=\"English (US)\";\n"
+            "  name[Group2]=\"Second\";\n"
+            "  key <AC01> { type[Group1]=\"TWO_LEVEL\", type[Group2]=\"ONE_LEVEL\","
+            " [ { a, b }, A ], [ q ] };\n"
+            "  key <LFSH> { [ Shift_L ] };\n"
+            "  key <CAPS> { [ ISO_Next_Group ] };\n"
+            "  key <LALT> { [ Alt_L ] };\n"
+            "  key <FK01> { [ F1 ] };\n"
+            "  key <ESC> { [ Escape ] };\n"
+            " };\n"
+            "};\n";
+    }
+    if (strcmp(variant, "three") == 0) {
+        return
+            "xkb_keymap {\n"
+            " xkb_keycodes { <ESC> = 9; <AC01> = 38; <LFSH> = 50;"
+            " <LALT> = 64; <CAPS> = 66; <FK01> = 67; };\n"
+            " xkb_types { include \"complete\" };\n"
+            " xkb_compat { include \"complete\" };\n"
+            " xkb_symbols {\n"
+            "  name[Group1]=\"English (US)\";\n"
+            "  name[Group2]=\"Second\";\n"
+            "  name[Group3]=\"Third\";\n"
+            "  key <AC01> { type[Group1]=\"ALPHABETIC\", type[Group2]=\"ONE_LEVEL\","
+            " type[Group3]=\"ONE_LEVEL\", [ a, A ], [ q ], [ w ] };\n"
+            "  key <LFSH> { [ Shift_L ] };\n"
+            "  key <CAPS> { [ ISO_Next_Group ] };\n"
+            "  key <LALT> { [ Alt_L ] };\n"
+            "  key <FK01> { [ F1 ] };\n"
+            "  key <ESC> { [ Escape ] };\n"
+            " };\n"
+            "};\n";
+    }
+    if (strcmp(variant, "long") == 0) {
+        return
+            "xkb_keymap {\n"
+            " xkb_keycodes { <ESC> = 9; <AC01> = 38; <LFSH> = 50;"
+            " <LALT> = 64; <CAPS> = 66; <FK01> = 67; };\n"
+            " xkb_types { include \"complete\" };\n"
+            " xkb_compat { include \"complete\" };\n"
+            " xkb_symbols {\n"
+            "  name[Group1]=\"English (United States of America)\";\n"
+            "  name[Group2]=\"Second\";\n"
+            "  key <AC01> { type[Group1]=\"ALPHABETIC\", type[Group2]=\"ONE_LEVEL\","
+            " [ a, A ], [ q ] };\n"
+            "  key <LFSH> { [ Shift_L ] };\n"
+            "  key <CAPS> { [ ISO_Next_Group ] };\n"
+            "  key <LALT> { [ Alt_L ] };\n"
+            "  key <FK01> { [ F1 ] };\n"
+            "  key <ESC> { [ Escape ] };\n"
+            " };\n"
+            "};\n";
+    }
+    return
+        "xkb_keymap {\n"
+        " xkb_keycodes { <ESC> = 9; <AC01> = 38; <LFSH> = 50;"
+        " <LALT> = 64; <CAPS> = 66; <FK01> = 67; };\n"
+        " xkb_types { include \"complete\" };\n"
+        " xkb_compat { include \"complete\" };\n"
+        " xkb_symbols {\n"
+        "  name[Group1]=\"English (US)\";\n"
+        "  name[Group2]=\"Second\";\n"
+        "  key <AC01> { type[Group1]=\"ALPHABETIC\", type[Group2]=\"ONE_LEVEL\","
+        " [ a, A ], [ q ] };\n"
+        "  key <LFSH> { [ Shift_L ] };\n"
+        "  key <CAPS> { [ ISO_Next_Group ] };\n"
+        "  key <LALT> { [ Alt_L ] };\n"
+        "  key <FK01> { [ F1 ] };\n"
+        "  key <ESC> { [ Escape ] };\n"
+        " };\n"
+        "};\n";
+}
+
+static int create_keymap_fd(const char *variant, size_t *size_out) {
     struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (context == NULL) {
         return -1;
     }
-    struct xkb_keymap *keymap =
-        xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    struct xkb_keymap *keymap = xkb_keymap_new_from_string(
+        context, keymap_text(variant), XKB_KEYMAP_FORMAT_TEXT_V1,
+        XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (keymap == NULL) {
         xkb_context_unref(context);
         return -1;
@@ -96,6 +204,20 @@ static int create_keymap_fd(size_t *size_out) {
     return fd;
 }
 
+static void send_keymap(struct driver *driver, const char *variant) {
+    size_t keymap_size = 0;
+    int keymap_fd = create_keymap_fd(variant, &keymap_size);
+    if (keymap_fd < 0) {
+        fprintf(stderr, "input-driver: keymap %s failed\n", variant);
+        return;
+    }
+    zwp_virtual_keyboard_v1_keymap(driver->keyboard,
+                                   WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
+                                   keymap_fd, (uint32_t)keymap_size);
+    close(keymap_fd);
+    log_event(driver, "\"event\":\"keymap\",\"variant\":\"%s\"", variant);
+}
+
 static void registry_global(void *data, struct wl_registry *registry, uint32_t name,
                             const char *interface, uint32_t version) {
     (void)version;
@@ -108,6 +230,9 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     } else if (strcmp(interface, zwlr_virtual_pointer_manager_v1_interface.name) == 0) {
         driver->pointer_manager = wl_registry_bind(
             registry, name, &zwlr_virtual_pointer_manager_v1_interface, 2);
+    } else if (strcmp(interface, xsv_virtual_touch_v1_interface.name) == 0) {
+        driver->touch =
+            wl_registry_bind(registry, name, &xsv_virtual_touch_v1_interface, 1);
     }
 }
 
@@ -192,23 +317,138 @@ static bool run_script(struct driver *driver, const char *script_path) {
         if (strcmp(command, "motion") == 0) {
             int x = atoi(strtok(NULL, " \t\r\n"));
             int y = atoi(strtok(NULL, " \t\r\n"));
+            struct zwlr_virtual_pointer_v1 *pointer =
+                driver->pointers[driver->active_pointer];
             zwlr_virtual_pointer_v1_motion_absolute(
-                driver->pointer, key_to_time(), (uint32_t)x, (uint32_t)y,
+                pointer, key_to_time(), (uint32_t)x, (uint32_t)y,
                 (uint32_t)driver->extent_width, (uint32_t)driver->extent_height);
-            zwlr_virtual_pointer_v1_frame(driver->pointer);
-            log_event(driver, "\"event\":\"motion\",\"x\":%d,\"y\":%d", x, y);
+            zwlr_virtual_pointer_v1_frame(pointer);
+            log_event(driver,
+                      "\"event\":\"motion\",\"x\":%d,\"y\":%d,\"pointer\":%zu",
+                      x, y, driver->active_pointer);
         } else if (strcmp(command, "button") == 0) {
             int button = atoi(strtok(NULL, " \t\r\n"));
             char *state = strtok(NULL, " \t\r\n");
             uint32_t value = (state != NULL && strcmp(state, "release") == 0)
                                  ? WL_POINTER_BUTTON_STATE_RELEASED
                                  : WL_POINTER_BUTTON_STATE_PRESSED;
-            zwlr_virtual_pointer_v1_button(driver->pointer, key_to_time(),
+            struct zwlr_virtual_pointer_v1 *pointer =
+                driver->pointers[driver->active_pointer];
+            zwlr_virtual_pointer_v1_button(pointer, key_to_time(),
                                            (uint32_t)button, value);
-            zwlr_virtual_pointer_v1_frame(driver->pointer);
-            log_event(driver, "\"event\":\"button\",\"button\":%d,\"state\":\"%s\"",
-                      button, value == WL_POINTER_BUTTON_STATE_PRESSED ? "press"
-                                                                       : "release");
+            zwlr_virtual_pointer_v1_frame(pointer);
+            log_event(driver,
+                      "\"event\":\"button\",\"button\":%d,\"state\":\"%s\","
+                      "\"pointer\":%zu",
+                      button,
+                      value == WL_POINTER_BUTTON_STATE_PRESSED ? "press"
+                                                               : "release",
+                      driver->active_pointer);
+        } else if (strcmp(command, "pointer") == 0) {
+            char *action = strtok(NULL, " \t\r\n");
+            if (action == NULL) {
+                fprintf(stderr, "input-driver: pointer needs ACTION\n");
+            } else if (strcmp(action, "select") == 0) {
+                char *index_text = strtok(NULL, " \t\r\n");
+                size_t index = index_text != NULL
+                                   ? (size_t)strtoul(index_text, NULL, 10)
+                                   : 0;
+                if (index < driver->pointer_count) {
+                    driver->active_pointer = index;
+                    log_event(driver,
+                              "\"event\":\"pointer_select\",\"pointer\":%zu",
+                              index);
+                } else {
+                    log_event(driver,
+                              "\"event\":\"input_error\","
+                              "\"command\":\"pointer\",\"reason\":\"range\"");
+                }
+            } else if (strcmp(action, "create") == 0) {
+                if (driver->pointer_count <
+                    sizeof(driver->pointers) / sizeof(driver->pointers[0])) {
+                    driver->pointers[driver->pointer_count] =
+                        zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
+                            driver->pointer_manager, driver->seat);
+                    driver->pointer_count++;
+                    wl_display_roundtrip(driver->display);
+                    log_event(driver,
+                              "\"event\":\"pointer_created\",\"count\":%zu",
+                              driver->pointer_count);
+                } else {
+                    log_event(driver,
+                              "\"event\":\"input_error\","
+                              "\"command\":\"pointer\",\"reason\":\"limit\"");
+                }
+            } else {
+                fprintf(stderr, "input-driver: unknown pointer action %s\n",
+                        action);
+            }
+        } else if (strcmp(command, "axis") == 0) {
+            char *axis_text = strtok(NULL, " \t\r\n");
+            char *value_text = strtok(NULL, " \t\r\n");
+            if (axis_text == NULL || value_text == NULL) {
+                fprintf(stderr, "input-driver: axis needs AXIS VALUE\n");
+            } else {
+                uint32_t axis = strcmp(axis_text, "horizontal") == 0
+                                    ? WL_POINTER_AXIS_HORIZONTAL_SCROLL
+                                    : WL_POINTER_AXIS_VERTICAL_SCROLL;
+                double value = strtod(value_text, NULL);
+                wl_fixed_t fixed = wl_fixed_from_double(value);
+                struct zwlr_virtual_pointer_v1 *pointer =
+                    driver->pointers[driver->active_pointer];
+                zwlr_virtual_pointer_v1_axis(pointer, key_to_time(),
+                                             axis, fixed);
+                zwlr_virtual_pointer_v1_frame(pointer);
+                log_event(driver,
+                          "\"event\":\"axis\",\"axis\":\"%s\","
+                          "\"value\":%.17g,\"fixed\":%d,\"discrete\":0",
+                          axis_text, value, (int)fixed);
+            }
+        } else if (strcmp(command, "wheel") == 0) {
+            char *axis_text = strtok(NULL, " \t\r\n");
+            char *value_text = strtok(NULL, " \t\r\n");
+            char *discrete_text = strtok(NULL, " \t\r\n");
+            if (axis_text == NULL || value_text == NULL ||
+                discrete_text == NULL) {
+                fprintf(stderr, "input-driver: wheel needs AXIS VALUE DISCRETE\n");
+            } else {
+                uint32_t axis = strcmp(axis_text, "horizontal") == 0
+                                    ? WL_POINTER_AXIS_HORIZONTAL_SCROLL
+                                    : WL_POINTER_AXIS_VERTICAL_SCROLL;
+                double value = strtod(value_text, NULL);
+                int32_t discrete = atoi(discrete_text);
+                wl_fixed_t fixed = wl_fixed_from_double(value);
+                struct zwlr_virtual_pointer_v1 *pointer =
+                    driver->pointers[driver->active_pointer];
+                zwlr_virtual_pointer_v1_axis(pointer, key_to_time(),
+                                             axis, fixed);
+                /* The protocol carries wheel steps; wlroots expands each
+                 * step to WLR_POINTER_AXIS_DISCRETE_STEP (120) internally. */
+                zwlr_virtual_pointer_v1_axis_discrete(pointer,
+                                                      key_to_time(), axis,
+                                                      fixed, discrete / 120);
+                zwlr_virtual_pointer_v1_frame(pointer);
+                log_event(driver,
+                          "\"event\":\"wheel\",\"axis\":\"%s\","
+                          "\"value\":%.17g,\"discrete\":%d",
+                          axis_text, value, discrete);
+            }
+        } else if (strcmp(command, "group") == 0) {
+            int group = atoi(strtok(NULL, " \t\r\n"));
+            driver->group = (uint32_t)(group & 3);
+            zwp_virtual_keyboard_v1_modifiers(driver->keyboard,
+                                              driver->depressed_modifiers, 0,
+                                              0, driver->group);
+            log_event(driver,
+                      "\"event\":\"keyboard_group\",\"group\":%u",
+                      driver->group);
+        } else if (strcmp(command, "keymap") == 0) {
+            char *variant = strtok(NULL, " \t\r\n");
+            if (variant == NULL) {
+                fprintf(stderr, "input-driver: keymap needs VARIANT\n");
+            } else {
+                send_keymap(driver, variant);
+            }
         } else if (strcmp(command, "key") == 0) {
             int code = atoi(strtok(NULL, " \t\r\n"));
             char *state = strtok(NULL, " \t\r\n");
@@ -227,11 +467,63 @@ static bool run_script(struct driver *driver, const char *script_path) {
                     driver->depressed_modifiers &= ~bit;
                 }
                 zwp_virtual_keyboard_v1_modifiers(driver->keyboard,
-                                                  driver->depressed_modifiers, 0, 0, 0);
+                                                  driver->depressed_modifiers, 0,
+                                                  0, driver->group);
             }
             log_event(driver, "\"event\":\"key\",\"keycode\":%d,\"state\":\"%s\"",
                       code, value == WL_KEYBOARD_KEY_STATE_PRESSED ? "press"
                                                                   : "release");
+        } else if (strcmp(command, "touch") == 0) {
+            char *action = strtok(NULL, " \t\r\n");
+            char *id_text = strtok(NULL, " \t\r\n");
+            if (driver->touch == NULL) {
+                log_event(driver,
+                          "\"event\":\"input_error\",\"command\":\"touch\","
+                          "\"reason\":\"unavailable\"");
+            } else if (action == NULL || id_text == NULL) {
+                fprintf(stderr, "input-driver: touch needs ACTION ID [X Y]\n");
+            } else {
+                int32_t id = (int32_t)atoi(id_text);
+                if (strcmp(action, "down") == 0 ||
+                    strcmp(action, "motion") == 0) {
+                    char *x_text = strtok(NULL, " \t\r\n");
+                    char *y_text = strtok(NULL, " \t\r\n");
+                    if (x_text == NULL || y_text == NULL) {
+                        fprintf(stderr,
+                                "input-driver: touch %s needs ID X Y\n",
+                                action);
+                    } else {
+                        int x = atoi(x_text);
+                        int y = atoi(y_text);
+                        double nx = (double)x / (double)driver->extent_width;
+                        double ny = (double)y / (double)driver->extent_height;
+                        if (strcmp(action, "down") == 0) {
+                            xsv_virtual_touch_v1_down(
+                                driver->touch, id, wl_fixed_from_double(nx),
+                                wl_fixed_from_double(ny));
+                        } else {
+                            xsv_virtual_touch_v1_motion(
+                                driver->touch, id, wl_fixed_from_double(nx),
+                                wl_fixed_from_double(ny));
+                        }
+                        xsv_virtual_touch_v1_frame(driver->touch);
+                        log_event(driver,
+                                  "\"event\":\"touch\",\"action\":\"%s\","
+                                  "\"id\":%d,\"x\":%d,\"y\":%d",
+                                  action, id, x, y);
+                    }
+                } else if (strcmp(action, "up") == 0) {
+                    xsv_virtual_touch_v1_up(driver->touch, id);
+                    xsv_virtual_touch_v1_frame(driver->touch);
+                    log_event(driver,
+                              "\"event\":\"touch\",\"action\":\"up\","
+                              "\"id\":%d",
+                              id);
+                } else {
+                    fprintf(stderr,
+                            "input-driver: unknown touch action %s\n", action);
+                }
+            }
         } else if (strcmp(command, "sleep") == 0) {
             int milliseconds = atoi(strtok(NULL, " \t\r\n"));
             wl_display_flush(driver->display);
@@ -303,21 +595,21 @@ int main(int argc, char *argv[]) {
     driver.keyboard =
         zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(driver.keyboard_manager,
                                                                 driver.seat);
-    size_t keymap_size = 0;
-    int keymap_fd = create_keymap_fd(&keymap_size);
-    if (keymap_fd < 0) {
-        fprintf(stderr, "input-driver: keymap failed\n");
-        return 1;
-    }
-    zwp_virtual_keyboard_v1_keymap(driver.keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
-                                   keymap_fd, (uint32_t)keymap_size);
-    close(keymap_fd);
-    driver.pointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
-        driver.pointer_manager, driver.seat);
+    send_keymap(&driver, "two");
+    driver.pointers[0] =
+        zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
+            driver.pointer_manager, driver.seat);
+    driver.pointer_count = 1;
     wl_display_roundtrip(driver.display);
-    log_event(&driver, "\"event\":\"ready\"");
+    log_event(&driver, "\"event\":\"ready\",\"touch\":%s",
+              driver.touch != NULL ? "true" : "false");
     bool ok = run_script(&driver, script_path);
-    zwlr_virtual_pointer_v1_destroy(driver.pointer);
+    for (size_t index = 0; index < driver.pointer_count; index++) {
+        zwlr_virtual_pointer_v1_destroy(driver.pointers[index]);
+    }
+    if (driver.touch != NULL) {
+        xsv_virtual_touch_v1_destroy(driver.touch);
+    }
     zwp_virtual_keyboard_v1_destroy(driver.keyboard);
     wl_display_flush(driver.display);
     wl_display_disconnect(driver.display);
