@@ -606,3 +606,22 @@ fn incomplete_glyph_handler__creation_reports_invalid_without_an_instance() {
         );
     }
 }
+
+#[test]
+fn instance_without_input_pairing_rejects_pairing_entries() {
+    let cfg = config(CONFIG_VERSION_EXTENSIONS, CONFIG_V2_BYTES as u32);
+    let instance = create(&cfg).expect("core-only instance");
+    assert_eq!(
+        xsv_inject_tracked_press_v2(instance, std::ptr::null(), std::ptr::null_mut()),
+        status(Status::Invalid)
+    );
+    assert_eq!(
+        xsv_finish_tracked_press_v2(
+            instance,
+            std::ptr::null(),
+            std::ptr::null_mut() as *mut XsvPressResultV2
+        ),
+        status(Status::Invalid)
+    );
+    teardown(instance);
+}

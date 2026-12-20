@@ -373,6 +373,80 @@ SysV tier. A received descriptor is validated for size, access and
 its reply; the version reply stays 1.2, so the FD tier is not advertised through
 it. Without `shm_fd`, the two minors keep answering `BadRequest`.
 
+#### Optional `input_pairing_v2` extension
+
+`xsv_create_input_pairing_v2` admits the same v2 records with
+`core_modern` and `xwm_icccm_ewmh` required and returns `xsv_status_v2`:
+`XSV_V2_OK` with a new instance, or `XSV_V2_INVALID` with no instance on a
+null/malformed configuration, missing required profile or incomplete
+request set. `xi2_modern` is optional; selecting it admits the complete X05
+host input profile, including the XInput 2.3 request set, Generic Events,
+the XKEYBOARD 1.0 subset with `LatchLockState`, and the two X05 host entry
+points `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2`. A selection
+missing any required symbol, request or event source is refused with
+`XSV_V2_INVALID` and no instance.
+`XIGetSelectedEvents` (minor 60) remains outside the frozen X05 request set
+and is refused with `BadRequest`.
+The pairing entry points and core `AllowEvents` (35) are available only on
+this instance type; other v1/v2 instances keep their existing behavior.
+The two press calls reject them with `xsv_status` value `XSV_INVALID`, while
+`xsv_create_input_pairing_v2` returns `XSV_V2_INVALID`. X05 ABI calls also
+require a v2 instance with `xi2_modern` selected and return `XSV_INVALID`
+otherwise.
+
+- `xsv_submit_x05_input_v2` accepts the 48-byte `xsv_x05_input_v2` record
+  (kinds 1–12) and returns `xsv_status`; `press_id` may be null for ordinary
+  injection or non-null to track a press from an authorized slave when
+  pairing is enabled. `xsv_set_x05_keymap_v2` accepts the 20,984-byte
+  `xsv_x05_keymap_v2` snapshot and returns `xsv_status`. Both reject null
+  required pointers before dereferencing and leave state and outputs
+  unchanged on failure.
+
+- `xsv_inject_tracked_press_v2` accepts `ButtonPress` (2) and `KeyPress` (4)
+  only and returns `xsv_status`: `XSV_OK` (0) with a nonzero process-wide
+  press credential written to `press_id`, `XSV_INVALID` (3) for null or
+  malformed records or a non-extension/stopped instance, `XSV_LIMIT` (2)
+  when queue and frozen-pending capacity or press IDs are exhausted,
+  `XSV_BUSY` (4) while the seat is inactive or transitioning, and
+  `XSV_FATAL` (7) on terminal failure. Record validation precedes instance
+  state; failures leave `press_id` and the queue unchanged. A duplicate
+  press while its control is down still queues and then expires without
+  emitting a second press; an ordinary or XTEST release retires the
+  credential with that control.
+- `xsv_finish_tracked_press_v2` has separate API status and result outcome.
+  It returns `xsv_status`: `XSV_INVALID` (3) for null/malformed records,
+  invalid mode, non-extension or stopped instances; `XSV_BUSY` (4) while an
+  accepted DEACTIVATE is still pending; `XSV_NOT_FOUND` (6, distinct from
+  the v2 status enum) for a missing or stale-period credential; `XSV_AGAIN`
+  (1) for mode 1 while the press is still queued; `XSV_FATAL` (7) on
+  terminal failure; and `XSV_OK` (0) with a fully written result record for
+  a settled press. Failures never write `result`. Success preserves the
+  caller-provided leading `size` and `abi_version` fields, overwrites every
+  remaining result field, and sets `reserved` to zero.
+- Under `XSV_OK`, `xsv_press_result_v2.outcome` is `RELEASED` (1) with
+  `reason=0` and `release_count>=1`, or `CANCELLED` (2) with
+  `release_count=0` and a reason: `1` host mode-2 cancellation, `2` grab
+  blocked or active-grab route mismatch, `3` unproven/replayed or no
+  longer legal original recipient, or `4` insufficient per-client output
+  budget. Mode 1 in FIFO returns `XSV_AGAIN` and preserves `result`, not a
+  cancelled outcome. `RELEASED` writes one core
+  `ButtonRelease`/`KeyRelease` per recorded core recipient and one cooked
+  `XI2` release per recorded `XI2` recipient only after every recipient,
+  active grab generation, Control and output-budget check passes;
+  `CANCELLED` emits no wire event. Mode 2 also reports `XSV_OK / CANCELLED`
+  with reason `1`.
+- Extended instances serve core passive button/key grabs, synchronous and
+  asynchronous pointer/keyboard grabs, implicit pointer grabs, `owner_events`
+  and cross-device freeze with `AllowEvents` modes 0–7. `AllowEvents`
+  checks its timestamp against grab activation and current seat time;
+  replay only reprocesses the event whose reported delivery caused a sync
+  freeze (not an explicit grab or a queued press), and thaw state is bounded
+  to the active grab lifetime. Foreign grab owners cannot thaw or replay
+  another client's grab. Unmapping, destroying or recreating a recipient
+  window, disconnecting its client or starting a new activation invalidates
+  the delivered recipient proof for a later finish; with no active grab the
+  original legal recipient set still receives the paired release directly.
+
 ## Events
 
 Structure events `CreateNotify` (16), `DestroyNotify` (17), `UnmapNotify` (18),

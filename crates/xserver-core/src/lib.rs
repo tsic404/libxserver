@@ -20,7 +20,9 @@ pub(crate) mod font;
 mod font_data;
 pub(crate) mod glyph;
 pub mod host;
+pub mod host_input;
 pub mod input;
+pub mod pairing;
 pub(crate) mod pixels;
 pub mod poll;
 pub mod present;
@@ -44,6 +46,7 @@ pub mod xtest;
 pub use bitmap::Bitmap;
 pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
+pub use host_input::{X05KeyData, X05KeyGroupData, X05KeymapData};
 pub use input::{FocusTarget, InputRecord, RevertTo};
 pub use profile::{
     admit_profiles, ProfileError, ENABLED_PRESENT, ENABLED_RANDR, ENABLED_RENDER, ENABLED_SHAPE,
@@ -57,8 +60,8 @@ pub use registry::{
     big_requests_extension, damage_extension, generic_event_extension, present_extension,
     randr_extension, randr_logical_extension, render_extension, shape_extension, shm_extension,
     test_extension, test_registry, xc_misc_extension, xfixes_extension, xinerama_extension,
-    xinput_extension, xkb_extension, xkb_extension_with_latch_lock_state, xtest_extension,
-    ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegistryError,
+    xinput_extension, xinput_modern_extension, xkb_extension, xkb_extension_with_latch_lock_state,
+    xtest_extension, ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

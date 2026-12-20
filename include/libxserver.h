@@ -614,6 +614,115 @@ xsv_status_v2 xsv_buffer_done_v2(
     uint32_t outcome,
     int release_sync_fd);
 
+/*
+ * Optional ABI v2 extension `input_pairing_v2` (C-XINPUT-PAIR):
+ * per-press tracking and paired release/cancel.  A host resolves all three
+ * symbols and reports the capability only after xsv_create_input_pairing_v2
+ * returns XSV_V2_OK.  The two press operations return xsv_status, never
+ * xsv_status_v2, and reject null arguments before dereferencing any pointer.
+ */
+#define XSV_PRESS_FINISH_PAIRED 1u
+#define XSV_PRESS_FINISH_CANCEL 2u
+
+#define XSV_PRESS_OUTCOME_RELEASED 1u
+#define XSV_PRESS_OUTCOME_CANCELLED 2u
+
+#define XSV_PRESS_REASON_HOST_CANCEL 1u
+#define XSV_PRESS_REASON_GRAB_BLOCKED 2u
+#define XSV_PRESS_REASON_UNPROVEN 3u
+#define XSV_PRESS_REASON_OUTPUT_LIMIT 4u
+
+typedef struct xsv_press_finish_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint64_t press_id;    /* nonzero credential */
+    uint64_t time_ms;     /* host monotonic milliseconds */
+    uint32_t mode;        /* XSV_PRESS_FINISH_* */
+    uint32_t reserved;    /* must be zero */
+} xsv_press_finish_v2;
+
+typedef struct xsv_press_result_v2 {
+    uint32_t size;
+    uint32_t abi_version; /* 2 */
+    uint32_t outcome;     /* XSV_PRESS_OUTCOME_* */
+    uint32_t reason;      /* XSV_PRESS_REASON_* or zero */
+    uint32_t release_count;
+    uint32_t reserved;    /* written zero */
+} xsv_press_result_v2;
+
+/* `input_pairing_v2` entry points. */
+xsv_status_v2 xsv_create_input_pairing_v2(
+    const xsv_config_v2 *config,
+    xsv_instance **out_instance);
+xsv_status xsv_inject_tracked_press_v2(
+    xsv_instance *instance,
+    const xsv_input *input,
+    uint64_t *press_id);
+xsv_status xsv_finish_tracked_press_v2(
+    xsv_instance *instance,
+    const xsv_press_finish_v2 *finish,
+    xsv_press_result_v2 *result);
+
+/*
+ * X05 host input records and keymap (C-X05-ABI, C-X05-XKB).  Available when
+ * the v2 instance selects xi2_modern; press_id may be null for ordinary
+ * injection or non-null to request a tracked credential.
+ */
+#define XSV_X05_KIND_MOTION 1u
+#define XSV_X05_KIND_BUTTON_PRESS 2u
+#define XSV_X05_KIND_BUTTON_RELEASE 3u
+#define XSV_X05_KIND_KEY_PRESS 4u
+#define XSV_X05_KIND_KEY_RELEASE 5u
+#define XSV_X05_KIND_SCROLL 6u
+#define XSV_X05_KIND_TOUCH_BEGIN 7u
+#define XSV_X05_KIND_TOUCH_UPDATE 8u
+#define XSV_X05_KIND_TOUCH_END 9u
+#define XSV_X05_KIND_GRANT_DEVICE 10u
+#define XSV_X05_KIND_REVOKE_DEVICE 11u
+#define XSV_X05_KIND_SET_GROUP 12u
+
+typedef struct xsv_x05_input_v2 {
+    uint32_t size;        /* >= 48 */
+    uint32_t abi_version; /* 2 */
+    uint32_t kind;
+    uint32_t device_id;
+    uint64_t time_ms;
+    int32_t root_x;
+    int32_t root_y;
+    uint32_t detail;
+    uint32_t reserved; /* must be zero */
+    int64_t delta;
+} xsv_x05_input_v2;
+
+typedef struct xsv_x05_key_group_v2 {
+    uint32_t type;
+    uint32_t symbols[4];
+} xsv_x05_key_group_v2;
+
+typedef struct xsv_x05_key_v2 {
+    uint8_t real_mods;
+    uint8_t reserved[3];
+    xsv_x05_key_group_v2 groups[4];
+} xsv_x05_key_v2;
+
+typedef struct xsv_x05_keymap_v2 {
+    uint32_t size;        /* >= 20984 */
+    uint32_t abi_version; /* 2 */
+    uint32_t num_groups;  /* 1..4 */
+    uint32_t reserved;    /* must be zero */
+    uint64_t revision;    /* strictly increasing, nonzero */
+    uint8_t group_names[4][32];
+    xsv_x05_key_v2 keys[248];
+} xsv_x05_keymap_v2;
+
+xsv_status xsv_submit_x05_input_v2(
+    xsv_instance *instance,
+    const xsv_x05_input_v2 *input,
+    uint64_t *press_id);
+xsv_status xsv_set_x05_keymap_v2(
+    xsv_instance *instance,
+    const xsv_x05_keymap_v2 *keymap);
+
 #ifdef __cplusplus
 }
 #endif

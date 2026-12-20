@@ -448,6 +448,8 @@ impl crate::server::Server {
                 window: request.grab_window,
                 owner_events: request.owner_events != 0,
                 event_mask: request.event_mask,
+                pointer_mode: request.pointer_mode,
+                keyboard_mode: request.keyboard_mode,
             },
         );
     }
@@ -530,6 +532,8 @@ impl crate::server::Server {
                 window: request.grab_window,
                 owner_events: request.owner_events != 0,
                 event_mask: 0,
+                pointer_mode: request.pointer_mode,
+                keyboard_mode: request.keyboard_mode,
             },
         );
     }
@@ -635,7 +639,12 @@ impl crate::server::Server {
         let max_y = i32::from(self.root_height) - 1;
         let x = target_x.clamp(0, max_x.max(0));
         let y = target_y.clamp(0, max_y.max(0));
-        self.apply_input(InputRecord::Motion { x, y });
+        self.apply_input(InputRecord::Motion {
+            x,
+            y,
+            time: self.host.seat.time_ms,
+            host_time_ms: self.host.seat.host_time_ms,
+        });
     }
 
     /// Whether `candidate` is `window` or lies below it in the tree.
@@ -783,15 +792,26 @@ impl crate::server::Server {
     }
 
     /// The passive button grab that applies to `button` in `state`, searching
-    /// the pointer's window chain from the leaf upward (X01 activation).
+    /// from `pointer_window` upward (X01 activation).
     pub(crate) fn passive_button_grab(&self, button: u8, state: u16) -> Option<PassiveGrab> {
+        self.passive_button_grab_at(button, state, self.pointer_window())
+    }
+
+    pub(crate) fn passive_button_grab_at(
+        &self,
+        button: u8,
+        state: u16,
+        pointer_window: u32,
+    ) -> Option<PassiveGrab> {
         let modifiers = state & 0x00FF;
-        let mut current = Some(self.pointer_window());
+        let mut current = Some(pointer_window);
         while let Some(window) = current {
-            if let Some(grab) =
-                self.matching_passive_grab(PASSIVE_BUTTON, window, button, modifiers)
-            {
-                return Some(grab);
+            if !self.xi2_replay_skips_window(window) {
+                if let Some(grab) =
+                    self.matching_passive_grab(PASSIVE_BUTTON, window, button, modifiers)
+                {
+                    return Some(grab);
+                }
             }
             if window == self.root {
                 break;
@@ -802,14 +822,26 @@ impl crate::server::Server {
     }
 
     /// The passive key grab that applies to `keycode` in `state`, searching
-    /// from the focus target upward.
+    /// from `target` upward.
     pub(crate) fn passive_key_grab(&self, keycode: u8, state: u16) -> Option<PassiveGrab> {
+        self.passive_key_grab_at(keycode, state, self.key_target())
+    }
+
+    pub(crate) fn passive_key_grab_at(
+        &self,
+        keycode: u8,
+        state: u16,
+        target: u32,
+    ) -> Option<PassiveGrab> {
         let modifiers = state & 0x00FF;
-        let mut current = Some(self.key_target());
+        let mut current = Some(target);
         while let Some(window) = current {
-            if let Some(grab) = self.matching_passive_grab(PASSIVE_KEY, window, keycode, modifiers)
-            {
-                return Some(grab);
+            if !self.xi2_replay_skips_window(window) {
+                if let Some(grab) =
+                    self.matching_passive_grab(PASSIVE_KEY, window, keycode, modifiers)
+                {
+                    return Some(grab);
+                }
             }
             if window == self.root {
                 break;
