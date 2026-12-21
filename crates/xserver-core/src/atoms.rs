@@ -142,6 +142,14 @@ impl Atoms {
         self.next = u32::MAX - 1;
     }
 
+    /// Test-only control over how many fresh Atom IDs remain before the table
+    /// reports exhaustion.  Existing names still resolve without consuming
+    /// this room.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn set_atom_headroom_for_test(&mut self, headroom: u32) {
+        self.next = u32::MAX.saturating_sub(headroom);
+    }
+
     /// Intern all names as one transaction: every ID is reserved before the
     /// table changes, so an exhausted table leaves no partial atoms.
     pub(crate) fn intern_many_atomic(&mut self, names: &[&[u8]]) -> Result<Vec<u32>, ()> {

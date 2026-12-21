@@ -29,6 +29,7 @@ pub enum ExtensionKind {
     XInput,
     XTest,
     BigRequests,
+    XResource,
 }
 
 impl ExtensionKind {
@@ -110,6 +111,14 @@ impl ExtensionKind {
             }
             // BIG-REQUESTS 1.0 declares only `Enable` (minor 0).
             Self::BigRequests => minors == [0],
+            // XRes 1.2 admits only the read-only QueryVersion, QueryClients
+            // and QueryClientResources requests; the remaining minors are
+            // refused before their payloads are parsed (C-X08-XRES).
+            Self::XResource => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 1, 2]
+            }
         }
     }
 }
@@ -171,6 +180,17 @@ pub fn test_extension() -> ExtensionDescriptor {
 /// (X01).  The extension has no events or errors.
 pub fn big_requests_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("BIG-REQUESTS", &[0], ExtensionKind::BigRequests)
+}
+
+/// The XRes 1.2 read-only subset selected explicitly by the host flag
+/// (C-X08-DISCOVERY, C-X08-XRES).  Event and error bases stay zero because
+/// the admitted requests emit neither events nor extension errors.
+pub fn xresource_extension() -> ExtensionDescriptor {
+    let mut descriptor =
+        ExtensionDescriptor::new("X-Resource", &[0, 1, 2], ExtensionKind::XResource);
+    descriptor.major_version = 1;
+    descriptor.minor_version = 2;
+    descriptor
 }
 
 /// The standard XC-MISC 1.1 extension (C-34).  `GetVersion`, `GetXIDRange`,

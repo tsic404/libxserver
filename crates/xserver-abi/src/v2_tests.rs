@@ -36,6 +36,8 @@ fn base_config(cookie: &[u8]) -> XsvConfigV2 {
         max_buffer_bytes: 1024 * 1024,
         cookie: cookie.as_ptr(),
         formats: std::ptr::null(),
+        x08_name_len: 0,
+        x08_name: std::ptr::null(),
     }
 }
 
@@ -584,7 +586,11 @@ fn config_bounds__reject_negative_cases_without_instance() {
     ));
     cases.push((
         "unsupported profile",
-        Box::new(|c| c.enabled_profiles = 1 << 3),
+        Box::new(|c| c.enabled_profiles = 1 << 4),
+    ));
+    cases.push((
+        "unsupported timeline profile",
+        Box::new(|c| c.enabled_profiles = 1 << 5),
     ));
     for (name, mutate) in cases {
         let mut config = base;
@@ -598,6 +604,10 @@ fn config_bounds__reject_negative_cases_without_instance() {
     let mut argb = base;
     argb.enabled_profiles = (1 << 2) | (1 << 8);
     let instance = create(&argb);
+    teardown(instance);
+    let mut present = base;
+    present.enabled_profiles = 1 << 3;
+    let instance = create(&present);
     teardown(instance);
     // Wrong size/version and a malformed format entry are also invalid.
     let mut short = base;
@@ -3359,4 +3369,2672 @@ fn host_input_records_match_layout_and_validate_without_creating_state() {
     );
     teardown(instance);
     teardown(plain);
+}
+
+const XRESOURCE_NAME: &[u8] = b"X-Resource";
+const XRESOURCE_NAME_LEN: u32 = 10;
+const XRES_TYPE_NAMES: [&[u8]; 15] = [
+    b"COLORMAP",
+    b"CURSOR",
+    b"DAMAGE",
+    b"DRI3_SYNCOBJ",
+    b"FONT",
+    b"GC",
+    b"GLYPHSET",
+    b"PICTURE",
+    b"PIXMAP",
+    b"PRESENT_EVENT",
+    b"REGION",
+    b"SHMSEG",
+    b"SYNC_COUNTER",
+    b"SYNC_FENCE",
+    b"WINDOW",
+];
+
+/// Reset both thread-local X-Resource test hooks even when a test fails.
+struct XresourceHookGuard;
+
+impl Drop for XresourceHookGuard {
+    fn drop(&mut self) {
+        set_test_xresource_atom_headroom(None);
+        set_test_stripped_xresource_minor(None);
+    }
+}
+
+fn xresource_selection_config(cookie: &[u8], profiles: u64, name: &[u8]) -> XsvConfigV2 {
+    let mut config = base_config(cookie);
+    config.size = CONFIG_V2_EXTENSION_TAIL_BYTES as u32;
+    config.flags = 1;
+    config.enabled_profiles = profiles;
+    config.x08_name_len = name.len() as u32;
+    config.x08_name = name.as_ptr();
+    config
+}
+
+/// One connection with request-sequence tracking so error packets can be
+/// matched to the exact request that produced them.
+struct WireClient {
+    stream: UnixStream,
+    order: ByteOrder,
+    base: u32,
+    mask: u32,
+    next_sequence: u16,
+}
+
+impl WireClient {
+    fn connect(instance: *mut XsvInstance, role: u32, order: ByteOrder, empty: bool) -> Self {
+        let mut stream = adopt(instance, role, order).expect("adopt client");
+        let (name, data): (&[u8], &[u8]) = if empty {
+            (b"", b"")
+        } else {
+            (b"MIT-MAGIC-COOKIE-1", COOKIE)
+        };
+        stream
+            .write_all(&setup_request(order, name, data))
+            .expect("write setup");
+        pump(instance);
+        let reply = read_setup(&mut stream, order).expect("setup reply");
+        assert_eq!(reply.status, 1, "setup failed");
+        let base = order.u32([
+            reply.bytes[12],
+            reply.bytes[13],
+            reply.bytes[14],
+            reply.bytes[15],
+        ]);
+        let mask = order.u32([
+            reply.bytes[16],
+            reply.bytes[17],
+            reply.bytes[18],
+            reply.bytes[19],
+        ]);
+        Self {
+            stream,
+            order,
+            base,
+            mask,
+            next_sequence: 1,
+        }
+    }
+
+    fn send(&mut self, instance: *mut XsvInstance, bytes: &[u8]) -> u16 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        send(&mut self.stream, bytes);
+        pump(instance);
+        sequence
+    }
+
+    fn send_with_fd(&mut self, instance: *mut XsvInstance, bytes: &[u8], fd: i32) -> u16 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        send_frame_with_fd(&mut self.stream, bytes, Some(fd));
+        pump(instance);
+        sequence
+    }
+
+    fn reply(&mut self, instance: *mut XsvInstance, bytes: &[u8]) -> (u16, Vec<u8>) {
+        let sequence = self.send(instance, bytes);
+        let reply = read_reply(&mut self.stream, self.order).expect("reply packet");
+        assert_eq!(reply[0], 1, "expected a reply, got type {}", reply[0]);
+        assert_eq!(
+            self.order.u16([reply[2], reply[3]]),
+            sequence,
+            "reply sequence mismatch"
+        );
+        (sequence, reply)
+    }
+
+    fn reply_with_fds(
+        &mut self,
+        instance: *mut XsvInstance,
+        bytes: &[u8],
+    ) -> (u16, Vec<u8>, Vec<i32>) {
+        let sequence = self.send(instance, bytes);
+        let (packet, fds) = recv_packet_with_fds(&mut self.stream, self.order);
+        assert_eq!(packet[0], 1, "expected a reply, got type {}", packet[0]);
+        assert_eq!(
+            self.order.u16([packet[2], packet[3]]),
+            sequence,
+            "reply sequence mismatch"
+        );
+        (sequence, packet, fds)
+    }
+
+    fn expect_error(&mut self, instance: *mut XsvInstance, bytes: &[u8]) -> ErrorPacket {
+        let sequence = self.send(instance, bytes);
+        let packet = read_packet(&mut self.stream, self.order).expect("error packet");
+        let error = parse_error(self.order, &packet);
+        assert_eq!(error.sequence, sequence, "error sequence mismatch");
+        error
+    }
+
+    fn intern_atom(
+        &mut self,
+        instance: *mut XsvInstance,
+        name: &[u8],
+        only_if_exists: bool,
+    ) -> u32 {
+        let mut body = Vec::new();
+        body.extend_from_slice(&u16_bytes(self.order, name.len() as u16));
+        body.extend_from_slice(&u16_bytes(self.order, 0));
+        body.extend_from_slice(name);
+        while !body.len().is_multiple_of(4) {
+            body.push(0);
+        }
+        let request = wire_request(self.order, 16, u8::from(only_if_exists), &body);
+        let (_, reply) = self.reply(instance, &request);
+        self.order.u32([reply[8], reply[9], reply[10], reply[11]])
+    }
+
+    fn atom_name(&mut self, instance: *mut XsvInstance, atom: u32) -> Vec<u8> {
+        let request = wire_request(self.order, 17, 0, &u32_bytes(self.order, atom));
+        let (_, reply) = self.reply(instance, &request);
+        let len = self.order.u16([reply[8], reply[9]]) as usize;
+        assert!(
+            reply.len() >= 32 + len,
+            "GetAtomName reply shorter than declared name"
+        );
+        reply[32..32 + len].to_vec()
+    }
+
+    fn list_extensions(&mut self, instance: *mut XsvInstance) -> Vec<Vec<u8>> {
+        let request = wire_request(self.order, 99, 0, &[]);
+        let (_, reply) = self.reply(instance, &request);
+        let count = reply[1] as usize;
+        let units = self.order.u32([reply[4], reply[5], reply[6], reply[7]]) as usize;
+        let body = &reply[32..];
+        assert_eq!(body.len(), units * 4, "ListExtensions reply length");
+        let mut names = Vec::with_capacity(count);
+        let mut position = 0usize;
+        for _ in 0..count {
+            assert!(position < body.len(), "ListExtensions name truncated");
+            let len = body[position] as usize;
+            position += 1;
+            assert!(
+                len > 0 && position + len <= body.len(),
+                "ListExtensions name length {len} overruns the reply"
+            );
+            names.push(body[position..position + len].to_vec());
+            position += len;
+        }
+        assert!(
+            body[position..].iter().all(|byte| *byte == 0),
+            "ListExtensions padding was nonzero"
+        );
+        names
+    }
+
+    fn query_extension(&mut self, instance: *mut XsvInstance, name: &[u8]) -> (u8, u8, u8, u8) {
+        let request = query_extension_request(self.order, name);
+        let (_, reply) = self.reply(instance, &request);
+        assert_eq!(reply.len(), 32, "QueryExtension reply length");
+        (reply[8], reply[9], reply[10], reply[11])
+    }
+
+    fn query_clients(&mut self, instance: *mut XsvInstance, xres_major: u8) -> Vec<(u32, u32)> {
+        let request = wire_request(self.order, xres_major, 1, &[]);
+        let (_, reply) = self.reply(instance, &request);
+        let count = self.order.u32([reply[8], reply[9], reply[10], reply[11]]) as usize;
+        let length = self.order.u32([reply[4], reply[5], reply[6], reply[7]]) as usize;
+        assert_eq!(length, count * 2, "QueryClients length field");
+        assert_eq!(reply.len(), 32 + count * 8, "QueryClients reply size");
+        let mut rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = 32 + index * 8;
+            let base = self.order.u32([
+                reply[offset],
+                reply[offset + 1],
+                reply[offset + 2],
+                reply[offset + 3],
+            ]);
+            let mask = self.order.u32([
+                reply[offset + 4],
+                reply[offset + 5],
+                reply[offset + 6],
+                reply[offset + 7],
+            ]);
+            rows.push((base, mask));
+        }
+        assert!(
+            rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "QueryClients rows are not sorted by unsigned base: {rows:?}"
+        );
+        rows
+    }
+
+    fn query_client_resources(
+        &mut self,
+        instance: *mut XsvInstance,
+        xres_major: u8,
+        xid: u32,
+        type_names: &std::collections::BTreeMap<u32, Vec<u8>>,
+    ) -> Vec<(Vec<u8>, u32)> {
+        let request = query_client_resources_request(self.order, xres_major, xid);
+        let (_, reply) = self.reply(instance, &request);
+        let count = self.order.u32([reply[8], reply[9], reply[10], reply[11]]) as usize;
+        let length = self.order.u32([reply[4], reply[5], reply[6], reply[7]]) as usize;
+        assert_eq!(length, count * 2, "QueryClientResources length field");
+        assert_eq!(
+            reply.len(),
+            32 + count * 8,
+            "QueryClientResources reply size"
+        );
+        let mut rows = Vec::with_capacity(count);
+        for index in 0..count {
+            let offset = 32 + index * 8;
+            let atom = self.order.u32([
+                reply[offset],
+                reply[offset + 1],
+                reply[offset + 2],
+                reply[offset + 3],
+            ]);
+            let count = self.order.u32([
+                reply[offset + 4],
+                reply[offset + 5],
+                reply[offset + 6],
+                reply[offset + 7],
+            ]);
+            assert!(count > 0, "QueryClientResources listed a zero count");
+            let name = type_names
+                .get(&atom)
+                .unwrap_or_else(|| panic!("reply named unknown type atom {atom}"))
+                .clone();
+            rows.push((name, count));
+        }
+        assert!(
+            rows.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "QueryClientResources rows are not sorted by type name: {rows:?}"
+        );
+        rows
+    }
+
+    fn expect_bad_value(&mut self, instance: *mut XsvInstance, xres_major: u8, xid: u32) {
+        let request = query_client_resources_request(self.order, xres_major, xid);
+        let error = self.expect_error(instance, &request);
+        assert_eq!(error.code, 2, "expected BadValue, got {}", error.code);
+        assert_eq!(error.bad_value, xid, "BadValue did not carry the xid");
+        assert_eq!(error.major, xres_major, "BadValue major opcode");
+        assert_eq!(error.minor, 2, "BadValue minor opcode");
+    }
+}
+
+struct ErrorPacket {
+    code: u8,
+    sequence: u16,
+    bad_value: u32,
+    major: u8,
+    minor: u16,
+}
+
+fn parse_error(order: ByteOrder, packet: &[u8]) -> ErrorPacket {
+    assert_eq!(packet.len(), 32, "error packet size");
+    assert_eq!(packet[0], 0, "packet is not an error");
+    ErrorPacket {
+        code: packet[1],
+        sequence: order.u16([packet[2], packet[3]]),
+        bad_value: order.u32([packet[4], packet[5], packet[6], packet[7]]),
+        major: packet[10],
+        minor: order.u16([packet[8], packet[9]]),
+    }
+}
+
+fn query_client_resources_request(order: ByteOrder, xres_major: u8, xid: u32) -> Vec<u8> {
+    wire_request(order, xres_major, 2, &u32_bytes(order, xid))
+}
+
+/// A spec-shaped `QueryClientIds` request asking one client for its PID.
+fn query_client_ids_request(order: ByteOrder, xres_major: u8, client: u32, mask: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, 1));
+    body.extend_from_slice(&u32_bytes(order, client));
+    body.extend_from_slice(&u32_bytes(order, mask));
+    wire_request(order, xres_major, 4, &body)
+}
+
+fn create_input_only_window_request(
+    order: ByteOrder,
+    wid: u32,
+    parent: u32,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, wid));
+    body.extend_from_slice(&u32_bytes(order, parent));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    body.extend_from_slice(&u16_bytes(order, width));
+    body.extend_from_slice(&u16_bytes(order, height));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    body.extend_from_slice(&u16_bytes(order, 2));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    wire_request(order, 1, 0, &body)
+}
+
+fn create_pixmap_request(
+    order: ByteOrder,
+    depth: u8,
+    pid: u32,
+    drawable: u32,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, pid));
+    body.extend_from_slice(&u32_bytes(order, drawable));
+    body.extend_from_slice(&u16_bytes(order, width));
+    body.extend_from_slice(&u16_bytes(order, height));
+    wire_request(order, 53, depth, &body)
+}
+
+fn free_pixmap_request(order: ByteOrder, pid: u32) -> Vec<u8> {
+    wire_request(order, 54, 0, &u32_bytes(order, pid))
+}
+
+fn create_gc_tiled_request(order: ByteOrder, cid: u32, drawable: u32, tile: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, cid));
+    body.extend_from_slice(&u32_bytes(order, drawable));
+    body.extend_from_slice(&u32_bytes(order, (1 << 8) | (1 << 10)));
+    body.extend_from_slice(&u32_bytes(order, 1));
+    body.extend_from_slice(&u32_bytes(order, tile));
+    wire_request(order, 55, 0, &body)
+}
+
+fn raw_request(
+    order: ByteOrder,
+    opcode: u8,
+    minor: u8,
+    declared_units: u16,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut bytes = vec![opcode, minor];
+    bytes.extend_from_slice(&order.put_u16(declared_units));
+    bytes.extend_from_slice(body);
+    bytes.resize(usize::from(declared_units) * 4, 0);
+    bytes
+}
+
+fn extended_request(
+    order: ByteOrder,
+    opcode: u8,
+    minor: u8,
+    total_units: u32,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut bytes = vec![opcode, minor, 0, 0];
+    bytes.extend_from_slice(&order.put_u32(total_units));
+    bytes.extend_from_slice(body);
+    assert_eq!(
+        bytes.len(),
+        total_units as usize * 4,
+        "extended test frame length"
+    );
+    bytes
+}
+
+fn negotiated_version_request(
+    order: ByteOrder,
+    major: u8,
+    client_major: u8,
+    client_minor: u8,
+) -> Vec<u8> {
+    wire_request(order, major, 0, &[client_major, client_minor, 0, 0])
+}
+
+fn assert_bad_length(
+    client: &mut WireClient,
+    instance: *mut XsvInstance,
+    request: &[u8],
+    major: u8,
+    minor: u16,
+    bad_value: u32,
+) {
+    let error = client.expect_error(instance, request);
+    assert_eq!(
+        error.code, 16,
+        "expected BadLength, got code {} for minor {minor}",
+        error.code
+    );
+    assert_eq!(
+        error.bad_value, bad_value,
+        "BadLength bad_value for minor {minor}"
+    );
+    assert_eq!(error.major, major, "BadLength major opcode");
+    assert_eq!(error.minor, minor, "BadLength minor opcode");
+}
+
+fn assert_bad_request(
+    client: &mut WireClient,
+    instance: *mut XsvInstance,
+    request: &[u8],
+    major: u8,
+    minor: u16,
+) {
+    let error = client.expect_error(instance, request);
+    assert_eq!(
+        error.code, 1,
+        "expected BadRequest, got code {} for minor {minor}",
+        error.code
+    );
+    assert_eq!(
+        error.bad_value,
+        u32::from(major),
+        "BadRequest bad_value for minor {minor}"
+    );
+    assert_eq!(error.major, major, "BadRequest major opcode");
+    assert_eq!(error.minor, minor, "BadRequest minor opcode");
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *mut u8,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut u8,
+    namelen: u32,
+    iov: *mut IoVec,
+    iovlen: usize,
+    control: *mut u8,
+    controllen: usize,
+    flags: i32,
+}
+
+extern "C" {
+    fn sendmsg(fd: i32, msg: *const MsgHdr, flags: i32) -> isize;
+    fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    fn memfd_create(name: *const i8, flags: u32) -> i32;
+}
+
+fn send_frame_with_fd(stream: &mut UnixStream, bytes: &[u8], fd: Option<i32>) {
+    const SOL_SOCKET: i32 = 1;
+    const SCM_RIGHTS: i32 = 1;
+    let mut iov = IoVec {
+        base: bytes.as_ptr() as *mut u8,
+        len: bytes.len(),
+    };
+    let mut control = [0u8; 24];
+    let (control_ptr, controllen) = match fd {
+        Some(fd) => {
+            let cmsg_len: usize = 20;
+            control[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
+            control[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
+            control[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
+            control[16..20].copy_from_slice(&fd.to_ne_bytes());
+            (control.as_mut_ptr(), cmsg_len)
+        }
+        None => (control.as_mut_ptr(), 0),
+    };
+    let message = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: control_ptr,
+        controllen,
+        flags: 0,
+    };
+    // SAFETY: every pointer above is live for this call.
+    let count = unsafe { sendmsg(stream.as_raw_fd(), &message, 0) };
+    assert_eq!(
+        count as usize,
+        bytes.len(),
+        "sendmsg delivered the complete frame"
+    );
+}
+
+/// Receive one complete packet plus any descriptors that rode with it.
+fn recv_packet_with_fds(stream: &mut UnixStream, order: ByteOrder) -> (Vec<u8>, Vec<i32>) {
+    const SOL_SOCKET: i32 = 1;
+    const SCM_RIGHTS: i32 = 1;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("timeout");
+    let mut buffer = [0u8; 4096];
+    let mut control = [0u8; 64];
+    let mut iov = IoVec {
+        base: buffer.as_mut_ptr(),
+        len: buffer.len(),
+    };
+    let mut message = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: control.as_mut_ptr(),
+        controllen: control.len(),
+        flags: 0,
+    };
+    // SAFETY: every pointer above is live for this call.
+    let count = unsafe { recvmsg(stream.as_raw_fd(), &mut message, 0) };
+    assert!(count >= 8, "a reply or error arrived");
+    let mut packet = buffer[..count as usize].to_vec();
+    let mut fds = Vec::new();
+    let control_len = message.controllen.min(control.len());
+    let mut offset = 0usize;
+    while offset + 16 <= control_len {
+        let len = usize::from_ne_bytes(control[offset..offset + 8].try_into().expect("cmsg len"));
+        let level = i32::from_ne_bytes(control[offset + 8..offset + 12].try_into().expect("level"));
+        let kind = i32::from_ne_bytes(control[offset + 12..offset + 16].try_into().expect("type"));
+        if len < 16 || offset + len > control_len {
+            break;
+        }
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let mut cursor = offset + 16;
+            while cursor + 4 <= offset + len {
+                fds.push(i32::from_ne_bytes(
+                    control[cursor..cursor + 4].try_into().expect("fd"),
+                ));
+                cursor += 4;
+            }
+        }
+        offset += (len + 7) & !7;
+    }
+    let needed = if packet[0] == 1 {
+        let units = order.u32([packet[4], packet[5], packet[6], packet[7]]) as usize;
+        32 + units * 4
+    } else {
+        32
+    };
+    if packet.len() < needed {
+        let mut rest = vec![0u8; needed - packet.len()];
+        stream.read_exact(&mut rest).expect("packet body");
+        packet.extend_from_slice(&rest);
+    }
+    (packet, fds)
+}
+
+fn memfd_with_bytes(bytes: &[u8]) -> std::fs::File {
+    const MFD_CLOEXEC: u32 = 1;
+    const MFD_ALLOW_SEALING: u32 = 2;
+    // SAFETY: a static name and no borrowed memory.
+    let fd = unsafe { memfd_create(c"xresource-shm".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+    assert!(fd >= 0, "memfd_create");
+    // SAFETY: `fd` is a fresh descriptor owned by the returned file.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(bytes).expect("write memfd");
+    file
+}
+
+const PAGE_BYTES: usize = 4096;
+const PROT_NONE: i32 = 0;
+const PROT_READ: i32 = 1;
+const PROT_WRITE: i32 = 2;
+const MAP_PRIVATE: i32 = 2;
+const MAP_ANONYMOUS: i32 = 0x20;
+const IPC_PRIVATE: i32 = 0;
+const IPC_CREAT: i32 = 0o1000;
+const IPC_RMID: i32 = 0;
+const IPC_SET: i32 = 1;
+const IPC_STAT: i32 = 2;
+
+extern "C" {
+    fn mmap(
+        addr: *mut std::ffi::c_void,
+        length: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut std::ffi::c_void;
+    fn mprotect(addr: *mut std::ffi::c_void, len: usize, prot: i32) -> i32;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+    fn shmget(key: i32, size: usize, flags: i32) -> i32;
+    fn shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> i32;
+}
+
+/// Two anonymous pages with the second page `PROT_NONE`, holding `bytes`
+/// flush against the guard so using the byte after `bytes.len()` faults.
+struct GuardedBytes {
+    base: *mut u8,
+    total: usize,
+    ptr: *mut u8,
+}
+
+impl GuardedBytes {
+    fn new(bytes: &[u8]) -> Self {
+        assert!(bytes.len() <= PAGE_BYTES);
+        let total = PAGE_BYTES * 2;
+        // SAFETY: anonymous private mapping of two pages; checked immediately.
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                total,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert!(base as isize != -1, "mmap guard pages failed");
+        let base = base.cast::<u8>();
+        // SAFETY: the first page is writable and `bytes.len() <= PAGE_BYTES`;
+        // `mprotect` then guards the second page.
+        let ptr = unsafe {
+            let ptr = base.add(PAGE_BYTES - bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            assert_eq!(
+                mprotect(base.add(PAGE_BYTES).cast(), PAGE_BYTES, PROT_NONE),
+                0,
+                "mprotect guard page"
+            );
+            ptr
+        };
+        Self { base, total, ptr }
+    }
+
+    fn ptr(&self) -> *const u8 {
+        self.ptr
+    }
+}
+
+impl Drop for GuardedBytes {
+    fn drop(&mut self) {
+        // SAFETY: unmaps the pair allocated in `new`.
+        unsafe {
+            munmap(self.base.cast(), self.total);
+        }
+    }
+}
+
+/// The fixed 112-byte legacy prefix of `xsv_config_v2`, serialized without
+/// reading any padding bytes from the Rust record.
+fn legacy_config_prefix_bytes(config: &XsvConfigV2) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(CONFIG_V2_ABI_BYTES);
+    for value in [
+        config.size,
+        config.abi_version,
+        config.flags,
+        config.root_width,
+        config.root_height,
+        config.root_width_mm,
+        config.root_height_mm,
+        config.max_clients,
+        config.max_windows,
+        config.max_pixmaps,
+        config.max_bytes,
+        config.max_pending_events,
+        config.max_fds,
+        config.max_xwm_resources,
+        config.max_request_units,
+        config.max_output_bytes,
+        config.max_queued_input,
+        config.cookie_len,
+        config.format_count,
+        config.reserved,
+    ] {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    bytes.extend_from_slice(&config.enabled_profiles.to_ne_bytes());
+    bytes.extend_from_slice(&config.max_buffer_bytes.to_ne_bytes());
+    bytes.extend_from_slice(&(config.cookie as usize as u64).to_ne_bytes());
+    bytes.extend_from_slice(&(config.formats as usize as u64).to_ne_bytes());
+    assert_eq!(bytes.len(), CONFIG_V2_ABI_BYTES);
+    bytes
+}
+
+/// One private SysV segment removed when dropped so an assertion failure
+/// unwinding out of the test still releases it instead of leaving it behind
+/// after the test process exits.
+struct SysvSegment {
+    id: i32,
+}
+
+impl SysvSegment {
+    /// Create a private segment with the requested mode forced past the umask.
+    fn create(size: usize, mode: u16) -> Self {
+        // SAFETY: plain syscall with fixed arguments.
+        let shmid = unsafe { shmget(IPC_PRIVATE, size, IPC_CREAT | i32::from(mode)) };
+        assert!(shmid >= 0, "shmget failed for {size} bytes mode {mode:o}");
+        let segment = Self { id: shmid };
+        let mut info = [0u8; 128];
+        // SAFETY: `info` is writable for the kernel's `shmid_ds` layout.
+        assert!(unsafe { shmctl(segment.id, IPC_STAT, info.as_mut_ptr()) } >= 0);
+        info[20..22].copy_from_slice(&mode.to_ne_bytes());
+        // SAFETY: same record now carrying the requested mode.
+        assert!(unsafe { shmctl(segment.id, IPC_SET, info.as_mut_ptr()) } >= 0);
+        segment
+    }
+
+    fn id(&self) -> i32 {
+        self.id
+    }
+}
+
+impl Drop for SysvSegment {
+    fn drop(&mut self) {
+        // SAFETY: marks this test's private segment for removal.
+        let result = unsafe { shmctl(self.id, IPC_RMID, std::ptr::null_mut()) };
+        if !std::thread::panicking() {
+            assert!(result >= 0, "IPC_RMID failed for segment {}", self.id);
+        }
+    }
+}
+
+fn xres_major(client: &mut WireClient, instance: *mut XsvInstance) -> u8 {
+    let (present, major, first_event, first_error) =
+        client.query_extension(instance, XRESOURCE_NAME);
+    assert_eq!(present, 1, "X-Resource was not present");
+    assert_eq!((first_event, first_error), (0, 0));
+    major
+}
+
+fn xresource_type_atoms(
+    client: &mut WireClient,
+    instance: *mut XsvInstance,
+) -> std::collections::BTreeMap<u32, Vec<u8>> {
+    let mut atoms = std::collections::BTreeMap::new();
+    for name in XRES_TYPE_NAMES {
+        let atom = client.intern_atom(instance, name, true);
+        assert_ne!(
+            atom,
+            0,
+            "XRes type atom {} missing",
+            String::from_utf8_lossy(name)
+        );
+        atoms.insert(atom, name.to_vec());
+    }
+    atoms
+}
+
+#[test]
+fn xresource_selection__requires_exact_name_and_profile() {
+    // `flags=0` reads only the legacy 112-byte prefix; the trailing fields
+    // are ignored even when they hold a dangling pointer and an absurd length.
+    let mut legacy = base_config(COOKIE);
+    legacy.size = CONFIG_V2_EXTENSION_TAIL_BYTES as u32;
+    legacy.x08_name_len = u32::MAX;
+    legacy.x08_name = 1usize as *const u8;
+    let instance = create(&legacy);
+    teardown(instance);
+
+    // A real 112-byte legacy record ending at a guard page: any read past the
+    // old prefix faults instead of being masked by a larger allocated record.
+    let mut old_record = base_config(COOKIE);
+    old_record.size = CONFIG_V2_ABI_BYTES as u32;
+    let guarded_prefix = legacy_config_prefix_bytes(&old_record);
+    let guarded = GuardedBytes::new(&guarded_prefix);
+    let mut out = 1usize as *mut XsvInstance;
+    // SAFETY: the guarded buffer holds the complete 112-byte legacy prefix.
+    let code = xsv_create_v2(guarded.ptr().cast(), &mut out);
+    assert_eq!(
+        code, 0,
+        "112-byte legacy prefix at a guard page was rejected"
+    );
+    assert!(
+        !out.is_null(),
+        "successful legacy create returned no instance"
+    );
+    teardown(out);
+
+    let mut short = base_config(COOKIE);
+    short.size = (CONFIG_V2_ABI_BYTES as u32) - 1;
+    assert_eq!(try_create(&short).unwrap_err(), V2_INVALID);
+
+    // `flags=1` requires the complete 128-byte record and a nonzero profile.
+    let mut missing_tail = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    missing_tail.size = CONFIG_V2_ABI_BYTES as u32;
+    assert_eq!(try_create(&missing_tail).unwrap_err(), V2_INVALID);
+    let mut one_byte_short = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    one_byte_short.size = (CONFIG_V2_EXTENSION_TAIL_BYTES as u32) - 1;
+    assert_eq!(try_create(&one_byte_short).unwrap_err(), V2_INVALID);
+
+    let valid = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    let instance = create(&valid);
+    teardown(instance);
+
+    // A larger future record is accepted; only the declared fields are read.
+    let mut future = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    future.size = CONFIG_V2_EXTENSION_TAIL_BYTES as u32 + 32;
+    let instance = create(&future);
+    teardown(instance);
+
+    // Only the ten name bytes are inspected; a guard page after the name
+    // catches an eleventh-byte read.
+    let guarded_name = GuardedBytes::new(XRESOURCE_NAME);
+    let mut at_page = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    at_page.x08_name = guarded_name.ptr();
+    at_page.x08_name_len = XRESOURCE_NAME_LEN;
+    let instance = create(&at_page);
+    teardown(instance);
+
+    // A following NUL or other byte does not change the selection.
+    let mut name_with_trailer = *b"X-Resource\0";
+    let mut terminated = xresource_selection_config(COOKIE, 0x1, &name_with_trailer);
+    terminated.x08_name = name_with_trailer.as_ptr();
+    terminated.x08_name_len = XRESOURCE_NAME_LEN;
+    let instance = create(&terminated);
+    teardown(instance);
+    name_with_trailer[10] = b'Z';
+    let mut longer = xresource_selection_config(COOKIE, 0x1, &name_with_trailer);
+    longer.x08_name = name_with_trailer.as_ptr();
+    longer.x08_name_len = XRESOURCE_NAME_LEN;
+    let instance = create(&longer);
+    teardown(instance);
+
+    // Wrong names at the required length.
+    for bad in [
+        &b"x-resource"[..],
+        &b"X_Resource"[..],
+        &b"X-Resourc_"[..],
+        &b"X-ResourcX"[..],
+    ] {
+        let config = xresource_selection_config(COOKIE, 0x1, bad);
+        assert_eq!(
+            try_create(&config).unwrap_err(),
+            V2_INVALID,
+            "wrong name {} accepted",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    // Wrong declared lengths.
+    for len in [0u32, 9, 11] {
+        let mut config = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+        config.x08_name_len = len;
+        assert_eq!(
+            try_create(&config).unwrap_err(),
+            V2_INVALID,
+            "name length {len} accepted"
+        );
+    }
+    let mut null_name = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    null_name.x08_name = std::ptr::null();
+    assert_eq!(try_create(&null_name).unwrap_err(), V2_INVALID);
+
+    // X-Resource must be explicitly selected through a profile mask.
+    let zero_profiles = xresource_selection_config(COOKIE, 0, XRESOURCE_NAME);
+    assert_eq!(try_create(&zero_profiles).unwrap_err(), V2_INVALID);
+
+    for flags in [2u32, 3, 0x8000_0000] {
+        let mut config = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+        config.flags = flags;
+        assert_eq!(
+            try_create(&config).unwrap_err(),
+            V2_INVALID,
+            "unknown flag {flags:#x} accepted"
+        );
+    }
+    let mut reserved = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    reserved.reserved = 1;
+    assert_eq!(try_create(&reserved).unwrap_err(), V2_INVALID);
+
+    for profiles in [
+        1u64 << 4,
+        1u64 << 5,
+        1u64 << 63,
+        (1 << 3) | (1 << 4),
+        (1 << 3) | (1 << 4) | (1 << 5),
+    ] {
+        let config = xresource_selection_config(COOKIE, profiles, XRESOURCE_NAME);
+        assert_eq!(
+            try_create(&config).unwrap_err(),
+            V2_INVALID,
+            "unavailable profile mask {profiles:#x} accepted"
+        );
+    }
+
+    // Every excluded matrix name and wrong-case variant, at its real length,
+    // is refused as a selection without delivering an instance.
+    for name in EXCLUDED_EXTENSION_NAMES {
+        let config = xresource_selection_config(COOKIE, 0x1, name);
+        assert_eq!(config.x08_name_len, name.len() as u32);
+        assert_eq!(
+            try_create(&config).unwrap_err(),
+            V2_INVALID,
+            "excluded name {} was accepted as a selection",
+            String::from_utf8_lossy(name)
+        );
+    }
+}
+
+#[test]
+fn xresource_selection__rejects_pairing_entry_and_requires_regular_create() {
+    let config = xresource_selection_config(COOKIE, 0x3, XRESOURCE_NAME);
+    let mut out = 1usize as *mut XsvInstance;
+    assert_eq!(
+        xsv_create_input_pairing_v2(&config, &mut out),
+        V2_INVALID,
+        "pairing entry accepted the X-Resource selection tail"
+    );
+    assert!(
+        out.is_null(),
+        "rejected pairing create published an instance"
+    );
+
+    // The same configuration through the regular v2 entry enables X-Resource.
+    let instance = create(&config);
+    let mut regular = WireClient::connect(instance, ROLE_APPLICATION, ByteOrder::Big, false);
+    let (present, _, first_event, first_error) = regular.query_extension(instance, XRESOURCE_NAME);
+    assert_eq!(
+        (present, first_event, first_error),
+        (1, 0, 0),
+        "regular v2 create did not advertise X-Resource"
+    );
+    drop(regular);
+    teardown(instance);
+
+    // A flag-zero record with the tail bytes present still creates through
+    // pairing and never advertises X-Resource.
+    let mut legacy = xresource_selection_config(COOKIE, 0x3, XRESOURCE_NAME);
+    legacy.flags = 0;
+    let mut pairing_out = std::ptr::null_mut();
+    assert_eq!(
+        xsv_create_input_pairing_v2(&legacy, &mut pairing_out),
+        0,
+        "flag-zero pairing create failed"
+    );
+    assert!(!pairing_out.is_null());
+    let mut pairing = WireClient::connect(pairing_out, ROLE_APPLICATION, ByteOrder::Little, false);
+    assert_eq!(
+        pairing.query_extension(pairing_out, XRESOURCE_NAME).0,
+        0,
+        "flag-zero pairing instance advertised X-Resource"
+    );
+    drop(pairing);
+    teardown(pairing_out);
+}
+
+#[test]
+fn xresource_atoms__preload_before_first_client_and_limit_without_partial_instance() {
+    let _hooks = XresourceHookGuard;
+    // Five names are predefined; the preload needs ten fresh Atom IDs.
+    set_test_xresource_atom_headroom(Some(9));
+    let config = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
+    assert_eq!(
+        try_create(&config).unwrap_err(),
+        V2_LIMIT,
+        "short Atom headroom must report XSV_V2_LIMIT"
+    );
+
+    // The same constrained budget without the selection still creates and
+    // preloads nothing; the nine fresh IDs remain available to the client.
+    let mut legacy = base_config(COOKIE);
+    legacy.enabled_profiles = 0x1;
+    let instance = create(&legacy);
+    let mut plain = WireClient::connect(instance, ROLE_APPLICATION, ByteOrder::Little, false);
+    for name in XRES_TYPE_NAMES {
+        let atom = plain.intern_atom(instance, name, true);
+        let predefined = matches!(
+            name,
+            b"COLORMAP" | b"CURSOR" | b"FONT" | b"PIXMAP" | b"WINDOW"
+        );
+        assert_eq!(
+            atom != 0,
+            predefined,
+            "unselected instance Atom table for {}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    assert_eq!(
+        plain.query_extension(instance, XRESOURCE_NAME).0,
+        0,
+        "X-Resource must not be advertised without the selection tail"
+    );
+    let mut probes = Vec::new();
+    for index in 0..9u8 {
+        let name = format!("XresourceBudgetProbe{index}");
+        let atom = plain.intern_atom(instance, name.as_bytes(), false);
+        assert_ne!(atom, 0, "probe {index} did not fit the nine-ID budget");
+        probes.push(atom);
+    }
+    probes.sort_unstable();
+    probes.dedup();
+    assert_eq!(
+        probes.len(),
+        9,
+        "nine probes must consume nine distinct IDs"
+    );
+    let overflow = intern_request(ByteOrder::Little, b"XresourceBudgetOverflow");
+    let error = plain.expect_error(instance, &overflow);
+    assert_eq!(
+        error.code, 11,
+        "tenth fresh name did not exhaust the same constrained budget"
+    );
+    assert_eq!((error.major, error.minor), (16, 0));
+    drop(plain);
+    teardown(instance);
+
+    // Restoring the Atom headroom lets the same explicit selection retry and
+    // read every type Atom before the first X-Resource request.
+    set_test_xresource_atom_headroom(None);
+    let instance = create(&xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME));
+    let mut stream = WireClient::connect(instance, ROLE_APPLICATION, ByteOrder::Little, false);
+    assert_eq!(
+        stream.intern_atom(instance, b"COLORMAP", true),
+        7,
+        "predefined COLORMAP ID changed"
+    );
+    assert_eq!(stream.intern_atom(instance, b"CURSOR", true), 8);
+    assert_eq!(stream.intern_atom(instance, b"FONT", true), 18);
+    assert_eq!(stream.intern_atom(instance, b"PIXMAP", true), 20);
+    assert_eq!(stream.intern_atom(instance, b"WINDOW", true), 33);
+    let mut fresh_ids = Vec::new();
+    for name in XRES_TYPE_NAMES {
+        let atom = stream.intern_atom(instance, name, true);
+        assert_ne!(
+            atom,
+            0,
+            "type atom {} missing before the first X-Resource request",
+            String::from_utf8_lossy(name)
+        );
+        assert_eq!(
+            stream.atom_name(instance, atom),
+            name,
+            "GetAtomName did not return the exact type name"
+        );
+        if !matches!(
+            name,
+            b"COLORMAP" | b"CURSOR" | b"FONT" | b"PIXMAP" | b"WINDOW"
+        ) {
+            fresh_ids.push(atom);
+        }
+    }
+    fresh_ids.sort_unstable();
+    fresh_ids.dedup();
+    assert_eq!(fresh_ids.len(), 10, "ten fresh type Atoms are required");
+
+    // Runtime queries allocate no Atoms: two probe intern calls stay adjacent.
+    let probe_before = stream.intern_atom(instance, b"ProbeBeforeXRes", false);
+    let major = xres_major(&mut stream, instance);
+    let _ = stream.query_clients(instance, major);
+    let atoms = xresource_type_atoms(&mut stream, instance);
+    let _ = stream.query_client_resources(instance, major, stream.base, &atoms);
+    let probe_after = stream.intern_atom(instance, b"ProbeAfterXRes", false);
+    assert_eq!(
+        probe_after,
+        probe_before + 1,
+        "XRes requests allocated an Atom ID"
+    );
+    for name in XRES_TYPE_NAMES {
+        let atom = stream.intern_atom(instance, name, true);
+        assert_ne!(atom, 0);
+        assert_eq!(stream.atom_name(instance, atom), name);
+    }
+    drop(stream);
+    teardown(instance);
+
+    // Exactly ten free IDs fit the preload.
+    set_test_xresource_atom_headroom(Some(10));
+    let instance = create(&xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME));
+    teardown(instance);
+    set_test_xresource_atom_headroom(None);
+
+    // Dropping any selected XRes minor leaves the descriptor incomplete and
+    // refuses the selection; the flag-zero profile still creates.
+    for minor in [0u8, 1, 2] {
+        set_test_stripped_xresource_minor(Some(minor));
+        assert_eq!(
+            try_create(&xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME)).unwrap_err(),
+            V2_INVALID,
+            "missing XRes minor {minor} was not XSV_V2_INVALID"
+        );
+        let legacy = create(&base_config(COOKIE));
+        teardown(legacy);
+        set_test_stripped_xresource_minor(None);
+        let retry = create(&xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME));
+        teardown(retry);
+    }
+}
+
+const EXCLUDED_EXTENSION_NAMES: [&[u8]; 12] = [
+    b"Composite",
+    b"DOUBLE-BUFFER",
+    b"MIT-SCREEN-SAVER",
+    b"DPMS",
+    b"XVideo",
+    b"XVideo-MotionCompensation",
+    b"DRI2",
+    b"XFree86-VidModeExtension",
+    b"x-resource",
+    b"X_Resource",
+    b"X-Resource ",
+    b"X_RESOURCE",
+];
+
+fn extension_ranges(name: &[u8]) -> (u8, u8) {
+    match name {
+        b"BIG-REQUESTS" | b"Generic Event Extension" | b"Present" | b"X-Resource" | b"XINERAMA" => {
+            (0, 0)
+        }
+        b"DAMAGE" | b"MIT-SHM" => (1, 1),
+        b"RANDR" => (2, 4),
+        b"RENDER" | b"XInputExtension" => (0, 5),
+        b"SHAPE" => (1, 0),
+        b"XFIXES" | b"XKEYBOARD" => (2, 1),
+        _ => panic!(
+            "unexpected extension name {}",
+            String::from_utf8_lossy(name)
+        ),
+    }
+}
+
+fn discovery_expectations() -> Vec<(u64, Vec<&'static [u8]>)> {
+    vec![
+        (0, vec![]),
+        (0x1, vec![&b"BIG-REQUESTS"[..]]),
+        (0x3, vec![&b"BIG-REQUESTS"[..]]),
+        (
+            0x4,
+            vec![
+                &b"DAMAGE"[..],
+                &b"RENDER"[..],
+                &b"SHAPE"[..],
+                &b"XFIXES"[..],
+            ],
+        ),
+        (
+            0x8,
+            vec![
+                &b"DAMAGE"[..],
+                &b"Generic Event Extension"[..],
+                &b"Present"[..],
+                &b"XFIXES"[..],
+            ],
+        ),
+        (
+            0xc,
+            vec![
+                &b"DAMAGE"[..],
+                &b"Generic Event Extension"[..],
+                &b"Present"[..],
+                &b"RENDER"[..],
+                &b"SHAPE"[..],
+                &b"XFIXES"[..],
+            ],
+        ),
+        (
+            0x40,
+            vec![
+                &b"Generic Event Extension"[..],
+                &b"XInputExtension"[..],
+                &b"XKEYBOARD"[..],
+            ],
+        ),
+        (0x80, vec![&b"RANDR"[..], &b"XINERAMA"[..]]),
+        (0x100, vec![&b"MIT-SHM"[..]]),
+        (
+            0x1c7,
+            vec![
+                &b"BIG-REQUESTS"[..],
+                &b"DAMAGE"[..],
+                &b"Generic Event Extension"[..],
+                &b"MIT-SHM"[..],
+                &b"RANDR"[..],
+                &b"RENDER"[..],
+                &b"SHAPE"[..],
+                &b"XFIXES"[..],
+                &b"XINERAMA"[..],
+                &b"XInputExtension"[..],
+                &b"XKEYBOARD"[..],
+            ],
+        ),
+    ]
+}
+
+fn sorted_names(mut names: Vec<&[u8]>) -> Vec<Vec<u8>> {
+    names.sort_unstable();
+    names.into_iter().map(|name| name.to_vec()).collect()
+}
+
+fn assert_discovery(instance: *mut XsvInstance, order: ByteOrder, expected: &[Vec<u8>]) {
+    let mut client = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+    assert_eq!(
+        client.list_extensions(instance),
+        expected,
+        "{order:?} ListExtensions mismatch"
+    );
+    let mut event_cursor = 64u8;
+    let mut error_cursor = 128u8;
+    for (index, name) in expected.iter().enumerate() {
+        let (event_range, error_range) = extension_ranges(name);
+        let event_base = if event_range > 0 {
+            let base = event_cursor;
+            event_cursor = event_cursor
+                .checked_add(event_range)
+                .expect("event range fits");
+            base
+        } else {
+            0
+        };
+        let error_base = if error_range > 0 {
+            let base = error_cursor;
+            error_cursor = error_cursor
+                .checked_add(error_range)
+                .expect("error range fits");
+            base
+        } else {
+            0
+        };
+        let major = 128u8 + index as u8;
+        assert_eq!(
+            client.query_extension(instance, name),
+            (1, major, event_base, error_base),
+            "{order:?} QueryExtension identity for {}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    for name in EXCLUDED_EXTENSION_NAMES {
+        assert_eq!(
+            client.query_extension(instance, name),
+            (0, 0, 0, 0),
+            "{order:?} excluded extension {} was advertised",
+            String::from_utf8_lossy(name)
+        );
+    }
+    // The next major is unassigned; a complete frame must be BadRequest.
+    let unassigned = 128u8 + expected.len() as u8;
+    let request = wire_request(order, unassigned, 0, &[0u8; 4]);
+    let error = client.expect_error(instance, &request);
+    assert_eq!(error.code, 1, "{order:?} unassigned major error code");
+    assert_eq!(error.bad_value, u32::from(unassigned));
+    assert_eq!(error.major, unassigned);
+    assert_eq!(error.minor, 0);
+
+    // Reconnecting and interning an extension-named Atom change nothing.
+    drop(client);
+    pump(instance);
+    let mut client = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+    assert_eq!(client.list_extensions(instance), expected);
+    assert_ne!(client.intern_atom(instance, XRESOURCE_NAME, false), 0);
+    assert_eq!(client.list_extensions(instance), expected);
+    let xres_expected = expected.iter().any(|name| name == XRESOURCE_NAME);
+    let identity = client.query_extension(instance, XRESOURCE_NAME);
+    if xres_expected {
+        let index = expected
+            .iter()
+            .position(|name| name == XRESOURCE_NAME)
+            .expect("X-Resource index");
+        assert_eq!(
+            identity,
+            (1, 128 + index as u8, 0, 0),
+            "{order:?} X-Resource identity"
+        );
+    } else {
+        assert_eq!(identity, (0, 0, 0, 0));
+    }
+    drop(client);
+    pump(instance);
+}
+
+#[test]
+fn profile_union_discovery__selects_exact_extension_identities() {
+    for (index, (mask, base)) in discovery_expectations().into_iter().enumerate() {
+        let legacy_order = if index.is_multiple_of(2) {
+            ByteOrder::Little
+        } else {
+            ByteOrder::Big
+        };
+        let xres_order = if index.is_multiple_of(2) {
+            ByteOrder::Big
+        } else {
+            ByteOrder::Little
+        };
+        let mut legacy = base_config(COOKIE);
+        legacy.enabled_profiles = mask;
+        let instance = create(&legacy);
+        let expected = sorted_names(base.clone());
+        assert_discovery(instance, legacy_order, &expected);
+        teardown(instance);
+
+        if mask != 0 {
+            let instance = create(&xresource_selection_config(COOKIE, mask, XRESOURCE_NAME));
+            let mut with_xres = base;
+            with_xres.push(XRESOURCE_NAME);
+            let expected = sorted_names(with_xres);
+            assert_discovery(instance, xres_order, &expected);
+            teardown(instance);
+        }
+    }
+
+    // Bits 4 and 5 lack handlers; without them the profile closure is
+    // unavailable and no instance is delivered.
+    for mask in [0x2u64, 0x18, 0x38, 0x1ff, 0x200] {
+        let mut legacy = base_config(COOKIE);
+        legacy.enabled_profiles = mask;
+        assert_eq!(
+            try_create(&legacy).unwrap_err(),
+            V2_INVALID,
+            "legacy mask {mask:#x} accepted"
+        );
+        let selected = xresource_selection_config(COOKIE, mask, XRESOURCE_NAME);
+        assert_eq!(
+            try_create(&selected).unwrap_err(),
+            V2_INVALID,
+            "X-Resource selection mask {mask:#x} accepted"
+        );
+    }
+}
+
+#[test]
+fn xresource_clients__report_active_ranges_and_core_resource_counts() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let instance = create(&xresource_selection_config(COOKIE, 0x3, XRESOURCE_NAME));
+        let mut observer = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let mut creator = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let mut xwm = WireClient::connect(instance, ROLE_XWM, order, true);
+        let _awaiting = adopt(instance, ROLE_APPLICATION, order).expect("awaiting setup client");
+        {
+            let mut failed = adopt(instance, ROLE_APPLICATION, order).expect("failed setup client");
+            failed
+                .write_all(&setup_request(
+                    order,
+                    b"MIT-MAGIC-COOKIE-1",
+                    b"wrong-cookie",
+                ))
+                .expect("write failing setup");
+            pump(instance);
+            let reply = read_setup(&mut failed, order).expect("setup failure envelope");
+            assert_ne!(reply.status, 1, "{order:?} wrong cookie completed Setup");
+            drop(failed);
+            pump(instance);
+        }
+        let major = xres_major(&mut observer, instance);
+        let mut expected_clients = vec![
+            (observer.base, observer.mask),
+            (creator.base, creator.mask),
+            (xwm.base, xwm.mask),
+        ];
+        expected_clients.sort_unstable();
+        assert_eq!(
+            observer.query_clients(instance, major),
+            expected_clients,
+            "{order:?} active Setup-complete clients only"
+        );
+        let atoms = xresource_type_atoms(&mut observer, instance);
+        assert_eq!(
+            observer.query_client_resources(instance, major, xwm.base, &atoms),
+            Vec::new(),
+            "{order:?} XWM owns no counted resources"
+        );
+
+        let root = 0x0000_0025u32;
+        let window_io = creator.base | 0x10;
+        let window_input = creator.base | 0x11;
+        let pixmap = creator.base | 0x12;
+        let gc = creator.base | 0x13;
+        for request in [
+            create_window_request(order, window_io, root, 0, 0, 20, 20, 0),
+            create_input_only_window_request(order, window_input, root, 20, 20),
+            create_pixmap_request(order, 24, pixmap, root, 2, 2),
+            create_gc_tiled_request(order, gc, window_io, pixmap),
+        ] {
+            let _ = creator.send(instance, &request);
+        }
+        let expected = vec![
+            (b"GC".to_vec(), 1),
+            (b"PIXMAP".to_vec(), 1),
+            (b"WINDOW".to_vec(), 2),
+        ];
+        for selector in [
+            creator.base,
+            window_io,
+            window_input,
+            pixmap,
+            gc,
+            creator.base | 0x2_ffff,
+        ] {
+            assert_eq!(
+                observer.query_client_resources(instance, major, selector, &atoms),
+                expected,
+                "{order:?} selector {selector:#x} did not select the creator"
+            );
+        }
+        assert_eq!(
+            xwm.query_client_resources(instance, major, creator.base, &atoms),
+            expected,
+            "{order:?} XWM could not read the same counts"
+        );
+        assert_eq!(
+            creator.query_client_resources(instance, major, creator.base, &atoms),
+            expected,
+            "{order:?} creator could not read its own counts"
+        );
+        for xid in [0u32, 1, 0x20, 0x21, 0x22, 0x25, 0x0700_0000] {
+            observer.expect_bad_value(instance, major, xid);
+        }
+        expect_no_packet(&mut observer.stream);
+
+        // A property, a selection ownership and a server grab add no rows.
+        let property = observer.intern_atom(instance, b"XResProbeProp", false);
+        let _ = creator.send(
+            instance,
+            &change_property_request(
+                order,
+                0,
+                window_io,
+                property,
+                property,
+                32,
+                &u32_bytes(order, 7),
+            ),
+        );
+        let _ = creator.send(
+            instance,
+            &set_selection_owner_request(order, window_io, property),
+        );
+        let _ = creator.send(instance, &wire_request(order, 36, 0, &[]));
+        let _ = creator.send(instance, &wire_request(order, 37, 0, &[]));
+        let _ = creator.send(instance, &grab_key_request(order, window_io, 65));
+        expect_no_packet(&mut creator.stream);
+        assert_eq!(
+            observer.query_client_resources(instance, major, creator.base, &atoms),
+            expected,
+            "{order:?} unrelated state changed resource counts"
+        );
+
+        // Freeing the Pixmap removes its row even though the GC still tiles
+        // with it; the released XID still selects the creator's range.
+        let _ = creator.send(instance, &free_pixmap_request(order, pixmap));
+        let after_free = vec![(b"GC".to_vec(), 1), (b"WINDOW".to_vec(), 2)];
+        assert_eq!(
+            observer.query_client_resources(instance, major, creator.base, &atoms),
+            after_free,
+            "{order:?} freed Pixmap still counted"
+        );
+        assert_eq!(
+            observer.query_client_resources(instance, major, pixmap, &atoms),
+            after_free,
+            "{order:?} released XID selector did not select the creator"
+        );
+
+        let old_base = creator.base;
+        drop(creator);
+        pump(instance);
+        let mut expected_clients = vec![(observer.base, observer.mask), (xwm.base, xwm.mask)];
+        expected_clients.sort_unstable();
+        assert_eq!(
+            observer.query_clients(instance, major),
+            expected_clients,
+            "{order:?} disconnected client still listed"
+        );
+        for xid in [old_base, old_base | 0x10, pixmap, gc] {
+            observer.expect_bad_value(instance, major, xid);
+        }
+        expect_no_packet(&mut observer.stream);
+        assert_eq!(
+            observer.query_client_resources(instance, major, observer.base, &atoms),
+            Vec::new(),
+            "{order:?} observer gained resources"
+        );
+
+        // A new connection takes the freed numeric range but inherits nothing;
+        // reusing one of its old XIDs counts only the new type.
+        let mut reuse = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        assert_eq!(
+            reuse.base, old_base,
+            "{order:?} disconnected range was not reused"
+        );
+        assert_eq!(
+            observer.query_client_resources(instance, major, reuse.base, &atoms),
+            Vec::new(),
+            "{order:?} new connection inherited old counts"
+        );
+        let reused_id = reuse.base | 0x10;
+        let _ = reuse.send(
+            instance,
+            &create_pixmap_request(order, 24, reused_id, root, 2, 2),
+        );
+        let single = vec![(b"PIXMAP".to_vec(), 1)];
+        assert_eq!(
+            observer.query_client_resources(instance, major, reused_id, &atoms),
+            single,
+            "{order:?} reused XID kept an old type or count"
+        );
+        let mut expected_clients = vec![
+            (observer.base, observer.mask),
+            (xwm.base, xwm.mask),
+            (reuse.base, reuse.mask),
+        ];
+        expected_clients.sort_unstable();
+        assert_eq!(observer.query_clients(instance, major), expected_clients);
+
+        // Another instance has overlapping numeric ranges, but a selector only
+        // resolves the active client of the queried instance.
+        let other = create(&xresource_selection_config(COOKIE, 0x3, XRESOURCE_NAME));
+        let mut other_observer = WireClient::connect(other, ROLE_APPLICATION, order, false);
+        let mut other_creator = WireClient::connect(other, ROLE_APPLICATION, order, false);
+        let other_major = xres_major(&mut other_observer, other);
+        let other_atoms = xresource_type_atoms(&mut other_observer, other);
+        assert_eq!(
+            other_creator.base, old_base,
+            "{order:?} isolated instance range setup"
+        );
+        let other_window = other_creator.base | 0x20;
+        let _ = other_creator.send(
+            other,
+            &create_window_request(order, other_window, root, 0, 0, 8, 8, 0),
+        );
+        let other_rows = vec![(b"WINDOW".to_vec(), 1)];
+        assert_eq!(
+            other_observer.query_client_resources(
+                other,
+                other_major,
+                other_creator.base,
+                &other_atoms
+            ),
+            other_rows
+        );
+        assert_eq!(
+            observer.query_client_resources(instance, major, other_window, &atoms),
+            single,
+            "{order:?} selector returned the other instance's counts"
+        );
+        other_observer.expect_bad_value(other, other_major, xwm.base);
+        expect_no_packet(&mut other_observer.stream);
+
+        drop(reuse);
+        drop(xwm);
+        drop(observer);
+        drop(other_creator);
+        drop(other_observer);
+        drop(_awaiting);
+        teardown(other);
+        teardown(instance);
+    }
+}
+
+#[test]
+fn xresource_requests__negotiate_version_and_reject_unsupported_shapes() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let instance = create(&xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME));
+        let mut client = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let major = xres_major(&mut client, instance);
+
+        for (client_major, client_minor, expect_major, expect_minor) in [
+            (0u8, 0u8, 0u16, 0u16),
+            (1, 0, 1, 0),
+            (1, 1, 1, 1),
+            (1, 255, 1, 2),
+            (2, 0, 1, 2),
+        ] {
+            let request = negotiated_version_request(order, major, client_major, client_minor);
+            let (_, reply) = client.reply(instance, &request);
+            assert_eq!(reply.len(), 32, "{order:?} QueryVersion reply size");
+            assert_eq!(
+                order.u32([reply[4], reply[5], reply[6], reply[7]]),
+                0,
+                "{order:?} QueryVersion extra length"
+            );
+            assert_eq!(
+                (
+                    order.u16([reply[8], reply[9]]),
+                    order.u16([reply[10], reply[11]])
+                ),
+                (expect_major, expect_minor),
+                "{order:?} negotiation for {client_major}.{client_minor}"
+            );
+        }
+
+        for (minor, units, bad_value) in [
+            (0u8, 1u16, 1u32),
+            (0, 3, 3),
+            (1, 2, 2),
+            (2, 1, 1),
+            (2, 3, 3),
+        ] {
+            let request = raw_request(order, major, minor, units, &[]);
+            assert_bad_length(
+                &mut client,
+                instance,
+                &request,
+                major,
+                u16::from(minor),
+                bad_value,
+            );
+        }
+        expect_no_packet(&mut client.stream);
+
+        for (minor, units) in [(3u8, 3u16), (4, 3), (5, 3), (6, 1), (200, 1)] {
+            let request = raw_request(order, major, minor, units, &[]);
+            assert_bad_request(&mut client, instance, &request, major, u16::from(minor));
+        }
+        // A complete QueryClientIds asking for the local PID is still
+        // rejected without exposing a PID.
+        let pid_request = query_client_ids_request(order, major, client.base, 2);
+        assert_bad_request(&mut client, instance, &pid_request, major, 4);
+        expect_no_packet(&mut client.stream);
+        let request = negotiated_version_request(order, major, 2, 0);
+        let (_, reply) = client.reply(instance, &request);
+        assert_eq!(
+            (
+                order.u16([reply[8], reply[9]]),
+                order.u16([reply[10], reply[11]])
+            ),
+            (1, 2),
+            "{order:?} valid request after errors"
+        );
+
+        let (present, big_major, _, _) = client.query_extension(instance, b"BIG-REQUESTS");
+        assert_eq!(present, 1, "{order:?} BIG-REQUESTS missing");
+        let enable = wire_request(order, big_major, 0, &[]);
+        let (_, reply) = client.reply(instance, &enable);
+        assert_eq!(reply.len(), 32);
+        assert_eq!(
+            order.u32([reply[8], reply[9], reply[10], reply[11]]),
+            1_048_576
+        );
+
+        let window = client.base | 0x30;
+        let _ = client.send(
+            instance,
+            &create_window_request(order, window, 0x25, 0, 0, 4, 4, 0),
+        );
+        let request = extended_request(order, major, 0, 3, &[2, 0, 0, 0]);
+        let (_, reply) = client.reply(instance, &request);
+        assert_eq!(reply.len(), 32);
+        assert_eq!(order.u32([reply[4], reply[5], reply[6], reply[7]]), 0);
+        assert_eq!(
+            (
+                order.u16([reply[8], reply[9]]),
+                order.u16([reply[10], reply[11]])
+            ),
+            (1, 2)
+        );
+
+        let request = extended_request(order, major, 1, 2, &[]);
+        let (_, reply) = client.reply(instance, &request);
+        assert_eq!(order.u32([reply[4], reply[5], reply[6], reply[7]]), 2);
+        assert_eq!(order.u32([reply[8], reply[9], reply[10], reply[11]]), 1);
+        assert_eq!(reply.len(), 40);
+        assert_eq!(&reply[32..36], &u32_bytes(order, client.base));
+        assert_eq!(&reply[36..40], &u32_bytes(order, client.mask));
+
+        let request = extended_request(order, major, 2, 3, &u32_bytes(order, client.base));
+        let (_, reply) = client.reply(instance, &request);
+        assert_eq!(order.u32([reply[4], reply[5], reply[6], reply[7]]), 2);
+        assert_eq!(order.u32([reply[8], reply[9], reply[10], reply[11]]), 1);
+        assert_eq!(reply.len(), 40);
+        assert_eq!(&reply[32..36], &u32_bytes(order, 33));
+        assert_eq!(&reply[36..40], &u32_bytes(order, 1));
+
+        for (minor, total, body_len, bad_value) in [
+            (0u8, 2u32, 0usize, 2u32),
+            (0, 4, 8, 4),
+            (1, 3, 4, 3),
+            (2, 2, 0, 2),
+            (2, 4, 8, 4),
+        ] {
+            let body = vec![0u8; body_len];
+            let request = extended_request(order, major, minor, total, &body);
+            assert_bad_length(
+                &mut client,
+                instance,
+                &request,
+                major,
+                u16::from(minor),
+                bad_value,
+            );
+        }
+        let request = extended_request(order, major, 4, 2, &[]);
+        assert_bad_request(&mut client, instance, &request, major, 4);
+        let mut pid_body = Vec::new();
+        pid_body.extend_from_slice(&u32_bytes(order, 1));
+        pid_body.extend_from_slice(&u32_bytes(order, client.base));
+        pid_body.extend_from_slice(&u32_bytes(order, 2));
+        let request = extended_request(order, major, 4, 5, &pid_body);
+        assert_bad_request(&mut client, instance, &request, major, 4);
+        expect_no_packet(&mut client.stream);
+
+        let request = negotiated_version_request(order, major, 1, 255);
+        let (_, reply) = client.reply(instance, &request);
+        assert_eq!(
+            (
+                order.u16([reply[8], reply[9]]),
+                order.u16([reply[10], reply[11]])
+            ),
+            (1, 2)
+        );
+        drop(client);
+        teardown(instance);
+    }
+}
+
+#[test]
+fn xresource_clients__exclude_connection_waiting_for_deferred_cleanup() {
+    let mut config = xresource_selection_config(COOKIE, 0x3, XRESOURCE_NAME);
+    config.max_pending_events = 1;
+    let instance = create(&config);
+    let order = ByteOrder::Little;
+    let mut observer = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+    let mut xwm = WireClient::connect(instance, ROLE_XWM, order, true);
+    let mut creator = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+    let root = 0x0000_0025u32;
+    let wid = creator.base | 0x20;
+    let _ = creator.send(
+        instance,
+        &create_window_request(order, wid, root, 0, 0, 30, 20, 0),
+    );
+    let _ = creator.send(instance, &map_request(order, wid));
+    let event = next_v2(instance).expect("map request event");
+    assert_eq!(event.header.tag, 1, "expected WINDOW_REQUEST");
+    let request = unsafe { event.payload.window_request };
+    assert_eq!(request.xid, wid);
+    assert_eq!(
+        resolve(
+            instance,
+            1,
+            request.instance_generation,
+            request.request_id,
+            request.window_generation,
+            wid,
+            (0, 0, 30, 20),
+            0,
+            0,
+            0
+        ),
+        0,
+        "map decision was not accepted"
+    );
+
+    let creator_base = creator.base;
+    drop(creator);
+    pump(instance);
+
+    let major = xres_major(&mut observer, instance);
+    let atoms = xresource_type_atoms(&mut observer, instance);
+    let mut expected_clients = vec![(observer.base, observer.mask), (xwm.base, xwm.mask)];
+    expected_clients.sort_unstable();
+    assert_eq!(
+        observer.query_clients(instance, major),
+        expected_clients,
+        "pending-cleanup connection was listed as active"
+    );
+    observer.expect_bad_value(instance, major, creator_base);
+    expect_no_packet(&mut observer.stream);
+
+    let mut drained = 0usize;
+    for _ in 0..8 {
+        pump(instance);
+        while next_v2(instance).is_some() {
+            drained += 1;
+        }
+    }
+    assert!(drained > 0, "expected a queued lifecycle notification");
+    assert_eq!(
+        observer.query_clients(instance, major),
+        expected_clients,
+        "cleaned-up connection was listed"
+    );
+    observer.expect_bad_value(instance, major, creator_base);
+    drop(observer);
+    drop(xwm);
+    teardown(instance);
+}
+
+fn create_colormap_request(
+    order: ByteOrder,
+    alloc: u8,
+    map: u32,
+    window: u32,
+    visual: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, map));
+    body.extend_from_slice(&u32_bytes(order, window));
+    body.extend_from_slice(&u32_bytes(order, visual));
+    wire_request(order, 78, alloc, &body)
+}
+
+fn free_colormap_request(order: ByteOrder, map: u32) -> Vec<u8> {
+    wire_request(order, 79, 0, &u32_bytes(order, map))
+}
+
+fn open_font_request(order: ByteOrder, font: u32, name: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, font));
+    body.extend_from_slice(&u16_bytes(order, name.len() as u16));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    body.extend_from_slice(name);
+    wire_request(order, 45, 0, &body)
+}
+
+fn close_font_request(order: ByteOrder, font: u32) -> Vec<u8> {
+    wire_request(order, 46, 0, &u32_bytes(order, font))
+}
+
+fn create_glyph_cursor_request(
+    order: ByteOrder,
+    cursor: u32,
+    font: u32,
+    source_char: u16,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, cursor));
+    body.extend_from_slice(&u32_bytes(order, font));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    body.extend_from_slice(&u16_bytes(order, source_char));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    for color in [0u16, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF] {
+        body.extend_from_slice(&u16_bytes(order, color));
+    }
+    wire_request(order, 94, 0, &body)
+}
+
+fn free_cursor_request(order: ByteOrder, cursor: u32) -> Vec<u8> {
+    wire_request(order, 95, 0, &u32_bytes(order, cursor))
+}
+
+fn create_gc_request(order: ByteOrder, gc: u32, drawable: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, gc));
+    body.extend_from_slice(&u32_bytes(order, drawable));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    wire_request(order, 55, 0, &body)
+}
+
+fn free_gc_request(order: ByteOrder, gc: u32) -> Vec<u8> {
+    wire_request(order, 60, 0, &u32_bytes(order, gc))
+}
+
+fn extension_version_request(
+    order: ByteOrder,
+    major: u8,
+    version_major: u32,
+    version_minor: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, version_major));
+    body.extend_from_slice(&u32_bytes(order, version_minor));
+    wire_request(order, major, 0, &body)
+}
+
+fn create_glyph_set_request(order: ByteOrder, major: u8, glyph_set: u32, format: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, glyph_set));
+    body.extend_from_slice(&u32_bytes(order, format));
+    wire_request(order, major, 17, &body)
+}
+
+fn free_glyph_set_request(order: ByteOrder, major: u8, glyph_set: u32) -> Vec<u8> {
+    wire_request(order, major, 19, &u32_bytes(order, glyph_set))
+}
+
+fn create_picture_request(
+    order: ByteOrder,
+    major: u8,
+    picture: u32,
+    drawable: u32,
+    format: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, picture));
+    body.extend_from_slice(&u32_bytes(order, drawable));
+    body.extend_from_slice(&u32_bytes(order, format));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    wire_request(order, major, 4, &body)
+}
+
+fn free_picture_request(order: ByteOrder, major: u8, picture: u32) -> Vec<u8> {
+    wire_request(order, major, 7, &u32_bytes(order, picture))
+}
+
+fn create_region_request(order: ByteOrder, major: u8, region: u32) -> Vec<u8> {
+    wire_request(order, major, 5, &u32_bytes(order, region))
+}
+
+fn destroy_region_request(order: ByteOrder, major: u8, region: u32) -> Vec<u8> {
+    wire_request(order, major, 10, &u32_bytes(order, region))
+}
+
+fn damage_create_request(
+    order: ByteOrder,
+    major: u8,
+    damage: u32,
+    drawable: u32,
+    level: u8,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, damage));
+    body.extend_from_slice(&u32_bytes(order, drawable));
+    body.push(level);
+    body.extend_from_slice(&[0; 3]);
+    wire_request(order, major, 1, &body)
+}
+
+fn damage_destroy_request(order: ByteOrder, major: u8, damage: u32) -> Vec<u8> {
+    wire_request(order, major, 2, &u32_bytes(order, damage))
+}
+
+fn present_select_input_request(
+    order: ByteOrder,
+    major: u8,
+    eid: u32,
+    window: u32,
+    mask: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, eid));
+    body.extend_from_slice(&u32_bytes(order, window));
+    body.extend_from_slice(&u32_bytes(order, mask));
+    wire_request(order, major, 3, &body)
+}
+
+fn shm_attach_fd_request(order: ByteOrder, major: u8, shmseg: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, shmseg));
+    body.push(0);
+    body.extend_from_slice(&[0; 3]);
+    wire_request(order, major, 6, &body)
+}
+
+fn shm_attach_request(
+    order: ByteOrder,
+    major: u8,
+    shmseg: u32,
+    shmid: u32,
+    read_only: u8,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, shmseg));
+    body.extend_from_slice(&u32_bytes(order, shmid));
+    body.push(read_only);
+    body.extend_from_slice(&[0; 3]);
+    wire_request(order, major, 1, &body)
+}
+
+fn shm_create_segment_request(
+    order: ByteOrder,
+    major: u8,
+    shmseg: u32,
+    size: u32,
+    read_only: u8,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, shmseg));
+    body.extend_from_slice(&u32_bytes(order, size));
+    body.push(read_only);
+    body.extend_from_slice(&[0; 3]);
+    wire_request(order, major, 7, &body)
+}
+
+fn shm_create_pixmap_request(
+    order: ByteOrder,
+    major: u8,
+    pid: u32,
+    drawable: u32,
+    width: u16,
+    height: u16,
+    depth: u8,
+    shmseg: u32,
+    offset: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, pid));
+    body.extend_from_slice(&u32_bytes(order, drawable));
+    body.extend_from_slice(&u16_bytes(order, width));
+    body.extend_from_slice(&u16_bytes(order, height));
+    body.push(depth);
+    body.extend_from_slice(&[0; 3]);
+    body.extend_from_slice(&u32_bytes(order, shmseg));
+    body.extend_from_slice(&u32_bytes(order, offset));
+    wire_request(order, major, 5, &body)
+}
+
+fn shm_detach_request(order: ByteOrder, major: u8, shmseg: u32) -> Vec<u8> {
+    wire_request(order, major, 2, &u32_bytes(order, shmseg))
+}
+
+fn grab_key_request(order: ByteOrder, window: u32, key: u8) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, window));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    body.push(key);
+    body.push(0);
+    body.push(0);
+    body.extend_from_slice(&[0; 3]);
+    wire_request(order, 33, 0, &body)
+}
+
+fn assert_error_code(
+    client: &mut WireClient,
+    instance: *mut XsvInstance,
+    request: &[u8],
+    expected_code: u8,
+) {
+    let error = client.expect_error(instance, request);
+    assert_eq!(
+        error.code, expected_code,
+        "{:?} unexpected error code for rejected request",
+        client.order
+    );
+}
+
+fn assert_resource_rows(
+    client: &mut WireClient,
+    instance: *mut XsvInstance,
+    xres_major: u8,
+    selector: u32,
+    type_names: &std::collections::BTreeMap<u32, Vec<u8>>,
+    expected: &[(Vec<u8>, u32)],
+) {
+    let mut sorted = expected.to_vec();
+    sorted.retain(|(_, count)| *count != 0);
+    sorted.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        client.query_client_resources(instance, xres_major, selector, type_names),
+        sorted,
+        "{:?} resource counts for selector {selector:#x}",
+        client.order
+    );
+}
+
+fn remove_resource_row(rows: &mut Vec<(Vec<u8>, u32)>, name: &[u8]) {
+    rows.retain(|(row, _)| row.as_slice() != name);
+}
+
+fn add_resource_row(rows: &mut Vec<(Vec<u8>, u32)>, name: &[u8], count: u32) {
+    rows.push((name.to_vec(), count));
+}
+
+fn set_resource_row(rows: &mut Vec<(Vec<u8>, u32)>, name: &[u8], count: u32) {
+    if let Some((_, existing)) = rows.iter_mut().find(|(row, _)| row.as_slice() == name) {
+        *existing = count;
+    } else {
+        rows.push((name.to_vec(), count));
+    }
+}
+
+#[test]
+fn xresource_resources__count_each_selected_type_and_clear_on_release() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let profiles = 0x1 | 0x4 | 0x8 | 0x100;
+        let instance = create(&xresource_selection_config(
+            COOKIE,
+            profiles,
+            XRESOURCE_NAME,
+        ));
+        let mut observer = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let mut creator = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let major = xres_major(&mut observer, instance);
+        let atoms = xresource_type_atoms(&mut observer, instance);
+
+        let (render_present, render_major, _, _) = creator.query_extension(instance, b"RENDER");
+        let (xfixes_present, xfixes_major, _, _) = creator.query_extension(instance, b"XFIXES");
+        let (damage_present, damage_major, _, _) = creator.query_extension(instance, b"DAMAGE");
+        let (present_present, present_major, _, _) = creator.query_extension(instance, b"Present");
+        let (shm_present, shm_major, _, _) = creator.query_extension(instance, b"MIT-SHM");
+        assert_eq!(
+            (
+                render_present,
+                xfixes_present,
+                damage_present,
+                present_present,
+                shm_present
+            ),
+            (1, 1, 1, 1, 1),
+            "{order:?} selected profiles did not advertise their extensions"
+        );
+        for (extension_major, version_major, version_minor) in [
+            (render_major, 0, 11),
+            (xfixes_major, 2, 0),
+            (damage_major, 1, 1),
+            (present_major, 1, 0),
+        ] {
+            let (_, reply) = creator.reply(
+                instance,
+                &extension_version_request(order, extension_major, version_major, version_minor),
+            );
+            assert_eq!(reply.len(), 32, "{order:?} version negotiation reply size");
+        }
+
+        let base = creator.base;
+        let root = 0x0000_0025u32;
+        let window = base | 0x10;
+        let map = base | 0x11;
+        let pixmap = base | 0x12;
+        let gc = base | 0x13;
+        let font = base | 0x14;
+        let cursor = base | 0x15;
+        let glyph_set = base | 0x16;
+        let picture = base | 0x17;
+        let region = base | 0x18;
+        let damage = base | 0x19;
+        let eid = base | 0x1A;
+        let shmseg = base | 0x1B;
+        let mut expected: Vec<(Vec<u8>, u32)> = Vec::new();
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // WINDOW: a missing parent claims no ID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_window_request(order, window, 0, 0, 0, 20, 20, 0),
+            3,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_window_request(order, window, root, 0, 0, 20, 20, 0),
+        );
+        add_resource_row(&mut expected, b"WINDOW", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // COLORMAP: AllocAll is excluded.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_colormap_request(order, 1, map, root, 0x21),
+            8,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_colormap_request(order, 0, map, root, 0x21),
+        );
+        add_resource_row(&mut expected, b"COLORMAP", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // PIXMAP: an unadvertised depth is rejected before claiming the ID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_pixmap_request(order, 2, pixmap, root, 2, 2),
+            2,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_pixmap_request(order, 24, pixmap, root, 2, 2),
+        );
+        add_resource_row(&mut expected, b"PIXMAP", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // GC: a missing drawable claims no ID.
+        assert_error_code(&mut creator, instance, &create_gc_request(order, gc, 0), 9);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &create_gc_request(order, gc, window));
+        add_resource_row(&mut expected, b"GC", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // FONT: an unknown catalog name claims no ID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &open_font_request(order, font, b"xres-missing-font"),
+            15,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &open_font_request(order, font, b"fixed"));
+        add_resource_row(&mut expected, b"FONT", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // CURSOR: an invalid source glyph claims no ID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_glyph_cursor_request(order, cursor, font, 0xFFFF),
+            2,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_glyph_cursor_request(order, cursor, font, 0),
+        );
+        add_resource_row(&mut expected, b"CURSOR", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // GLYPHSET: non-A8 formats are excluded without consuming the ID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_glyph_set_request(order, render_major, glyph_set, 3),
+            17,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_glyph_set_request(order, render_major, glyph_set, 2),
+        );
+        add_resource_row(&mut expected, b"GLYPHSET", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // PICTURE: a format whose depth disagrees with the drawable is refused.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_picture_request(order, render_major, picture, window, 2),
+            8,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_picture_request(order, render_major, picture, window, 3),
+        );
+        add_resource_row(&mut expected, b"PICTURE", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // REGION: a server-range ID claims no resource.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &create_region_request(order, xfixes_major, 0x28),
+            14,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &create_region_request(order, xfixes_major, region),
+        );
+        add_resource_row(&mut expected, b"REGION", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // DAMAGE: an unadmitted accumulation level claims no ID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &damage_create_request(order, damage_major, damage, window, 4),
+            2,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &damage_create_request(order, damage_major, damage, window, 0),
+        );
+        add_resource_row(&mut expected, b"DAMAGE", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // PRESENT_EVENT: an unadmitted event mask claims no context XID.
+        assert_error_code(
+            &mut creator,
+            instance,
+            &present_select_input_request(order, present_major, eid, window, 8),
+            2,
+        );
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &present_select_input_request(order, present_major, eid, window, 1),
+        );
+        add_resource_row(&mut expected, b"PRESENT_EVENT", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // SHMSEG: attach is bound to the caller's own range.
+        let mut rejected_backing = memfd_with_bytes(b"xres-rejected");
+        let sequence = creator.send_with_fd(
+            instance,
+            &shm_attach_fd_request(order, shm_major, 0x28),
+            rejected_backing.as_raw_fd(),
+        );
+        let packet = read_packet(&mut creator.stream, order).expect("AttachFd rejection");
+        let rejected = parse_error(order, &packet);
+        assert_eq!(rejected.sequence, sequence);
+        assert_eq!(rejected.code, 14);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let backing = memfd_with_bytes(b"xres-shmseg");
+        let _ = creator.send_with_fd(
+            instance,
+            &shm_attach_fd_request(order, shm_major, shmseg),
+            backing.as_raw_fd(),
+        );
+        add_resource_row(&mut expected, b"SHMSEG", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // CreateSegment adds a second SHMSEG row and returns its descriptor.
+        let segment_xid = base | 0x1C;
+        let bad_segment = shm_create_segment_request(order, shm_major, base | 0x1E, 0, 0);
+        let error = creator.expect_error(instance, &bad_segment);
+        assert_eq!(error.code, 2, "{order:?} zero-size CreateSegment code");
+        assert_eq!(error.bad_value, 0);
+        assert_eq!((error.major, error.minor), (shm_major, 7));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        let segment_request = shm_create_segment_request(order, shm_major, segment_xid, 256, 0);
+        let (_, reply, fds) = creator.reply_with_fds(instance, &segment_request);
+        assert_eq!(reply.len(), 32, "{order:?} CreateSegment reply size");
+        assert_eq!(reply[8], 1, "{order:?} CreateSegment nfd");
+        assert_eq!(fds.len(), 1, "{order:?} CreateSegment descriptor count");
+        // SAFETY: the returned descriptor belongs to this test.
+        let _returned_fd = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        set_resource_row(&mut expected, b"SHMSEG", 2);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // MIT-SHM CreatePixmap shares the returned segment: PIXMAP and SHMSEG
+        // both count, and detaching the segment leaves the Pixmap row.
+        let shared_pixmap = base | 0x1D;
+        let bad_shared = shm_create_pixmap_request(
+            order,
+            shm_major,
+            base | 0x1F,
+            window,
+            4,
+            4,
+            16,
+            segment_xid,
+            0,
+        );
+        let error = creator.expect_error(instance, &bad_shared);
+        assert_eq!(error.code, 2, "{order:?} bad shared depth code");
+        assert_eq!(error.bad_value, 16);
+        assert_eq!((error.major, error.minor), (shm_major, 5));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        let shared = shm_create_pixmap_request(
+            order,
+            shm_major,
+            shared_pixmap,
+            window,
+            4,
+            4,
+            24,
+            segment_xid,
+            0,
+        );
+        let _ = creator.send(instance, &shared);
+        set_resource_row(&mut expected, b"PIXMAP", 2);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &shm_detach_request(order, shm_major, segment_xid));
+        set_resource_row(&mut expected, b"SHMSEG", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &free_pixmap_request(order, shared_pixmap));
+        set_resource_row(&mut expected, b"PIXMAP", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // Every row disappears on explicit release; the cursor survives its
+        // Font until FreeCursor, as the retained image contract requires.
+        let _ = creator.send(instance, &free_colormap_request(order, map));
+        remove_resource_row(&mut expected, b"COLORMAP");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &close_font_request(order, font));
+        remove_resource_row(&mut expected, b"FONT");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &free_cursor_request(order, cursor));
+        remove_resource_row(&mut expected, b"CURSOR");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &free_gc_request(order, gc));
+        remove_resource_row(&mut expected, b"GC");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &free_pixmap_request(order, pixmap));
+        remove_resource_row(&mut expected, b"PIXMAP");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &free_glyph_set_request(order, render_major, glyph_set),
+        );
+        remove_resource_row(&mut expected, b"GLYPHSET");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &free_picture_request(order, render_major, picture),
+        );
+        remove_resource_row(&mut expected, b"PICTURE");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &destroy_region_request(order, xfixes_major, region),
+        );
+        remove_resource_row(&mut expected, b"REGION");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &damage_destroy_request(order, damage_major, damage),
+        );
+        remove_resource_row(&mut expected, b"DAMAGE");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &present_select_input_request(order, present_major, eid, window, 0),
+        );
+        remove_resource_row(&mut expected, b"PRESENT_EVENT");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &shm_detach_request(order, shm_major, shmseg));
+        remove_resource_row(&mut expected, b"SHMSEG");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &destroy_request(order, window));
+        remove_resource_row(&mut expected, b"WINDOW");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        assert!(expected.is_empty());
+        expect_no_packet(&mut creator.stream);
+
+        // Destroying the target window implicitly retires its picture,
+        // damage monitor and Present context.
+        let _ = creator.send(
+            instance,
+            &create_window_request(order, window, root, 0, 0, 12, 12, 0),
+        );
+        let _ = creator.send(
+            instance,
+            &create_picture_request(order, render_major, picture, window, 3),
+        );
+        let _ = creator.send(
+            instance,
+            &damage_create_request(order, damage_major, damage, window, 0),
+        );
+        let _ = creator.send(
+            instance,
+            &present_select_input_request(order, present_major, eid, window, 1),
+        );
+        let implicit = vec![
+            (b"DAMAGE".to_vec(), 1),
+            (b"PICTURE".to_vec(), 1),
+            (b"PRESENT_EVENT".to_vec(), 1),
+            (b"WINDOW".to_vec(), 1),
+        ];
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &implicit);
+        let _ = creator.send(instance, &destroy_request(order, window));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &[]);
+
+        // Reusing one of the retired IDs counts only the replacement type.
+        let _ = creator.send(
+            instance,
+            &create_pixmap_request(order, 24, window, root, 1, 1),
+        );
+        assert_resource_rows(
+            &mut observer,
+            instance,
+            major,
+            window,
+            &atoms,
+            &[(b"PIXMAP".to_vec(), 1)],
+        );
+        let _ = creator.send(instance, &free_pixmap_request(order, window));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &[]);
+
+        // Re-establish every type, then drop the connection without explicit
+        // release: its range stops selecting and a reuse inherits nothing.
+        let _ = creator.send(
+            instance,
+            &create_window_request(order, window, root, 0, 0, 20, 20, 0),
+        );
+        let _ = creator.send(
+            instance,
+            &create_pixmap_request(order, 24, pixmap, root, 2, 2),
+        );
+        let _ = creator.send(instance, &create_gc_request(order, gc, window));
+        let _ = creator.send(instance, &open_font_request(order, font, b"fixed"));
+        let _ = creator.send(
+            instance,
+            &create_glyph_cursor_request(order, cursor, font, 0),
+        );
+        let _ = creator.send(
+            instance,
+            &create_colormap_request(order, 0, map, root, 0x21),
+        );
+        let _ = creator.send(
+            instance,
+            &create_glyph_set_request(order, render_major, glyph_set, 2),
+        );
+        let _ = creator.send(
+            instance,
+            &create_picture_request(order, render_major, picture, window, 3),
+        );
+        let _ = creator.send(
+            instance,
+            &create_region_request(order, xfixes_major, region),
+        );
+        let _ = creator.send(
+            instance,
+            &damage_create_request(order, damage_major, damage, window, 0),
+        );
+        let _ = creator.send(
+            instance,
+            &present_select_input_request(order, present_major, eid, window, 1),
+        );
+        let _ = creator.send_with_fd(
+            instance,
+            &shm_attach_fd_request(order, shm_major, shmseg),
+            backing.as_raw_fd(),
+        );
+        let all_types = vec![
+            (b"COLORMAP".to_vec(), 1),
+            (b"CURSOR".to_vec(), 1),
+            (b"DAMAGE".to_vec(), 1),
+            (b"FONT".to_vec(), 1),
+            (b"GC".to_vec(), 1),
+            (b"GLYPHSET".to_vec(), 1),
+            (b"PICTURE".to_vec(), 1),
+            (b"PIXMAP".to_vec(), 1),
+            (b"PRESENT_EVENT".to_vec(), 1),
+            (b"REGION".to_vec(), 1),
+            (b"SHMSEG".to_vec(), 1),
+            (b"WINDOW".to_vec(), 1),
+        ];
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &all_types);
+
+        let old_base = creator.base;
+        drop(creator);
+        pump(instance);
+        observer.expect_bad_value(instance, major, old_base);
+        expect_no_packet(&mut observer.stream);
+        assert_eq!(
+            observer.query_clients(instance, major),
+            vec![(observer.base, observer.mask)],
+            "{order:?} disconnected creator remained listed"
+        );
+
+        let mut reuse = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        assert_eq!(
+            reuse.base, old_base,
+            "{order:?} disconnected range was not reused"
+        );
+        assert_resource_rows(&mut observer, instance, major, reuse.base, &atoms, &[]);
+        let _ = reuse.send(
+            instance,
+            &create_pixmap_request(order, 24, window, root, 1, 1),
+        );
+        assert_resource_rows(
+            &mut observer,
+            instance,
+            major,
+            window,
+            &atoms,
+            &[(b"PIXMAP".to_vec(), 1)],
+        );
+        let mut expected_clients = vec![(observer.base, observer.mask), (reuse.base, reuse.mask)];
+        expected_clients.sort_unstable();
+        assert_eq!(observer.query_clients(instance, major), expected_clients);
+
+        drop(reuse);
+        drop(observer);
+        teardown(instance);
+    }
+}
+
+/// SysV `Attach` and shared `CreatePixmap` counts, release and disconnect
+/// cleanup against a real segment.
+#[test]
+#[ignore = "integration: real SysV shared memory"]
+fn xresource_resources__count_sysv_attach_and_shared_pixmap() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let instance = create(&xresource_selection_config(
+            COOKIE,
+            0x1 | 0x100,
+            XRESOURCE_NAME,
+        ));
+        let mut observer = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let mut creator = WireClient::connect(instance, ROLE_APPLICATION, order, false);
+        let (present, shm_major, _, _) = creator.query_extension(instance, b"MIT-SHM");
+        assert_eq!(present, 1, "{order:?} MIT-SHM missing");
+        let major = xres_major(&mut observer, instance);
+        let atoms = xresource_type_atoms(&mut observer, instance);
+        let base = creator.base;
+        let root = 0x0000_0025u32;
+        let window = base | 0x10;
+        let _ = creator.send(
+            instance,
+            &create_window_request(order, window, root, 0, 0, 8, 8, 0),
+        );
+        let shmid = SysvSegment::create(4096, 0o600);
+        let restricted = SysvSegment::create(4096, 0o640);
+        let seg = base | 0x11;
+        let mut expected = vec![(b"WINDOW".to_vec(), 1)];
+
+        // A rejected read_only value and an over-permissive segment add no
+        // SHMSEG row.
+        let bad_flag = shm_attach_request(order, shm_major, base | 0x12, shmid.id() as u32, 2);
+        let error = creator.expect_error(instance, &bad_flag);
+        assert_eq!(error.code, 2, "{order:?} Attach read_only code");
+        assert_eq!(error.bad_value, 2);
+        assert_eq!((error.major, error.minor), (shm_major, 1));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let denied = shm_attach_request(order, shm_major, base | 0x13, restricted.id() as u32, 0);
+        let error = creator.expect_error(instance, &denied);
+        assert_eq!(error.code, 10, "{order:?} Attach restricted segment code");
+        assert_eq!(error.bad_value, restricted.id() as u32);
+        assert_eq!((error.major, error.minor), (shm_major, 1));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        drop(restricted);
+
+        let _ = creator.send(
+            instance,
+            &shm_attach_request(order, shm_major, seg, shmid.id() as u32, 0),
+        );
+        add_resource_row(&mut expected, b"SHMSEG", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // Shared Pixmap on the SysV attachment counts PIXMAP and SHMSEG; a
+        // rejected CreatePixmap adds nothing.
+        let shared = base | 0x14;
+        let bad_shared =
+            shm_create_pixmap_request(order, shm_major, base | 0x15, window, 4, 4, 16, seg, 0);
+        let error = creator.expect_error(instance, &bad_shared);
+        assert_eq!(error.code, 2, "{order:?} shared depth code");
+        assert_eq!(error.bad_value, 16);
+        assert_eq!((error.major, error.minor), (shm_major, 5));
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(
+            instance,
+            &shm_create_pixmap_request(order, shm_major, shared, window, 4, 4, 24, seg, 0),
+        );
+        add_resource_row(&mut expected, b"PIXMAP", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // Detaching the attachment removes SHMSEG while the shared Pixmap
+        // keeps its PIXMAP row; freeing the Pixmap removes that row.
+        let _ = creator.send(instance, &shm_detach_request(order, shm_major, seg));
+        remove_resource_row(&mut expected, b"SHMSEG");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        let _ = creator.send(instance, &free_pixmap_request(order, shared));
+        remove_resource_row(&mut expected, b"PIXMAP");
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+
+        // Re-establish an attachment and shared Pixmap, then drop the client
+        // without explicit release: both rows and its range disappear.
+        let seg2 = base | 0x16;
+        let shared2 = base | 0x17;
+        let _ = creator.send(
+            instance,
+            &shm_attach_request(order, shm_major, seg2, shmid.id() as u32, 0),
+        );
+        let _ = creator.send(
+            instance,
+            &shm_create_pixmap_request(order, shm_major, shared2, window, 2, 2, 24, seg2, 0),
+        );
+        add_resource_row(&mut expected, b"SHMSEG", 1);
+        add_resource_row(&mut expected, b"PIXMAP", 1);
+        assert_resource_rows(&mut observer, instance, major, base, &atoms, &expected);
+        drop(creator);
+        pump(instance);
+        observer.expect_bad_value(instance, major, base);
+        expect_no_packet(&mut observer.stream);
+        let observer_base = observer.base;
+        assert_resource_rows(&mut observer, instance, major, observer_base, &atoms, &[]);
+
+        drop(observer);
+        teardown(instance);
+        drop(shmid);
+    }
 }

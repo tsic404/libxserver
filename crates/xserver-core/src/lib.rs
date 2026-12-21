@@ -42,6 +42,7 @@ pub mod x01;
 pub mod xfixes;
 pub mod xinput;
 pub mod xkb;
+mod xresource;
 pub mod xtest;
 pub use bitmap::Bitmap;
 pub use draw::{Arc, Gc, Rect};
@@ -61,7 +62,8 @@ pub use registry::{
     randr_extension, randr_logical_extension, render_extension, shape_extension, shm_extension,
     test_extension, test_registry, xc_misc_extension, xfixes_extension, xinerama_extension,
     xinput_extension, xinput_modern_extension, xkb_extension, xkb_extension_with_latch_lock_state,
-    xtest_extension, ExtensionDescriptor, ExtensionKind, ExtensionRegistry, RegistryError,
+    xresource_extension, xtest_extension, ExtensionDescriptor, ExtensionKind, ExtensionRegistry,
+    RegistryError,
 };
 pub use server::{ClientId, Server, ServerConfig, ServerError};
 pub use setup::{ROOT_COLORMAP, ROOT_VISUAL, ROOT_WINDOW};

@@ -19,6 +19,10 @@ pub const ABI_VERSION: u32 = 1;
 pub const ABI_VERSION_V2: u32 = 2;
 
 const CONFIG_V2_ABI_BYTES: usize = 112;
+/// `sizeof(xsv_config_v2)` with the optional extension-selection tail.  A
+/// zero-flag caller may still pass only the 112-byte prefix; a flag-one
+/// caller must include both tail fields.
+const CONFIG_V2_EXTENSION_TAIL_BYTES: usize = 128;
 const FORMAT_V2_BYTES: usize = 40;
 const WINDOW_REQUEST_V2_BYTES: usize = 80;
 const WINDOW_CLOSE_REQUEST_V2_BYTES: usize = 56;
@@ -230,7 +234,14 @@ pub struct XsvConfigV2 {
     pub max_buffer_bytes: u64,
     pub cookie: *const u8,
     pub formats: *const XsvFormatV2,
+    pub x08_name_len: u32,
+    pub x08_name: *const u8,
 }
+
+const _: () = assert!(std::mem::size_of::<XsvConfigV2>() == CONFIG_V2_EXTENSION_TAIL_BYTES);
+const _: () = assert!(std::mem::offset_of!(XsvConfigV2, formats) == 104);
+const _: () = assert!(std::mem::offset_of!(XsvConfigV2, x08_name_len) == CONFIG_V2_ABI_BYTES);
+const _: () = assert!(std::mem::offset_of!(XsvConfigV2, x08_name) == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -882,6 +893,36 @@ pub fn set_test_root_backing_allocation_failure(instance: *mut XsvInstance, fail
     inst.server.set_test_root_backing_allocation_failure(fail);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fresh Atom IDs left for the next `xsv_create_v2` XRes preload.  The
+    /// hook lets the ABI suite exercise the create-time `XSV_V2_LIMIT` path.
+    static TEST_XRESOURCE_ATOM_HEADROOM: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+
+    /// A request minor this thread's next explicit XRes selection drops, so
+    /// the ABI suite can observe the creation entry refusing an incomplete
+    /// selected handler set.
+    static STRIPPED_XRESOURCE_MINOR: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test harness hook, not part of the C ABI: cap the number of fresh Atom IDs
+/// available to the next XRes type-name preload during `xsv_create_v2`.
+#[cfg(test)]
+#[doc(hidden)]
+pub fn set_test_xresource_atom_headroom(headroom: Option<u32>) {
+    TEST_XRESOURCE_ATOM_HEADROOM.with(|cell| cell.set(headroom));
+}
+
+/// Test harness hook, not part of the C ABI: remove one minor from the next
+/// explicit XRes descriptor.
+#[cfg(test)]
+#[doc(hidden)]
+pub fn set_test_stripped_xresource_minor(minor: Option<u8>) {
+    STRIPPED_XRESOURCE_MINOR.with(|cell| cell.set(minor));
+}
+
 /// Test harness hook, not part of the C ABI: return the production poll timer
 /// delay computed for this instance.
 #[doc(hidden)]
@@ -1083,6 +1124,11 @@ fn read_u32(ptr: *const u8, offset: usize) -> u32 {
     unsafe { ptr.add(offset).cast::<u32>().read_unaligned() }
 }
 
+fn read_pointer<T>(ptr: *const u8, offset: usize) -> *const T {
+    // SAFETY: same contract as `read_u32`; the field is a C pointer.
+    unsafe { ptr.add(offset).cast::<*const T>().read_unaligned() }
+}
+
 fn format_v2_valid(format: &XsvFormatV2) -> bool {
     format.size >= FORMAT_V2_BYTES as u32
         && format.abi_version == ABI_VERSION_V2
@@ -1125,71 +1171,108 @@ fn create_v2_instance(
     if config.is_null() {
         return V2_INVALID;
     }
-    let size = read_u32(config.cast::<u8>(), 0);
+    let raw = config.cast::<u8>();
+    let size = read_u32(raw, 0);
     if size < CONFIG_V2_ABI_BYTES as u32 {
         return V2_INVALID;
     }
-    if read_u32(config.cast::<u8>(), 4) != ABI_VERSION_V2 {
+    if read_u32(raw, 4) != ABI_VERSION_V2 {
         return V2_INVALID;
     }
-    // SAFETY: `size` proves the full record prefix is readable.
-    let raw = unsafe { std::ptr::read_unaligned(config) };
-    if raw.flags != 0 || raw.reserved != 0 {
+    let flags = read_u32(raw, 8);
+    let allowed_flags = if input_pairing { 0 } else { 1 };
+    if flags & !allowed_flags != 0 || read_u32(raw, 76) != 0 {
         return V2_INVALID;
     }
-    if raw.root_width == 0
-        || raw.root_width > 65_535
-        || raw.root_height == 0
-        || raw.root_height > 65_535
-        || raw.root_width_mm > 65_535
-        || raw.root_height_mm > 65_535
+    let enabled_profiles = read_u64(raw, 80);
+    if flags == 1 {
+        if size < CONFIG_V2_EXTENSION_TAIL_BYTES as u32 || enabled_profiles == 0 {
+            return V2_INVALID;
+        }
+        let name_len = read_u32(raw, 112);
+        let name_ptr = read_pointer::<u8>(raw, 120);
+        if name_len != 10 || name_ptr.is_null() {
+            return V2_INVALID;
+        }
+        // SAFETY: the caller promises `x08_name` is readable for its declared
+        // length during this call; only the exact ten name bytes are read.
+        let name = unsafe { std::slice::from_raw_parts(name_ptr, 10) };
+        if name != b"X-Resource" {
+            return V2_INVALID;
+        }
+    }
+    let root_width = read_u32(raw, 12);
+    let root_height = read_u32(raw, 16);
+    let root_width_mm = read_u32(raw, 20);
+    let root_height_mm = read_u32(raw, 24);
+    let max_clients = read_u32(raw, 28);
+    let max_windows = read_u32(raw, 32);
+    let max_pixmaps = read_u32(raw, 36);
+    let max_bytes = read_u32(raw, 40);
+    let max_pending_events = read_u32(raw, 44);
+    let max_fds = read_u32(raw, 48);
+    let max_xwm_resources = read_u32(raw, 52);
+    let max_request_units = read_u32(raw, 56);
+    let max_output_bytes = read_u32(raw, 60);
+    let max_queued_input = read_u32(raw, 64);
+    let cookie_len = read_u32(raw, 68);
+    let format_count = read_u32(raw, 72);
+    let max_buffer_bytes = read_u64(raw, 88);
+    let cookie_ptr = read_pointer::<u8>(raw, 96);
+    let formats_ptr = read_pointer::<XsvFormatV2>(raw, 104);
+    if root_width == 0
+        || root_width > 65_535
+        || root_height == 0
+        || root_height > 65_535
+        || root_width_mm > 65_535
+        || root_height_mm > 65_535
     {
         return V2_INVALID;
     }
-    if raw.cookie.is_null() || raw.cookie_len == 0 || raw.cookie_len > MAX_COOKIE_BYTES {
+    if cookie_ptr.is_null() || cookie_len == 0 || cookie_len > MAX_COOKIE_BYTES {
         return V2_INVALID;
     }
-    let max_request_units = if raw.max_request_units == 0 {
+    let max_request_units = if max_request_units == 0 {
         DEFAULT_MAX_REQUEST_UNITS
-    } else if (4096..=65_535).contains(&raw.max_request_units) {
-        raw.max_request_units
+    } else if (4096..=65_535).contains(&max_request_units) {
+        max_request_units
     } else {
         return V2_INVALID;
     };
-    let max_output_bytes = if raw.max_output_bytes == 0 {
+    let max_output_bytes = if max_output_bytes == 0 {
         DEFAULT_MAX_OUTPUT_BYTES
-    } else if (1..=MAX_OUTPUT_BYTES_LIMIT).contains(&raw.max_output_bytes) {
-        raw.max_output_bytes
+    } else if (1..=MAX_OUTPUT_BYTES_LIMIT).contains(&max_output_bytes) {
+        max_output_bytes
     } else {
         return V2_INVALID;
     };
-    let max_queued_input = if raw.max_queued_input == 0 {
+    let max_queued_input = if max_queued_input == 0 {
         DEFAULT_MAX_QUEUED_INPUT
-    } else if (1..=MAX_QUEUED_INPUT_LIMIT).contains(&raw.max_queued_input) {
-        raw.max_queued_input
+    } else if (1..=MAX_QUEUED_INPUT_LIMIT).contains(&max_queued_input) {
+        max_queued_input
     } else {
         return V2_INVALID;
     };
-    if raw.max_clients == 0 || raw.max_clients > 65_535 {
+    if max_clients == 0 || max_clients > 65_535 {
         return V2_INVALID;
     }
-    if raw.max_windows == 0
-        || raw.max_windows > HARD_MAX_WINDOWS
-        || raw.max_pixmaps == 0
-        || raw.max_pixmaps > HARD_MAX_PIXMAPS
-        || raw.max_bytes == 0
-        || raw.max_pending_events == 0
-        || raw.max_pending_events > HARD_MAX_PENDING_EVENTS
-        || raw.max_fds == 0
-        || raw.max_fds > HARD_MAX_FDS
-        || raw.max_xwm_resources == 0
-        || raw.max_xwm_resources > HARD_MAX_XWM_RESOURCES
-        || raw.max_buffer_bytes == 0
-        || raw.max_buffer_bytes > HARD_MAX_BUFFER_BYTES
+    if max_windows == 0
+        || max_windows > HARD_MAX_WINDOWS
+        || max_pixmaps == 0
+        || max_pixmaps > HARD_MAX_PIXMAPS
+        || max_bytes == 0
+        || max_pending_events == 0
+        || max_pending_events > HARD_MAX_PENDING_EVENTS
+        || max_fds == 0
+        || max_fds > HARD_MAX_FDS
+        || max_xwm_resources == 0
+        || max_xwm_resources > HARD_MAX_XWM_RESOURCES
+        || max_buffer_bytes == 0
+        || max_buffer_bytes > HARD_MAX_BUFFER_BYTES
     {
         return V2_INVALID;
     }
-    let Ok(profiles) = xserver_core::profile::admit_profiles(raw.enabled_profiles) else {
+    let Ok(profiles) = xserver_core::profile::admit_profiles(enabled_profiles) else {
         return V2_INVALID;
     };
     if input_pairing
@@ -1199,14 +1282,14 @@ fn create_v2_instance(
         return V2_INVALID;
     }
     let mut formats = Vec::new();
-    if raw.format_count > 0 {
-        if raw.formats.is_null() || raw.format_count > HARD_MAX_FORMATS {
+    if format_count > 0 {
+        if formats_ptr.is_null() || format_count > HARD_MAX_FORMATS {
             return V2_INVALID;
         }
-        for index in 0..raw.format_count as usize {
+        for index in 0..format_count as usize {
             // SAFETY: the caller supplies `format_count` records; the record
             // prefix is read before trusting its declared size.
-            let entry = unsafe { raw.formats.add(index) as *const u8 };
+            let entry = unsafe { formats_ptr.add(index) as *const u8 };
             if read_u32(entry, 0) < FORMAT_V2_BYTES as u32 || read_u32(entry, 4) != ABI_VERSION_V2 {
                 return V2_INVALID;
             }
@@ -1219,83 +1302,96 @@ fn create_v2_instance(
         }
     }
     // SAFETY: `cookie_len` was checked against the readable buffer bound.
-    let cookie =
-        unsafe { std::slice::from_raw_parts(raw.cookie, raw.cookie_len as usize) }.to_vec();
+    let cookie = unsafe { std::slice::from_raw_parts(cookie_ptr, cookie_len as usize) }.to_vec();
     let mut server_config = ServerConfig::new(cookie);
-    if profiles & xserver_core::PROFILE_CORE_MODERN != 0
-        && server_config
-            .registry
-            .register(xserver_core::big_requests_extension())
-            .is_err()
-    {
-        return V2_INVALID;
-    }
     // X04: a profile selection also admits the request sets it depends on,
     // because an ABI major 2 instance has no separate `enabled_extensions`.
     let Ok(profile_extensions) = xserver_core::profile::profile_extensions(profiles) else {
         return V2_INVALID;
     };
-    for descriptor in profile_extensions {
+    let mut descriptors = Vec::new();
+    if profiles & xserver_core::PROFILE_CORE_MODERN != 0 {
+        descriptors.push(xserver_core::big_requests_extension());
+    }
+    descriptors.extend(profile_extensions);
+    if profiles & xserver_core::PROFILE_XI2_MODERN != 0 {
+        descriptors.push(xserver_core::xinput_modern_extension());
+        descriptors.push(xserver_core::generic_event_extension());
+        descriptors.push(xserver_core::xkb_extension_with_latch_lock_state());
+    }
+    if flags == 1 {
+        descriptors.push(xserver_core::xresource_extension());
+    }
+    #[cfg(test)]
+    if let Some(minor) = STRIPPED_XRESOURCE_MINOR.with(|cell| cell.get()) {
+        for descriptor in descriptors.iter_mut() {
+            if descriptor.name == "X-Resource" {
+                descriptor
+                    .request_minors
+                    .retain(|declared| *declared != minor);
+            }
+        }
+    }
+    for descriptor in descriptors {
+        if server_config
+            .registry
+            .find_name(descriptor.name.as_bytes())
+            .is_some()
+        {
+            continue;
+        }
         if server_config.registry.register(descriptor).is_err() {
             return V2_INVALID;
         }
     }
-    if profiles & xserver_core::PROFILE_XI2_MODERN != 0 {
-        if server_config
-            .registry
-            .register(xserver_core::xinput_modern_extension())
-            .is_err()
-            || server_config
-                .registry
-                .register(xserver_core::generic_event_extension())
-                .is_err()
-            || server_config
-                .registry
-                .register(xserver_core::xkb_extension_with_latch_lock_state())
-                .is_err()
-        {
-            return V2_INVALID;
-        }
-    }
-    let width = raw.root_width as u16;
-    let height = raw.root_height as u16;
+    let width = root_width as u16;
+    let height = root_height as u16;
     server_config.root_width = width;
     server_config.root_height = height;
-    server_config.root_width_mm = if raw.root_width_mm == 0 {
+    server_config.root_width_mm = if root_width_mm == 0 {
         width / 4
     } else {
-        raw.root_width_mm as u16
+        root_width_mm as u16
     };
-    server_config.root_height_mm = if raw.root_height_mm == 0 {
+    server_config.root_height_mm = if root_height_mm == 0 {
         height / 4
     } else {
-        raw.root_height_mm as u16
+        root_height_mm as u16
     };
-    server_config.max_clients = raw.max_clients as usize;
+    server_config.max_clients = max_clients as usize;
     server_config.max_request_units = max_request_units as u16;
     server_config.profiles = profiles;
     server_config.abi_major = 2;
     server_config.embedded = true;
     server_config.input_pairing = input_pairing;
-    server_config.xwm_max_resources = raw.max_xwm_resources as usize;
-    server_config.max_windows = raw.max_windows as usize;
-    server_config.max_pixmaps = raw.max_pixmaps as usize;
+    server_config.xwm_max_resources = max_xwm_resources as usize;
+    server_config.max_windows = max_windows as usize;
+    server_config.max_pixmaps = max_pixmaps as usize;
     server_config.limits = Limits {
-        max_clients: raw.max_clients as usize,
+        max_clients: max_clients as usize,
         max_request_units: max_request_units as u16,
-        max_pixmap_bytes: raw.max_bytes as usize,
-        max_frame_bytes: raw.max_bytes as usize,
-        max_surfaces: raw.max_windows as usize,
-        frame_credit: raw.max_pending_events as usize,
-        max_leases: raw.max_pending_events as usize,
+        max_pixmap_bytes: max_bytes as usize,
+        max_frame_bytes: max_bytes as usize,
+        max_surfaces: max_windows as usize,
+        frame_credit: max_pending_events as usize,
+        max_leases: max_pending_events as usize,
         max_queued_input: max_queued_input as usize,
         max_output_bytes: max_output_bytes as usize,
-        max_pending_events: raw.max_pending_events as usize,
-        max_fds: raw.max_fds as usize,
+        max_pending_events: max_pending_events as usize,
+        max_fds: max_fds as usize,
     };
-    let Ok(server) = Server::new(server_config) else {
+    let Ok(mut server) = Server::new(server_config) else {
         return V2_INVALID;
     };
+    #[cfg(test)]
+    if let Some(headroom) = TEST_XRESOURCE_ATOM_HEADROOM.with(|cell| cell.get()) {
+        server.set_test_atom_headroom(headroom);
+    }
+    if flags == 1 {
+        if server.preload_xresource_type_atoms().is_err() {
+            return V2_LIMIT;
+        }
+    }
     let instance = Box::new(XsvInstance {
         server,
         v2: true,
