@@ -1170,6 +1170,36 @@ v2 submission entry returns `XSV_V2_INVALID`.
   active output reopens input without reconnecting clients. Host fullscreen
   placement remains host policy.
 
+### X07 wire profile (`core_modern` + `present_software`)
+
+An ABI major 2 instance selects the X07 bridge wire surface with the existing
+bits 0 and 3 (`0x9`): `core_modern` provides attributes and BIG-REQUESTS, and
+`present_software` admits the G10 closure of XFIXES and DAMAGE with Present and
+Generic Event Extension. There is no X07 profile bit, extension or C entry
+point; bit 9 and every other reserved bit remain rejected, and
+`enabled_profiles=0` stays core-only. The desktop bridge itself (offers, MIME
+mapping, transfer IDs, limits, timers, and XIM/XSETTINGS/Portal integration)
+belongs to the compositor host, not this library.
+
+- `present_software` refuses the instance when the XFIXES/DAMAGE or
+  Present/Generic Events request sets are incomplete. Profiles that share an
+  extension (`render_argb`, `present_software`, `xi2_modern`) register each
+  extension name once; XFIXES keeps its existing version and request set.
+- The bridge uses an ordinary authenticated connection: `PRIMARY`, `CLIPBOARD`
+  and `XdndSelection` ownership follows C-163–C-165, including XFIXES
+  `SetSelectionOwner`, `SelectionWindowDestroy` and `SelectionClientClose`
+  notifications with `GetSelectionOwner` alignment. `ConvertSelection` routes
+  C-164 requests and replies; without an owner it answers `property=None`.
+- Properties keep type, format and bytes for format 8 and 32, emit
+  ordered `PropertyNotify` on change and deletion; clients perform the ICCCM
+  `INCR` handshake (the `INCR/32` marker, chunk `DeleteProperty` handshakes
+  and the empty terminator) over those ordinary requests and events. The
+  library routes property types and bytes verbatim: it interprets no `INCR`
+  type, chunking or termination and keeps no transfer state. A quota or
+  allocation failure answers `BadAlloc` without committing the property.
+  XDND format-32 `ClientMessage` payloads route unchanged through `SendEvent`;
+  the server synthesizes no service receipts.
+
 ### X08 optional extension discovery and XRes 1.2
 
 The optional X08 tail in `xsv_config_v2` is the only host selection channel.
@@ -1220,7 +1250,6 @@ the XRes selection can still create the profile-only instance.
   zero-length extended frames after BIG-REQUESTS `Enable`; replies use the
   requester's byte order and sequence. XRes emits no events and adds no
   extension error codes.
-
 
 ## RANDR 1.6
 

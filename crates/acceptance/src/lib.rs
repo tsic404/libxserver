@@ -22,6 +22,7 @@ pub mod declared_frame_shape;
 pub mod default_profile_extensions;
 pub mod definition_selection;
 pub mod depth_one_bitmaps;
+pub mod desktop_bridge_wire;
 pub mod drawing_readback;
 pub mod drawing_requests;
 pub mod echo32_dispatch;
