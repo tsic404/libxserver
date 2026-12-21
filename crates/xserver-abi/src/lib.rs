@@ -234,14 +234,14 @@ pub struct XsvConfigV2 {
     pub max_buffer_bytes: u64,
     pub cookie: *const u8,
     pub formats: *const XsvFormatV2,
-    pub x08_name_len: u32,
-    pub x08_name: *const u8,
+    pub xresource_name_len: u32,
+    pub xresource_name: *const u8,
 }
 
 const _: () = assert!(std::mem::size_of::<XsvConfigV2>() == CONFIG_V2_EXTENSION_TAIL_BYTES);
 const _: () = assert!(std::mem::offset_of!(XsvConfigV2, formats) == 104);
-const _: () = assert!(std::mem::offset_of!(XsvConfigV2, x08_name_len) == CONFIG_V2_ABI_BYTES);
-const _: () = assert!(std::mem::offset_of!(XsvConfigV2, x08_name) == 120);
+const _: () = assert!(std::mem::offset_of!(XsvConfigV2, xresource_name_len) == CONFIG_V2_ABI_BYTES);
+const _: () = assert!(std::mem::offset_of!(XsvConfigV2, xresource_name) == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -465,22 +465,22 @@ pub struct XsvPressResultV2 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct XsvX05KeyGroupV2 {
+pub struct XsvHostInputKeyGroupV2 {
     kind: u32,
     symbols: [u32; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct XsvX05KeyV2 {
+pub struct XsvHostInputKeyV2 {
     real_mods: u8,
     reserved: [u8; 3],
-    groups: [XsvX05KeyGroupV2; 4],
+    groups: [XsvHostInputKeyGroupV2; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct XsvX05InputV2 {
+pub struct XsvHostInputV2 {
     size: u32,
     abi_version: u32,
     kind: u32,
@@ -495,14 +495,14 @@ pub struct XsvX05InputV2 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct XsvX05KeymapV2 {
+pub struct XsvHostInputKeymapV2 {
     size: u32,
     abi_version: u32,
     num_groups: u32,
     reserved: u32,
     revision: u64,
     group_names: [[u8; 32]; 4],
-    keys: [XsvX05KeyV2; 248],
+    keys: [XsvHostInputKeyV2; 248],
 }
 
 #[repr(C)]
@@ -1194,7 +1194,7 @@ fn create_v2_instance(
         if name_len != 10 || name_ptr.is_null() {
             return V2_INVALID;
         }
-        // SAFETY: the caller promises `x08_name` is readable for its declared
+        // SAFETY: the caller promises `xresource_name` is readable for its declared
         // length during this call; only the exact ten name bytes are read.
         let name = unsafe { std::slice::from_raw_parts(name_ptr, 10) };
         if name != b"X-Resource" {
@@ -1492,14 +1492,14 @@ pub extern "C" fn xsv_finish_tracked_press_v2(
     }
 }
 
-const X05_INPUT_V2_BYTES: usize = 48;
-const X05_KEYMAP_V2_BYTES: usize = 20_984;
+const HOST_INPUT_V2_BYTES: usize = 48;
+const HOST_INPUT_KEYMAP_V2_BYTES: usize = 20_984;
 
 /// Submit one X05 host input record (C-X05-ABI, C-X05-ADMIT).
 #[no_mangle]
 pub extern "C" fn xsv_submit_x05_input_v2(
     instance: *mut XsvInstance,
-    input: *const XsvX05InputV2,
+    input: *const XsvHostInputV2,
     press_id: *mut u64,
 ) -> u32 {
     if instance.is_null() || input.is_null() {
@@ -1511,7 +1511,7 @@ pub extern "C" fn xsv_submit_x05_input_v2(
         return status(Status::Invalid);
     }
     let ptr = input.cast::<u8>();
-    if read_u32(ptr, 0) < X05_INPUT_V2_BYTES as u32 || read_u32(ptr, 4) != ABI_VERSION_V2 {
+    if read_u32(ptr, 0) < HOST_INPUT_V2_BYTES as u32 || read_u32(ptr, 4) != ABI_VERSION_V2 {
         return status(Status::Invalid);
     }
     // SAFETY: the declared size covers the full fixed record.
@@ -1547,7 +1547,7 @@ pub extern "C" fn xsv_submit_x05_input_v2(
 #[no_mangle]
 pub extern "C" fn xsv_set_x05_keymap_v2(
     instance: *mut XsvInstance,
-    keymap: *const XsvX05KeymapV2,
+    keymap: *const XsvHostInputKeymapV2,
 ) -> u32 {
     if instance.is_null() || keymap.is_null() {
         return status(Status::Invalid);
@@ -1558,7 +1558,7 @@ pub extern "C" fn xsv_set_x05_keymap_v2(
         return status(Status::Invalid);
     }
     let ptr = keymap.cast::<u8>();
-    if read_u32(ptr, 0) < X05_KEYMAP_V2_BYTES as u32 || read_u32(ptr, 4) != ABI_VERSION_V2 {
+    if read_u32(ptr, 0) < HOST_INPUT_KEYMAP_V2_BYTES as u32 || read_u32(ptr, 4) != ABI_VERSION_V2 {
         return status(Status::Invalid);
     }
     // SAFETY: the declared size covers the full fixed record.
@@ -1572,18 +1572,18 @@ pub extern "C" fn xsv_set_x05_keymap_v2(
     }
     let keys = std::array::from_fn(|index| {
         let key = raw.keys[index];
-        xserver_core::X05KeyData {
+        xserver_core::HostInputKeyData {
             real_mods: key.real_mods,
             groups: std::array::from_fn(|group| {
                 let entry = key.groups[group];
-                xserver_core::X05KeyGroupData {
+                xserver_core::HostInputKeyGroupData {
                     kind: entry.kind.min(u32::from(u8::MAX)) as u8,
                     symbols: entry.symbols,
                 }
             }),
         }
     });
-    let data = xserver_core::X05KeymapData {
+    let data = xserver_core::HostInputKeymapData {
         revision: raw.revision,
         num_groups: raw.num_groups as u8,
         group_names: raw.group_names,

@@ -431,7 +431,9 @@ impl Server {
     fn xi2_concrete_device(&self, selector: u16) -> Option<u16> {
         match selector {
             MASTER_POINTER | MASTER_KEYBOARD => Some(selector),
-            id if self.host_input_enabled() && self.x05.devices.contains_key(&id) => Some(id),
+            id if self.host_input_enabled() && self.host_input.devices.contains_key(&id) => {
+                Some(id)
+            }
             _ => None,
         }
     }
@@ -486,13 +488,13 @@ impl Server {
                         continue;
                     };
                     let name = match kind {
-                        crate::host_input::X05DeviceKind::Pointer { .. } => {
+                        crate::host_input::HostInputDeviceKind::Pointer { .. } => {
                             format!("X05 pointer {deviceid}")
                         }
-                        crate::host_input::X05DeviceKind::Keyboard => {
+                        crate::host_input::HostInputDeviceKind::Keyboard => {
                             format!("X05 keyboard {deviceid}")
                         }
-                        crate::host_input::X05DeviceKind::Touch => {
+                        crate::host_input::HostInputDeviceKind::Touch => {
                             format!("X05 touch {deviceid}")
                         }
                     };
@@ -1019,7 +1021,7 @@ impl Server {
                 MASTER_POINTER => false,
                 _ => matches!(
                     self.host_input_device_kind(grab.device),
-                    Some(crate::host_input::X05DeviceKind::Keyboard)
+                    Some(crate::host_input::HostInputDeviceKind::Keyboard)
                 ),
             };
             let own_frozen = grab.mode == 0 && !grab.thawed;
@@ -1102,10 +1104,10 @@ impl Server {
             InputRecord::KeyPress { .. }
             | InputRecord::KeyRelease { .. }
             | InputRecord::TrackedKeyPress { .. }
-            | InputRecord::X05SetGroup { .. } => ([(MASTER_KEYBOARD, false), (0, false)], 1),
-            InputRecord::X05Motion { device, .. }
-            | InputRecord::X05ButtonPress { device, .. }
-            | InputRecord::X05Scroll { device, .. } => {
+            | InputRecord::HostInputSetGroup { .. } => ([(MASTER_KEYBOARD, false), (0, false)], 1),
+            InputRecord::HostInputMotion { device, .. }
+            | InputRecord::HostInputButtonPress { device, .. }
+            | InputRecord::HostInputScroll { device, .. } => {
                 let include_master = !self.host_input_slave_grabbed(device);
                 self.record_freeze_targets(device, true, include_master)
             }
@@ -1113,7 +1115,7 @@ impl Server {
                 let include_master = self.host.seat.buttons.contains(&button);
                 self.record_freeze_targets(device, true, include_master)
             }
-            InputRecord::X05ScrollButton {
+            InputRecord::HostInputScrollButton {
                 device,
                 button,
                 press,
@@ -1126,17 +1128,17 @@ impl Server {
                 };
                 self.record_freeze_targets(device, true, include_master)
             }
-            InputRecord::X05KeyPress { device, .. } => {
+            InputRecord::HostInputKeyPress { device, .. } => {
                 let include_master = !self.host_input_slave_grabbed(device);
                 self.record_freeze_targets(device, false, include_master)
             }
-            InputRecord::X05KeyRelease {
+            InputRecord::HostInputKeyRelease {
                 device, keycode, ..
             } => {
                 let include_master = self.host.seat.keys.contains(&keycode);
                 self.record_freeze_targets(device, false, include_master)
             }
-            InputRecord::X05Touch { .. } => ([(0, false); 2], 0),
+            InputRecord::HostInputTouch { .. } => ([(0, false); 2], 0),
         }
     }
 
@@ -1355,10 +1357,10 @@ impl Server {
                 request.grab_window,
             ) {
                 Ok(()) => {}
-                Err(crate::host_input::X05TouchError::BadValue) => {
+                Err(crate::host_input::HostInputTouchError::BadValue) => {
                     self.send_error(id, ERROR_VALUE, sequence, request.touchid, opcode, 53);
                 }
-                Err(crate::host_input::X05TouchError::BadAccess) => {
+                Err(crate::host_input::HostInputTouchError::BadAccess) => {
                     self.send_error(id, ERROR_ACCESS, sequence, 0, opcode, 53);
                 }
             }
@@ -1498,16 +1500,18 @@ impl Server {
             }
         }
         let kind = self.host_input_device_kind(request.deviceid);
-        let touches_pointer =
-            matches!(
-                request.deviceid,
-                ALL_DEVICES | ALL_MASTER_DEVICES | MASTER_POINTER
-            ) || matches!(kind, Some(crate::host_input::X05DeviceKind::Pointer { .. }));
+        let touches_pointer = matches!(
+            request.deviceid,
+            ALL_DEVICES | ALL_MASTER_DEVICES | MASTER_POINTER
+        ) || matches!(
+            kind,
+            Some(crate::host_input::HostInputDeviceKind::Pointer { .. })
+        );
         let touches_keyboard =
             matches!(
                 request.deviceid,
                 ALL_DEVICES | ALL_MASTER_DEVICES | MASTER_KEYBOARD
-            ) || matches!(kind, Some(crate::host_input::X05DeviceKind::Keyboard));
+            ) || matches!(kind, Some(crate::host_input::HostInputDeviceKind::Keyboard));
         let target_devices: Vec<u16> = match request.deviceid {
             ALL_DEVICES => self.xi2_grabs.keys().copied().collect(),
             ALL_MASTER_DEVICES => [MASTER_POINTER, MASTER_KEYBOARD]
@@ -1628,8 +1632,8 @@ impl Server {
                                 || matches!(
                                     source_kind,
                                     Some(
-                                        crate::host_input::X05DeviceKind::Pointer { .. }
-                                            | crate::host_input::X05DeviceKind::Keyboard,
+                                        crate::host_input::HostInputDeviceKind::Pointer { .. }
+                                            | crate::host_input::HostInputDeviceKind::Keyboard,
                                     )
                                 ) && source_kind.map(|kind| kind.attachment())
                                     == Some(freeze.device))
@@ -1680,10 +1684,10 @@ impl Server {
                     request.grab_window,
                 ) {
                     Ok(()) => {}
-                    Err(crate::host_input::X05TouchError::BadValue) => {
+                    Err(crate::host_input::HostInputTouchError::BadValue) => {
                         self.send_error(id, ERROR_VALUE, sequence, request.touchid, opcode, 53);
                     }
-                    Err(crate::host_input::X05TouchError::BadAccess) => {
+                    Err(crate::host_input::HostInputTouchError::BadAccess) => {
                         self.send_error(id, ERROR_ACCESS, sequence, 0, opcode, 53);
                     }
                 }

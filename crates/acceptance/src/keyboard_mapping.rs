@@ -47,7 +47,7 @@ const MODIFIER_ROWS: [u8; 16] = [
 
 /// The C-91 symbol for each keycode the fixed modifier rows name.  The table
 /// is the design value, not a read of the product map.
-fn c91_symbol(keycode: u8) -> Option<u32> {
+fn modifier_reference_symbol(keycode: u8) -> Option<u32> {
     match keycode {
         50 => Some(0xFFE1),  // Shift_L
         62 => Some(0xFFE2),  // Shift_R
@@ -726,7 +726,7 @@ pub fn modifier_mapping__reads_while_a_modifier_is_held() -> Result<(), String> 
                     1,
                     &format!("{context} held {keycode}"),
                 )?;
-                let expected = c91_symbol(keycode)
+                let expected = modifier_reference_symbol(keycode)
                     .ok_or_else(|| format!("{context}: keycode {keycode} has no C-91 symbol"))?;
                 ensure!(
                     symbols == [expected, NO_SYMBOL],

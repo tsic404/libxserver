@@ -1298,7 +1298,7 @@ impl Server {
         if !self.input_pairing && !self.host_input_enabled() {
             return false;
         }
-        if matches!(record, InputRecord::X05Touch { .. }) {
+        if matches!(record, InputRecord::HostInputTouch { .. }) {
             return false;
         }
         self.host_record_is_frozen(record)
@@ -1339,7 +1339,7 @@ impl Server {
             InputRecord::ButtonPress { .. }
                 | InputRecord::ButtonRelease { .. }
                 | InputRecord::TrackedButtonPress { .. }
-                | InputRecord::X05ButtonPress { .. }
+                | InputRecord::HostInputButtonPress { .. }
                 | InputRecord::HostButtonRelease { .. }
         );
         let keyboard_transition = matches!(
@@ -1347,8 +1347,8 @@ impl Server {
             InputRecord::KeyPress { .. }
                 | InputRecord::KeyRelease { .. }
                 | InputRecord::TrackedKeyPress { .. }
-                | InputRecord::X05KeyPress { .. }
-                | InputRecord::X05KeyRelease { .. }
+                | InputRecord::HostInputKeyPress { .. }
+                | InputRecord::HostInputKeyRelease { .. }
         );
         let pointer_allow_one = self.host.seat.pointer_allow_one;
         let keyboard_allow_one = self.host.seat.keyboard_allow_one;
@@ -1417,7 +1417,7 @@ impl Server {
             let previous = self.xkb_snapshot();
             let time = self.host.seat.time_ms;
             self.host_input_precancel(time);
-            self.x05.input_touches.clear();
+            self.host_input.input_touches.clear();
             self.host.seat.queue.clear();
             self.host.seat.frozen.clear();
             let buttons: Vec<u8> = self.host.seat.buttons.iter().copied().collect();
@@ -1459,7 +1459,7 @@ impl Server {
             let mut dropped_touch_begins = BTreeSet::new();
             let mut dropped_touch_ends = Vec::new();
             for record in &dropped {
-                if let InputRecord::X05Touch {
+                if let InputRecord::HostInputTouch {
                     device,
                     touchid,
                     kind,
@@ -1467,16 +1467,16 @@ impl Server {
                     ..
                 } = *record
                 {
-                    if kind == crate::host_input::X05_KIND_TOUCH_BEGIN as u8 {
+                    if kind == crate::host_input::HOST_INPUT_KIND_TOUCH_BEGIN as u8 {
                         dropped_touch_begins.insert((device, touchid));
-                    } else if kind == crate::host_input::X05_KIND_TOUCH_END as u8 {
+                    } else if kind == crate::host_input::HOST_INPUT_KIND_TOUCH_END as u8 {
                         dropped_touch_ends.push((device, touchid, time));
                     }
                 }
             }
             self.host.seat.queue.clear();
             self.host.seat.frozen.clear();
-            self.x05.scroll_pending.clear();
+            self.host_input.scroll_pending.clear();
             self.discard_press_credentials(&dropped_presses);
             self.host_input_settle_dropped_touches(&dropped_touch_begins, &dropped_touch_ends);
             for record in settlements {
@@ -1719,15 +1719,15 @@ impl Server {
                     }
                 }
             }
-            InputRecord::X05Motion { .. }
-            | InputRecord::X05ButtonPress { .. }
+            InputRecord::HostInputMotion { .. }
+            | InputRecord::HostInputButtonPress { .. }
             | InputRecord::HostButtonRelease { .. }
-            | InputRecord::X05KeyPress { .. }
-            | InputRecord::X05KeyRelease { .. }
-            | InputRecord::X05Scroll { .. }
-            | InputRecord::X05ScrollButton { .. }
-            | InputRecord::X05Touch { .. }
-            | InputRecord::X05SetGroup { .. } => {
+            | InputRecord::HostInputKeyPress { .. }
+            | InputRecord::HostInputKeyRelease { .. }
+            | InputRecord::HostInputScroll { .. }
+            | InputRecord::HostInputScrollButton { .. }
+            | InputRecord::HostInputTouch { .. }
+            | InputRecord::HostInputSetGroup { .. } => {
                 self.apply_host_input_record(record);
             }
         }
@@ -1735,21 +1735,21 @@ impl Server {
         // which client, if any, received the core event (C-94, C-99).
         let (event_type, detail) = match record {
             InputRecord::Motion { .. }
-            | InputRecord::X05Motion { .. }
-            | InputRecord::X05Scroll { .. }
-            | InputRecord::X05ScrollButton { .. }
-            | InputRecord::X05Touch { .. } => (0, 0),
+            | InputRecord::HostInputMotion { .. }
+            | InputRecord::HostInputScroll { .. }
+            | InputRecord::HostInputScrollButton { .. }
+            | InputRecord::HostInputTouch { .. } => (0, 0),
             InputRecord::ButtonPress { button, .. }
             | InputRecord::TrackedButtonPress { button, .. }
-            | InputRecord::X05ButtonPress { button, .. } => (4, button),
+            | InputRecord::HostInputButtonPress { button, .. } => (4, button),
             InputRecord::ButtonRelease { button, .. }
             | InputRecord::HostButtonRelease { button, .. } => (5, button),
             InputRecord::KeyPress { keycode, .. }
             | InputRecord::TrackedKeyPress { keycode, .. }
-            | InputRecord::X05KeyPress { keycode, .. } => (2, keycode),
+            | InputRecord::HostInputKeyPress { keycode, .. } => (2, keycode),
             InputRecord::KeyRelease { keycode, .. }
-            | InputRecord::X05KeyRelease { keycode, .. } => (3, keycode),
-            InputRecord::X05SetGroup { .. } => (0, 0),
+            | InputRecord::HostInputKeyRelease { keycode, .. } => (3, keycode),
+            InputRecord::HostInputSetGroup { .. } => (0, 0),
         };
         self.xkb_notify_state(previous, event_type, detail);
     }
@@ -2829,7 +2829,7 @@ impl Server {
         frame: &[u8],
     ) {
         let width = if self.host_input_enabled() {
-            self.x05.keymap.num_groups.saturating_mul(2)
+            self.host_input.keymap.num_groups.saturating_mul(2)
         } else {
             2
         };
@@ -2864,8 +2864,9 @@ impl Server {
         for offset in 0..request.count {
             let keycode = request.first_keycode + offset;
             if self.host_input_enabled() {
-                for group in 0..self.x05.keymap.num_groups {
-                    keysyms.extend_from_slice(&self.x05.keymap.level_symbols(keycode, group));
+                for group in 0..self.host_input.keymap.num_groups {
+                    keysyms
+                        .extend_from_slice(&self.host_input.keymap.level_symbols(keycode, group));
                 }
             } else {
                 keysyms.extend_from_slice(&crate::xkb::core_keysyms(keycode));
@@ -2898,7 +2899,7 @@ impl Server {
         if self.host_input_enabled() {
             let mut rows = vec![Vec::new(); 8];
             for keycode in crate::xkb::MIN_KEYCODE..=crate::xkb::MAX_KEYCODE {
-                let real_mods = self.x05.keymap.real_mods(keycode);
+                let real_mods = self.host_input.keymap.real_mods(keycode);
                 for (index, row) in rows.iter_mut().enumerate() {
                     if real_mods & (1 << index) != 0 {
                         row.push(keycode);

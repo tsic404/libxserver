@@ -31,7 +31,17 @@ fn test_server() -> Server {
 
 fn grant(server: &mut Server, device: u32, detail: u32) {
     assert_eq!(
-        server.submit_host_input(X05_KIND_GRANT_DEVICE, device, 10, 0, 0, detail, 0, 0, None,),
+        server.submit_host_input(
+            HOST_INPUT_KIND_GRANT_DEVICE,
+            device,
+            10,
+            0,
+            0,
+            detail,
+            0,
+            0,
+            None,
+        ),
         Ok(None)
     );
 }
@@ -39,12 +49,12 @@ fn grant(server: &mut Server, device: u32, detail: u32) {
 fn submit(server: &mut Server, kind: u32, device: u32, detail: u32, delta: i64) -> Status {
     let (x, y) = if matches!(
         kind,
-        X05_KIND_MOTION
-            | X05_KIND_BUTTON_PRESS
-            | X05_KIND_BUTTON_RELEASE
-            | X05_KIND_TOUCH_BEGIN
-            | X05_KIND_TOUCH_UPDATE
-            | X05_KIND_TOUCH_END
+        HOST_INPUT_KIND_MOTION
+            | HOST_INPUT_KIND_BUTTON_PRESS
+            | HOST_INPUT_KIND_BUTTON_RELEASE
+            | HOST_INPUT_KIND_TOUCH_BEGIN
+            | HOST_INPUT_KIND_TOUCH_UPDATE
+            | HOST_INPUT_KIND_TOUCH_END
     ) {
         (1, 1)
     } else {
@@ -62,12 +72,12 @@ fn apply_last(server: &mut Server) {
     server.apply_input(record);
 }
 
-fn two_group_keymap() -> X05KeymapData {
-    let mut keymap = X05KeymapData {
+fn two_group_keymap() -> HostInputKeymapData {
+    let mut keymap = HostInputKeymapData {
         revision: 1,
         num_groups: 2,
         group_names: [[0u8; 32]; 4],
-        keys: std::array::from_fn(|_| X05KeyData::default()),
+        keys: std::array::from_fn(|_| HostInputKeyData::default()),
     };
     keymap.group_names[0][..12].copy_from_slice(b"English (US)");
     keymap.group_names[1][..6].copy_from_slice(b"Second");
@@ -227,16 +237,19 @@ fn grant_and_revoke_track_slave_identities_and_capabilities() {
     );
     assert_eq!(
         server.host_input_device_kind(4),
-        Some(X05DeviceKind::Pointer {
+        Some(HostInputDeviceKind::Pointer {
             vertical: true,
             horizontal: true
         })
     );
     assert_eq!(
         server.host_input_device_kind(5),
-        Some(X05DeviceKind::Keyboard)
+        Some(HostInputDeviceKind::Keyboard)
     );
-    assert_eq!(server.host_input_device_kind(6), Some(X05DeviceKind::Touch));
+    assert_eq!(
+        server.host_input_device_kind(6),
+        Some(HostInputDeviceKind::Touch)
+    );
     assert_eq!(
         server
             .host_input_device_classes(4)
@@ -256,20 +269,20 @@ fn grant_and_revoke_track_slave_identities_and_capabilities() {
 
     // IDs must strictly increase and capabilities must name a legal device.
     assert_eq!(
-        submit(&mut server, X05_KIND_GRANT_DEVICE, 6, 1, 0),
+        submit(&mut server, HOST_INPUT_KIND_GRANT_DEVICE, 6, 1, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_GRANT_DEVICE, 7, 3, 0),
+        submit(&mut server, HOST_INPUT_KIND_GRANT_DEVICE, 7, 3, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_GRANT_DEVICE, 7, 1 | 2, 0),
+        submit(&mut server, HOST_INPUT_KIND_GRANT_DEVICE, 7, 1 | 2, 0),
         Status::Invalid
     );
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 20, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 4, 20, 0, 0, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.host_input_device_kind(4), None);
@@ -278,7 +291,7 @@ fn grant_and_revoke_track_slave_identities_and_capabilities() {
         Some(vec![MASTER_POINTER, MASTER_KEYBOARD, 5, 6])
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 21, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 4, 21, 0, 0, 0, 0, 0, None),
         Err(Status::NotFound)
     );
 }
@@ -287,9 +300,12 @@ fn grant_and_revoke_track_slave_identities_and_capabilities() {
 fn records_validate_static_fields_and_fifo_boundaries() {
     let mut server = test_server();
     server.host.seat.active = false;
-    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Busy);
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 10, 0, 0, 0, 0, 0, None),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 4, 0, 0),
+        Status::Busy
+    );
+    assert_eq!(
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 4, 10, 0, 0, 0, 0, 0, None),
         Err(Status::NotFound)
     );
     server.host.seat.active = true;
@@ -297,28 +313,34 @@ fn records_validate_static_fields_and_fifo_boundaries() {
     assert_eq!(submit(&mut server, 0, 4, 0, 0), Status::Invalid);
     assert_eq!(submit(&mut server, 99, 4, 0, 0), Status::Invalid);
     assert_eq!(
-        submit(&mut server, X05_KIND_MOTION, 0, 0, 0),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 0, 0, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_MOTION, 4, 1, 0),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 4, 1, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_MOTION, 4, 0, 1),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 4, 0, 1),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, 0),
+        submit(&mut server, HOST_INPUT_KIND_SCROLL, 4, 2, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_MAX + 1),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_MAX + 1
+        ),
         Status::Invalid
     );
     assert_eq!(
         server.submit_host_input(
-            X05_KIND_BUTTON_PRESS,
+            HOST_INPUT_KIND_BUTTON_PRESS,
             MASTER_POINTER as u32,
             10,
             0,
@@ -336,44 +358,47 @@ fn records_validate_static_fields_and_fifo_boundaries() {
     grant(&mut server, 6, 4);
     assert_eq!(server.host.limits.max_queued_input, 64);
     server.host.limits.max_queued_input = 1;
-    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Ok);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 4, 0, 0),
+        Status::Ok
+    );
+    assert_eq!(
+        submit(&mut server, HOST_INPUT_KIND_KEY_PRESS, 5, 38, 0),
         Status::Limit
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 11, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 4, 11, 0, 0, 0, 0, 0, None),
         Ok(None)
     );
 
     server.host.limits.max_queued_input = 64;
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 0, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 0, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 10, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 10, 0),
         Status::Ok
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 9, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 9, 0),
         Status::Invalid
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_UPDATE, 6, 11, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_UPDATE, 6, 11, 0),
         Status::NotFound
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_END, 6, 10, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_END, 6, 10, 0),
         Status::Ok
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_UPDATE, 6, 10, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_UPDATE, 6, 10, 0),
         Status::NotFound
     );
-    server.x05.max_begin = u32::MAX;
+    server.host_input.max_begin = u32::MAX;
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 11, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 11, 0),
         Status::Limit
     );
 }
@@ -383,53 +408,95 @@ fn scroll_accumulates_fixed_units_and_updates_native_axis_on_press() {
     let mut server = test_server();
     grant(&mut server, 4, 1 | 8 | 16);
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT / 2),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT / 2
+        ),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.scroll[&(4, 2)].value, X05_SCROLL_UNIT / 2);
-    assert_eq!(server.x05.scroll[&(4, 2)].remainder, X05_SCROLL_UNIT / 2);
+    assert_eq!(
+        server.host_input.scroll[&(4, 2)].value,
+        HOST_INPUT_SCROLL_UNIT / 2
+    );
+    assert_eq!(
+        server.host_input.scroll[&(4, 2)].remainder,
+        HOST_INPUT_SCROLL_UNIT / 2
+    );
 
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT / 2),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT / 2
+        ),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.scroll[&(4, 2)].value, X05_SCROLL_UNIT);
-    assert_eq!(server.x05.scroll[&(4, 2)].remainder, 0);
+    assert_eq!(
+        server.host_input.scroll[&(4, 2)].value,
+        HOST_INPUT_SCROLL_UNIT
+    );
+    assert_eq!(server.host_input.scroll[&(4, 2)].remainder, 0);
 
     // A native wheel button moves the axis after delivering the button, and
     // the matching up does not add another unit.
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 5, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.scroll[&(4, 2)].value, 2 * X05_SCROLL_UNIT);
+    assert_eq!(
+        server.host_input.scroll[&(4, 2)].value,
+        2 * HOST_INPUT_SCROLL_UNIT
+    );
     assert_eq!(server.host_input_held_source(true, 5), Some(4));
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_RELEASE, 4, 5, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_RELEASE, 4, 5, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.scroll[&(4, 2)].value, 2 * X05_SCROLL_UNIT);
+    assert_eq!(
+        server.host_input.scroll[&(4, 2)].value,
+        2 * HOST_INPUT_SCROLL_UNIT
+    );
     assert_eq!(server.host_input_held_source(true, 5), None);
 
     // Bounds use the committed value independently for both directions.
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MAX - X05_SCROLL_UNIT,
+        HostInputScrollAxis {
+            value: i64::MAX - HOST_INPUT_SCROLL_UNIT,
             remainder: 0,
         },
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok
     );
-    assert_eq!(submit(&mut server, X05_KIND_SCROLL, 4, 2, 1), Status::Limit);
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        submit(&mut server, HOST_INPUT_KIND_SCROLL, 4, 2, 1),
+        Status::Limit
+    );
+    assert_eq!(
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            -HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok
     );
 }
@@ -439,9 +506,15 @@ fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
     let mut server = test_server();
     let keymap = two_group_keymap();
     assert_eq!(server.set_host_input_keymap(keymap.clone()), Status::Ok);
-    assert_eq!(server.x05.keymap.revision, 1);
-    assert_eq!(server.x05.keymap.level_symbols(38, 0), [b'a' as u32, 0]);
-    assert_eq!(server.x05.keymap.level_symbols(38, 1), [b'q' as u32, 0]);
+    assert_eq!(server.host_input.keymap.revision, 1);
+    assert_eq!(
+        server.host_input.keymap.level_symbols(38, 0),
+        [b'a' as u32, 0]
+    );
+    assert_eq!(
+        server.host_input.keymap.level_symbols(38, 1),
+        [b'q' as u32, 0]
+    );
     assert_eq!(
         server.set_host_input_keymap(keymap.clone()),
         Status::Invalid
@@ -453,7 +526,7 @@ fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
 
     assert_eq!(
         server.submit_host_input(
-            X05_KIND_SET_GROUP,
+            HOST_INPUT_KIND_SET_GROUP,
             MASTER_KEYBOARD as u32,
             10,
             0,
@@ -471,7 +544,7 @@ fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
     // Latch back to group 0 while the lock stays at 1.
     assert_eq!(
         server.submit_host_input(
-            X05_KIND_SET_GROUP,
+            HOST_INPUT_KIND_SET_GROUP,
             MASTER_KEYBOARD as u32,
             10,
             0,
@@ -488,14 +561,14 @@ fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
 
     grant(&mut server, 5, 2);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        submit(&mut server, HOST_INPUT_KIND_KEY_PRESS, 5, 38, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.latched_group, 0);
+    assert_eq!(server.host_input.latched_group, 0);
     assert_eq!(server.host_input_group_state(), (0, 1, 1));
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_RELEASE, 5, 38, 0),
+        submit(&mut server, HOST_INPUT_KIND_KEY_RELEASE, 5, 38, 0),
         Status::Ok
     );
     apply_last(&mut server);
@@ -503,7 +576,7 @@ fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
     // A modifier-only down does not consume the latch.
     assert_eq!(
         server.submit_host_input(
-            X05_KIND_SET_GROUP,
+            HOST_INPUT_KIND_SET_GROUP,
             MASTER_KEYBOARD as u32,
             10,
             0,
@@ -517,13 +590,13 @@ fn keymap_and_group_validate_revision_and_consume_latch_on_first_down() {
     );
     apply_last(&mut server);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_PRESS, 5, 50, 0),
+        submit(&mut server, HOST_INPUT_KIND_KEY_PRESS, 5, 50, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.latched_group, 1);
+    assert_eq!(server.host_input.latched_group, 1);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_RELEASE, 5, 50, 0),
+        submit(&mut server, HOST_INPUT_KIND_KEY_RELEASE, 5, 50, 0),
         Status::Ok
     );
     apply_last(&mut server);
@@ -539,38 +612,38 @@ fn touch_sequences_record_begin_update_end_and_revoke_ends_them() {
     let mut server = test_server();
     grant(&mut server, 6, 4);
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 10, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 10, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert!(server.x05.touches.contains_key(&(6, 10)));
-    assert_eq!(server.x05.input_touches.get(&(6, 10)), Some(&true));
+    assert!(server.host_input.touches.contains_key(&(6, 10)));
+    assert_eq!(server.host_input.input_touches.get(&(6, 10)), Some(&true));
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_UPDATE, 6, 10, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_UPDATE, 6, 10, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.touches[&(6, 10)].x, 1);
+    assert_eq!(server.host_input.touches[&(6, 10)].x, 1);
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_END, 6, 10, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_END, 6, 10, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert!(!server.x05.touches.contains_key(&(6, 10)));
-    assert!(!server.x05.input_touches.contains_key(&(6, 10)));
+    assert!(!server.host_input.touches.contains_key(&(6, 10)));
+    assert!(!server.host_input.input_touches.contains_key(&(6, 10)));
 
     // A revoke ends a still-open sequence and clears its device generation.
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 11, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 11, 0),
         Status::Ok
     );
     apply_last(&mut server);
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 6, 12, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 6, 12, 0, 0, 0, 0, 0, None),
         Ok(None)
     );
-    assert!(!server.x05.touches.contains_key(&(6, 11)));
-    assert!(!server.x05.input_touches.contains_key(&(6, 11)));
+    assert!(!server.host_input.touches.contains_key(&(6, 11)));
+    assert!(!server.host_input.input_touches.contains_key(&(6, 11)));
     assert_eq!(server.host_input_device_kind(6), None);
 }
 
@@ -582,20 +655,23 @@ fn cancel_releases_host_input_state_and_preserves_the_keymap() {
     grant(&mut server, 4, 1);
     grant(&mut server, 5, 2);
     grant(&mut server, 6, 4);
-    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Ok);
-    apply_last(&mut server);
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 1, 0),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 4, 0, 0),
         Status::Ok
     );
     apply_last(&mut server);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 1, 0),
         Status::Ok
     );
     apply_last(&mut server);
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 20, 0),
+        submit(&mut server, HOST_INPUT_KIND_KEY_PRESS, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 20, 0),
         Status::Ok
     );
     apply_last(&mut server);
@@ -604,16 +680,16 @@ fn cancel_releases_host_input_state_and_preserves_the_keymap() {
     server.host_input_precancel(30);
     assert!(!server.host.seat.buttons.contains(&1));
     assert!(!server.host.seat.keys.contains(&38));
-    assert!(!server.x05.touches.contains_key(&(6, 20)));
+    assert!(!server.host_input.touches.contains_key(&(6, 20)));
     server.host_input_finalize_cancel();
-    assert!(server.x05.devices.is_empty());
-    assert!(server.x05.scroll.is_empty());
-    assert!(server.x05.touches.is_empty());
-    assert_eq!(server.x05.locked_group, 0);
-    assert_eq!(server.x05.latched_group, 0);
-    assert_eq!(server.x05.keymap.revision, 1);
-    assert!(server.x05.master_pointer_source.is_none());
-    assert!(server.x05.master_keyboard_source.is_none());
+    assert!(server.host_input.devices.is_empty());
+    assert!(server.host_input.scroll.is_empty());
+    assert!(server.host_input.touches.is_empty());
+    assert_eq!(server.host_input.locked_group, 0);
+    assert_eq!(server.host_input.latched_group, 0);
+    assert_eq!(server.host_input.keymap.revision, 1);
+    assert!(server.host_input.master_pointer_source.is_none());
+    assert!(server.host_input.master_keyboard_source.is_none());
 }
 
 #[test]
@@ -621,18 +697,21 @@ fn master_source_switch_emits_no_event_without_clients_but_tracks_state() {
     let mut server = test_server();
     grant(&mut server, 4, 1);
     grant(&mut server, 5, 2);
-    assert_eq!(submit(&mut server, X05_KIND_MOTION, 4, 0, 0), Status::Ok);
-    apply_last(&mut server);
-    assert_eq!(server.x05.master_pointer_source, Some(4));
-    assert_eq!(server.x05.master_keyboard_source, None);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_PRESS, 5, 38, 0),
+        submit(&mut server, HOST_INPUT_KIND_MOTION, 4, 0, 0),
         Status::Ok
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.master_keyboard_source, Some(5));
+    assert_eq!(server.host_input.master_pointer_source, Some(4));
+    assert_eq!(server.host_input.master_keyboard_source, None);
     assert_eq!(
-        submit(&mut server, X05_KIND_KEY_RELEASE, 5, 38, 0),
+        submit(&mut server, HOST_INPUT_KIND_KEY_PRESS, 5, 38, 0),
+        Status::Ok
+    );
+    apply_last(&mut server);
+    assert_eq!(server.host_input.master_keyboard_source, Some(5));
+    assert_eq!(
+        submit(&mut server, HOST_INPUT_KIND_KEY_RELEASE, 5, 38, 0),
         Status::Ok
     );
     apply_last(&mut server);
@@ -645,11 +724,11 @@ fn grant_reuse_reports_invalid_before_device_capacity() {
         grant(&mut server, device, 2);
     }
     assert_eq!(
-        server.submit_host_input(X05_KIND_GRANT_DEVICE, 4, 10, 0, 0, 2, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_GRANT_DEVICE, 4, 10, 0, 0, 2, 0, 0, None),
         Err(Status::Invalid)
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_GRANT_DEVICE, 36, 10, 0, 0, 2, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_GRANT_DEVICE, 36, 10, 0, 0, 2, 0, 0, None),
         Err(Status::Limit)
     );
 }
@@ -660,25 +739,25 @@ fn touch_capacity_frees_fully_ended_sequences_and_limits_live_ones() {
     grant(&mut server, 6, 4);
     for touch in 1..=33u32 {
         assert_eq!(
-            submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, touch, 0),
+            submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, touch, 0),
             Status::Ok
         );
         apply_last(&mut server);
         assert_eq!(
-            submit(&mut server, X05_KIND_TOUCH_END, 6, touch, 0),
+            submit(&mut server, HOST_INPUT_KIND_TOUCH_END, 6, touch, 0),
             Status::Ok
         );
         apply_last(&mut server);
     }
-    assert!(server.x05.input_touches.is_empty());
+    assert!(server.host_input.input_touches.is_empty());
     for touch in 100..132u32 {
         assert_eq!(
-            submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, touch, 0),
+            submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, touch, 0),
             Status::Ok
         );
     }
     assert_eq!(
-        submit(&mut server, X05_KIND_TOUCH_BEGIN, 6, 132, 0),
+        submit(&mut server, HOST_INPUT_KIND_TOUCH_BEGIN, 6, 132, 0),
         Status::Limit
     );
 }
@@ -687,25 +766,31 @@ fn touch_capacity_frees_fully_ended_sequences_and_limits_live_ones() {
 fn native_scroll_and_scroll_reserve_axis_bounds_before_queueing() {
     let mut server = test_server();
     grant(&mut server, 4, 9);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MAX - X05_SCROLL_UNIT / 2,
+        HostInputScrollAxis {
+            value: i64::MAX - HOST_INPUT_SCROLL_UNIT / 2,
             remainder: 0,
         },
     );
     let before = server.host.seat.queue.len();
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Limit
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 5, 0),
         Status::Limit
     );
     assert_eq!(server.host.seat.queue.len(), before);
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 4, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 4, 0),
         Status::Ok
     );
 }
@@ -728,11 +813,11 @@ fn queued_coordinates_clamp_at_dispatch_with_hit_and_wire_fp1616() {
     let _ = drain_peer(&mut peer);
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 4, 10, 1000, -50, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 10, 1000, -50, 0, 0, 0, None),
         Ok(None)
     );
     match server.host.seat.queue.back().expect("motion queued") {
-        InputRecord::X05Motion { x, y, .. } => assert_eq!((*x, *y), (1000, -50)),
+        InputRecord::HostInputMotion { x, y, .. } => assert_eq!((*x, *y), (1000, -50)),
         other => panic!("unexpected motion record {other:?}"),
     }
     server.root_width = 20;
@@ -752,11 +837,11 @@ fn queued_coordinates_clamp_at_dispatch_with_hit_and_wire_fp1616() {
     assert_eq!(wire_u32(&motion, 36) as i32, 0);
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_TOUCH_BEGIN, 6, 20, 1000, -50, 1, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_TOUCH_BEGIN, 6, 20, 1000, -50, 1, 0, 0, None),
         Ok(None)
     );
     match server.host.seat.queue.back().expect("touch queued") {
-        InputRecord::X05Touch { x, y, .. } => assert_eq!((*x, *y), (1000, -50)),
+        InputRecord::HostInputTouch { x, y, .. } => assert_eq!((*x, *y), (1000, -50)),
         other => panic!("unexpected touch record {other:?}"),
     }
     assert_eq!(server.dispatch(4096), Status::Ok);
@@ -777,7 +862,7 @@ fn queued_coordinates_clamp_at_dispatch_with_hit_and_wire_fp1616() {
     assert_eq!(server.dispatch(4096), Status::Ok);
     let _ = drain_peer(&mut peer);
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 4, 10, 100_000, -7, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 10, 100_000, -7, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
@@ -803,31 +888,55 @@ fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
     grant(&mut server, 4, 25);
     assert_eq!(server.dispatch(4096), Status::Ok);
     let _ = drain_peer(&mut peer);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MAX - X05_SCROLL_UNIT,
+        HostInputScrollAxis {
+            value: i64::MAX - HOST_INPUT_SCROLL_UNIT,
             remainder: 0,
         },
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok,
         "exact upper boundary must be accepted"
     );
     let before = server.host.seat.queue.len();
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Limit
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            -HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok,
         "a negative record must not cancel a rejected positive one"
     );
     assert_eq!(server.host.seat.queue.len(), before + 1);
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Limit,
         "queued positive and negative records must not cancel for admission"
     );
@@ -843,57 +952,75 @@ fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
         ((wire_u32(&events[3], 88) as i32 as i64) << 32) | i64::from(wire_u32(&events[3], 92));
     assert_eq!(
         restored,
-        i64::MAX - X05_SCROLL_UNIT,
+        i64::MAX - HOST_INPUT_SCROLL_UNIT,
         "negative record after the boundary produced the wrong axis value"
     );
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(i64::MAX - X05_SCROLL_UNIT)
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(i64::MAX - HOST_INPUT_SCROLL_UNIT)
     );
 
     let mut server = test_server();
     grant(&mut server, 4, 25);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
+        HostInputScrollAxis {
             value: i64::MAX,
             remainder: 0,
         },
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            -HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok
     );
     let before = server.host.seat.queue.len();
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Limit
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 5, 0),
         Status::Limit
     );
     assert_eq!(server.host.seat.queue.len(), before);
 
     let mut server = test_server();
     grant(&mut server, 4, 25);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MIN + X05_SCROLL_UNIT / 2,
+        HostInputScrollAxis {
+            value: i64::MIN + HOST_INPUT_SCROLL_UNIT / 2,
             remainder: 0,
         },
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            -HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Limit
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 4, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 4, 0),
         Status::Limit
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 5, 0),
         Status::Ok
     );
 
@@ -904,25 +1031,31 @@ fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
     grant(&mut server, 4, 25);
     assert_eq!(server.dispatch(4096), Status::Ok);
     let _ = drain_peer(&mut peer);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MIN + X05_SCROLL_UNIT / 2,
+        HostInputScrollAxis {
+            value: i64::MIN + HOST_INPUT_SCROLL_UNIT / 2,
             remainder: 0,
         },
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            -HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Limit,
         "lower overflow must be rejected"
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 4, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 4, 0),
         Status::Limit,
         "negative native button must not pass the lower bound"
     );
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 5, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 5, 0),
         Status::Ok,
         "positive native button must not be cancelled by a negative bound"
     );
@@ -935,12 +1068,12 @@ fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
     let value = ((wire_u32(motion, 88) as i32 as i64) << 32) | i64::from(wire_u32(motion, 92));
     assert_eq!(
         value,
-        i64::MIN + 3 * (X05_SCROLL_UNIT / 2),
+        i64::MIN + 3 * (HOST_INPUT_SCROLL_UNIT / 2),
         "lower-bound scroll applied the wrong committed value"
     );
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(i64::MIN + 3 * (X05_SCROLL_UNIT / 2))
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(i64::MIN + 3 * (HOST_INPUT_SCROLL_UNIT / 2))
     );
 
     let mut server = test_server();
@@ -990,16 +1123,22 @@ fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
         keyboard_freeze_event: None,
     });
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, 3 * X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            3 * HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 4, 11, 5, 5, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 11, 5, 5, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         None,
         "frozen scroll committed before unfreeze"
     );
@@ -1015,8 +1154,8 @@ fn scroll_bounds_do_not_cancel_and_frozen_derivatives_do_not_reintegrate() {
     server.host.seat.set_pointer_grab(None);
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(3 * X05_SCROLL_UNIT)
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(3 * HOST_INPUT_SCROLL_UNIT)
     );
     assert_eq!(
         server.xi2_grabs.get(&5).map(|grab| grab.generation),
@@ -1109,7 +1248,7 @@ fn keymap_atom_limit_leaves_map_revision_and_atom_table_unchanged() {
         "selected NamesNotify was not delivered"
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_SET_GROUP, 3, 20, 0, 0, 1, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_SET_GROUP, 3, 20, 0, 0, 1, 0, 0, None),
         Ok(None)
     );
     apply_last(&mut server);
@@ -1146,10 +1285,10 @@ fn keymap_atom_limit_leaves_map_revision_and_atom_table_unchanged() {
         old_names,
         "clients did not read the old group-name snapshot"
     );
-    assert_eq!(server.x05.keymap, first_snapshot);
-    assert_eq!(server.x05.keymap.revision, 1);
-    assert_eq!(server.x05.keymap.group_name(0), b"English (US)");
-    assert_eq!(server.x05.keymap.group_name(1), b"Second");
+    assert_eq!(server.host_input.keymap, first_snapshot);
+    assert_eq!(server.host_input.keymap.revision, 1);
+    assert_eq!(server.host_input.keymap.group_name(0), b"English (US)");
+    assert_eq!(server.host_input.keymap.group_name(1), b"Second");
     assert_eq!(server.atoms.id(b"English (US)"), old_atoms);
     assert_eq!(server.atoms.id(b"Second"), Some(second_atom));
     assert_eq!(server.atoms.id(b"Third"), None);
@@ -1165,24 +1304,24 @@ fn native_scroll_candidate_reserves_when_held_down_is_tracked() {
     let mut server = test_server();
     server.input_pairing = true;
     grant(&mut server, 4, 1 | 8 | 16);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MAX - X05_SCROLL_UNIT,
+        HostInputScrollAxis {
+            value: i64::MAX - HOST_INPUT_SCROLL_UNIT,
             remainder: 0,
         },
     );
     let original = server
-        .submit_host_input(X05_KIND_BUTTON_PRESS, 4, 10, 1, 1, 5, 0, 0, Some(0))
+        .submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 10, 1, 1, 5, 0, 0, Some(0))
         .expect("original tracked scroll down admitted")
         .expect("tracked press credential");
     apply_last(&mut server);
-    assert_eq!(server.x05.scroll[&(4, 2)].value, i64::MAX);
+    assert_eq!(server.host_input.scroll[&(4, 2)].value, i64::MAX);
     assert!(server.host.seat.buttons.contains(&5));
     assert_eq!(server.host_input_held_source(true, 5), Some(4));
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
         Err(Status::Limit),
         "candidate native scroll down skipped its reservation while the held down was cancellable"
     );
@@ -1199,7 +1338,7 @@ fn native_scroll_candidate_reserves_when_held_down_is_tracked() {
         "rejected candidate remained queued"
     );
     assert_eq!(
-        server.x05.scroll[&(4, 2)].value,
+        server.host_input.scroll[&(4, 2)].value,
         i64::MAX,
         "per-press cancellation turned a queued record into an out-of-bounds commit"
     );
@@ -1207,12 +1346,15 @@ fn native_scroll_candidate_reserves_when_held_down_is_tracked() {
     assert_eq!(server.host_input_held_source(true, 5), None);
 
     assert_eq!(
-        submit(&mut server, X05_KIND_BUTTON_PRESS, 4, 4, 0),
+        submit(&mut server, HOST_INPUT_KIND_BUTTON_PRESS, 4, 4, 0),
         Status::Ok,
         "axis did not remain usable after the cancelled tracked down"
     );
     apply_last(&mut server);
-    assert_eq!(server.x05.scroll[&(4, 2)].value, i64::MAX - X05_SCROLL_UNIT);
+    assert_eq!(
+        server.host_input.scroll[&(4, 2)].value,
+        i64::MAX - HOST_INPUT_SCROLL_UNIT
+    );
 }
 
 #[test]
@@ -1220,27 +1362,27 @@ fn queued_cross_source_release_reserves_native_scroll_down() {
     let mut server = test_server();
     grant(&mut server, 4, 25);
     grant(&mut server, 5, 1);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
+        HostInputScrollAxis {
             value: i64::MAX,
             remainder: 0,
         },
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(server.host_input_held_source(true, 5), Some(5));
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_RELEASE, 5, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_RELEASE, 5, 11, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     let queued = server.host.seat.queue.len();
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 12, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 12, 1, 1, 5, 0, 0, None),
         Err(Status::Limit),
         "queued owning release did not reserve the native scroll down"
     );
@@ -1250,13 +1392,13 @@ fn queued_cross_source_release_reserves_native_scroll_down() {
         "rejected native scroll down stayed queued"
     );
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         Some(i64::MAX),
         "rejected native scroll down changed the axis"
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         Some(i64::MAX)
     );
     assert!(
@@ -1271,26 +1413,26 @@ fn foreign_release_does_not_clear_held_native_scroll_down() {
     let mut server = test_server();
     grant(&mut server, 4, 25);
     grant(&mut server, 5, 1);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
+        HostInputScrollAxis {
             value: i64::MAX,
             remainder: 0,
         },
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(server.host_input_held_source(true, 5), Some(5));
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_RELEASE, 4, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_RELEASE, 4, 11, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 12, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 12, 1, 1, 5, 0, 0, None),
         Err(Status::Limit),
         "a foreign release exempted a possibly effective native scroll down"
     );
@@ -1301,9 +1443,9 @@ fn foreign_release_does_not_clear_held_native_scroll_down() {
         "non-owning release changed the held source"
     );
     assert!(server.host.seat.buttons.contains(&5));
-    assert!(!server.x05.scroll_emulated.contains(&(4, 5)));
+    assert!(!server.host_input.scroll_emulated.contains(&(4, 5)));
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         Some(i64::MAX)
     );
 
@@ -1313,16 +1455,16 @@ fn foreign_release_does_not_clear_held_native_scroll_down() {
     grant(&mut server, 4, 25);
     grant(&mut server, 5, 1);
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_RELEASE, 4, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_RELEASE, 4, 11, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 12, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 12, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
@@ -1332,9 +1474,9 @@ fn foreign_release_does_not_clear_held_native_scroll_down() {
         "non-owning release cleared the held source"
     );
     assert!(server.host.seat.buttons.contains(&5));
-    assert!(!server.x05.scroll_emulated.contains(&(4, 5)));
+    assert!(!server.host_input.scroll_emulated.contains(&(4, 5)));
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         None,
         "dropped native scroll down changed the axis"
     );
@@ -1345,15 +1487,15 @@ fn revocable_held_source_reserves_native_scroll_down() {
     let mut server = test_server();
     grant(&mut server, 4, 25);
     grant(&mut server, 5, 1);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
+        HostInputScrollAxis {
             value: i64::MAX,
             remainder: 0,
         },
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
@@ -1361,7 +1503,7 @@ fn revocable_held_source_reserves_native_scroll_down() {
 
     let queued = server.host.seat.queue.len();
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
         Err(Status::Limit),
         "candidate native scroll down skipped its reservation while the held source could be revoked"
     );
@@ -1371,26 +1513,32 @@ fn revocable_held_source_reserves_native_scroll_down() {
         "rejected native scroll down stayed queued"
     );
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         Some(i64::MAX),
         "rejected native scroll down changed the axis"
     );
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 5, 12, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 5, 12, 0, 0, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         Some(i64::MAX),
         "revocation turned the rejected native scroll down into a commit"
     );
-    assert!(!server.x05.scroll_emulated.contains(&(4, 5)));
+    assert!(!server.host_input.scroll_emulated.contains(&(4, 5)));
     assert_eq!(server.host_input_held_source(true, 5), None);
     assert!(server.host.seat.queue.is_empty());
     assert_eq!(
-        submit(&mut server, X05_KIND_SCROLL, 4, 2, -X05_SCROLL_UNIT),
+        submit(
+            &mut server,
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            2,
+            -HOST_INPUT_SCROLL_UNIT
+        ),
         Status::Ok,
         "axis did not remain usable after the revoked holder"
     );
@@ -1404,10 +1552,10 @@ fn same_device_duplicate_scroll_down_does_not_reserve() {
     let root = server.root;
     select_test_events(&mut server, client, root, 4, &[4, 5, 6]);
     grant(&mut server, 4, 1 | 8 | 16);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MAX - X05_SCROLL_UNIT,
+        HostInputScrollAxis {
+            value: i64::MAX - HOST_INPUT_SCROLL_UNIT,
             remainder: 0,
         },
     );
@@ -1415,14 +1563,14 @@ fn same_device_duplicate_scroll_down_does_not_reserve() {
     let _ = drain_peer(&mut peer);
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 10, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 10, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(server.host_input_held_source(true, 5), Some(4));
     assert!(server.host.seat.buttons.contains(&5));
-    assert_eq!(server.x05.scroll[&(4, 2)].value, i64::MAX);
-    assert_eq!(server.x05.scroll[&(4, 2)].remainder, 0);
+    assert_eq!(server.host_input.scroll[&(4, 2)].value, i64::MAX);
+    assert_eq!(server.host_input.scroll[&(4, 2)].remainder, 0);
     let first = wire_events(drain_peer(&mut peer));
     assert_eq!(
         first.len(),
@@ -1431,7 +1579,7 @@ fn same_device_duplicate_scroll_down_does_not_reserve() {
     );
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
         Ok(None),
         "same-device duplicate scroll down was rejected at the upper bound"
     );
@@ -1443,8 +1591,8 @@ fn same_device_duplicate_scroll_down_does_not_reserve() {
     );
     assert_eq!(server.host_input_held_source(true, 5), Some(4));
     assert!(server.host.seat.buttons.contains(&5));
-    assert_eq!(server.x05.scroll[&(4, 2)].value, i64::MAX);
-    assert_eq!(server.x05.scroll[&(4, 2)].remainder, 0);
+    assert_eq!(server.host_input.scroll[&(4, 2)].value, i64::MAX);
+    assert_eq!(server.host_input.scroll[&(4, 2)].remainder, 0);
     assert!(server.host.seat.queue.is_empty());
 }
 
@@ -1453,28 +1601,38 @@ fn queued_native_down_from_other_source_reserves_scroll() {
     let mut server = test_server();
     grant(&mut server, 4, 25);
     grant(&mut server, 5, 1);
-    server.x05.scroll.insert(
+    server.host_input.scroll.insert(
         (4, 2),
-        X05ScrollAxis {
-            value: i64::MAX - X05_SCROLL_UNIT,
+        HostInputScrollAxis {
+            value: i64::MAX - HOST_INPUT_SCROLL_UNIT,
             remainder: 0,
         },
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 5, 10, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(server.host_input_held_source(true, 5), Some(5));
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_PRESS, 4, 11, 1, 1, 5, 0, 0, None),
         Ok(None),
         "in-bounds queued native scroll down was rejected"
     );
     let queued = server.host.seat.queue.len();
     assert_eq!(
-        server.submit_host_input(X05_KIND_SCROLL, 4, 12, 0, 0, 2, 0, X05_SCROLL_UNIT, None),
+        server.submit_host_input(
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            12,
+            0,
+            0,
+            2,
+            0,
+            HOST_INPUT_SCROLL_UNIT,
+            None
+        ),
         Err(Status::Limit),
         "queued native scroll down from another source did not reserve the scroll"
     );
@@ -1485,18 +1643,18 @@ fn queued_native_down_from_other_source_reserves_scroll() {
     );
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 5, 13, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 5, 13, 0, 0, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
         Some(i64::MAX),
         "revocation turned the queued native scroll down into an out-of-bounds commit"
     );
     assert_eq!(server.host_input_held_source(true, 5), Some(4));
     assert_eq!(
-        server.submit_host_input(X05_KIND_BUTTON_RELEASE, 4, 14, 1, 1, 5, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_BUTTON_RELEASE, 4, 14, 1, 1, 5, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
@@ -1535,30 +1693,30 @@ fn frozen_scroll_tail_settles_before_later_scroll_same_device() {
     for time in [10, 11] {
         assert_eq!(
             server.submit_host_input(
-                X05_KIND_SCROLL,
+                HOST_INPUT_KIND_SCROLL,
                 4,
                 time,
                 0,
                 0,
                 2,
                 0,
-                3 * X05_SCROLL_UNIT,
+                3 * HOST_INPUT_SCROLL_UNIT,
                 None,
             ),
             Ok(None)
         );
     }
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 5, 12, 5, 5, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 5, 12, 5, 5, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(3 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(3 * HOST_INPUT_SCROLL_UNIT),
         "first scroll was not integrated exactly once"
     );
-    assert_eq!(server.x05.scroll_pending.len(), 1);
+    assert_eq!(server.host_input.scroll_pending.len(), 1);
     assert_eq!(server.host.seat.frozen.len(), 2);
     assert!(server.host.seat.queue.is_empty());
     let _ = drain_peer(&mut peer);
@@ -1568,7 +1726,7 @@ fn frozen_scroll_tail_settles_before_later_scroll_same_device() {
     assert_eq!(server.dispatch(1), Status::Ok);
     while server.flush_chunk(client) {}
     assert_eq!(
-        server.x05.scroll_pending.len(),
+        server.host_input.scroll_pending.len(),
         1,
         "pending scroll tail was not runnable first"
     );
@@ -1625,7 +1783,7 @@ fn frozen_scroll_tail_settles_before_later_scroll_same_device() {
     assert_eq!(wire_u32(second_motion, 84), 1 << 2);
     let value = ((wire_u32(second_motion, 88) as i32 as i64) << 32)
         | i64::from(wire_u32(second_motion, 92));
-    assert_eq!(value, 6 * X05_SCROLL_UNIT);
+    assert_eq!(value, 6 * HOST_INPUT_SCROLL_UNIT);
     let expected_second = [4u16, 5, 4, 5, 4, 5];
     for (offset, expected) in expected_second.iter().enumerate() {
         let event = &events[6 + offset];
@@ -1638,11 +1796,11 @@ fn frozen_scroll_tail_settles_before_later_scroll_same_device() {
         assert_ne!(wire_u32(event, 56) & (1 << 16), 0, "PointerEmulated");
     }
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(6 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(6 * HOST_INPUT_SCROLL_UNIT),
         "scrolls were not integrated exactly once"
     );
-    assert!(server.x05.scroll_pending.is_empty());
+    assert!(server.host_input.scroll_pending.is_empty());
     assert!(server.host.seat.frozen.is_empty());
     assert!(server.host.seat.queue.is_empty());
 }
@@ -1676,16 +1834,26 @@ fn frozen_and_independent_scroll_tails_server() -> (Server, ClientId, UnixStream
     let _ = drain_peer(&mut peer);
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_SCROLL, 4, 10, 0, 0, 2, 0, X05_SCROLL_UNIT, None),
+        server.submit_host_input(
+            HOST_INPUT_KIND_SCROLL,
+            4,
+            10,
+            0,
+            0,
+            2,
+            0,
+            HOST_INPUT_SCROLL_UNIT,
+            None
+        ),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(HOST_INPUT_SCROLL_UNIT),
         "frozen device scroll was not integrated exactly once"
     );
-    assert_eq!(server.x05.scroll_pending.len(), 1);
+    assert_eq!(server.host_input.scroll_pending.len(), 1);
     assert!(server.host_input_slave_grabbed(4));
     assert!(server.host.seat.frozen.is_empty());
     let frozen_setup = wire_events(drain_peer(&mut peer));
@@ -1697,14 +1865,14 @@ fn frozen_and_independent_scroll_tails_server() -> (Server, ClientId, UnixStream
 
     assert_eq!(
         server.submit_host_input(
-            X05_KIND_SCROLL,
+            HOST_INPUT_KIND_SCROLL,
             5,
             11,
             0,
             0,
             3,
             0,
-            9 * X05_SCROLL_UNIT,
+            9 * HOST_INPUT_SCROLL_UNIT,
             None
         ),
         Ok(None)
@@ -1712,12 +1880,12 @@ fn frozen_and_independent_scroll_tails_server() -> (Server, ClientId, UnixStream
     assert_eq!(server.dispatch(1), Status::Ok);
     while server.flush_chunk(client) {}
     assert_eq!(
-        server.x05.scroll.get(&(5, 3)).map(|axis| axis.value),
-        Some(9 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(5, 3)).map(|axis| axis.value),
+        Some(9 * HOST_INPUT_SCROLL_UNIT),
         "independent scroll was not integrated exactly once"
     );
     assert_eq!(
-        server.x05.scroll_pending.len(),
+        server.host_input.scroll_pending.len(),
         2,
         "independent scroll tail did not coexist with the frozen tail"
     );
@@ -1744,7 +1912,7 @@ fn frozen_scroll_tail_does_not_block_independent_pending_tail() {
     let (mut server, _client, mut peer) = frozen_and_independent_scroll_tails_server();
 
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 5, 12, 5, 5, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 5, 12, 5, 5, 0, 0, 0, None),
         Ok(None)
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
@@ -1764,15 +1932,15 @@ fn frozen_scroll_tail_does_not_block_independent_pending_tail() {
     assert_eq!(u16::from_le_bytes(events[2][10..12].try_into().unwrap()), 5);
     assert_eq!(wire_u32(&events[2], 12), 12);
     assert_eq!(
-        server.x05.scroll_pending.len(),
+        server.host_input.scroll_pending.len(),
         1,
         "frozen tail left the pending queue while its device stayed frozen"
     );
     assert_eq!(server.host_input_held_source(true, 5), Some(4));
-    assert!(server.x05.scroll_emulated.contains(&(4, 5)));
+    assert!(server.host_input.scroll_emulated.contains(&(4, 5)));
     assert_eq!(
-        server.x05.scroll.get(&(5, 3)).map(|axis| axis.value),
-        Some(9 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(5, 3)).map(|axis| axis.value),
+        Some(9 * HOST_INPUT_SCROLL_UNIT),
         "independent tail integrated the axis a second time"
     );
 
@@ -1787,17 +1955,17 @@ fn frozen_scroll_tail_does_not_block_independent_pending_tail() {
     assert_eq!(u16::from_le_bytes(events[0][8..10].try_into().unwrap()), 5);
     assert_eq!(u16::from_le_bytes(events[0][10..12].try_into().unwrap()), 4);
     assert_eq!(wire_u32(&events[0], 16), 5);
-    assert!(server.x05.scroll_pending.is_empty());
-    assert!(server.x05.scroll_emulated.is_empty());
+    assert!(server.host_input.scroll_pending.is_empty());
+    assert!(server.host_input.scroll_emulated.is_empty());
     assert!(server.host.seat.buttons.is_empty());
     assert_eq!(server.host_input_held_source(true, 5), None);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(X05_SCROLL_UNIT)
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(HOST_INPUT_SCROLL_UNIT)
     );
     assert_eq!(
-        server.x05.scroll.get(&(5, 3)).map(|axis| axis.value),
-        Some(9 * X05_SCROLL_UNIT)
+        server.host_input.scroll.get(&(5, 3)).map(|axis| axis.value),
+        Some(9 * HOST_INPUT_SCROLL_UNIT)
     );
 }
 
@@ -1825,14 +1993,14 @@ fn frozen_scroll_remainder_server() -> (Server, ClientId, UnixStream) {
         });
     assert_eq!(
         server.submit_host_input(
-            X05_KIND_SCROLL,
+            HOST_INPUT_KIND_SCROLL,
             4,
             10,
             0,
             0,
             2,
             0,
-            3 * X05_SCROLL_UNIT,
+            3 * HOST_INPUT_SCROLL_UNIT,
             None,
         ),
         Ok(None)
@@ -1841,12 +2009,12 @@ fn frozen_scroll_remainder_server() -> (Server, ClientId, UnixStream) {
         let _ = server.dispatch(4096);
     }
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(3 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(3 * HOST_INPUT_SCROLL_UNIT),
         "original scroll record was not integrated exactly once"
     );
     assert_eq!(
-        server.x05.scroll_pending.len(),
+        server.host_input.scroll_pending.len(),
         1,
         "derived scroll remainder did not stay pending after the synchronous grab"
     );
@@ -1869,7 +2037,7 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
         "tracked entry ignored the frozen scroll remainder"
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 4, 102, 10, 10, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 102, 10, 10, 0, 0, 0, None),
         Err(Status::Limit),
         "X05 entry ignored the frozen scroll remainder"
     );
@@ -1877,10 +2045,10 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
     server.xi2_passive_grabs.clear();
     server.clear_xi2_grab();
     assert_eq!(server.dispatch(4096), Status::Ok);
-    assert!(server.x05.scroll_pending.is_empty());
+    assert!(server.host_input.scroll_pending.is_empty());
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(3 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(3 * HOST_INPUT_SCROLL_UNIT),
         "derived scroll buttons re-integrated the axis"
     );
     assert_eq!(
@@ -1900,24 +2068,24 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
         Ok(2)
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 4, 203, 10, 10, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 203, 10, 10, 0, 0, 0, None),
         Ok(None),
         "X05 input did not retry after the frozen remainder settled"
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.x05.scroll.get(&(4, 2)).map(|axis| axis.value),
-        Some(3 * X05_SCROLL_UNIT),
+        server.host_input.scroll.get(&(4, 2)).map(|axis| axis.value),
+        Some(3 * HOST_INPUT_SCROLL_UNIT),
         "settlement re-integrated the scroll axis"
     );
 
     let (mut server, _client, _peer) = frozen_scroll_remainder_server();
     assert_eq!(server.inject_input(1, 10, 10, 0, 0, 100), Status::Limit);
     assert_eq!(
-        server.submit_host_input(X05_KIND_REVOKE_DEVICE, 4, 103, 0, 0, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_REVOKE_DEVICE, 4, 103, 0, 0, 0, 0, 0, None),
         Ok(None)
     );
-    assert!(server.x05.scroll_pending.is_empty());
+    assert!(server.host_input.scroll_pending.is_empty());
     assert_eq!(
         server.inject_input(1, 10, 10, 0, 0, 200),
         Status::Ok,
@@ -1925,11 +2093,21 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
-        server.submit_host_input(X05_KIND_GRANT_DEVICE, 5, 104, 0, 0, 1 | 8 | 16, 0, 0, None),
+        server.submit_host_input(
+            HOST_INPUT_KIND_GRANT_DEVICE,
+            5,
+            104,
+            0,
+            0,
+            1 | 8 | 16,
+            0,
+            0,
+            None
+        ),
         Ok(None)
     );
     assert_eq!(
-        server.submit_host_input(X05_KIND_MOTION, 5, 105, 10, 10, 0, 0, 0, None),
+        server.submit_host_input(HOST_INPUT_KIND_MOTION, 5, 105, 10, 10, 0, 0, 0, None),
         Ok(None),
         "X05 input did not retry after revoking the frozen source"
     );

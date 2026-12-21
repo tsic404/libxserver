@@ -562,13 +562,13 @@ pub fn gating__rejects_unnegotiated_and_excluded_minors() -> Result<(), String> 
 
         // A second connection negotiates for itself.
         let mut second = Client::connect(&mut server, order);
-        let (xfixes2, _, _) = extension_identity(&mut second, &mut server, order, b"XFIXES")
+        let (second_xfixes, _, _) = extension_identity(&mut second, &mut server, order, b"XFIXES")
             .ok_or("XFIXES missing on second connection")?;
         let second_region = second.xid(0x903);
         let error = expect_error(
             &mut second,
             &mut server,
-            &wire::create_region(order, xfixes2, second_region, &[]),
+            &wire::create_region(order, second_xfixes, second_region, &[]),
         );
         ensure!(
             error.code == ERROR_BAD_REQUEST,

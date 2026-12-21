@@ -2257,14 +2257,25 @@ pub fn copy_area__subwindow_mode_applies_to_each_operand() -> Result<(), String>
         // The same snapshot rule with `IncludeInferiors` over a real child:
         // the source reads the child's pixels and the destination writes into
         // them, both from the pre-copy state (C-160, C-214).
-        let snap2 = client.xid(0x70);
-        let snap2_child = client.xid(0x71);
-        window(&mut client, &mut server, snap2, root, 0, 12, 4, 1, 0, 0);
+        let include_target = client.xid(0x70);
+        let include_child = client.xid(0x71);
         window(
             &mut client,
             &mut server,
-            snap2_child,
-            snap2,
+            include_target,
+            root,
+            0,
+            12,
+            4,
+            1,
+            0,
+            0,
+        );
+        window(
+            &mut client,
+            &mut server,
+            include_child,
+            include_target,
             1,
             0,
             2,
@@ -2272,12 +2283,12 @@ pub fn copy_area__subwindow_mode_applies_to_each_operand() -> Result<(), String>
             0,
             0x77,
         );
-        let snap2_gc = client.xid(0x72);
+        let include_target_gc = client.xid(0x72);
         gc(
             &mut client,
             &mut server,
-            snap2_gc,
-            snap2,
+            include_target_gc,
+            include_target,
             GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND,
             &[GXCOPY, u32::MAX, 0x11],
         );
@@ -2285,71 +2296,82 @@ pub fn copy_area__subwindow_mode_applies_to_each_operand() -> Result<(), String>
             if column > 0 {
                 client.send_and_pump(
                     &mut server,
-                    &core_wire::change_gc(order, snap2_gc, GC_FOREGROUND, &[value]),
+                    &core_wire::change_gc(order, include_target_gc, GC_FOREGROUND, &[value]),
                 );
             }
             client.send_and_pump(
                 &mut server,
                 &core_wire::poly_fill_rectangles(
                     client.order,
-                    snap2,
-                    snap2_gc,
+                    include_target,
+                    include_target_gc,
                     &[(column, 0, 1, 1)],
                 ),
             );
         }
-        let snap2_child_gc = client.xid(0x73);
+        let include_child_gc = client.xid(0x73);
         gc(
             &mut client,
             &mut server,
-            snap2_child_gc,
-            snap2_child,
+            include_child_gc,
+            include_child,
             GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND,
             &[GXCOPY, u32::MAX, 0x77],
         );
         fill_rect(
             &mut client,
             &mut server,
-            snap2_child,
-            snap2_child_gc,
+            include_child,
+            include_child_gc,
             (0, 0, 1, 1),
         );
         client.send_and_pump(
             &mut server,
-            &core_wire::change_gc(order, snap2_child_gc, GC_FOREGROUND, &[0x88]),
+            &core_wire::change_gc(order, include_child_gc, GC_FOREGROUND, &[0x88]),
         );
         fill_rect(
             &mut client,
             &mut server,
-            snap2_child,
-            snap2_child_gc,
+            include_child,
+            include_child_gc,
             (1, 0, 1, 1),
         );
-        let snap2_copy = client.xid(0x74);
+        let include_copy = client.xid(0x74);
         gc(
             &mut client,
             &mut server,
-            snap2_copy,
-            snap2,
+            include_copy,
+            include_target,
             GC_SUBWINDOW_MODE | GC_FUNCTION | GC_PLANE_MASK | GC_FOREGROUND,
             &[GXCOPY, u32::MAX, 0, 1],
         );
         client.send_and_pump(
             &mut server,
-            &core_wire::copy_area(order, snap2, snap2, snap2_copy, 0, 0, 1, 0, 3, 1),
+            &core_wire::copy_area(
+                order,
+                include_target,
+                include_target,
+                include_copy,
+                0,
+                0,
+                1,
+                0,
+                3,
+                1,
+            ),
         );
         client.roundtrip_reply(&mut server, &core_wire::get_geometry(order, root));
         while client.has_pending() {
             let _ = client.event();
         }
         ensure!(
-            pixel(&mut client, &mut server, snap2_child, 0, 0) == 0x11
-                && pixel(&mut client, &mut server, snap2_child, 1, 0) == 0x77
-                && pixel(&mut client, &mut server, snap2, 3, 0) == 0x88,
+            pixel(&mut client, &mut server, include_child, 0, 0) == 0x11
+                && pixel(&mut client, &mut server, include_child, 1, 0) == 0x77
+                && pixel(&mut client, &mut server, include_target, 3, 0) == 0x88,
             "{order:?} an include-mode self-copy over a child read or wrote the wrong pixels (child {:#x}/{:#x}, parent {:#x})",
-            pixel(&mut client, &mut server, snap2_child, 0, 0),
-            pixel(&mut client, &mut server, snap2_child, 1, 0),
-            pixel(&mut client, &mut server, snap2, 3, 0)
+            pixel(&mut client, &mut server, include_child, 0, 0),
+            pixel(&mut client, &mut server, include_child, 1, 0),
+            pixel(&mut client, &mut server, include_target, 3, 0)
         );
 
         // TC-337: the copy's own descendant reports local damage. A monitor is

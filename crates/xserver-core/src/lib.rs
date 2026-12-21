@@ -47,7 +47,7 @@ pub mod xtest;
 pub use bitmap::Bitmap;
 pub use draw::{Arc, Gc, Rect};
 pub use host::{Damage, HostEvent, Limits, Status, SurfaceId};
-pub use host_input::{X05KeyData, X05KeyGroupData, X05KeymapData};
+pub use host_input::{HostInputKeyData, HostInputKeyGroupData, HostInputKeymapData};
 pub use input::{FocusTarget, InputRecord, RevertTo};
 pub use profile::{
     admit_profiles, ProfileError, ENABLED_PRESENT, ENABLED_RANDR, ENABLED_RENDER, ENABLED_SHAPE,

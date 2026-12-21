@@ -14,33 +14,33 @@ use crate::pairing::{PressControl, PressLocation, TrackedPress};
 use crate::server::{ClientId, ClientState, Server};
 use crate::xinput::{MASTER_KEYBOARD, MASTER_POINTER};
 
-pub const X05_KIND_MOTION: u32 = 1;
-pub const X05_KIND_BUTTON_PRESS: u32 = 2;
-pub const X05_KIND_BUTTON_RELEASE: u32 = 3;
-pub const X05_KIND_KEY_PRESS: u32 = 4;
-pub const X05_KIND_KEY_RELEASE: u32 = 5;
-pub const X05_KIND_SCROLL: u32 = 6;
-pub const X05_KIND_TOUCH_BEGIN: u32 = 7;
-pub const X05_KIND_TOUCH_UPDATE: u32 = 8;
-pub const X05_KIND_TOUCH_END: u32 = 9;
-pub const X05_KIND_GRANT_DEVICE: u32 = 10;
-pub const X05_KIND_REVOKE_DEVICE: u32 = 11;
-pub const X05_KIND_SET_GROUP: u32 = 12;
+pub const HOST_INPUT_KIND_MOTION: u32 = 1;
+pub const HOST_INPUT_KIND_BUTTON_PRESS: u32 = 2;
+pub const HOST_INPUT_KIND_BUTTON_RELEASE: u32 = 3;
+pub const HOST_INPUT_KIND_KEY_PRESS: u32 = 4;
+pub const HOST_INPUT_KIND_KEY_RELEASE: u32 = 5;
+pub const HOST_INPUT_KIND_SCROLL: u32 = 6;
+pub const HOST_INPUT_KIND_TOUCH_BEGIN: u32 = 7;
+pub const HOST_INPUT_KIND_TOUCH_UPDATE: u32 = 8;
+pub const HOST_INPUT_KIND_TOUCH_END: u32 = 9;
+pub const HOST_INPUT_KIND_GRANT_DEVICE: u32 = 10;
+pub const HOST_INPUT_KIND_REVOKE_DEVICE: u32 = 11;
+pub const HOST_INPUT_KIND_SET_GROUP: u32 = 12;
 
-pub const X05_SCROLL_UNIT: i64 = 1i64 << 32;
-pub const X05_SCROLL_MAX: i64 = 16i64 << 32;
-pub const X05_MAX_DEVICES: usize = 32;
-pub const X05_MAX_TOUCHES_PER_DEVICE: usize = 32;
-pub const X05_MAX_TOUCHES: usize = 256;
+pub const HOST_INPUT_SCROLL_UNIT: i64 = 1i64 << 32;
+pub const HOST_INPUT_SCROLL_MAX: i64 = 16i64 << 32;
+pub const HOST_INPUT_MAX_DEVICES: usize = 32;
+pub const HOST_INPUT_MAX_TOUCHES_PER_DEVICE: usize = 32;
+pub const HOST_INPUT_MAX_TOUCHES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum X05DeviceKind {
+pub enum HostInputDeviceKind {
     Pointer { vertical: bool, horizontal: bool },
     Keyboard,
     Touch,
 }
 
-impl X05DeviceKind {
+impl HostInputDeviceKind {
     pub(crate) fn attachment(self) -> u16 {
         match self {
             Self::Keyboard => MASTER_KEYBOARD,
@@ -57,18 +57,18 @@ impl X05DeviceKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct X05Device {
-    pub(crate) kind: X05DeviceKind,
+pub(crate) struct HostInputDevice {
+    pub(crate) kind: HostInputDeviceKind,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct X05ScrollAxis {
+pub(crate) struct HostInputScrollAxis {
     pub(crate) value: i64,
     pub(crate) remainder: i64,
 }
 /// Bounded derived-scroll progress kept outside the input FIFO.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct X05ScrollProgress {
+pub(crate) struct HostInputScrollProgress {
     pub(crate) device: u16,
     pub(crate) button: u8,
     pub(crate) time: u32,
@@ -78,7 +78,7 @@ pub(crate) struct X05ScrollProgress {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct X05TouchCandidate {
+pub(crate) struct HostInputTouchCandidate {
     pub(crate) client: ClientId,
     pub(crate) window: u32,
     pub(crate) owns_events: bool,
@@ -91,52 +91,52 @@ pub(crate) struct X05TouchCandidate {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct X05TouchSequence {
+pub(crate) struct HostInputTouchSequence {
     pub(crate) device: u16,
     pub(crate) touchid: u32,
     pub(crate) x: i32,
     pub(crate) y: i32,
     pub(crate) time: u32,
-    pub(crate) candidates: Vec<X05TouchCandidate>,
+    pub(crate) candidates: Vec<HostInputTouchCandidate>,
     pub(crate) owner: usize,
     pub(crate) physical_open: bool,
     pub(crate) updates_sent: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct X05KeyGroupData {
+pub struct HostInputKeyGroupData {
     pub kind: u8,
     pub symbols: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct X05KeyData {
+pub struct HostInputKeyData {
     pub real_mods: u8,
-    pub groups: [X05KeyGroupData; 4],
+    pub groups: [HostInputKeyGroupData; 4],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct X05KeymapData {
+pub struct HostInputKeymapData {
     pub revision: u64,
     pub num_groups: u8,
     pub group_names: [[u8; 32]; 4],
-    pub keys: [X05KeyData; 248],
+    pub keys: [HostInputKeyData; 248],
 }
 
-impl X05KeymapData {
+impl HostInputKeymapData {
     pub fn fixed() -> Self {
         let mut group_names = [[0u8; 32]; 4];
         group_names[0][..12].copy_from_slice(b"English (US)");
         let keys = std::array::from_fn(|index| {
             let keycode = (index + 8) as u8;
-            let mut groups = [X05KeyGroupData::default(); 4];
+            let mut groups = [HostInputKeyGroupData::default(); 4];
             if let Some((symbols, kind)) = crate::xkb::key_symbols(keycode) {
                 groups[0].kind = kind;
                 for (slot, symbol) in groups[0].symbols.iter_mut().zip(symbols) {
                     *slot = *symbol;
                 }
             }
-            X05KeyData {
+            HostInputKeyData {
                 real_mods: crate::input::modifier_mask(keycode) as u8,
                 groups,
             }
@@ -155,7 +155,7 @@ impl X05KeymapData {
         &bytes[..end]
     }
 
-    pub(crate) fn key(&self, keycode: u8) -> Option<&X05KeyData> {
+    pub(crate) fn key(&self, keycode: u8) -> Option<&HostInputKeyData> {
         keycode
             .checked_sub(8)
             .map(|index| &self.keys[index as usize])
@@ -189,27 +189,27 @@ impl X05KeymapData {
 }
 
 #[derive(Debug)]
-pub(crate) struct X05State {
-    pub(crate) keymap: X05KeymapData,
+pub(crate) struct HostInputState {
+    pub(crate) keymap: HostInputKeymapData,
     pub(crate) locked_group: u8,
     pub(crate) latched_group: u8,
     pub(crate) max_granted: u32,
-    pub(crate) devices: BTreeMap<u16, X05Device>,
-    pub(crate) scroll: BTreeMap<(u16, u8), X05ScrollAxis>,
+    pub(crate) devices: BTreeMap<u16, HostInputDevice>,
+    pub(crate) scroll: BTreeMap<(u16, u8), HostInputScrollAxis>,
     pub(crate) input_touches: BTreeMap<(u16, u32), bool>,
-    pub(crate) touches: BTreeMap<(u16, u32), X05TouchSequence>,
+    pub(crate) touches: BTreeMap<(u16, u32), HostInputTouchSequence>,
     pub(crate) max_begin: u32,
     pub(crate) master_pointer_source: Option<u16>,
     pub(crate) master_keyboard_source: Option<u16>,
     pub(crate) held_source: BTreeMap<(bool, u8), u16>,
     pub(crate) scroll_emulated: BTreeSet<(u16, u8)>,
-    pub(crate) scroll_pending: VecDeque<X05ScrollProgress>,
+    pub(crate) scroll_pending: VecDeque<HostInputScrollProgress>,
 }
 
-impl Default for X05State {
+impl Default for HostInputState {
     fn default() -> Self {
         Self {
-            keymap: X05KeymapData::fixed(),
+            keymap: HostInputKeymapData::fixed(),
             locked_group: 0,
             latched_group: 0,
             max_granted: 3,
@@ -234,7 +234,7 @@ impl Server {
 
     pub(crate) fn host_input_modifier_mask(&self, keycode: u8) -> u16 {
         if self.host_input_enabled() {
-            u16::from(self.x05.keymap.real_mods(keycode))
+            u16::from(self.host_input.keymap.real_mods(keycode))
         } else {
             crate::input::modifier_mask(keycode)
         }
@@ -245,10 +245,16 @@ impl Server {
         if !self.host_input_enabled() {
             return (0, 0, 0);
         }
-        let groups = self.x05.keymap.num_groups.max(1);
-        let effective = (u16::from(self.x05.locked_group) + u16::from(self.x05.latched_group))
+        let groups = self.host_input.keymap.num_groups.max(1);
+        let effective = (u16::from(self.host_input.locked_group)
+            + u16::from(self.host_input.latched_group))
             % u16::from(groups);
-        (0, self.x05.latched_group, self.x05.locked_group).pipe_effective(effective as u8)
+        (
+            0,
+            self.host_input.latched_group,
+            self.host_input.locked_group,
+        )
+            .pipe_effective(effective as u8)
     }
 
     pub(crate) fn host_input_state_mask(&self) -> u16 {
@@ -262,14 +268,18 @@ impl Server {
         mask
     }
 
-    pub(crate) fn host_input_device_kind(&self, device: u16) -> Option<X05DeviceKind> {
+    pub(crate) fn host_input_device_kind(&self, device: u16) -> Option<HostInputDeviceKind> {
         match device {
-            MASTER_POINTER => Some(X05DeviceKind::Pointer {
+            MASTER_POINTER => Some(HostInputDeviceKind::Pointer {
                 vertical: true,
                 horizontal: true,
             }),
-            MASTER_KEYBOARD => Some(X05DeviceKind::Keyboard),
-            _ => self.x05.devices.get(&device).map(|device| device.kind),
+            MASTER_KEYBOARD => Some(HostInputDeviceKind::Keyboard),
+            _ => self
+                .host_input
+                .devices
+                .get(&device)
+                .map(|device| device.kind),
         }
     }
 
@@ -277,18 +287,18 @@ impl Server {
         match selector {
             0 => {
                 let mut ids = vec![MASTER_POINTER, MASTER_KEYBOARD];
-                ids.extend(self.x05.devices.keys().copied());
+                ids.extend(self.host_input.devices.keys().copied());
                 Some(ids)
             }
             1 => Some(vec![MASTER_POINTER, MASTER_KEYBOARD]),
             MASTER_POINTER | MASTER_KEYBOARD => Some(vec![selector]),
-            id if self.x05.devices.contains_key(&id) => Some(vec![id]),
+            id if self.host_input.devices.contains_key(&id) => Some(vec![id]),
             _ => None,
         }
     }
 
     pub(crate) fn host_input_authorized(&self, device: u16) -> bool {
-        self.x05.devices.contains_key(&device)
+        self.host_input.devices.contains_key(&device)
     }
 
     /// Validate and queue one host X05 record.  The record prefix has already
@@ -315,7 +325,7 @@ impl Server {
         if self.host.stopped {
             return Err(Status::Invalid);
         }
-        if !(1..=X05_KIND_SET_GROUP).contains(&kind) {
+        if !(1..=HOST_INPUT_KIND_SET_GROUP).contains(&kind) {
             return Err(Status::Invalid);
         }
         if reserved != 0 {
@@ -327,49 +337,51 @@ impl Server {
         let device = device_id as u16;
         let uses_xy = matches!(
             kind,
-            X05_KIND_MOTION
-                | X05_KIND_BUTTON_PRESS
-                | X05_KIND_BUTTON_RELEASE
-                | X05_KIND_TOUCH_BEGIN
-                | X05_KIND_TOUCH_UPDATE
-                | X05_KIND_TOUCH_END
+            HOST_INPUT_KIND_MOTION
+                | HOST_INPUT_KIND_BUTTON_PRESS
+                | HOST_INPUT_KIND_BUTTON_RELEASE
+                | HOST_INPUT_KIND_TOUCH_BEGIN
+                | HOST_INPUT_KIND_TOUCH_UPDATE
+                | HOST_INPUT_KIND_TOUCH_END
         );
         if !uses_xy && (root_x != 0 || root_y != 0) {
             return Err(Status::Invalid);
         }
-        if kind != X05_KIND_SCROLL && delta != 0 {
+        if kind != HOST_INPUT_KIND_SCROLL && delta != 0 {
             return Err(Status::Invalid);
         }
         match kind {
-            X05_KIND_MOTION => {
+            HOST_INPUT_KIND_MOTION => {
                 if detail != 0 {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_BUTTON_PRESS | X05_KIND_BUTTON_RELEASE => {
+            HOST_INPUT_KIND_BUTTON_PRESS | HOST_INPUT_KIND_BUTTON_RELEASE => {
                 if !(1..=255).contains(&detail) {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_KEY_PRESS | X05_KIND_KEY_RELEASE => {
+            HOST_INPUT_KIND_KEY_PRESS | HOST_INPUT_KIND_KEY_RELEASE => {
                 if !(8..=255).contains(&detail) || root_x != 0 || root_y != 0 {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_SCROLL => {
+            HOST_INPUT_KIND_SCROLL => {
                 if !matches!(detail, 2 | 3) {
                     return Err(Status::Invalid);
                 }
-                if delta == 0 || delta.unsigned_abs() > X05_SCROLL_MAX as u64 {
+                if delta == 0 || delta.unsigned_abs() > HOST_INPUT_SCROLL_MAX as u64 {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_TOUCH_BEGIN | X05_KIND_TOUCH_UPDATE | X05_KIND_TOUCH_END => {
+            HOST_INPUT_KIND_TOUCH_BEGIN
+            | HOST_INPUT_KIND_TOUCH_UPDATE
+            | HOST_INPUT_KIND_TOUCH_END => {
                 if detail == 0 {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_GRANT_DEVICE => {
+            HOST_INPUT_KIND_GRANT_DEVICE => {
                 if !(4..=u32::from(u16::MAX)).contains(&device_id) {
                     return Err(Status::Invalid);
                 }
@@ -379,12 +391,12 @@ impl Server {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_REVOKE_DEVICE => {
+            HOST_INPUT_KIND_REVOKE_DEVICE => {
                 if detail != 0 || delta != 0 {
                     return Err(Status::Invalid);
                 }
             }
-            X05_KIND_SET_GROUP => {
+            HOST_INPUT_KIND_SET_GROUP => {
                 if device != MASTER_KEYBOARD || detail & !0x1FF != 0 || delta != 0 {
                     return Err(Status::Invalid);
                 }
@@ -392,8 +404,10 @@ impl Server {
             _ => return Err(Status::Invalid),
         }
         if let Some(_) = press_id {
-            if !matches!(kind, X05_KIND_BUTTON_PRESS | X05_KIND_KEY_PRESS)
-                || !self.input_pairing
+            if !matches!(
+                kind,
+                HOST_INPUT_KIND_BUTTON_PRESS | HOST_INPUT_KIND_KEY_PRESS
+            ) || !self.input_pairing
                 || matches!(device, MASTER_POINTER | MASTER_KEYBOARD)
             {
                 return Err(Status::Invalid);
@@ -401,31 +415,34 @@ impl Server {
         }
         if self.host.seat.cancel_pending
             || self.host.seat.activate_pending
-            || (!self.host.seat.active && kind != X05_KIND_REVOKE_DEVICE)
+            || (!self.host.seat.active && kind != HOST_INPUT_KIND_REVOKE_DEVICE)
         {
             return Err(Status::Busy);
         }
         if self.display.enabled
             && !self.has_active_display_output()
-            && !matches!(kind, X05_KIND_GRANT_DEVICE | X05_KIND_REVOKE_DEVICE)
+            && !matches!(
+                kind,
+                HOST_INPUT_KIND_GRANT_DEVICE | HOST_INPUT_KIND_REVOKE_DEVICE
+            )
         {
             return Err(Status::Busy);
         }
-        if kind == X05_KIND_REVOKE_DEVICE {
+        if kind == HOST_INPUT_KIND_REVOKE_DEVICE {
             return self.revoke_host_device(device, time_ms);
         }
-        if kind == X05_KIND_GRANT_DEVICE {
+        if kind == HOST_INPUT_KIND_GRANT_DEVICE {
             return self.grant_host_device(device, detail, time_ms);
         }
-        if kind == X05_KIND_SET_GROUP {
+        if kind == HOST_INPUT_KIND_SET_GROUP {
             let group = (detail & 0xFF) as u8;
-            if u16::from(group) >= u16::from(self.x05.keymap.num_groups) {
+            if u16::from(group) >= u16::from(self.host_input.keymap.num_groups) {
                 return Err(Status::Invalid);
             }
             if self.host_input_queue_full() {
                 return Err(Status::Limit);
             }
-            let record = InputRecord::X05SetGroup {
+            let record = InputRecord::HostInputSetGroup {
                 group,
                 latch: detail & 0x100 != 0,
                 time: time_ms as u32,
@@ -436,28 +453,31 @@ impl Server {
             return Ok(None);
         }
         let (family, _capabilities) = match kind {
-            X05_KIND_MOTION | X05_KIND_BUTTON_PRESS | X05_KIND_BUTTON_RELEASE | X05_KIND_SCROLL => {
-                (true, true)
-            }
-            X05_KIND_KEY_PRESS | X05_KIND_KEY_RELEASE => (false, true),
-            X05_KIND_TOUCH_BEGIN | X05_KIND_TOUCH_UPDATE | X05_KIND_TOUCH_END => (false, false),
+            HOST_INPUT_KIND_MOTION
+            | HOST_INPUT_KIND_BUTTON_PRESS
+            | HOST_INPUT_KIND_BUTTON_RELEASE
+            | HOST_INPUT_KIND_SCROLL => (true, true),
+            HOST_INPUT_KIND_KEY_PRESS | HOST_INPUT_KIND_KEY_RELEASE => (false, true),
+            HOST_INPUT_KIND_TOUCH_BEGIN
+            | HOST_INPUT_KIND_TOUCH_UPDATE
+            | HOST_INPUT_KIND_TOUCH_END => (false, false),
             _ => return Err(Status::Invalid),
         };
         let Some(kind_info) = self.host_input_device_kind(device) else {
             return Err(Status::NotFound);
         };
-        let capability_ok = if kind == X05_KIND_TOUCH_BEGIN
-            || kind == X05_KIND_TOUCH_UPDATE
-            || kind == X05_KIND_TOUCH_END
+        let capability_ok = if kind == HOST_INPUT_KIND_TOUCH_BEGIN
+            || kind == HOST_INPUT_KIND_TOUCH_UPDATE
+            || kind == HOST_INPUT_KIND_TOUCH_END
         {
-            matches!(kind_info, X05DeviceKind::Touch)
+            matches!(kind_info, HostInputDeviceKind::Touch)
         } else if family {
             match kind_info {
-                X05DeviceKind::Pointer {
+                HostInputDeviceKind::Pointer {
                     vertical,
                     horizontal,
                 } => {
-                    if kind == X05_KIND_SCROLL {
+                    if kind == HOST_INPUT_KIND_SCROLL {
                         if detail == 2 {
                             vertical
                         } else {
@@ -470,7 +490,7 @@ impl Server {
                 _ => false,
             }
         } else {
-            matches!(kind_info, X05DeviceKind::Keyboard)
+            matches!(kind_info, HostInputDeviceKind::Keyboard)
         };
         if !capability_ok {
             return Err(Status::Invalid);
@@ -479,10 +499,15 @@ impl Server {
             let master_ok = (device == MASTER_POINTER
                 && matches!(
                     kind,
-                    X05_KIND_MOTION | X05_KIND_BUTTON_PRESS | X05_KIND_BUTTON_RELEASE
+                    HOST_INPUT_KIND_MOTION
+                        | HOST_INPUT_KIND_BUTTON_PRESS
+                        | HOST_INPUT_KIND_BUTTON_RELEASE
                 ))
                 || (device == MASTER_KEYBOARD
-                    && matches!(kind, X05_KIND_KEY_PRESS | X05_KIND_KEY_RELEASE));
+                    && matches!(
+                        kind,
+                        HOST_INPUT_KIND_KEY_PRESS | HOST_INPUT_KIND_KEY_RELEASE
+                    ));
             if !master_ok {
                 return Err(Status::Invalid);
             }
@@ -490,18 +515,18 @@ impl Server {
             return Err(Status::NotFound);
         }
         if let Some(_) = press_id {
-            let press_ok = (kind == X05_KIND_BUTTON_PRESS && family)
-                || (kind == X05_KIND_KEY_PRESS && !family);
+            let press_ok = (kind == HOST_INPUT_KIND_BUTTON_PRESS && family)
+                || (kind == HOST_INPUT_KIND_KEY_PRESS && !family);
             if !press_ok {
                 return Err(Status::Invalid);
             }
         }
-        if kind == X05_KIND_SCROLL
+        if kind == HOST_INPUT_KIND_SCROLL
             && !self.host_input_scroll_fits(device, detail as u8, delta, None)
         {
             return Err(Status::Limit);
         }
-        if kind == X05_KIND_BUTTON_PRESS {
+        if kind == HOST_INPUT_KIND_BUTTON_PRESS {
             if let Some(axis) = self.host_input_native_axis(device, detail as u8) {
                 let change = host_input_button_scroll_delta(detail as u8, axis);
                 if !self.host_input_scroll_fits(device, axis, change, Some(detail as u8)) {
@@ -509,16 +534,19 @@ impl Server {
                 }
             }
         }
-        if kind == X05_KIND_TOUCH_BEGIN {
-            if self.x05.max_begin == u32::MAX {
+        if kind == HOST_INPUT_KIND_TOUCH_BEGIN {
+            if self.host_input.max_begin == u32::MAX {
                 return Err(Status::Limit);
             }
-            if detail <= self.x05.max_begin {
+            if detail <= self.host_input.max_begin {
                 return Err(Status::Invalid);
             }
         }
-        if matches!(kind, X05_KIND_TOUCH_UPDATE | X05_KIND_TOUCH_END) {
-            match self.x05.input_touches.get(&(device, detail)) {
+        if matches!(
+            kind,
+            HOST_INPUT_KIND_TOUCH_UPDATE | HOST_INPUT_KIND_TOUCH_END
+        ) {
+            match self.host_input.input_touches.get(&(device, detail)) {
                 Some(true) => {}
                 _ => return Err(Status::NotFound),
             }
@@ -526,15 +554,15 @@ impl Server {
         if self.host_input_queue_full() {
             return Err(Status::Limit);
         }
-        if kind == X05_KIND_TOUCH_BEGIN {
+        if kind == HOST_INPUT_KIND_TOUCH_BEGIN {
             let device_count = self
-                .x05
+                .host_input
                 .input_touches
                 .keys()
                 .filter(|(other, _)| *other == device)
                 .count();
-            if device_count >= X05_MAX_TOUCHES_PER_DEVICE
-                || self.x05.input_touches.len() >= X05_MAX_TOUCHES
+            if device_count >= HOST_INPUT_MAX_TOUCHES_PER_DEVICE
+                || self.host_input.input_touches.len() >= HOST_INPUT_MAX_TOUCHES
             {
                 return Err(Status::Limit);
             }
@@ -554,7 +582,7 @@ impl Server {
         };
         let mut output_id = None;
         let record = match kind {
-            X05_KIND_MOTION => {
+            HOST_INPUT_KIND_MOTION => {
                 if device == MASTER_POINTER {
                     InputRecord::Motion {
                         x,
@@ -563,7 +591,7 @@ impl Server {
                         host_time_ms: time_ms,
                     }
                 } else {
-                    InputRecord::X05Motion {
+                    InputRecord::HostInputMotion {
                         device,
                         x,
                         y,
@@ -572,11 +600,11 @@ impl Server {
                     }
                 }
             }
-            X05_KIND_BUTTON_PRESS | X05_KIND_BUTTON_RELEASE => {
+            HOST_INPUT_KIND_BUTTON_PRESS | HOST_INPUT_KIND_BUTTON_RELEASE => {
                 let button = detail as u8;
                 if device == MASTER_POINTER {
                     match kind {
-                        X05_KIND_BUTTON_PRESS => InputRecord::ButtonPress {
+                        HOST_INPUT_KIND_BUTTON_PRESS => InputRecord::ButtonPress {
                             button,
                             x,
                             y,
@@ -591,13 +619,13 @@ impl Server {
                             host_time_ms: time_ms,
                         },
                     }
-                } else if kind == X05_KIND_BUTTON_PRESS {
+                } else if kind == HOST_INPUT_KIND_BUTTON_PRESS {
                     let tracked = press_id.and_then(|_| tracked_id);
                     if let Some(id) = tracked {
                         self.insert_host_press(id, true, device, button);
                     }
                     output_id = tracked;
-                    InputRecord::X05ButtonPress {
+                    InputRecord::HostInputButtonPress {
                         device,
                         button,
                         x,
@@ -617,11 +645,11 @@ impl Server {
                     }
                 }
             }
-            X05_KIND_KEY_PRESS | X05_KIND_KEY_RELEASE => {
+            HOST_INPUT_KIND_KEY_PRESS | HOST_INPUT_KIND_KEY_RELEASE => {
                 let keycode = detail as u8;
                 if device == MASTER_KEYBOARD {
                     match kind {
-                        X05_KIND_KEY_PRESS => InputRecord::KeyPress {
+                        HOST_INPUT_KIND_KEY_PRESS => InputRecord::KeyPress {
                             keycode,
                             x: self.host.seat.pointer_x,
                             y: self.host.seat.pointer_y,
@@ -636,13 +664,13 @@ impl Server {
                             host_time_ms: time_ms,
                         },
                     }
-                } else if kind == X05_KIND_KEY_PRESS {
+                } else if kind == HOST_INPUT_KIND_KEY_PRESS {
                     let tracked = press_id.and_then(|_| tracked_id);
                     if let Some(id) = tracked {
                         self.insert_host_press(id, false, device, keycode);
                     }
                     output_id = tracked;
-                    InputRecord::X05KeyPress {
+                    InputRecord::HostInputKeyPress {
                         device,
                         keycode,
                         time,
@@ -650,7 +678,7 @@ impl Server {
                         press_id: tracked,
                     }
                 } else {
-                    InputRecord::X05KeyRelease {
+                    InputRecord::HostInputKeyRelease {
                         device,
                         keycode,
                         time,
@@ -658,31 +686,33 @@ impl Server {
                     }
                 }
             }
-            X05_KIND_SCROLL => InputRecord::X05Scroll {
+            HOST_INPUT_KIND_SCROLL => InputRecord::HostInputScroll {
                 device,
                 axis: detail as u8,
                 delta,
                 time,
                 host_time_ms: time_ms,
             },
-            X05_KIND_TOUCH_BEGIN | X05_KIND_TOUCH_UPDATE | X05_KIND_TOUCH_END => {
-                InputRecord::X05Touch {
-                    device,
-                    touchid: detail,
-                    kind: kind as u8,
-                    x,
-                    y,
-                    time,
-                    host_time_ms: time_ms,
-                }
-            }
+            HOST_INPUT_KIND_TOUCH_BEGIN
+            | HOST_INPUT_KIND_TOUCH_UPDATE
+            | HOST_INPUT_KIND_TOUCH_END => InputRecord::HostInputTouch {
+                device,
+                touchid: detail,
+                kind: kind as u8,
+                x,
+                y,
+                time,
+                host_time_ms: time_ms,
+            },
             _ => return Err(Status::Invalid),
         };
-        if kind == X05_KIND_TOUCH_BEGIN {
-            self.x05.max_begin = detail;
-            self.x05.input_touches.insert((device, detail), true);
-        } else if kind == X05_KIND_TOUCH_END {
-            self.x05.input_touches.insert((device, detail), false);
+        if kind == HOST_INPUT_KIND_TOUCH_BEGIN {
+            self.host_input.max_begin = detail;
+            self.host_input.input_touches.insert((device, detail), true);
+        } else if kind == HOST_INPUT_KIND_TOUCH_END {
+            self.host_input
+                .input_touches
+                .insert((device, detail), false);
         }
         self.host.seat.queue.push_back(record);
         self.wake();
@@ -690,7 +720,9 @@ impl Server {
     }
 
     pub(crate) fn host_input_queue_full(&self) -> bool {
-        self.host.seat.queue.len() + self.host.seat.frozen.len() + self.x05.scroll_pending.len()
+        self.host.seat.queue.len()
+            + self.host.seat.frozen.len()
+            + self.host_input.scroll_pending.len()
             >= self.host.limits.max_queued_input
     }
 
@@ -722,7 +754,7 @@ impl Server {
 
     fn host_input_native_axis(&self, device: u16, button: u8) -> Option<u8> {
         match self.host_input_device_kind(device)? {
-            X05DeviceKind::Pointer {
+            HostInputDeviceKind::Pointer {
                 vertical,
                 horizontal,
             } => match button {
@@ -742,7 +774,7 @@ impl Server {
         native_button: Option<u8>,
     ) -> bool {
         let current = self
-            .x05
+            .host_input
             .scroll
             .get(&(device, axis))
             .map(|axis| axis.value)
@@ -771,7 +803,7 @@ impl Server {
         // A pending derived tail settles before same-device frozen records,
         // while unrelated devices may still dispatch ahead of it.
         let pending_scroll_devices: BTreeSet<u16> = self
-            .x05
+            .host_input
             .scroll_pending
             .iter()
             .map(|progress| progress.device)
@@ -793,9 +825,9 @@ impl Server {
         }
         // Every pending derived tail ends with its button released, so the
         // button cannot stay held once the tail settles.
-        for progress in &self.x05.scroll_pending {
+        for progress in &self.host_input.scroll_pending {
             if self
-                .x05
+                .host_input
                 .scroll_emulated
                 .contains(&(progress.device, progress.button))
                 && matches!(down.get(&progress.button), Some((source, _)) if *source == progress.device)
@@ -859,7 +891,7 @@ impl Server {
         })
     }
 
-    pub fn set_host_input_keymap(&mut self, keymap: X05KeymapData) -> Status {
+    pub fn set_host_input_keymap(&mut self, keymap: HostInputKeymapData) -> Status {
         if !self.host_input_enabled() {
             return Status::Invalid;
         }
@@ -869,7 +901,7 @@ impl Server {
         if self.host.stopped {
             return Status::Invalid;
         }
-        if !valid_host_input_keymap(&keymap) || keymap.revision <= self.x05.keymap.revision {
+        if !valid_host_input_keymap(&keymap) || keymap.revision <= self.host_input.keymap.revision {
             return Status::Invalid;
         }
         if self.host.seat.activate_pending || self.host.seat.cancel_pending {
@@ -883,7 +915,7 @@ impl Server {
             return Status::Busy;
         }
         let previous = self.xkb_snapshot();
-        let previous_keymap = self.x05.keymap.clone();
+        let previous_keymap = self.host_input.keymap.clone();
         // Intern every enabled group name atomically before committing.
         let group_names: Vec<&[u8]> = (0..keymap.num_groups)
             .map(|group| keymap.group_name(group))
@@ -891,9 +923,9 @@ impl Server {
         let Ok(names) = self.atoms.intern_many_atomic(&group_names) else {
             return Status::Limit;
         };
-        self.x05.keymap = keymap;
-        self.x05.locked_group = 0;
-        self.x05.latched_group = 0;
+        self.host_input.keymap = keymap;
+        self.host_input.locked_group = 0;
+        self.host_input.latched_group = 0;
         self.host_input_notify_keymap_changed(previous, &previous_keymap, &names);
         Status::Ok
     }
@@ -908,8 +940,8 @@ impl Server {
 
     /// Test harness accessor: the committed host keymap snapshot.
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn test_host_input_keymap(&self) -> &X05KeymapData {
-        &self.x05.keymap
+    pub fn test_host_input_keymap(&self) -> &HostInputKeymapData {
+        &self.host_input.keymap
     }
 
     /// Test harness accessor: existing Atom ID for `name` without interning.
@@ -921,8 +953,8 @@ impl Server {
 
 fn host_input_button_scroll_delta(button: u8, axis: u8) -> i64 {
     match (button, axis) {
-        (4, 2) | (6, 3) => -X05_SCROLL_UNIT,
-        (5, 2) | (7, 3) => X05_SCROLL_UNIT,
+        (4, 2) | (6, 3) => -HOST_INPUT_SCROLL_UNIT,
+        (5, 2) | (7, 3) => HOST_INPUT_SCROLL_UNIT,
         _ => 0,
     }
 }
@@ -950,7 +982,7 @@ fn host_input_scroll_replay_record(
     negative: &mut i128,
 ) {
     match record {
-        InputRecord::X05Scroll {
+        InputRecord::HostInputScroll {
             device: other,
             axis: other_axis,
             delta,
@@ -958,7 +990,7 @@ fn host_input_scroll_replay_record(
         } if other == device && other_axis == axis => {
             host_input_add_scroll_delta(positive, negative, delta);
         }
-        InputRecord::X05ButtonPress {
+        InputRecord::HostInputButtonPress {
             device: other,
             button,
             press_id,
@@ -1009,7 +1041,7 @@ fn host_input_scroll_replay_record(
     }
 }
 
-fn valid_host_input_keymap(keymap: &X05KeymapData) -> bool {
+fn valid_host_input_keymap(keymap: &HostInputKeymapData) -> bool {
     if keymap.revision == 0 || !(1..=4).contains(&keymap.num_groups) {
         return false;
     }
@@ -1035,7 +1067,7 @@ fn valid_host_input_keymap(keymap: &X05KeymapData) -> bool {
     for key in &keymap.keys {
         for (group, entry) in key.groups.iter().enumerate() {
             if group >= keymap.num_groups as usize {
-                if *entry != X05KeyGroupData::default() {
+                if *entry != HostInputKeyGroupData::default() {
                     return false;
                 }
                 continue;
@@ -1068,19 +1100,19 @@ impl GroupPipe for (u8, u8, u8) {
 
 impl Server {
     pub(crate) fn host_input_held_source(&self, pointer: bool, code: u8) -> Option<u16> {
-        self.x05.held_source.get(&(pointer, code)).copied()
+        self.host_input.held_source.get(&(pointer, code)).copied()
     }
 
     /// Track which authorized source owns a committed master control.
     pub(crate) fn host_input_record_held(&mut self, pointer: bool, code: u8, device: u16) {
-        self.x05
+        self.host_input
             .held_source
             .entry((pointer, code))
             .or_insert(device);
     }
 
     pub(crate) fn host_input_clear_held(&mut self, pointer: bool, code: u8) {
-        self.x05.held_source.remove(&(pointer, code));
+        self.host_input.held_source.remove(&(pointer, code));
     }
 
     pub(crate) fn host_input_device_client_active(&self, client: ClientId) -> bool {
@@ -1100,22 +1132,27 @@ impl Server {
         let label_ax = self.atoms.intern(b"Abs X", false).unwrap_or(0);
         let label_ay = self.atoms.intern(b"Abs Y", false).unwrap_or(0);
         let source_label = if device == MASTER_POINTER {
-            self.x05.master_pointer_source
+            self.host_input.master_pointer_source
         } else if device == MASTER_KEYBOARD {
-            self.x05.master_keyboard_source
+            self.host_input.master_keyboard_source
         } else {
             None
         };
-        let source = source_label.filter(|source| self.x05.devices.contains_key(source));
+        let source = source_label.filter(|source| self.host_input.devices.contains_key(source));
         let kind = source
-            .and_then(|source| self.x05.devices.get(&source).map(|device| device.kind))
+            .and_then(|source| {
+                self.host_input
+                    .devices
+                    .get(&source)
+                    .map(|device| device.kind)
+            })
             .or_else(|| self.host_input_device_kind(device));
         let class_source = source.unwrap_or(device);
         let Some(kind) = kind else {
             return Vec::new();
         };
         match kind {
-            X05DeviceKind::Pointer {
+            HostInputDeviceKind::Pointer {
                 vertical,
                 horizontal,
             } => {
@@ -1198,11 +1235,11 @@ impl Server {
                 }
                 classes
             }
-            X05DeviceKind::Keyboard => vec![XiClass::Key {
+            HostInputDeviceKind::Keyboard => vec![XiClass::Key {
                 sourceid: class_source,
                 keys: (8..=255u32).collect(),
             }],
-            X05DeviceKind::Touch => vec![
+            HostInputDeviceKind::Touch => vec![
                 XiClass::Valuator {
                     sourceid: class_source,
                     number: 0,
@@ -1238,9 +1275,9 @@ impl Server {
             return;
         }
         let source = if master == MASTER_POINTER {
-            self.x05.master_pointer_source.unwrap_or(master)
+            self.host_input.master_pointer_source.unwrap_or(master)
         } else {
-            self.x05.master_keyboard_source.unwrap_or(master)
+            self.host_input.master_keyboard_source.unwrap_or(master)
         };
         let classes = self.host_input_device_classes(master);
         let time = self.host.seat.time_ms;
@@ -1298,26 +1335,28 @@ impl Server {
         detail: u32,
         _time_ms: u64,
     ) -> Result<Option<u64>, Status> {
-        if u32::from(device) <= self.x05.max_granted {
+        if u32::from(device) <= self.host_input.max_granted {
             return Err(Status::Invalid);
         }
-        if self.x05.max_granted >= u32::from(u16::MAX) {
+        if self.host_input.max_granted >= u32::from(u16::MAX) {
             return Err(Status::Limit);
         }
-        if self.x05.devices.len() >= X05_MAX_DEVICES {
+        if self.host_input.devices.len() >= HOST_INPUT_MAX_DEVICES {
             return Err(Status::Limit);
         }
         let kind = match detail {
-            2 => X05DeviceKind::Keyboard,
-            4 => X05DeviceKind::Touch,
-            value if value & 1 != 0 => X05DeviceKind::Pointer {
+            2 => HostInputDeviceKind::Keyboard,
+            4 => HostInputDeviceKind::Touch,
+            value if value & 1 != 0 => HostInputDeviceKind::Pointer {
                 vertical: value & 8 != 0,
                 horizontal: value & 16 != 0,
             },
             _ => return Err(Status::Invalid),
         };
-        self.x05.max_granted = u32::from(device);
-        self.x05.devices.insert(device, X05Device { kind });
+        self.host_input.max_granted = u32::from(device);
+        self.host_input
+            .devices
+            .insert(device, HostInputDevice { kind });
         let info = HierarchyInfo {
             deviceid: device,
             attachment: kind.attachment(),
@@ -1330,7 +1369,7 @@ impl Server {
     }
 
     fn revoke_host_device(&mut self, device: u16, time_ms: u64) -> Result<Option<u64>, Status> {
-        let Some(info) = self.x05.devices.get(&device).copied() else {
+        let Some(info) = self.host_input.devices.get(&device).copied() else {
             return Err(Status::NotFound);
         };
         let time = time_ms as u32;
@@ -1345,7 +1384,7 @@ impl Server {
             .seat
             .frozen
             .retain(|record| host_input_record_device(*record) != Some(device));
-        self.x05
+        self.host_input
             .scroll_pending
             .retain(|progress| progress.device != device);
         let removed: Vec<u64> = self
@@ -1361,21 +1400,25 @@ impl Server {
         self.pressing.controls.retain(|_, id| !removed.contains(id));
         self.host_input_release_device_held(device);
         self.xkb_notify_state(previous, 0, 0);
-        self.x05
+        self.host_input
             .input_touches
             .retain(|(other, _), _| *other != device);
-        self.x05.touches.retain(|(other, _), _| *other != device);
-        self.x05.scroll.retain(|(other, _), _| *other != device);
+        self.host_input
+            .touches
+            .retain(|(other, _), _| *other != device);
+        self.host_input
+            .scroll
+            .retain(|(other, _), _| *other != device);
         self.clear_xi2_grab_for_source(device);
         self.xi2_passive_grabs.retain(|grab| grab.device != device);
-        self.x05.devices.remove(&device);
+        self.host_input.devices.remove(&device);
         let mut changed = Vec::new();
-        if self.x05.master_pointer_source == Some(device) {
-            self.x05.master_pointer_source = None;
+        if self.host_input.master_pointer_source == Some(device) {
+            self.host_input.master_pointer_source = None;
             changed.push(MASTER_POINTER);
         }
-        if self.x05.master_keyboard_source == Some(device) {
-            self.x05.master_keyboard_source = None;
+        if self.host_input.master_keyboard_source == Some(device) {
+            self.host_input.master_keyboard_source = None;
             changed.push(MASTER_KEYBOARD);
         }
         for master in changed {
@@ -1396,10 +1439,10 @@ impl Server {
     fn host_input_notify_keymap_changed(
         &mut self,
         previous: crate::xkb::XkbSnapshot,
-        old: &X05KeymapData,
+        old: &HostInputKeymapData,
         _names: &[u32],
     ) {
-        let new = &self.x05.keymap;
+        let new = &self.host_input.keymap;
         let symbols_changed = old
             .keys
             .iter()
@@ -1495,15 +1538,15 @@ impl Server {
 
 pub(crate) fn host_input_record_device(record: InputRecord) -> Option<u16> {
     match record {
-        InputRecord::X05Motion { device, .. }
-        | InputRecord::X05ButtonPress { device, .. }
+        InputRecord::HostInputMotion { device, .. }
+        | InputRecord::HostInputButtonPress { device, .. }
         | InputRecord::HostButtonRelease { device, .. }
-        | InputRecord::X05KeyPress { device, .. }
-        | InputRecord::X05KeyRelease { device, .. }
-        | InputRecord::X05Scroll { device, .. }
-        | InputRecord::X05ScrollButton { device, .. }
-        | InputRecord::X05Touch { device, .. } => Some(device),
-        InputRecord::X05SetGroup { .. } => Some(MASTER_KEYBOARD),
+        | InputRecord::HostInputKeyPress { device, .. }
+        | InputRecord::HostInputKeyRelease { device, .. }
+        | InputRecord::HostInputScroll { device, .. }
+        | InputRecord::HostInputScrollButton { device, .. }
+        | InputRecord::HostInputTouch { device, .. } => Some(device),
+        InputRecord::HostInputSetGroup { .. } => Some(MASTER_KEYBOARD),
         _ => None,
     }
 }
@@ -1511,42 +1554,43 @@ pub(crate) fn host_input_record_device(record: InputRecord) -> Option<u16> {
 impl Server {
     fn host_input_ensure_master_source(&mut self, pointer: bool, slave: u16) {
         if pointer {
-            if self.x05.master_pointer_source != Some(slave) {
-                self.x05.master_pointer_source = Some(slave);
+            if self.host_input.master_pointer_source != Some(slave) {
+                self.host_input.master_pointer_source = Some(slave);
                 self.host_input_emit_device_changed(MASTER_POINTER, 1);
             }
-        } else if self.x05.master_keyboard_source != Some(slave) {
-            self.x05.master_keyboard_source = Some(slave);
+        } else if self.host_input.master_keyboard_source != Some(slave) {
+            self.host_input.master_keyboard_source = Some(slave);
             self.host_input_emit_device_changed(MASTER_KEYBOARD, 1);
         }
     }
 
     pub(crate) fn host_input_ensure_builtin_source(&mut self, pointer: bool) {
         if pointer {
-            if self.x05.master_pointer_source.is_some() {
-                self.x05.master_pointer_source = None;
+            if self.host_input.master_pointer_source.is_some() {
+                self.host_input.master_pointer_source = None;
                 self.host_input_emit_device_changed(MASTER_POINTER, 2);
             }
-        } else if self.x05.master_keyboard_source.is_some() {
-            self.x05.master_keyboard_source = None;
+        } else if self.host_input.master_keyboard_source.is_some() {
+            self.host_input.master_keyboard_source = None;
             self.host_input_emit_device_changed(MASTER_KEYBOARD, 2);
         }
     }
 
     pub(crate) fn apply_host_input_record(&mut self, record: InputRecord) {
         match record {
-            InputRecord::X05SetGroup { group, latch, .. } => {
-                let count = u16::from(self.x05.keymap.num_groups.max(1));
+            InputRecord::HostInputSetGroup { group, latch, .. } => {
+                let count = u16::from(self.host_input.keymap.num_groups.max(1));
                 if latch {
-                    let offset =
-                        (u16::from(group) + count - u16::from(self.x05.locked_group)) % count;
-                    self.x05.latched_group = offset as u8;
+                    let offset = (u16::from(group) + count
+                        - u16::from(self.host_input.locked_group))
+                        % count;
+                    self.host_input.latched_group = offset as u8;
                 } else {
-                    self.x05.locked_group = group;
-                    self.x05.latched_group = 0;
+                    self.host_input.locked_group = group;
+                    self.host_input.latched_group = 0;
                 }
             }
-            InputRecord::X05Motion { device, x, y, .. } => {
+            InputRecord::HostInputMotion { device, x, y, .. } => {
                 if !self.host_input_authorized(device) {
                     return;
                 }
@@ -1585,7 +1629,7 @@ impl Server {
                     self.emit_host_core_pointer(6, 0, crate::input::POINTER_MOTION_MASK);
                 }
             }
-            InputRecord::X05ButtonPress {
+            InputRecord::HostInputButtonPress {
                 device,
                 button,
                 x,
@@ -1596,7 +1640,7 @@ impl Server {
                 let kind = self.host_input_device_kind(device);
                 let native_axis = self.host_input_native_axis(device, button);
                 if !self.host_input_authorized(device)
-                    || !matches!(kind, Some(X05DeviceKind::Pointer { .. }))
+                    || !matches!(kind, Some(HostInputDeviceKind::Pointer { .. }))
                 {
                     return;
                 }
@@ -1671,7 +1715,7 @@ impl Server {
                 if let Some(axis) = native_axis {
                     let delta = host_input_button_scroll_delta(button, axis);
                     if delta != 0 {
-                        let entry = self.x05.scroll.entry((device, axis)).or_default();
+                        let entry = self.host_input.scroll.entry((device, axis)).or_default();
                         entry.value = entry.value.saturating_add(delta);
                         let value = entry.value;
                         let bits = vec![1u32 << u32::from(axis)];
@@ -1757,7 +1801,7 @@ impl Server {
                 self.host_input_clear_held(true, button);
                 self.close_press_on_control_release(PressControl::button(device, button));
             }
-            InputRecord::X05KeyPress {
+            InputRecord::HostInputKeyPress {
                 device,
                 keycode,
                 press_id,
@@ -1766,7 +1810,7 @@ impl Server {
                 if !self.host_input_authorized(device)
                     || !matches!(
                         self.host_input_device_kind(device),
-                        Some(X05DeviceKind::Keyboard)
+                        Some(HostInputDeviceKind::Keyboard)
                     )
                 {
                     return;
@@ -1836,16 +1880,16 @@ impl Server {
                 }
                 self.host_input_record_held(false, keycode, device);
                 if keycode != 0 {
-                    let mapped = self.x05.keymap.mapped(keycode);
-                    if mapped && self.x05.latched_group != 0 {
+                    let mapped = self.host_input.keymap.mapped(keycode);
+                    if mapped && self.host_input.latched_group != 0 {
                         // Non-modifier first down consumes the latched group.
-                        if self.x05.keymap.real_mods(keycode) == 0 {
-                            self.x05.latched_group = 0;
+                        if self.host_input.keymap.real_mods(keycode) == 0 {
+                            self.host_input.latched_group = 0;
                         }
                     }
                 }
             }
-            InputRecord::X05KeyRelease {
+            InputRecord::HostInputKeyRelease {
                 device, keycode, ..
             } => {
                 if !self.host_input_authorized(device) {
@@ -1890,7 +1934,7 @@ impl Server {
                 self.host_input_clear_held(false, keycode);
                 self.close_press_on_control_release(PressControl::key(device, keycode));
             }
-            InputRecord::X05Scroll {
+            InputRecord::HostInputScroll {
                 device,
                 axis,
                 delta,
@@ -1900,10 +1944,10 @@ impl Server {
                     return;
                 }
                 self.host_input_ensure_master_source(true, device);
-                let entry = self.x05.scroll.entry((device, axis)).or_default();
+                let entry = self.host_input.scroll.entry((device, axis)).or_default();
                 let total = i128::from(entry.remainder) + i128::from(delta);
-                let ticks = (total / i128::from(X05_SCROLL_UNIT)) as i64;
-                entry.remainder = (total % i128::from(X05_SCROLL_UNIT)) as i64;
+                let ticks = (total / i128::from(HOST_INPUT_SCROLL_UNIT)) as i64;
+                entry.remainder = (total % i128::from(HOST_INPUT_SCROLL_UNIT)) as i64;
                 let value = entry.value.saturating_add(delta);
                 entry.value = value;
                 let bits = vec![1u32 << u32::from(axis)];
@@ -1934,7 +1978,7 @@ impl Server {
                 }
                 self.host_input_emit_scroll_ticks(device, axis, ticks);
             }
-            InputRecord::X05Touch {
+            InputRecord::HostInputTouch {
                 device,
                 touchid,
                 kind,
@@ -1948,7 +1992,7 @@ impl Server {
                 }
                 let (x, y) = self.host_input_clamp(x, y);
                 match kind {
-                    k if k == X05_KIND_TOUCH_BEGIN as u8 => {
+                    k if k == HOST_INPUT_KIND_TOUCH_BEGIN as u8 => {
                         let hit = self.hit_test_at(x, y);
                         let mut path = Vec::new();
                         let mut current = Some(hit);
@@ -1979,7 +2023,7 @@ impl Server {
                                     )
                                 })
                                 .unwrap_or(false);
-                            candidates.push(X05TouchCandidate {
+                            candidates.push(HostInputTouchCandidate {
                                 client: grab.owner,
                                 window: grab.window,
                                 owns_events: owns,
@@ -2033,7 +2077,7 @@ impl Server {
                                 }) {
                                     continue;
                                 }
-                                candidates.push(X05TouchCandidate {
+                                candidates.push(HostInputTouchCandidate {
                                     client: grab.owner,
                                     window: grab.window,
                                     owns_events: owns,
@@ -2066,7 +2110,7 @@ impl Server {
                                         found = true;
                                         continue;
                                     }
-                                    candidates.push(X05TouchCandidate {
+                                    candidates.push(HostInputTouchCandidate {
                                         client: *client,
                                         window: *window,
                                         owns_events: record.xi2.selects_touch(
@@ -2087,7 +2131,7 @@ impl Server {
                                 break 'subscribers;
                             }
                         }
-                        let mut sequence = X05TouchSequence {
+                        let mut sequence = HostInputTouchSequence {
                             device,
                             touchid,
                             x,
@@ -2116,10 +2160,12 @@ impl Server {
                                 }
                             }
                         }
-                        self.x05.touches.insert((device, touchid), sequence);
+                        self.host_input.touches.insert((device, touchid), sequence);
                     }
-                    k if k == X05_KIND_TOUCH_UPDATE as u8 => {
-                        if let Some(mut sequence) = self.x05.touches.remove(&(device, touchid)) {
+                    k if k == HOST_INPUT_KIND_TOUCH_UPDATE as u8 => {
+                        if let Some(mut sequence) =
+                            self.host_input.touches.remove(&(device, touchid))
+                        {
                             sequence.x = x;
                             sequence.y = y;
                             sequence.time = time;
@@ -2144,25 +2190,27 @@ impl Server {
                                     }
                                 }
                             }
-                            self.x05.touches.insert((device, touchid), sequence);
+                            self.host_input.touches.insert((device, touchid), sequence);
                         }
                     }
-                    k if k == X05_KIND_TOUCH_END as u8 => {
-                        if let Some(mut sequence) = self.x05.touches.remove(&(device, touchid)) {
+                    k if k == HOST_INPUT_KIND_TOUCH_END as u8 => {
+                        if let Some(mut sequence) =
+                            self.host_input.touches.remove(&(device, touchid))
+                        {
                             sequence.x = x;
                             sequence.y = y;
                             sequence.time = time;
                             if self.host_input_end_touch_sequence(&mut sequence) {
-                                self.x05.touches.insert((device, touchid), sequence);
+                                self.host_input.touches.insert((device, touchid), sequence);
                             } else {
-                                self.x05.input_touches.remove(&(device, touchid));
+                                self.host_input.input_touches.remove(&(device, touchid));
                             }
                         }
                     }
                     _ => {}
                 }
             }
-            InputRecord::X05ScrollButton {
+            InputRecord::HostInputScrollButton {
                 device,
                 button,
                 press,
@@ -2176,7 +2224,7 @@ impl Server {
         }
     }
 
-    fn host_input_end_touch_sequence(&mut self, sequence: &mut X05TouchSequence) -> bool {
+    fn host_input_end_touch_sequence(&mut self, sequence: &mut HostInputTouchSequence) -> bool {
         sequence.physical_open = false;
         let owner = sequence.owner;
         if owner < sequence.candidates.len()
@@ -2211,19 +2259,19 @@ impl Server {
         ends: &[(u16, u32, u32)],
     ) {
         for key in begins {
-            self.x05.input_touches.remove(key);
+            self.host_input.input_touches.remove(key);
         }
         for (device, touchid, time) in ends {
             let key = (*device, *touchid);
-            if let Some(mut sequence) = self.x05.touches.remove(&key) {
+            if let Some(mut sequence) = self.host_input.touches.remove(&key) {
                 sequence.time = *time;
                 if self.host_input_end_touch_sequence(&mut sequence) {
-                    self.x05.touches.insert(key, sequence);
+                    self.host_input.touches.insert(key, sequence);
                 } else {
-                    self.x05.input_touches.remove(&key);
+                    self.host_input.input_touches.remove(&key);
                 }
             } else {
-                self.x05.input_touches.remove(&key);
+                self.host_input.input_touches.remove(&key);
             }
         }
     }
@@ -2256,12 +2304,12 @@ impl Server {
                         );
                     }
                 }
-                InputRecord::X05KeyRelease {
+                InputRecord::HostInputKeyRelease {
                     device, keycode, ..
                 } => {
                     if self.host_input_held_source(false, keycode) == Some(device) {
                         records.entry((false, keycode, device)).or_insert(
-                            InputRecord::X05KeyRelease {
+                            InputRecord::HostInputKeyRelease {
                                 device,
                                 keycode,
                                 time,
@@ -2309,10 +2357,10 @@ impl Server {
                 _ => {}
             }
         }
-        for (device, button) in &self.x05.scroll_emulated {
+        for (device, button) in &self.host_input.scroll_emulated {
             records.insert(
                 (true, *button, *device),
-                InputRecord::X05ScrollButton {
+                InputRecord::HostInputScrollButton {
                     device: *device,
                     button: *button,
                     press: false,
@@ -2324,7 +2372,12 @@ impl Server {
         records.into_values().collect()
     }
 
-    fn host_input_send_touch(&mut self, sequence: &mut X05TouchSequence, evtype: u16, flags: u32) {
+    fn host_input_send_touch(
+        &mut self,
+        sequence: &mut HostInputTouchSequence,
+        evtype: u16,
+        flags: u32,
+    ) {
         let major = self.xi2_major();
         if major == 0 {
             return;
@@ -2398,14 +2451,14 @@ impl Server {
 
     fn host_input_end_device_touches(&mut self, device: u16, time: u32) {
         let keys: Vec<(u16, u32)> = self
-            .x05
+            .host_input
             .touches
             .keys()
             .filter(|(other, _)| *other == device)
             .copied()
             .collect();
         for key in keys {
-            let Some(mut sequence) = self.x05.touches.remove(&key) else {
+            let Some(mut sequence) = self.host_input.touches.remove(&key) else {
                 continue;
             };
             sequence.time = time;
@@ -2466,8 +2519,8 @@ impl Server {
 }
 
 impl Server {
-    fn host_input_scroll_progress_record(progress: X05ScrollProgress) -> InputRecord {
-        InputRecord::X05ScrollButton {
+    fn host_input_scroll_progress_record(progress: HostInputScrollProgress) -> InputRecord {
+        InputRecord::HostInputScrollButton {
             device: progress.device,
             button: progress.button,
             press: progress.next_press,
@@ -2476,12 +2529,12 @@ impl Server {
         }
     }
 
-    fn host_input_scroll_progress_runnable(&self, progress: X05ScrollProgress) -> bool {
+    fn host_input_scroll_progress_runnable(&self, progress: HostInputScrollProgress) -> bool {
         !self.host_record_is_frozen(Self::host_input_scroll_progress_record(progress))
     }
 
     pub(crate) fn host_input_runnable_scroll_devices(&self) -> BTreeSet<u16> {
-        self.x05
+        self.host_input
             .scroll_pending
             .iter()
             .filter(|progress| self.host_input_scroll_progress_runnable(**progress))
@@ -2490,7 +2543,7 @@ impl Server {
     }
 
     pub(crate) fn host_input_pending_scroll_runnable(&self) -> bool {
-        self.x05
+        self.host_input
             .scroll_pending
             .iter()
             .any(|progress| self.host_input_scroll_progress_runnable(*progress))
@@ -2498,24 +2551,24 @@ impl Server {
 
     pub(crate) fn host_input_take_scroll_record(&mut self) -> Option<InputRecord> {
         let index = self
-            .x05
+            .host_input
             .scroll_pending
             .iter()
             .position(|progress| self.host_input_scroll_progress_runnable(*progress))?;
-        let mut progress = *self.x05.scroll_pending.get(index)?;
+        let mut progress = *self.host_input.scroll_pending.get(index)?;
         let record = Self::host_input_scroll_progress_record(progress);
         if progress.next_press {
             progress.next_press = false;
         } else {
             progress.remaining_ticks = progress.remaining_ticks.saturating_sub(1);
             if progress.remaining_ticks == 0 {
-                self.x05.scroll_pending.remove(index);
+                self.host_input.scroll_pending.remove(index);
                 return Some(record);
             } else {
                 progress.next_press = true;
             }
         }
-        self.x05.scroll_pending[index] = progress;
+        self.host_input.scroll_pending[index] = progress;
         Some(record)
     }
 
@@ -2545,7 +2598,7 @@ impl Server {
         let mut next_press = true;
         let mut steps = 0u32;
         while remaining > 0 {
-            let scroll_record = InputRecord::X05ScrollButton {
+            let scroll_record = InputRecord::HostInputScrollButton {
                 device,
                 button,
                 press: next_press,
@@ -2553,14 +2606,16 @@ impl Server {
                 host_time_ms,
             };
             if self.host_record_is_frozen(scroll_record) || steps >= 16 {
-                self.x05.scroll_pending.push_back(X05ScrollProgress {
-                    device,
-                    button,
-                    time,
-                    host_time_ms,
-                    next_press,
-                    remaining_ticks: remaining,
-                });
+                self.host_input
+                    .scroll_pending
+                    .push_back(HostInputScrollProgress {
+                        device,
+                        button,
+                        time,
+                        host_time_ms,
+                        next_press,
+                        remaining_ticks: remaining,
+                    });
                 return;
             }
             self.host_input_apply_scroll_button_step(device, button, next_press);
@@ -2577,7 +2632,7 @@ impl Server {
     fn host_input_apply_scroll_button_step(&mut self, device: u16, button: u8, press: bool) {
         if press {
             if self.host.seat.buttons.contains(&button)
-                || self.x05.scroll_emulated.contains(&(device, button))
+                || self.host_input.scroll_emulated.contains(&(device, button))
             {
                 return;
             }
@@ -2586,15 +2641,15 @@ impl Server {
             if include_master {
                 self.host.seat.buttons.insert(button);
             }
-            self.x05.scroll_emulated.insert((device, button));
+            self.host_input.scroll_emulated.insert((device, button));
             self.host_input_record_held(true, button, device);
         } else {
-            if !self.x05.scroll_emulated.contains(&(device, button)) {
+            if !self.host_input.scroll_emulated.contains(&(device, button)) {
                 return;
             }
             let include_master = self.host.seat.buttons.contains(&button);
             self.host_input_emit_emulated_button(device, button, false, include_master);
-            self.x05.scroll_emulated.remove(&(device, button));
+            self.host_input.scroll_emulated.remove(&(device, button));
             if include_master {
                 self.host.seat.buttons.remove(&button);
                 self.host_end_core_pointer_grab_if_released();
@@ -2656,7 +2711,7 @@ impl Server {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum X05TouchError {
+pub(crate) enum HostInputTouchError {
     BadValue,
     BadAccess,
 }
@@ -2664,7 +2719,7 @@ pub(crate) enum X05TouchError {
 impl Server {
     fn host_input_send_touch_at(
         &mut self,
-        sequence: &mut X05TouchSequence,
+        sequence: &mut HostInputTouchSequence,
         index: usize,
         evtype: u16,
         flags: u32,
@@ -2675,7 +2730,7 @@ impl Server {
         sequence.owner = previous;
     }
 
-    fn host_input_send_touch_ownership(&mut self, sequence: &X05TouchSequence, index: usize) {
+    fn host_input_send_touch_ownership(&mut self, sequence: &HostInputTouchSequence, index: usize) {
         let Some(candidate) = sequence.candidates.get(index) else {
             return;
         };
@@ -2718,7 +2773,7 @@ impl Server {
     }
     fn host_input_touch_retire(
         &mut self,
-        sequence: &mut X05TouchSequence,
+        sequence: &mut HostInputTouchSequence,
         index: usize,
         send_end: bool,
     ) {
@@ -2732,7 +2787,11 @@ impl Server {
         sequence.candidates[index].ended = true;
     }
 
-    fn host_input_touch_accept_candidate(&mut self, sequence: &mut X05TouchSequence, index: usize) {
+    fn host_input_touch_accept_candidate(
+        &mut self,
+        sequence: &mut HostInputTouchSequence,
+        index: usize,
+    ) {
         for other in 0..sequence.candidates.len() {
             if other != index {
                 self.host_input_touch_retire(sequence, other, true);
@@ -2765,7 +2824,7 @@ impl Server {
 
     fn host_input_touch_next_valid(
         &self,
-        sequence: &X05TouchSequence,
+        sequence: &HostInputTouchSequence,
         after: Option<usize>,
     ) -> Option<usize> {
         let range = match after {
@@ -2781,7 +2840,7 @@ impl Server {
         })
     }
 
-    fn host_input_touch_transfer(&mut self, sequence: &mut X05TouchSequence, next: usize) {
+    fn host_input_touch_transfer(&mut self, sequence: &mut HostInputTouchSequence, next: usize) {
         if sequence.candidates[next].accepted {
             self.host_input_touch_accept_candidate(sequence, next);
             return;
@@ -2812,37 +2871,37 @@ impl Server {
         mode: u8,
         time: u32,
         grab_window: u32,
-    ) -> Result<(), X05TouchError> {
+    ) -> Result<(), HostInputTouchError> {
         if time != 0 {
-            return Err(X05TouchError::BadValue);
+            return Err(HostInputTouchError::BadValue);
         }
         if !matches!(
             self.host_input_device_kind(device),
-            Some(X05DeviceKind::Touch)
+            Some(HostInputDeviceKind::Touch)
         ) {
-            return Err(X05TouchError::BadValue);
+            return Err(HostInputTouchError::BadValue);
         }
         let key = (device, touchid);
-        let Some(mut sequence) = self.x05.touches.remove(&key) else {
-            return Err(X05TouchError::BadValue);
+        let Some(mut sequence) = self.host_input.touches.remove(&key) else {
+            return Err(HostInputTouchError::BadValue);
         };
         let Some(index) = sequence.candidates.iter().position(|candidate| {
             !candidate.retired && candidate.client == client && candidate.window == grab_window
         }) else {
-            self.x05.touches.insert(key, sequence);
-            return Err(X05TouchError::BadAccess);
+            self.host_input.touches.insert(key, sequence);
+            return Err(HostInputTouchError::BadAccess);
         };
         if mode == 6 {
             if index != sequence.owner {
                 sequence.candidates[index].accepted = true;
-                self.x05.touches.insert(key, sequence);
+                self.host_input.touches.insert(key, sequence);
                 return Ok(());
             }
             self.host_input_touch_accept_candidate(&mut sequence, index);
         } else if mode == 7 {
             if sequence.owner != index {
-                self.x05.touches.insert(key, sequence);
-                return Err(X05TouchError::BadAccess);
+                self.host_input.touches.insert(key, sequence);
+                return Err(HostInputTouchError::BadAccess);
             }
             self.host_input_touch_retire(&mut sequence, index, true);
             let next = self.host_input_touch_next_valid(&sequence, Some(index));
@@ -2854,15 +2913,15 @@ impl Server {
                         self.host_input_touch_retire(&mut sequence, other, false);
                     }
                 }
-                self.x05.input_touches.remove(&key);
+                self.host_input.input_touches.remove(&key);
                 return Ok(());
             }
         }
         if !sequence.physical_open && sequence.candidates.iter().all(|candidate| candidate.ended) {
-            self.x05.input_touches.remove(&key);
+            self.host_input.input_touches.remove(&key);
             return Ok(());
         }
-        self.x05.touches.insert(key, sequence);
+        self.host_input.touches.insert(key, sequence);
         Ok(())
     }
 
@@ -2890,9 +2949,9 @@ impl Server {
         client: Option<ClientId>,
         windows: Option<&BTreeSet<u32>>,
     ) {
-        let keys: Vec<(u16, u32)> = self.x05.touches.keys().copied().collect();
+        let keys: Vec<(u16, u32)> = self.host_input.touches.keys().copied().collect();
         for key in keys {
-            let Some(mut sequence) = self.x05.touches.remove(&key) else {
+            let Some(mut sequence) = self.host_input.touches.remove(&key) else {
                 continue;
             };
             let owner_lost = sequence.owner < sequence.candidates.len() && {
@@ -2925,9 +2984,9 @@ impl Server {
                 }
             }
             if sequence.candidates.iter().all(|candidate| candidate.ended) {
-                self.x05.input_touches.remove(&key);
+                self.host_input.input_touches.remove(&key);
             } else {
-                self.x05.touches.insert(key, sequence);
+                self.host_input.touches.insert(key, sequence);
             }
         }
     }
@@ -2936,13 +2995,13 @@ impl Server {
         if invalid.is_empty() {
             return;
         }
-        let keys: Vec<(u16, u32)> = self.x05.touches.keys().copied().collect();
+        let keys: Vec<(u16, u32)> = self.host_input.touches.keys().copied().collect();
         for key in keys {
-            let Some(mut sequence) = self.x05.touches.remove(&key) else {
+            let Some(mut sequence) = self.host_input.touches.remove(&key) else {
                 continue;
             };
             let device = key.0;
-            let is_invalid = |candidate: &X05TouchCandidate| {
+            let is_invalid = |candidate: &HostInputTouchCandidate| {
                 candidate.grab_generation.map_or(false, |generation| {
                     invalid.iter().any(|(other_device, other)| {
                         *other_device == device && *other == generation
@@ -2964,7 +3023,7 @@ impl Server {
                 self.host_input_touch_retire(&mut sequence, index, true);
             }
             if !removed {
-                self.x05.touches.insert(key, sequence);
+                self.host_input.touches.insert(key, sequence);
                 continue;
             }
             if owner_lost {
@@ -2976,14 +3035,14 @@ impl Server {
                             self.host_input_touch_retire(&mut sequence, other, false);
                         }
                     }
-                    self.x05.input_touches.remove(&key);
+                    self.host_input.input_touches.remove(&key);
                     continue;
                 }
             }
             if sequence.candidates.iter().all(|candidate| candidate.ended) {
-                self.x05.input_touches.remove(&key);
+                self.host_input.input_touches.remove(&key);
             } else {
-                self.x05.touches.insert(key, sequence);
+                self.host_input.touches.insert(key, sequence);
             }
         }
     }
@@ -3071,7 +3130,7 @@ impl Server {
 
     fn host_input_release_device_held(&mut self, device: u16) {
         let mut held: Vec<(bool, u8)> = self
-            .x05
+            .host_input
             .held_source
             .iter()
             .filter(|(_, source)| **source == device)
@@ -3100,19 +3159,21 @@ impl Server {
             }
             self.host_input_clear_held(pointer, code);
         }
-        self.x05.scroll_emulated.retain(|(d, _)| *d != device);
+        self.host_input
+            .scroll_emulated
+            .retain(|(d, _)| *d != device);
         self.host_end_core_pointer_grab_if_released();
         self.host_end_core_keyboard_grab_if_released();
     }
 
     pub(crate) fn host_input_precancel(&mut self, time: u32) {
-        let mut devices: Vec<u16> = self.x05.devices.keys().copied().collect();
+        let mut devices: Vec<u16> = self.host_input.devices.keys().copied().collect();
         devices.sort();
         for device in &devices {
             self.host_input_end_device_touches(*device, time);
         }
         let mut held: Vec<(bool, u8, u16)> = self
-            .x05
+            .host_input
             .held_source
             .iter()
             .map(|((pointer, code), device)| (*pointer, *code, *device))
@@ -3142,15 +3203,15 @@ impl Server {
             }
             self.host_input_clear_held(pointer, code);
         }
-        self.x05.scroll_emulated.clear();
-        self.x05.scroll_pending.clear();
+        self.host_input.scroll_emulated.clear();
+        self.host_input.scroll_pending.clear();
         self.host_end_core_pointer_grab_if_released();
         self.host_end_core_keyboard_grab_if_released();
     }
 
     pub(crate) fn host_input_finalize_cancel(&mut self) {
-        let pointer_changed = self.x05.master_pointer_source.take().is_some();
-        let keyboard_changed = self.x05.master_keyboard_source.take().is_some();
+        let pointer_changed = self.host_input.master_pointer_source.take().is_some();
+        let keyboard_changed = self.host_input.master_keyboard_source.take().is_some();
         if pointer_changed {
             self.host_input_emit_device_changed(MASTER_POINTER, 2);
         }
@@ -3158,7 +3219,7 @@ impl Server {
             self.host_input_emit_device_changed(MASTER_KEYBOARD, 2);
         }
         let infos: Vec<HierarchyInfo> = self
-            .x05
+            .host_input
             .devices
             .iter()
             .map(|(device, device_state)| HierarchyInfo {
@@ -3172,31 +3233,31 @@ impl Server {
         if !infos.is_empty() {
             self.host_input_emit_hierarchy(168, &infos);
         }
-        self.x05.devices.clear();
-        self.x05.scroll.clear();
-        self.x05.input_touches.clear();
-        self.x05.touches.clear();
-        self.x05.held_source.clear();
-        self.x05.scroll_emulated.clear();
-        self.x05.scroll_pending.clear();
-        self.x05.locked_group = 0;
-        self.x05.latched_group = 0;
+        self.host_input.devices.clear();
+        self.host_input.scroll.clear();
+        self.host_input.input_touches.clear();
+        self.host_input.touches.clear();
+        self.host_input.held_source.clear();
+        self.host_input.scroll_emulated.clear();
+        self.host_input.scroll_pending.clear();
+        self.host_input.locked_group = 0;
+        self.host_input.latched_group = 0;
     }
 }
 
 impl Server {
     pub(crate) fn host_input_activation_reset(&mut self) {
-        self.x05.devices.clear();
-        self.x05.scroll.clear();
-        self.x05.input_touches.clear();
-        self.x05.touches.clear();
-        self.x05.held_source.clear();
-        self.x05.scroll_emulated.clear();
-        self.x05.scroll_pending.clear();
-        self.x05.master_pointer_source = None;
-        self.x05.master_keyboard_source = None;
-        self.x05.locked_group = 0;
-        self.x05.latched_group = 0;
+        self.host_input.devices.clear();
+        self.host_input.scroll.clear();
+        self.host_input.input_touches.clear();
+        self.host_input.touches.clear();
+        self.host_input.held_source.clear();
+        self.host_input.scroll_emulated.clear();
+        self.host_input.scroll_pending.clear();
+        self.host_input.master_pointer_source = None;
+        self.host_input.master_keyboard_source = None;
+        self.host_input.locked_group = 0;
+        self.host_input.latched_group = 0;
     }
 }
 

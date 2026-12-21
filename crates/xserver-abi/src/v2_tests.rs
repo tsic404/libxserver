@@ -36,8 +36,8 @@ fn base_config(cookie: &[u8]) -> XsvConfigV2 {
         max_buffer_bytes: 1024 * 1024,
         cookie: cookie.as_ptr(),
         formats: std::ptr::null(),
-        x08_name_len: 0,
-        x08_name: std::ptr::null(),
+        xresource_name_len: 0,
+        xresource_name: std::ptr::null(),
     }
 }
 
@@ -1273,7 +1273,7 @@ fn cross_version_calls__return_v2_invalid_without_consuming() {
     assert_eq!(xsv_destroy(v1_out), 0);
 }
 
-struct X02Fixture {
+struct ProfileFixture {
     instance: *mut XsvInstance,
     xwm: UnixStream,
     app: UnixStream,
@@ -1281,14 +1281,14 @@ struct X02Fixture {
     app_base: u32,
 }
 
-impl Drop for X02Fixture {
+impl Drop for ProfileFixture {
     fn drop(&mut self) {
         assert_eq!(xsv_stop(self.instance), 0);
         assert_eq!(xsv_destroy(self.instance), 0);
     }
 }
 
-fn x02_fixture(profiles_extra: u64) -> X02Fixture {
+fn profile_fixture(profiles_extra: u64) -> ProfileFixture {
     let mut config = base_config(COOKIE);
     config.max_clients = 8;
     config.max_pending_events = 64;
@@ -1300,7 +1300,7 @@ fn x02_fixture(profiles_extra: u64) -> X02Fixture {
         adopt_and_setup(instance, ROLE_XWM, order, COOKIE, true).expect("xwm setup");
     let (app, app_base) =
         open_app(instance, ROLE_APPLICATION, order, COOKIE, false).expect("app setup");
-    X02Fixture {
+    ProfileFixture {
         instance,
         xwm,
         app,
@@ -1311,7 +1311,7 @@ fn x02_fixture(profiles_extra: u64) -> X02Fixture {
 
 #[test]
 fn role_isolation__protects_selections_and_root_properties() {
-    let mut fx = x02_fixture(0);
+    let mut fx = profile_fixture(0);
     let order = fx.order;
     let inst = fx.instance;
     let root = 0x0000_0025u32;
@@ -1333,7 +1333,7 @@ fn role_isolation__protects_selections_and_root_properties() {
         let _ = intern(inst, &mut fx.xwm, order, name);
     }
     // Find the atom IDs by interning from the application (same instance).
-    let atom = |fx: &mut X02Fixture, name: &[u8]| intern(fx.instance, &mut fx.app, order, name);
+    let atom = |fx: &mut ProfileFixture, name: &[u8]| intern(fx.instance, &mut fx.app, order, name);
     let wm_s0 = atom(&mut fx, b"WM_S0");
     let cm_s0 = atom(&mut fx, b"_NET_WM_CM_S0");
     let protected: Vec<(&[u8], u32)> = [
@@ -1493,7 +1493,7 @@ fn role_isolation__protects_selections_and_root_properties() {
 
 #[test]
 fn window_requests__map_configure_resolve_and_stale_rules() {
-    let mut fx = x02_fixture(0);
+    let mut fx = profile_fixture(0);
     let order = fx.order;
     let inst = fx.instance;
     let root = 0x0000_0025u32;
@@ -1747,7 +1747,7 @@ fn window_requests__map_configure_resolve_and_stale_rules() {
 
 #[test]
 fn ewmh_messages__validate_state_payloads_and_commit_resolved_state() {
-    let mut fx = x02_fixture(0);
+    let mut fx = profile_fixture(0);
     let order = fx.order;
     let inst = fx.instance;
     let root = 0x0000_0025u32;
@@ -2000,7 +2000,7 @@ fn ewmh_messages__validate_state_payloads_and_commit_resolved_state() {
 
 #[test]
 fn wm_delete_window__can_be_ignored_and_window_stays_mapped() {
-    let mut fx = x02_fixture(0);
+    let mut fx = profile_fixture(0);
     let order = fx.order;
     let inst = fx.instance;
     let root = 0x0000_0025u32;
@@ -2057,7 +2057,7 @@ fn wm_delete_window__can_be_ignored_and_window_stays_mapped() {
 
 #[test]
 fn surface_events__follow_v2_lifecycle() {
-    let mut fx = x02_fixture(0);
+    let mut fx = profile_fixture(0);
     let order = fx.order;
     let inst = fx.instance;
     let root = 0x0000_0025u32;
@@ -2512,13 +2512,13 @@ fn software_frame__capacity_lease_and_teardown_matrix() {
 
 // --------------------------------------------------- input_pairing_v2 ABI
 
-fn pairing_config(x05: bool) -> XsvConfigV2 {
+fn pairing_config(enable_xi2_modern: bool) -> XsvConfigV2 {
     let mut config = base_config(COOKIE);
     config.max_clients = 8;
     config.max_pending_events = 64;
     config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN
         | xserver_core::PROFILE_XWM_ICCCM_EWMH
-        | if x05 {
+        | if enable_xi2_modern {
             xserver_core::PROFILE_XI2_MODERN
         } else {
             0
@@ -3062,8 +3062,8 @@ fn pairing_abi_live_cross_instance_rejects_and_duplicate_press_sends_no_second_e
     teardown(other);
 }
 
-fn host_input_record(kind: u32, device_id: u32, detail: u32, delta: i64) -> XsvX05InputV2 {
-    XsvX05InputV2 {
+fn host_input_record(kind: u32, device_id: u32, detail: u32, delta: i64) -> XsvHostInputV2 {
+    XsvHostInputV2 {
         size: 48,
         abi_version: 2,
         kind,
@@ -3077,8 +3077,8 @@ fn host_input_record(kind: u32, device_id: u32, detail: u32, delta: i64) -> XsvX
     }
 }
 
-fn empty_host_input_keymap(revision: u64) -> XsvX05KeymapV2 {
-    let mut keymap: XsvX05KeymapV2 = unsafe { std::mem::zeroed() };
+fn empty_host_input_keymap(revision: u64) -> XsvHostInputKeymapV2 {
+    let mut keymap: XsvHostInputKeymapV2 = unsafe { std::mem::zeroed() };
     keymap.size = 20_984;
     keymap.abi_version = 2;
     keymap.num_groups = 1;
@@ -3087,7 +3087,7 @@ fn empty_host_input_keymap(revision: u64) -> XsvX05KeymapV2 {
     keymap
 }
 
-fn named_host_input_keymap(revision: u64, names: &[&[u8]]) -> XsvX05KeymapV2 {
+fn named_host_input_keymap(revision: u64, names: &[&[u8]]) -> XsvHostInputKeymapV2 {
     let mut keymap = empty_host_input_keymap(revision);
     keymap.num_groups = names.len() as u32;
     keymap.group_names = [[0u8; 32]; 4];
@@ -3189,7 +3189,7 @@ fn intern_only_if_exists(
 }
 
 #[test]
-fn x05_keymap_atom_limit_preserves_map_revision_atoms_and_notifications() {
+fn host_input_keymap_atom_limit_preserves_map_revision_atoms_and_notifications() {
     let instance = create_pairing(&pairing_config(true));
     let order = ByteOrder::Little;
     let (mut stream, _base) = adopt_and_setup(instance, ROLE_APPLICATION, order, COOKIE, false)
@@ -3325,10 +3325,10 @@ fn x05_keymap_atom_limit_preserves_map_revision_atoms_and_notifications() {
 
 #[test]
 fn host_input_records_match_layout_and_validate_without_creating_state() {
-    assert_eq!(std::mem::size_of::<XsvX05InputV2>(), 48);
-    assert_eq!(std::mem::size_of::<XsvX05KeyGroupV2>(), 20);
-    assert_eq!(std::mem::size_of::<XsvX05KeyV2>(), 84);
-    assert_eq!(std::mem::size_of::<XsvX05KeymapV2>(), 20_984);
+    assert_eq!(std::mem::size_of::<XsvHostInputV2>(), 48);
+    assert_eq!(std::mem::size_of::<XsvHostInputKeyGroupV2>(), 20);
+    assert_eq!(std::mem::size_of::<XsvHostInputKeyV2>(), 84);
+    assert_eq!(std::mem::size_of::<XsvHostInputKeymapV2>(), 20_984);
 
     let instance = create_pairing(&pairing_config(true));
     let plain = create_pairing(&pairing_config(false));
@@ -3356,25 +3356,25 @@ fn host_input_records_match_layout_and_validate_without_creating_state() {
     assert_eq!(id, 77);
 
     let bad_records = [
-        XsvX05InputV2 { size: 47, ..motion },
-        XsvX05InputV2 {
+        XsvHostInputV2 { size: 47, ..motion },
+        XsvHostInputV2 {
             abi_version: 1,
             ..motion
         },
-        XsvX05InputV2 { kind: 0, ..motion },
-        XsvX05InputV2 {
+        XsvHostInputV2 { kind: 0, ..motion },
+        XsvHostInputV2 {
             device_id: 0,
             ..motion
         },
-        XsvX05InputV2 {
+        XsvHostInputV2 {
             reserved: 1,
             ..motion
         },
-        XsvX05InputV2 {
+        XsvHostInputV2 {
             root_x: 1,
             ..revoke
         },
-        XsvX05InputV2 {
+        XsvHostInputV2 {
             detail: 1,
             ..motion
         },
@@ -3470,8 +3470,8 @@ fn xresource_selection_config(cookie: &[u8], profiles: u64, name: &[u8]) -> XsvC
     config.size = CONFIG_V2_EXTENSION_TAIL_BYTES as u32;
     config.flags = 1;
     config.enabled_profiles = profiles;
-    config.x08_name_len = name.len() as u32;
-    config.x08_name = name.as_ptr();
+    config.xresource_name_len = name.len() as u32;
+    config.xresource_name = name.as_ptr();
     config
 }
 
@@ -4211,8 +4211,8 @@ fn xresource_selection__requires_exact_name_and_profile() {
     // are ignored even when they hold a dangling pointer and an absurd length.
     let mut legacy = base_config(COOKIE);
     legacy.size = CONFIG_V2_EXTENSION_TAIL_BYTES as u32;
-    legacy.x08_name_len = u32::MAX;
-    legacy.x08_name = 1usize as *const u8;
+    legacy.xresource_name_len = u32::MAX;
+    legacy.xresource_name = 1usize as *const u8;
     let instance = create(&legacy);
     teardown(instance);
 
@@ -4261,22 +4261,22 @@ fn xresource_selection__requires_exact_name_and_profile() {
     // catches an eleventh-byte read.
     let guarded_name = GuardedBytes::new(XRESOURCE_NAME);
     let mut at_page = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
-    at_page.x08_name = guarded_name.ptr();
-    at_page.x08_name_len = XRESOURCE_NAME_LEN;
+    at_page.xresource_name = guarded_name.ptr();
+    at_page.xresource_name_len = XRESOURCE_NAME_LEN;
     let instance = create(&at_page);
     teardown(instance);
 
     // A following NUL or other byte does not change the selection.
     let mut name_with_trailer = *b"X-Resource\0";
     let mut terminated = xresource_selection_config(COOKIE, 0x1, &name_with_trailer);
-    terminated.x08_name = name_with_trailer.as_ptr();
-    terminated.x08_name_len = XRESOURCE_NAME_LEN;
+    terminated.xresource_name = name_with_trailer.as_ptr();
+    terminated.xresource_name_len = XRESOURCE_NAME_LEN;
     let instance = create(&terminated);
     teardown(instance);
     name_with_trailer[10] = b'Z';
     let mut longer = xresource_selection_config(COOKIE, 0x1, &name_with_trailer);
-    longer.x08_name = name_with_trailer.as_ptr();
-    longer.x08_name_len = XRESOURCE_NAME_LEN;
+    longer.xresource_name = name_with_trailer.as_ptr();
+    longer.xresource_name_len = XRESOURCE_NAME_LEN;
     let instance = create(&longer);
     teardown(instance);
 
@@ -4298,7 +4298,7 @@ fn xresource_selection__requires_exact_name_and_profile() {
     // Wrong declared lengths.
     for len in [0u32, 9, 11] {
         let mut config = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
-        config.x08_name_len = len;
+        config.xresource_name_len = len;
         assert_eq!(
             try_create(&config).unwrap_err(),
             V2_INVALID,
@@ -4306,7 +4306,7 @@ fn xresource_selection__requires_exact_name_and_profile() {
         );
     }
     let mut null_name = xresource_selection_config(COOKIE, 0x1, XRESOURCE_NAME);
-    null_name.x08_name = std::ptr::null();
+    null_name.xresource_name = std::ptr::null();
     assert_eq!(try_create(&null_name).unwrap_err(), V2_INVALID);
 
     // X-Resource must be explicitly selected through a profile mask.
@@ -4345,7 +4345,7 @@ fn xresource_selection__requires_exact_name_and_profile() {
     // is refused as a selection without delivering an instance.
     for name in EXCLUDED_EXTENSION_NAMES {
         let config = xresource_selection_config(COOKIE, 0x1, name);
-        assert_eq!(config.x08_name_len, name.len() as u32);
+        assert_eq!(config.xresource_name_len, name.len() as u32);
         assert_eq!(
             try_create(&config).unwrap_err(),
             V2_INVALID,
@@ -6077,15 +6077,25 @@ fn xresource_resources__count_sysv_attach_and_shared_pixmap() {
 
         // Re-establish an attachment and shared Pixmap, then drop the client
         // without explicit release: both rows and its range disappear.
-        let seg2 = base | 0x16;
-        let shared2 = base | 0x17;
+        let second_segment = base | 0x16;
+        let second_shared_pixmap = base | 0x17;
         let _ = creator.send(
             instance,
-            &shm_attach_request(order, shm_major, seg2, shmid.id() as u32, 0),
+            &shm_attach_request(order, shm_major, second_segment, shmid.id() as u32, 0),
         );
         let _ = creator.send(
             instance,
-            &shm_create_pixmap_request(order, shm_major, shared2, window, 2, 2, 24, seg2, 0),
+            &shm_create_pixmap_request(
+                order,
+                shm_major,
+                second_shared_pixmap,
+                window,
+                2,
+                2,
+                24,
+                second_segment,
+                0,
+            ),
         );
         add_resource_row(&mut expected, b"SHMSEG", 1);
         add_resource_row(&mut expected, b"PIXMAP", 1);

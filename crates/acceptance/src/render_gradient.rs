@@ -2252,15 +2252,15 @@ pub fn drawable_bilinear__samples_four_centered_taps() -> Result<(), String> {
             matrix(ONE, ONE, 32898, 0),
         );
         set_filter(&mut client, &mut server, single_picture, b"bilinear");
-        let mask2 = client.xid(44);
-        let mask2_picture = client.xid(45);
-        create_pixmap(&mut client, &mut server, 8, mask2, 2, 2);
+        let rounding_mask = client.xid(44);
+        let rounding_mask_picture = client.xid(45);
+        create_pixmap(&mut client, &mut server, 8, rounding_mask, 2, 2);
         pixmap_picture(
             &mut client,
             &mut server,
             major,
-            mask2,
-            mask2_picture,
+            rounding_mask,
+            rounding_mask_picture,
             render::FORMAT_A8,
             0,
             &[],
@@ -2269,7 +2269,7 @@ pub fn drawable_bilinear__samples_four_centered_taps() -> Result<(), String> {
             &mut client,
             &mut server,
             major,
-            mask2_picture,
+            rounding_mask_picture,
             Color {
                 red: 0,
                 green: 0,
@@ -2278,7 +2278,7 @@ pub fn drawable_bilinear__samples_four_centered_taps() -> Result<(), String> {
             },
             &[(0, 0, 2, 2)],
         );
-        set_filter(&mut client, &mut server, mask2_picture, b"bilinear");
+        set_filter(&mut client, &mut server, rounding_mask_picture, b"bilinear");
         fill(
             &mut client,
             &mut server,
@@ -2292,7 +2292,7 @@ pub fn drawable_bilinear__samples_four_centered_taps() -> Result<(), String> {
             &mut server,
             render::OP_SRC,
             single_picture,
-            mask2_picture,
+            rounding_mask_picture,
             destination_picture,
         );
         expect(

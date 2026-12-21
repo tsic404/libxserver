@@ -20,7 +20,7 @@ use xserver_wire::generated::extension::{
 };
 use xserver_wire::{ByteOrder, Cursor, WireError};
 
-use crate::host_input::X05KeymapData;
+use crate::host_input::HostInputKeymapData;
 use crate::input::button_mask;
 use crate::server::{ClientId, Server};
 
@@ -456,13 +456,14 @@ impl Server {
             buttons |= button_mask(*button);
         }
         let (group, latched_group, locked_group) = if self.host_input_enabled() {
-            let groups = u16::from(self.x05.keymap.num_groups.max(1));
-            let effective =
-                (u16::from(self.x05.locked_group) + u16::from(self.x05.latched_group)) % groups;
+            let groups = u16::from(self.host_input.keymap.num_groups.max(1));
+            let effective = (u16::from(self.host_input.locked_group)
+                + u16::from(self.host_input.latched_group))
+                % groups;
             (
                 effective as u8,
-                self.x05.latched_group,
-                self.x05.locked_group,
+                self.host_input.latched_group,
+                self.host_input.locked_group,
             )
         } else {
             (0, 0, 0)
@@ -632,7 +633,8 @@ impl Server {
                 && affect_mod_locks == 0
                 && affect_mod_latches == 0
                 && latch_group == 0;
-            let already_zero = self.x05.locked_group == 0 && self.x05.latched_group == 0;
+            let already_zero =
+                self.host_input.locked_group == 0 && self.host_input.latched_group == 0;
             if fixed_group && already_zero {
                 return;
             }
@@ -760,7 +762,7 @@ impl Server {
             deviceID: DEVICE_ID,
             mouseKeysDfltBtn: 1,
             numGroups: if self.host_input_enabled() {
-                self.x05.keymap.num_groups
+                self.host_input.keymap.num_groups
             } else {
                 1
             },
@@ -1403,7 +1405,7 @@ impl Server {
                 return;
             }
         };
-        let keymap = self.host_input_enabled().then_some(&self.x05.keymap);
+        let keymap = self.host_input_enabled().then_some(&self.host_input.keymap);
         let bytes = encode_get_map_reply(order, sequence, &plan, keymap);
         self.queue(id, bytes);
     }
@@ -1460,7 +1462,7 @@ fn encode_get_map_reply(
     order: ByteOrder,
     sequence: u16,
     plan: &MapPlan,
-    host_input_keymap: Option<&X05KeymapData>,
+    host_input_keymap: Option<&HostInputKeymapData>,
 ) -> Vec<u8> {
     let type_slice = plan.types.unwrap_or((0, 0));
     let sym_slice = plan.syms.unwrap_or((0, 0));
@@ -1853,7 +1855,7 @@ impl Server {
         let group_names = present & NAME_GROUP_NAMES != 0;
         let key_names = present & NAME_KEY_NAMES != 0;
         let group_count = if self.host_input_enabled() {
-            self.x05.keymap.num_groups
+            self.host_input.keymap.num_groups
         } else {
             1
         };
@@ -1899,7 +1901,7 @@ impl Server {
             for group in 0..group_count {
                 let atom = if self.host_input_enabled() {
                     self.atoms
-                        .intern(self.x05.keymap.group_name(group), false)
+                        .intern(self.host_input.keymap.group_name(group), false)
                         .unwrap_or(0)
                 } else {
                     self.atoms.intern(b"English (US)", false).unwrap_or(0)
@@ -1910,7 +1912,7 @@ impl Server {
         if key_names {
             for keycode in MIN_KEYCODE..=MAX_KEYCODE {
                 let mapped = if self.host_input_enabled() {
-                    self.x05.keymap.mapped(keycode)
+                    self.host_input.keymap.mapped(keycode)
                 } else {
                     key_symbols(keycode).is_some()
                 };

@@ -15,9 +15,9 @@
 #include <xkbcommon/xkbcommon.h>
 
 typedef xsv_status (*host_input_submit_fn)(xsv_instance *,
-                                           const xsv_x05_input_v2 *, uint64_t *);
+                                           const xsv_host_input_v2 *, uint64_t *);
 typedef xsv_status (*host_input_set_keymap_fn)(xsv_instance *,
-                                               const xsv_x05_keymap_v2 *);
+                                               const xsv_host_input_keymap_v2 *);
 
 struct host_input_api {
     host_input_submit_fn submit;
@@ -103,7 +103,7 @@ static inline bool host_input_group_name_ok(const char *name) {
  * host revision rather than committing a lossy projection. */
 static inline bool host_input_keymap_from_xkb(struct xkb_keymap *xkb,
                                               uint64_t revision,
-                                              xsv_x05_keymap_v2 *keymap) {
+                                              xsv_host_input_keymap_v2 *keymap) {
     if (xkb == NULL || keymap == NULL || revision == 0) {
         return false;
     }
@@ -124,7 +124,7 @@ static inline bool host_input_keymap_from_xkb(struct xkb_keymap *xkb,
         memcpy(keymap->group_names[group], name, strlen(name));
     }
     for (uint32_t keycode = 8; keycode <= 255; keycode++) {
-        xsv_x05_key_v2 *key = &keymap->keys[keycode - 8];
+        xsv_host_input_key_v2 *key = &keymap->keys[keycode - 8];
         for (xkb_layout_index_t group = 0; group < groups; group++) {
             xkb_layout_index_t key_groups =
                 xkb_keymap_num_layouts_for_key(xkb, keycode);
@@ -153,7 +153,7 @@ static inline bool host_input_keymap_from_xkb(struct xkb_keymap *xkb,
             if (count == 0) {
                 continue;
             }
-            xsv_x05_key_group_v2 *out = &key->groups[group];
+            xsv_host_input_key_group_v2 *out = &key->groups[group];
             out->type = host_input_key_type(syms, count);
             out->symbols[0] = syms[0];
             out->symbols[1] = out->type == 0 ? 0 : syms[1];
@@ -170,7 +170,7 @@ static inline bool host_input_keymap_from_xkb(struct xkb_keymap *xkb,
 /* Deterministic two-group fixture used before the host keyboard appears and
  * by the host-input unit tests.  Group 0 is a/A with Shift at key 50; group 1
  * maps key 38 to a single-level q. */
-static inline void host_input_build_fixture_keymap(xsv_x05_keymap_v2 *keymap,
+static inline void host_input_build_fixture_keymap(xsv_host_input_keymap_v2 *keymap,
                                                    uint64_t revision) {
     memset(keymap, 0, sizeof(*keymap));
     keymap->size = (uint32_t)sizeof(*keymap);
@@ -181,14 +181,14 @@ static inline void host_input_build_fixture_keymap(xsv_x05_keymap_v2 *keymap,
     memcpy(keymap->group_names[0], "English (US)", 12);
     memcpy(keymap->group_names[1], "Second", 6);
 
-    xsv_x05_key_v2 *key = &keymap->keys[38 - 8];
+    xsv_host_input_key_v2 *key = &keymap->keys[38 - 8];
     key->groups[0].type = 2; /* ALPHABETIC */
     key->groups[0].symbols[0] = 0x61; /* a */
     key->groups[0].symbols[1] = 0x41; /* A */
     key->groups[1].type = 0; /* ONE_LEVEL */
     key->groups[1].symbols[0] = 0x71; /* q */
 
-    xsv_x05_key_v2 *shift = &keymap->keys[50 - 8];
+    xsv_host_input_key_v2 *shift = &keymap->keys[50 - 8];
     shift->real_mods = 1; /* Shift */
     shift->groups[0].type = 0;
     shift->groups[0].symbols[0] = 0xFFE1; /* Shift_L */
@@ -196,7 +196,7 @@ static inline void host_input_build_fixture_keymap(xsv_x05_keymap_v2 *keymap,
     shift->groups[1].symbols[0] = 0xFFE1;
 }
 
-static inline void host_input_fill(xsv_x05_input_v2 *input, uint32_t kind,
+static inline void host_input_fill(xsv_host_input_v2 *input, uint32_t kind,
                                    uint32_t device_id, uint64_t time_ms,
                                    int32_t root_x, int32_t root_y,
                                    uint32_t detail, int64_t delta) {
@@ -213,7 +213,7 @@ static inline void host_input_fill(xsv_x05_input_v2 *input, uint32_t kind,
     input->delta = delta;
 }
 
-_Static_assert(sizeof(xsv_x05_input_v2) == 48, "X05 input size");
-_Static_assert(sizeof(xsv_x05_keymap_v2) == 20984, "X05 keymap size");
+_Static_assert(sizeof(xsv_host_input_v2) == 48, "X05 input size");
+_Static_assert(sizeof(xsv_host_input_keymap_v2) == 20984, "X05 keymap size");
 
 #endif /* XSV_HOST_INPUT_H */

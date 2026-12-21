@@ -280,12 +280,12 @@ static void finish_press_expect_status(xsv_instance *instance, uint64_t press_id
           "rejected finish touched result fields");
 }
 
-static xsv_status submit_x05_raw(xsv_instance *instance, uint32_t kind,
+static xsv_status submit_host_input_raw(xsv_instance *instance, uint32_t kind,
                                   uint32_t device, uint64_t time_ms,
                                   uint32_t detail, int32_t x, int32_t y,
                                   int64_t delta, uint64_t *press_id)
 {
-    xsv_x05_input_v2 input;
+    xsv_host_input_v2 input;
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
@@ -302,7 +302,7 @@ static xsv_status submit_x05_raw(xsv_instance *instance, uint32_t kind,
 static void submit_host_input(xsv_instance *instance, uint32_t kind, uint32_t device,
                        uint64_t time_ms, uint32_t detail, int32_t x, int32_t y)
 {
-    CHECK(submit_x05_raw(instance, kind, device, time_ms, detail, x, y, 0, NULL) == XSV_OK,
+    CHECK(submit_host_input_raw(instance, kind, device, time_ms, detail, x, y, 0, NULL) == XSV_OK,
           "X05 record kind %u failed", kind);
 }
 
@@ -311,7 +311,7 @@ static uint64_t submit_tracked_host_input(xsv_instance *instance, uint32_t kind,
                                           uint32_t detail, int32_t x, int32_t y)
 {
     uint64_t press_id = 0;
-    xsv_status status = submit_x05_raw(instance, kind, device, time_ms, detail, x, y, 0,
+    xsv_status status = submit_host_input_raw(instance, kind, device, time_ms, detail, x, y, 0,
                                        &press_id);
     CHECK(status == XSV_OK, "tracked X05 kind %u failed: %d", kind, (int)status);
     CHECK(press_id != 0, "tracked X05 kind %u returned zero credential", kind);
@@ -320,7 +320,7 @@ static uint64_t submit_tracked_host_input(xsv_instance *instance, uint32_t kind,
 
 static void install_two_group_keymap(xsv_instance *instance)
 {
-    static xsv_x05_keymap_v2 keymap;
+    static xsv_host_input_keymap_v2 keymap;
     memset(&keymap, 0, sizeof(keymap));
     keymap.size = sizeof(keymap);
     keymap.abi_version = 2;
@@ -328,12 +328,12 @@ static void install_two_group_keymap(xsv_instance *instance)
     keymap.revision = 1;
     memcpy(keymap.group_names[0], "English (US)", 12);
     memcpy(keymap.group_names[1], "Second", 6);
-    xsv_x05_key_v2 *key = &keymap.keys[38 - 8];
+    xsv_host_input_key_v2 *key = &keymap.keys[38 - 8];
     key->groups[0].type = 0;
     key->groups[0].symbols[0] = 'a';
     key->groups[1].type = 0;
     key->groups[1].symbols[0] = 'q';
-    xsv_x05_key_v2 *shift = &keymap.keys[50 - 8];
+    xsv_host_input_key_v2 *shift = &keymap.keys[50 - 8];
     shift->real_mods = 1;
     shift->groups[0].type = 0;
     shift->groups[0].symbols[0] = 0xFFE1;
@@ -347,9 +347,9 @@ static xsv_instance *start_host_input_scenario(void)
 {
     xsv_instance *instance = create_pairing_instance(1u | 2u | 0x40u);
     activate(instance);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 4, 5, 1u | 8u | 16u, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 5, 6, 2u, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 6, 7, 4u, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 4, 5, 1u | 8u | 16u, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 5, 6, 2u, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 6, 7, 4u, 0, 0);
     return instance;
 }
 
@@ -358,9 +358,9 @@ static xsv_instance *start_paired_host_scenario(void)
     xsv_instance *instance = create_pairing_instance(1u | 2u | 0x40u);
     install_two_group_keymap(instance);
     activate(instance);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 4, 5, 1u | 8u | 16u, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 5, 6, 2u, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 6, 7, 4u, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 4, 5, 1u | 8u | 16u, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 5, 6, 2u, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 6, 7, 4u, 0, 0);
     return instance;
 }
 
@@ -613,7 +613,7 @@ static void scenario_host_input_abi_and_errors(void)
           "X05 pairing create failed");
     CHECK(instance != NULL, "X05 pairing create returned no instance");
 
-    xsv_x05_keymap_v2 keymap;
+    xsv_host_input_keymap_v2 keymap;
     memset(&keymap, 0, sizeof(keymap));
     keymap.size = sizeof(keymap);
     keymap.abi_version = 2;
@@ -626,11 +626,11 @@ static void scenario_host_input_abi_and_errors(void)
           "repeated X05 keymap revision was accepted");
 
     activate(instance);
-    xsv_x05_input_v2 input;
+    xsv_host_input_v2 input;
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
-    input.kind = XSV_X05_KIND_GRANT_DEVICE;
+    input.kind = XSV_HOST_INPUT_KIND_GRANT_DEVICE;
     input.device_id = 4;
     input.time_ms = 10;
     input.detail = 2;
@@ -640,7 +640,7 @@ static void scenario_host_input_abi_and_errors(void)
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
-    input.kind = XSV_X05_KIND_KEY_PRESS;
+    input.kind = XSV_HOST_INPUT_KIND_KEY_PRESS;
     input.device_id = 4;
     input.time_ms = 20;
     input.detail = 50;
@@ -678,7 +678,7 @@ static void scenario_host_input_abi_and_errors(void)
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
-    input.kind = XSV_X05_KIND_REVOKE_DEVICE;
+    input.kind = XSV_HOST_INPUT_KIND_REVOKE_DEVICE;
     input.device_id = 4;
     input.time_ms = 40;
     CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_OK,
@@ -697,7 +697,7 @@ static void scenario_host_input_abi_and_errors(void)
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
-    input.kind = XSV_X05_KIND_MOTION;
+    input.kind = XSV_HOST_INPUT_KIND_MOTION;
     input.device_id = 2;
     input.time_ms = 1;
     CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_INVALID,
@@ -711,10 +711,10 @@ static void scenario_host_input_cooked(const char *binary)
     xsv_instance *instance = start_host_input_scenario();
     struct child a = spawn_child(binary, "host_input_cooked", instance);
     wait_byte(instance, a.ready, 'R');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_PRESS, 4, 10, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_PRESS, 4, 10, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_RELEASE, 4, 20, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_RELEASE, 4, 20, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     reap_child(&a);
@@ -726,10 +726,10 @@ static void scenario_host_input_revoke(const char *binary)
     xsv_instance *instance = start_host_input_scenario();
     struct child a = spawn_child(binary, "host_input_revoke", instance);
     wait_byte(instance, a.ready, 'R');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_PRESS, 4, 10, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_PRESS, 4, 10, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
-    submit_host_input(instance, XSV_X05_KIND_REVOKE_DEVICE, 4, 30, 0, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_REVOKE_DEVICE, 4, 30, 0, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     reap_child(&a);
@@ -741,10 +741,10 @@ static void scenario_host_input_key_state(const char *binary)
     xsv_instance *instance = start_host_input_scenario();
     struct child a = spawn_child(binary, "host_input_key_state", instance);
     wait_byte(instance, a.ready, 'R');
-    submit_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 30, 50, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 30, 50, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
-    submit_host_input(instance, XSV_X05_KIND_KEY_RELEASE, 5, 40, 50, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_KEY_RELEASE, 5, 40, 50, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     reap_child(&a);
@@ -758,7 +758,7 @@ static void scenario_host_input_grab_conflict(const char *binary)
     wait_byte(instance, a.ready, 'A');
     struct child b = spawn_child(binary, "host_input_grab_b", instance);
     wait_byte(instance, b.ready, 'C');
-    submit_host_input(instance, XSV_X05_KIND_MOTION, 4, 50, 0, 30, 40);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_MOTION, 4, 50, 0, 30, 40);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
     send_command(&b, 'N');
@@ -767,7 +767,7 @@ static void scenario_host_input_grab_conflict(const char *binary)
     wait_byte(instance, a.ready, 'U');
     send_command(&b, 'G');
     wait_byte(instance, b.ready, 'G');
-    submit_host_input(instance, XSV_X05_KIND_MOTION, 4, 60, 0, 70, 80);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_MOTION, 4, 60, 0, 70, 80);
     pump_dispatch(instance);
     wait_byte(instance, b.ready, 'Q');
     send_command(&a, 'V');
@@ -782,24 +782,24 @@ static void scenario_host_input_revoke_preserve(const char *binary)
     xsv_instance *instance = start_host_input_scenario();
     struct child a = spawn_child(binary, "host_input_revoke_preserve", instance);
     wait_byte(instance, a.ready, 'R');
-    submit_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 10, 50, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 10, 50, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_PRESS, 4, 20, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_PRESS, 4, 20, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'Q');
     /* The revoke barrier runs before queued records, so the surviving
      * keyboard release is timestamped after it. */
-    submit_host_input(instance, XSV_X05_KIND_KEY_RELEASE, 5, 35, 50, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_REVOKE_DEVICE, 4, 30, 0, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_KEY_RELEASE, 5, 35, 50, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_REVOKE_DEVICE, 4, 30, 0, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     /* A touch sequence on the same connection ends before its own hierarchy
      * removal, without touching the already-revoked pointer device. */
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_BEGIN, 6, 40, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, 6, 40, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'T');
-    submit_host_input(instance, XSV_X05_KIND_REVOKE_DEVICE, 6, 50, 0, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_REVOKE_DEVICE, 6, 50, 0, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     reap_child(&a);
@@ -814,42 +814,42 @@ static void scenario_host_input_paired_two_views(const char *binary)
     struct child b = spawn_child(binary, "host_input_paired_b", instance);
     wait_byte(instance, b.ready, 'R');
 
-    uint64_t first = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 10, 38, 0, 0);
+    uint64_t first = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 10, 38, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
     wait_byte(instance, b.ready, 'P');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SET_GROUP, 3, 12, 1, 0, 0, 0, NULL) == XSV_OK,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SET_GROUP, 3, 12, 1, 0, 0, 0, NULL) == XSV_OK,
           "set group before success failed");
     pump_dispatch(instance);
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 13, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 13, 2, 0, 0,
                          (int64_t)2 << 32, NULL) == XSV_OK,
           "scroll accumulation before success failed");
     pump_dispatch(instance);
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_BEGIN, 6, 14, 1, 20, 20);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, 6, 14, 1, 20, 20);
     pump_dispatch(instance);
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 15, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 15, 2, 0, 0,
                          (int64_t)1 << 32, NULL) == XSV_OK,
           "queued scroll before success failed");
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_UPDATE, 6, 16, 1, 30, 30);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_UPDATE, 6, 16, 1, 30, 30);
     finish_press(instance, first, 40, XSV_PRESS_FINISH_PAIRED,
                  XSV_PRESS_OUTCOME_RELEASED, 0, 2);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     wait_byte(instance, b.ready, 'D');
 
-    uint64_t second = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 50, 37, 0, 0);
+    uint64_t second = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 50, 37, 0, 0);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
     wait_byte(instance, b.ready, 'P');
     send_command(&b, 'Q');
     reap_child(&b);
     pump_dispatch(instance);
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 55, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 55, 2, 0, 0,
                          (int64_t)2 << 32, NULL) == XSV_OK,
           "queued scroll before cancel failed");
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_UPDATE, 6, 56, 1, 40, 40);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_UPDATE, 6, 56, 1, 40, 40);
     finish_press(instance, second, 60, XSV_PRESS_FINISH_PAIRED,
                  XSV_PRESS_OUTCOME_CANCELLED, XSV_PRESS_REASON_UNPROVEN, 0);
     pump_dispatch(instance);
@@ -857,9 +857,9 @@ static void scenario_host_input_paired_two_views(const char *binary)
     wait_byte(instance, a.ready, 'V');
 
     // Verification probes only: no new group, scroll value or touch sequence.
-    submit_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 71, 40, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_KEY_RELEASE, 5, 72, 40, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_END, 6, 75, 1, 40, 40);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 71, 40, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_KEY_RELEASE, 5, 72, 40, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_END, 6, 75, 1, 40, 40);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'N');
     reap_child(&a);
@@ -871,26 +871,26 @@ static void scenario_host_input_scroll_touch(const char *binary)
     xsv_instance *instance = start_host_input_scenario();
     struct child a = spawn_child(binary, "host_input_scroll_touch", instance);
     wait_byte(instance, a.ready, 'R');
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 30, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 30, 2, 0, 0,
                          (int64_t)5 << 31, NULL) == XSV_OK,
           "first scroll failed");
     pump_dispatch(instance);
     wait_byte(instance, a.ready, '1');
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 31, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 31, 2, 0, 0,
                          (int64_t)1 << 31, NULL) == XSV_OK,
           "second scroll failed");
     pump_dispatch(instance);
     wait_byte(instance, a.ready, '2');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_PRESS, 4, 35, 5, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_PRESS, 4, 35, 5, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, '3');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_RELEASE, 4, 36, 5, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_RELEASE, 4, 36, 5, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, '4');
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_BEGIN, 6, 40, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, 6, 40, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'T');
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_END, 6, 41, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_END, 6, 41, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'D');
     reap_child(&a);
@@ -902,13 +902,13 @@ static void scenario_host_input_deactivate(const char *binary)
     xsv_instance *instance = start_host_input_scenario();
     struct child a = spawn_child(binary, "host_input_deactivate", instance);
     wait_byte(instance, a.ready, 'R');
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_PRESS, 4, 10, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_PRESS, 4, 10, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'P');
     deactivate_at(instance, 20);
     wait_byte(instance, a.ready, 'D');
     activate_at(instance, 30);
-    submit_host_input(instance, XSV_X05_KIND_BUTTON_PRESS, 2, 40, 1, 10, 10);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_BUTTON_PRESS, 2, 40, 1, 10, 10);
     pump_dispatch(instance);
     wait_byte(instance, a.ready, 'N');
     reap_child(&a);
@@ -925,25 +925,25 @@ static void scenario_host_input_paired_select(const char *binary)
     struct child b = spawn_child(binary, "host_input_new_focus_b", instance);
     wait_byte(instance, b.ready, 'R');
 
-    uint64_t first = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 10, 50, 0, 0);
+    uint64_t first = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 10, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'P');
     wait_byte(instance, a.ready, 'P');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SET_GROUP, 3, 12, 1, 0, 0, 0, NULL) == XSV_OK,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SET_GROUP, 3, 12, 1, 0, 0, 0, NULL) == XSV_OK,
           "group switch before success failed");
     pump_dispatch(instance);
     send_command(&a, 'G');
     wait_byte(instance, a.ready, 'G');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 13, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 13, 2, 0, 0,
                          -(1LL << 31), NULL) == XSV_OK,
           "negative scroll before success failed");
     pump_dispatch(instance);
     send_command(&a, 'S');
     wait_byte(instance, a.ready, 'S');
 
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_BEGIN, 6, 14, 1, 20, 20);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, 6, 14, 1, 20, 20);
     pump_dispatch(instance);
     send_command(&a, 'B');
     wait_byte(instance, a.ready, 'B');
@@ -951,10 +951,10 @@ static void scenario_host_input_paired_select(const char *binary)
     send_command(&b, 'F');
     wait_byte(instance, b.ready, 'f');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 15, 2, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 15, 2, 0, 0,
                          (int64_t)1 << 32, NULL) == XSV_OK,
           "queued scroll before success failed");
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_UPDATE, 6, 16, 1, 30, 30);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_UPDATE, 6, 16, 1, 30, 30);
     finish_press(instance, first, 40, XSV_PRESS_FINISH_PAIRED,
                  XSV_PRESS_OUTCOME_RELEASED, 0, 2);
     pump_dispatch(instance);
@@ -966,27 +966,27 @@ static void scenario_host_input_paired_select(const char *binary)
 
     send_command(&a, 'F');
     wait_byte(instance, a.ready, 'f');
-    uint64_t second = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 50, 50, 0, 0);
+    uint64_t second = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 50, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'P');
     wait_byte(instance, a.ready, 'P');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 53, 3, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 53, 3, 0, 0,
                          -(1LL << 31), NULL) == XSV_OK,
           "negative horizontal scroll before cancel failed");
     pump_dispatch(instance);
     send_command(&a, 'S');
     wait_byte(instance, a.ready, 'S');
 
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_BEGIN, 6, 54, 2, 20, 20);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, 6, 54, 2, 20, 20);
     pump_dispatch(instance);
     send_command(&a, 'B');
     wait_byte(instance, a.ready, 'B');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_SCROLL, 4, 55, 3, 0, 0,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_SCROLL, 4, 55, 3, 0, 0,
                          (int64_t)1 << 32, NULL) == XSV_OK,
           "queued horizontal scroll before cancel failed");
-    submit_host_input(instance, XSV_X05_KIND_TOUCH_UPDATE, 6, 56, 2, 30, 30);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_TOUCH_UPDATE, 6, 56, 2, 30, 30);
     finish_press(instance, second, 60, XSV_PRESS_FINISH_CANCEL,
                  XSV_PRESS_OUTCOME_CANCELLED, XSV_PRESS_REASON_HOST_CANCEL, 0);
     pump_dispatch(instance);
@@ -995,7 +995,7 @@ static void scenario_host_input_paired_select(const char *binary)
 
     send_command(&a, 'M');
     wait_byte(instance, a.ready, 'm');
-    uint64_t third = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 70, 50, 0, 0);
+    uint64_t third = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 70, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'P');
     wait_byte(instance, a.ready, 'P');
@@ -1007,7 +1007,7 @@ static void scenario_host_input_paired_select(const char *binary)
 
     send_command(&a, 'I');
     wait_byte(instance, a.ready, 'I');
-    uint64_t fourth = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 90, 50, 0, 0);
+    uint64_t fourth = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 90, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'P');
     wait_byte(instance, a.ready, 'P');
@@ -1033,7 +1033,7 @@ static void scenario_host_input_paired_freeze(const char *binary)
 
     send_command(&a, 'G');
     wait_byte(instance, a.ready, 'g');
-    uint64_t frozen = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 10, 50, 0, 0);
+    uint64_t frozen = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 10, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'N');
     wait_byte(instance, a.ready, 'n');
@@ -1048,7 +1048,7 @@ static void scenario_host_input_paired_freeze(const char *binary)
 
     send_command(&a, 'G');
     wait_byte(instance, a.ready, 'g');
-    uint64_t replayed = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 40, 50, 0, 0);
+    uint64_t replayed = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 40, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'N');
     wait_byte(instance, a.ready, 'n');
@@ -1073,23 +1073,23 @@ static void scenario_host_input_paired_freeze(const char *binary)
 static void scenario_host_input_paired_revoke(const char *binary)
 {
     xsv_instance *instance = start_paired_host_scenario();
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 7, 8, 2, 0, 0);
-    submit_host_input(instance, XSV_X05_KIND_GRANT_DEVICE, 8, 9, 2, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 7, 8, 2, 0, 0);
+    submit_host_input(instance, XSV_HOST_INPUT_KIND_GRANT_DEVICE, 8, 9, 2, 0, 0);
     pump_dispatch(instance);
     struct child a = spawn_child(binary, "host_input_paired_revoke", instance);
     wait_byte(instance, a.ready, 'R');
 
-    uint64_t other = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 8, 20, 38, 0, 0);
+    uint64_t other = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 8, 20, 38, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'O');
     wait_byte(instance, a.ready, 'O');
 
-    uint64_t shift = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 5, 30, 50, 0, 0);
+    uint64_t shift = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 5, 30, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'S');
     wait_byte(instance, a.ready, 'S');
 
-    CHECK(submit_x05_raw(instance, XSV_X05_KIND_REVOKE_DEVICE, 5, 40, 0, 0, 0, 0, NULL) == XSV_OK,
+    CHECK(submit_host_input_raw(instance, XSV_HOST_INPUT_KIND_REVOKE_DEVICE, 5, 40, 0, 0, 0, 0, NULL) == XSV_OK,
           "revoking Shift source failed");
     pump_dispatch(instance);
     send_command(&a, 'V');
@@ -1097,7 +1097,7 @@ static void scenario_host_input_paired_revoke(const char *binary)
 
     finish_press_expect_status(instance, shift, 45, XSV_PRESS_FINISH_PAIRED, XSV_NOT_FOUND);
 
-    uint64_t fresh = submit_tracked_host_input(instance, XSV_X05_KIND_KEY_PRESS, 7, 50, 50, 0, 0);
+    uint64_t fresh = submit_tracked_host_input(instance, XSV_HOST_INPUT_KIND_KEY_PRESS, 7, 50, 50, 0, 0);
     pump_dispatch(instance);
     send_command(&a, 'P');
     wait_byte(instance, a.ready, 'P');

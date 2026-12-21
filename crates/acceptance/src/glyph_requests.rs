@@ -80,7 +80,7 @@ fn glyph_server_framed() -> Server {
 }
 
 /// X04 `render_argb` instance with its profile descriptors and ABI major 2.
-fn glyph_server_x04() -> Server {
+fn render_argb_server() -> Server {
     let descriptors = xserver_core::profile::profile_extensions(xserver_core::PROFILE_RENDER_ARGB)
         .expect("render_argb extension set");
     let mut registry = xserver_core::ExtensionRegistry::new();
@@ -4479,18 +4479,18 @@ pub fn glyphs32__classify_errors_in_order_without_state_change() -> Result<(), S
 /// X04 `render_argb` dispatches only its declared RENDER requests: a
 /// negotiated complete minor 25 request is `BadRequest` and paints nothing,
 /// while the G1–G13 profile still draws it.
-pub fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), String> {
+pub fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> Result<(), String> {
     for order in ORDERS {
-        let mut x04 = glyph_server_x04();
-        let mut rig = Rig::new(&mut x04, order);
-        rig.negotiate(&mut x04, 11);
-        let window = rig.window(&mut x04, 2, 2, 180);
+        let mut render_argb = render_argb_server();
+        let mut rig = Rig::new(&mut render_argb, order);
+        rig.negotiate(&mut render_argb, 11);
+        let window = rig.window(&mut render_argb, 2, 2, 180);
         let dst = rig.client.xid(181);
-        rig.picture(&mut x04, dst, window, render::FORMAT_XRGB24);
+        rig.picture(&mut render_argb, dst, window, render::FORMAT_XRGB24);
         let src = rig.client.xid(182);
-        rig.solid(&mut x04, src, RED);
+        rig.solid(&mut render_argb, src, RED);
         let set = rig.client.xid(183);
-        rig.create_set(&mut x04, set, glyph::FORMAT_A8);
+        rig.create_set(&mut render_argb, set, glyph::FORMAT_A8);
         let dot = Metrics {
             width: 1,
             height: 1,
@@ -4498,7 +4498,7 @@ pub fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), 
         };
         let opaque = glyph::padded_image(1, 1, &[0xFF], 0);
         rig.add(
-            &mut x04,
+            &mut render_argb,
             set,
             &[Upload {
                 id: 1,
@@ -4511,7 +4511,7 @@ pub fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), 
             "{order:?} the X04 glyph upload was refused"
         );
         rig.draw_with(
-            &mut x04,
+            &mut render_argb,
             25,
             set,
             src,
@@ -4536,25 +4536,25 @@ pub fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), 
             error.code,
             error.minor
         );
-        let painted = rig.rgb(&mut x04, window, 0, 0);
+        let painted = rig.rgb(&mut render_argb, window, 0, 0);
         ensure!(
             painted == (0, 0, 0),
             "{order:?} the rejected X04 minor 25 draw painted {painted:?}"
         );
-        rig.recovered(&mut x04)?;
+        rig.recovered(&mut render_argb)?;
 
-        let mut g13 = glyph_server_framed();
-        let mut rig = Rig::new(&mut g13, order);
-        rig.negotiate(&mut g13, 11);
-        let window = rig.window(&mut g13, 2, 2, 184);
+        let mut full_render = glyph_server_framed();
+        let mut rig = Rig::new(&mut full_render, order);
+        rig.negotiate(&mut full_render, 11);
+        let window = rig.window(&mut full_render, 2, 2, 184);
         let dst = rig.client.xid(185);
-        rig.picture(&mut g13, dst, window, render::FORMAT_XRGB24);
+        rig.picture(&mut full_render, dst, window, render::FORMAT_XRGB24);
         let src = rig.client.xid(186);
-        rig.solid(&mut g13, src, RED);
+        rig.solid(&mut full_render, src, RED);
         let set = rig.client.xid(187);
-        rig.create_set(&mut g13, set, glyph::FORMAT_A8);
+        rig.create_set(&mut full_render, set, glyph::FORMAT_A8);
         rig.add(
-            &mut g13,
+            &mut full_render,
             set,
             &[Upload {
                 id: 1,
@@ -4567,7 +4567,7 @@ pub fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), 
             "{order:?} the G1–G13 glyph upload was refused"
         );
         rig.draw_with(
-            &mut g13,
+            &mut full_render,
             25,
             set,
             src,
@@ -4581,7 +4581,7 @@ pub fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), 
                 ids: vec![1],
             }],
         );
-        let painted = rig.rgb(&mut g13, window, 0, 0);
+        let painted = rig.rgb(&mut full_render, window, 0, 0);
         ensure!(
             painted == (255, 0, 0),
             "{order:?} the G1–G13 minor 25 draw painted {painted:?}"

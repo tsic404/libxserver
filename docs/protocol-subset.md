@@ -243,8 +243,8 @@ with a v2 event stream, and the v1 and v2 calls do not mix on one instance:
   1..=65536; every resource quota must be nonzero; `enabled_profiles` must
   close over its dependencies with no reserved bit. `flags` must be 0 or 1;
   flags=0 reads no bytes past the 112-byte prefix. Flags=1 requires a
-  complete 128-byte record, nonzero `enabled_profiles`, `x08_name_len == 10`
-  and `x08_name` pointing to the exact bytes `X-Resource` (no NUL or case
+  complete 128-byte record, nonzero `enabled_profiles`, `xresource_name_len == 10`
+  and `xresource_name` pointing to the exact bytes `X-Resource` (no NUL or case
   folding; the 11th byte is never read). Any rejection returns
   `XSV_V2_INVALID` without an instance.
   When configuration and capability admission pass with `flags=1` but the
@@ -405,11 +405,11 @@ The two press calls reject them with `xsv_status` value `XSV_INVALID`, while
 require a v2 instance with `xi2_modern` selected and return `XSV_INVALID`
 otherwise.
 
-- `xsv_submit_x05_input_v2` accepts the 48-byte `xsv_x05_input_v2` record
+- `xsv_submit_x05_input_v2` accepts the 48-byte `xsv_host_input_v2` record
   (kinds 1–12) and returns `xsv_status`; `press_id` may be null for ordinary
   injection or non-null to track a press from an authorized slave when
   pairing is enabled. `xsv_set_x05_keymap_v2` accepts the 20,984-byte
-  `xsv_x05_keymap_v2` snapshot and returns `xsv_status`. Both reject null
+  `xsv_host_input_keymap_v2` snapshot and returns `xsv_status`. Both reject null
   required pointers before dereferencing and leave state and outputs
   unchanged on failure.
 

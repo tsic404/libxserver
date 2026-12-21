@@ -1823,11 +1823,11 @@ pub fn completion__identifies_the_operation_and_auxiliary_windows() -> Result<()
         negotiate(&mut server, &mut pair);
         let present = pair.present;
         let window = pair.client.xid(0x500);
-        let aux1 = pair.client.xid(0x501);
-        let aux2 = pair.client.xid(0x502);
+        let auxiliary_window = pair.client.xid(0x501);
+        let second_auxiliary_window = pair.client.xid(0x502);
         let pixmap = pair.client.xid(0x503);
         let root = pair.client.root;
-        for id in [window, aux1, aux2] {
+        for id in [window, auxiliary_window, second_auxiliary_window] {
             create_window(
                 &mut pair.client,
                 &mut server,
@@ -1847,21 +1847,33 @@ pub fn completion__identifies_the_operation_and_auxiliary_windows() -> Result<()
         create_pixmap(&mut pair.client, &mut server, pixmap, 4, 4);
         map(&mut pair.client, &mut server, window);
         let ctx = pair.client.xid(0x510);
-        let aux1_ctx = pair.client.xid(0x511);
-        let aux2_ctx = pair.client.xid(0x512);
+        let auxiliary_context = pair.client.xid(0x511);
+        let second_auxiliary_context = pair.client.xid(0x512);
         pair.client.send_and_pump(
             &mut server,
             &select_input(order, present, ctx, window, MASK_COMPLETE | MASK_IDLE),
         );
         pair.client.send_and_pump(
             &mut server,
-            &select_input(order, present, aux1_ctx, aux1, MASK_COMPLETE),
+            &select_input(
+                order,
+                present,
+                auxiliary_context,
+                auxiliary_window,
+                MASK_COMPLETE,
+            ),
         );
         pair.client.send_and_pump(
             &mut server,
-            &select_input(order, present, aux2_ctx, aux2, MASK_COMPLETE),
+            &select_input(
+                order,
+                present,
+                second_auxiliary_context,
+                second_auxiliary_window,
+                MASK_COMPLETE,
+            ),
         );
-        let mentions = [(aux1, 77u32), (aux2, 78)];
+        let mentions = [(auxiliary_window, 77u32), (second_auxiliary_window, 78)];
         pair.client.send_and_pump(
             &mut server,
             &present_pixmap(
@@ -1903,8 +1915,8 @@ pub fn completion__identifies_the_operation_and_auxiliary_windows() -> Result<()
             .collect();
         ensure!(
             completes.contains(&(ctx, window, 55))
-                && completes.contains(&(aux1_ctx, aux1, 77))
-                && completes.contains(&(aux2_ctx, aux2, 78)),
+                && completes.contains(&(auxiliary_context, auxiliary_window, 77))
+                && completes.contains(&(second_auxiliary_context, second_auxiliary_window, 78)),
             "{order:?} auxiliary completions were {completes:?}"
         );
         // An empty intersection still completes without writing pixels.

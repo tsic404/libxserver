@@ -1087,7 +1087,7 @@ impl Server {
                 self.host.seat.pointer_y = y;
                 self.emit_key(keycode, false, state, None);
             }
-            InputRecord::X05Motion { device, x, y, .. } => {
+            InputRecord::HostInputMotion { device, x, y, .. } => {
                 self.host.seat.pointer_x = x;
                 self.host.seat.pointer_y = y;
                 self.recompute_pointer();
@@ -1120,7 +1120,7 @@ impl Server {
                     }
                 }
             }
-            InputRecord::X05ButtonPress {
+            InputRecord::HostInputButtonPress {
                 device,
                 button,
                 x,
@@ -1198,7 +1198,7 @@ impl Server {
                     }
                 }
             }
-            InputRecord::X05KeyPress {
+            InputRecord::HostInputKeyPress {
                 device, keycode, ..
             } => {
                 let window = self.key_target();
@@ -1231,7 +1231,7 @@ impl Server {
                     }
                 }
             }
-            InputRecord::X05KeyRelease {
+            InputRecord::HostInputKeyRelease {
                 device, keycode, ..
             } => {
                 let window = self.key_target();
@@ -1264,10 +1264,10 @@ impl Server {
                     }
                 }
             }
-            InputRecord::X05Scroll { .. }
-            | InputRecord::X05ScrollButton { .. }
-            | InputRecord::X05Touch { .. }
-            | InputRecord::X05SetGroup { .. } => {}
+            InputRecord::HostInputScroll { .. }
+            | InputRecord::HostInputScrollButton { .. }
+            | InputRecord::HostInputTouch { .. }
+            | InputRecord::HostInputSetGroup { .. } => {}
         }
         self.xi2_replaying = previous_xi2_replaying;
         self.replay_ignore &= !bit;

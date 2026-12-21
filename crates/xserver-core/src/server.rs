@@ -711,7 +711,7 @@ pub struct Server {
     /// slow client may queue events for another, and the outer sweep picks
     /// that one up.
     draining_overflow: bool,
-    pub(crate) x05: crate::host_input::X05State,
+    pub(crate) host_input: crate::host_input::HostInputState,
 }
 
 impl Server {
@@ -849,7 +849,7 @@ impl Server {
             max_pixmaps: config.max_pixmaps,
             input_pairing: config.input_pairing,
             pressing: crate::pairing::PressBook::default(),
-            x05: crate::host_input::X05State::default(),
+            host_input: crate::host_input::HostInputState::default(),
             replay_ignore: 0,
             pointer_reported_generation: None,
             keyboard_reported_generation: None,
