@@ -127,7 +127,8 @@ start_compositor() {
     WAYLAND_DISPLAY=parent-wayland WLR_RENDERER=pixman XDG_RUNTIME_DIR="$RUNTIME" \
         "$EXDIR/xsv-compositor" --socket=xsv-example --x11-socket="$X_SOCKET" \
         --cookie="$COOKIE" --trace="$WORK/trace.jsonl" --capture-dir="$WORK/frames" \
-        --width="$WIDTH" --height="$HEIGHT" --native-x=620 --native-y=90 "$@" \
+        --width="$WIDTH" --height="$HEIGHT" --native-x=620 --native-y=90 \
+        --test-input "$@" \
         >"$WORK/compositor.out" 2>"$WORK/compositor.err" &
     compositor_pid=$!
     pids="$pids $compositor_pid"

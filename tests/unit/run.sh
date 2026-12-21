@@ -22,3 +22,6 @@ cc -std=c11 -Wall -Wextra -Werror -Iexample/src \
 cc -std=c11 -Wall -Wextra -Werror -Iexample/src \
     -o target/unit/unit_host_x11 tests/c/unit_host_x11.c
 ./target/unit/unit_host_x11
+cc -std=c11 -Wall -Wextra -Werror -Iexample/src \
+    -o target/unit/unit_host_input example/uat/unit-host-input.c -lm
+./target/unit/unit_host_input

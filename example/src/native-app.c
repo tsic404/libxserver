@@ -49,6 +49,7 @@ struct app {
     bool probe_bad_move;
     bool probe_stale_move;
     bool bad_move_sent;
+    int32_t pending_axis_discrete[2];
 };
 
 static uint64_t now_ms(void) {
@@ -338,11 +339,18 @@ static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t seri
 
 static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
                          uint32_t axis, wl_fixed_t value) {
-    (void)data;
     (void)pointer;
     (void)time;
-    (void)axis;
-    (void)value;
+    struct app *app = data;
+    int32_t discrete =
+        axis < 2 ? app->pending_axis_discrete[axis] : 0;
+    log_event(app,
+              "\"event\":\"native_axis\",\"axis\":%u,"
+              "\"value\":%.17g,\"discrete\":%d",
+              axis, wl_fixed_to_double(value), discrete);
+    if (axis < 2) {
+        app->pending_axis_discrete[axis] = 0;
+    }
 }
 
 static void pointer_frame(void *data, struct wl_pointer *pointer) {
@@ -366,10 +374,11 @@ static void pointer_axis_stop(void *data, struct wl_pointer *pointer, uint32_t t
 
 static void pointer_axis_discrete(void *data, struct wl_pointer *pointer,
                                   uint32_t axis, int32_t discrete) {
-    (void)data;
     (void)pointer;
-    (void)axis;
-    (void)discrete;
+    struct app *app = data;
+    if (axis < 2) {
+        app->pending_axis_discrete[axis] = discrete;
+    }
 }
 
 static const struct wl_pointer_listener pointer_listener = {

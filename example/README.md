@@ -54,6 +54,18 @@ that only links `-lxserver`.
   X seat (`ACTIVATE`), are injected as root-space coordinates, and hand back to
   native surfaces with `DEACTIVATE`. Compositor-global shortcuts are handled
   before any routing and their keys are never injected into X11.
+- With `xi2_modern` (ABI v2 profile bit 6) the host resolves
+  `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2` from the loaded
+  library, installs a two-group keymap (revision 1, group 0 `a/A` with Shift
+  at keycode 50, group 1 `q` at keycode 38) and drives X05 kinds 1–12 from the
+  real wlroots seat: pointer motion/button, keyboard keys, smooth scroll
+  quantized to 32.32 ticks, direct touch begin/update/end, device
+  grant/revoke and host group changes. `--profiles` advertises `xi2_modern`
+  and refuses it when the linked library lacks the X05 symbols
+  (`modern input unsupported`, trace `host_input_capability` `UNSUPPORTED`,
+  non-zero exit)
+  instead of publishing a fake X05-ready host. Without `xi2_modern` the v1
+  path and the other ABI v2 profiles are unchanged.
 - Writes a JSON-lines trace (`--trace`) of surface/stacking/seat/routing
   transitions and, on `SIGUSR1`, captures the rendered output frame to
   `frame-N.ppm` through the compositor's normal render path.
@@ -99,7 +111,8 @@ comma-separated list of `xc-misc`, `shape`, `render`, `xfixes-damage`, `present`
 UAT carriers use it to run the same library with different extension sets.
 
 `--profiles` selects the ABI major 2 host instead of v1.  The example hosts
-`core_modern`, `xwm_icccm_ewmh`, `render_argb`, `randr_logical` and `shm_fd`
+`core_modern`, `xwm_icccm_ewmh`, `render_argb`, `xi2_modern`, `randr_logical`
+and `shm_fd`
 (for example `--profiles=core_modern,xwm_icccm_ewmh` or
 `--profiles=core_modern,render_argb`; the GPU profiles are refused because this
 host has no device for them).  `--max-pending-events` and `--max-windows` set
@@ -125,9 +138,31 @@ untouched; removing A moves a fullscreen window to B, removing B enters the
 no-active state (root and mapping preserved, frames dropped, input `BUSY`) and
 restoring A puts the same window back fullscreen on A.
 
+With `xi2_modern`, `--control-fifo PATH` adds host-side X05 operator commands
+for the UAT carrier: `input-status` prints the keymap revision and current
+grants (with an optional tag), `input-reload-keymap` installs revision N+1
+with the same two groups and resets the group state, `input-set-group <n> [latch]` submits a lock or latch
+`SET_GROUP`, `input-grant` grants any missing slave roles, `input-revoke <role>`
+`[grant-id]` and `input-regrant <role> [ordinal]` retire and re-grant a role
+(or one source of a role) with a strictly larger device ID, and
+`lock`/`unlock`/`seat-switch` retire the active seat and its
+slaves, then re-grant fresh IDs on unlock or the next seat activation.  Each
+command traces a `host_control` record with its status.  This example host has
+no real lock screen or seat manager: `lock`, `unlock` and `seat-switch` model
+the same seat barrier the library applies to host deactivate/activate, so the
+UAT can prove that held and late input from a retired generation is not
+replayed.
+
 `--x11-above-native` is a UAT stacking policy: an X top-level mapping raises
 the X tree above native toplevels, so a native window can sit behind an X
 client (used by the X04 transparency carriers).
+
+`--test-input` exposes the UAT virtual input protocols (`xsv-virtual-pointer`,
+`xsv-virtual-keyboard`, `xsv-virtual-touch`); without it the host never
+publishes those Wayland globals, and the X05 virtual touch slave is not
+created.  `HOST_PROFILE_MASK` includes ABI v2 profile bit 6 (`xi2_modern`),
+and `--profiles` help text and rejection messages list it alongside the other
+supported profiles.
 
 Then connect clients: native Wayland clients to `WAYLAND_DISPLAY=xsv-example`,
 X11 clients to the X socket with the `MIT-MAGIC-COOKIE-1` cookie above (this
@@ -148,6 +183,7 @@ protocol).
 | `uat/clients/shape-inspect.c` | second X11 connection for the xeyes UAT: reads the Bounding region of a shaped window |
 | `uat/clients/present-probe.c` | real Xlib/XFIXES/DAMAGE/Present client, built on demand: presents pixmap damage, reuses the pixmap and issues NotifyMSC |
 | `uat/clients/logical-display-client.c` | real Xlib/Xrandr/Xinerama client for `SCN-X06`, built on demand: one connection and one window, paired RANDR/Xinerama queries, window moves, primary-output requests, fullscreen and input-driven repaints |
+| `uat/clients/host-input-client.c` | real Xlib/XInput2 2.3 client for `SCN-X05`, built on demand: opens windows A and B, selects one or two granted X05 pointer slaves plus keyboard/touch, logs XI2 events, XKB state, keyboard mapping and core key symbols, and accepts `select`/`select2`/`devices`/`query-keys`/`query-state`/`quit` commands |
 
 `x11-app --shape-demo` is a separate mode used by the headless G6 UAT carrier
 (`tests/acceptance/shape-demo/run.sh`): two overlapping windows select motion, and
@@ -180,6 +216,7 @@ drives real clients and asserts the observable evidence:
 | `logical-display.sh` | X06 `SCN-X06` U: `randr_logical` host with logical outputs A/B over the nested surface; a real X11 client queries both extensions, moves across outputs, gets a rejected then accepted primary change, and the host restores A; fullscreen on A migrates to B when A is removed, degrades to no-active when B is removed without dropping the connection or mapping, then re-fullscreens the same window when A is restored |
 | `logical-display-delayed.sh` | X06 delayed presentation: with `--present-delay-ms`, a frame still held for A when A is removed is returned once as `DROPPED`/`mapping_changed` and never attached or settled as `PRESENTED`; B's fresh frame is held and then attached at its own size |
 | `logical-display-isolation.sh` | X06 profile isolation: with `core_modern,xwm_icccm_ewmh` but no `randr_logical`, a fullscreen request follows the ordinary window-policy path without hiding the host frame/close chrome, moving the window, or emitting any X06 policy/placement trace |
+| `host-input.sh` | X05 `SCN-X05` U: `core_modern,xi2_modern` ABI v2 host over the nested wlroots seat; smooth scroll on both axes and reverse with exact 32.32 deltas and emulated button pair, direct touch A→B not leaking to B, host group switch and latch with the same key producing `a` then `q`, keymap revision replacement including rejected unrepresentable layouts, two interleaved pointer sources with per-source revoke/regrant, pointer/keyboard/touch revoke with late-input drop, lock/unlock and seat-switch barriers with fresh grant IDs, and clean instance teardown |
 
 The batch-map carrier checks its host trace and client log with
 `uat/check-batch-map.py`; its evidence stays under
@@ -201,6 +238,17 @@ settlement and fresh-frame delivery with `uat/check-logical-delayed.py`
 (`example/build/logical-display-delayed/`); the isolation carrier checks the
 non-X06 trace and unchanged chrome pixels with `uat/check-logical-isolation.py`
 (`example/build/logical-display-isolation/`).
+The X05 carrier checks the host ABI trace, client log, driver log and wire log
+with `uat/check-host-input.py`; its evidence stays under
+`example/build/host-input/`.
+Because the server reports `XInputExtension` `first_event=0` (C-174), libXi
+installs its XI1 wire converter over core event types on any connection that
+negotiates XI2; `host-input-client.c` therefore observes XI2 on one connection
+and core key events on a second connection that never queries
+XInputExtension.  The library's core `KeyPress` state currently carries only
+button/modifier bits (no XKB group bits), so the client takes the
+pre-consumption effective group from the matching XI2 key event (same server
+time and keycode) before resolving the core symbol.
 
 The G9/G11/G12 carriers route the unmodified Xlib clients through
 `uat/xwire.py`, which records both directions of every connection.  The wire
@@ -221,6 +269,7 @@ example/uat/window-request-retry-backfill.sh
 example/uat/logical-display.sh
 example/uat/logical-display-delayed.sh
 example/uat/logical-display-isolation.sh
+example/uat/host-input.sh
 ```
 
 
