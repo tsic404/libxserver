@@ -250,6 +250,57 @@ fn read_reply(stream: &mut UnixStream, order: ByteOrder) -> Result<Vec<u8>, Stri
     }
 }
 
+fn read_exact_pumping(
+    instance: *mut XsvInstance,
+    stream: &mut UnixStream,
+    buffer: &mut [u8],
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => return Err("unexpected eof".to_string()),
+            Ok(count) => filled += count,
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock || error.kind() == ErrorKind::TimedOut =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err("timed out waiting for reply".to_string());
+                }
+                pump(instance);
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn read_reply_pumping(
+    instance: *mut XsvInstance,
+    stream: &mut UnixStream,
+    order: ByteOrder,
+) -> Result<Vec<u8>, String> {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .map_err(|error| error.to_string())?;
+    let mut head = [0u8; 8];
+    read_exact_pumping(instance, stream, &mut head)?;
+    let kind = head[0];
+    let body = if kind == 1 {
+        let units = order.u32([head[4], head[5], head[6], head[7]]) as usize;
+        24 + units * 4
+    } else {
+        24
+    };
+    let mut packet = head.to_vec();
+    if body > 0 {
+        let mut rest = vec![0u8; body];
+        read_exact_pumping(instance, stream, &mut rest)?;
+        packet.extend_from_slice(&rest);
+    }
+    Ok(packet)
+}
+
 fn read_event(stream: &mut UnixStream, order: ByteOrder) -> Result<Vec<u8>, String> {
     loop {
         let packet = read_packet(stream, order)?;
@@ -270,6 +321,15 @@ fn wire_request(order: ByteOrder, opcode: u8, data: u8, body: &[u8]) -> Vec<u8> 
 
 fn send(stream: &mut UnixStream, bytes: &[u8]) {
     stream.write_all(bytes).expect("write request");
+}
+
+/// Large requests can exceed the socket buffer, so they are written in
+/// bounded chunks while the server is dispatched between chunks.
+fn send_dispatch(instance: *mut XsvInstance, stream: &mut UnixStream, bytes: &[u8]) {
+    for chunk in bytes.chunks(16 * 1024) {
+        stream.write_all(chunk).expect("write request");
+        pump(instance);
+    }
 }
 
 fn u32_bytes(order: ByteOrder, value: u32) -> [u8; 4] {
@@ -579,6 +639,10 @@ fn config_bounds__reject_negative_cases_without_instance() {
     cases.push((
         "reserved profile bit",
         Box::new(|c| c.enabled_profiles = 1 << 31),
+    ));
+    cases.push((
+        "reserved profile bit 9",
+        Box::new(|c| c.enabled_profiles = 1 << 9),
     ));
     cases.push((
         "xwm without core_modern",
@@ -6036,5 +6100,341 @@ fn xresource_resources__count_sysv_attach_and_shared_pixmap() {
         drop(observer);
         teardown(instance);
         drop(shmid);
+    }
+}
+
+fn extension_names_from_reply(reply: &[u8]) -> Vec<String> {
+    assert_eq!(reply[0], 1, "ListExtensions reply");
+    let count = reply[1] as usize;
+    let mut offset = 32;
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = reply[offset] as usize;
+        names.push(
+            String::from_utf8(reply[offset + 1..offset + 1 + length].to_vec())
+                .expect("extension name is UTF-8"),
+        );
+        offset += 1 + length;
+    }
+    names
+}
+
+fn query_extension_reply(
+    instance: *mut XsvInstance,
+    stream: &mut UnixStream,
+    order: ByteOrder,
+    name: &[u8],
+) -> Vec<u8> {
+    send(stream, &query_extension_request(order, name));
+    pump(instance);
+    let reply = read_reply(stream, order).expect("QueryExtension reply");
+    assert_eq!(reply[0], 1, "QueryExtension did not reply");
+    reply
+}
+
+fn wire_big_request(order: ByteOrder, opcode: u8, data: u8, body: &[u8]) -> Vec<u8> {
+    let mut padded = body.to_vec();
+    while !padded.len().is_multiple_of(4) {
+        padded.push(0);
+    }
+    let total_units = 2 + padded.len() / 4;
+    let mut bytes = vec![opcode, data];
+    bytes.extend_from_slice(&u16_bytes(order, 0));
+    bytes.extend_from_slice(&u32_bytes(order, total_units as u32));
+    bytes.extend_from_slice(&padded);
+    bytes
+}
+
+fn big_change_property_request(
+    order: ByteOrder,
+    mode: u8,
+    window: u32,
+    property: u32,
+    type_atom: u32,
+    format: u8,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, window));
+    body.extend_from_slice(&u32_bytes(order, property));
+    body.extend_from_slice(&u32_bytes(order, type_atom));
+    body.push(format);
+    body.extend_from_slice(&[0, 0, 0]);
+    let count = data.len() / (usize::from(format) / 8);
+    body.extend_from_slice(&u32_bytes(order, count as u32));
+    body.extend_from_slice(data);
+    wire_big_request(order, 18, mode, &body)
+}
+
+fn full_get_property_request(order: ByteOrder, window: u32, property: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, window));
+    body.extend_from_slice(&u32_bytes(order, property));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    body.extend_from_slice(&u32_bytes(order, 65_536));
+    wire_request(order, 20, 0, &body)
+}
+
+fn ge_version_request(
+    order: ByteOrder,
+    major: u8,
+    major_version: u16,
+    minor_version: u16,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&u16_bytes(order, major_version));
+    body.extend_from_slice(&u16_bytes(order, minor_version));
+    wire_request(order, major, 0, &body)
+}
+
+#[test]
+fn desktop_bridge_profile__advertises_only_its_wire_dependencies() {
+    let cookie = COOKIE;
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let mut config = base_config(cookie);
+        config.enabled_profiles = (1 << 0) | (1 << 3);
+        config.max_output_bytes = 1 << 20;
+        let instance = create(&config);
+        let (mut stream, _base) =
+            open_app(instance, ROLE_APPLICATION, order, cookie, false).expect("bridge setup");
+
+        send(&mut stream, &wire_request(order, 99, 0, &[]));
+        pump(instance);
+        let reply = read_reply(&mut stream, order).expect("ListExtensions reply");
+        let names = extension_names_from_reply(&reply);
+        assert_eq!(
+            names,
+            [
+                "BIG-REQUESTS",
+                "DAMAGE",
+                "Generic Event Extension",
+                "Present",
+                "XFIXES"
+            ],
+            "{order:?} bridge profile advertised {names:?}"
+        );
+
+        let mut majors = Vec::new();
+        for (name, expects_ordinary_ranges) in [
+            (b"BIG-REQUESTS".as_slice(), false),
+            (b"DAMAGE", true),
+            (b"Generic Event Extension", false),
+            (b"Present", false),
+            (b"XFIXES", true),
+        ] {
+            let reply = query_extension_reply(instance, &mut stream, order, name);
+            assert_eq!(reply[8], 1, "{order:?} {name:?} not present");
+            let major = reply[9];
+            assert!(major >= 128, "{order:?} {name:?} major {major}");
+            majors.push(major);
+            if expects_ordinary_ranges {
+                assert!(
+                    reply[10] >= 64,
+                    "{order:?} {name:?} event base {}",
+                    reply[10]
+                );
+                assert!(
+                    reply[11] >= 128,
+                    "{order:?} {name:?} error base {}",
+                    reply[11]
+                );
+            } else {
+                assert_eq!(reply[10], 0, "{order:?} {name:?} declared an event base");
+                assert_eq!(reply[11], 0, "{order:?} {name:?} declared an error base");
+            }
+        }
+        majors.sort_unstable();
+        majors.dedup();
+        assert_eq!(majors.len(), 5, "{order:?} extension opcodes collided");
+
+        for absent in [
+            b"RENDER".as_slice(),
+            b"XInputExtension",
+            b"RANDR",
+            b"SYNC",
+            b"DRI3",
+        ] {
+            let reply = query_extension_reply(instance, &mut stream, order, absent);
+            assert_eq!(
+                reply[8],
+                0,
+                "{order:?} {} was advertised by the bridge profile",
+                String::from_utf8_lossy(absent)
+            );
+        }
+
+        for (name, expected, fix_pair) in [
+            (b"XFIXES".as_slice(), (2u32, 0u32), true),
+            (b"DAMAGE", (1u32, 1u32), true),
+            (b"Present", (1u32, 0u32), true),
+            (b"Generic Event Extension", (1u32, 0u32), false),
+        ] {
+            let major = query_extension_reply(instance, &mut stream, order, name)[9];
+            let request = if fix_pair {
+                extension_version_request(order, major, expected.0, expected.1)
+            } else {
+                ge_version_request(order, major, expected.0 as u16, expected.1 as u16)
+            };
+            send(&mut stream, &request);
+            pump(instance);
+            let reply = read_reply(&mut stream, order).expect("version reply");
+            assert_eq!(reply[0], 1, "{order:?} {name:?} version query failed");
+            let observed = if fix_pair {
+                (
+                    order.u32([reply[8], reply[9], reply[10], reply[11]]),
+                    order.u32([reply[12], reply[13], reply[14], reply[15]]),
+                )
+            } else {
+                (
+                    u32::from(order.u16([reply[8], reply[9]])),
+                    u32::from(order.u16([reply[10], reply[11]])),
+                )
+            };
+            assert_eq!(
+                observed, expected,
+                "{order:?} {name:?} negotiated {observed:?}"
+            );
+        }
+
+        let big_major = query_extension_reply(instance, &mut stream, order, b"BIG-REQUESTS")[9];
+        send(&mut stream, &wire_request(order, big_major, 0, &[]));
+        pump(instance);
+        let reply = read_reply(&mut stream, order).expect("BIG-REQUESTS Enable reply");
+        assert_eq!(reply[0], 1, "BIG-REQUESTS Enable failed");
+        assert_eq!(
+            order.u32([reply[8], reply[9], reply[10], reply[11]]),
+            1_048_576
+        );
+        teardown(instance);
+    }
+
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let instance = create(&base_config(cookie));
+        let (mut stream, _base) =
+            open_app(instance, ROLE_APPLICATION, order, cookie, false).expect("core-only setup");
+        send(&mut stream, &wire_request(order, 99, 0, &[]));
+        pump(instance);
+        let reply = read_reply(&mut stream, order).expect("ListExtensions reply");
+        assert!(
+            extension_names_from_reply(&reply).is_empty(),
+            "{order:?} core-only instance advertised extensions"
+        );
+        for name in [
+            b"BIG-REQUESTS".as_slice(),
+            b"DAMAGE",
+            b"Generic Event Extension",
+            b"Present",
+            b"XFIXES",
+        ] {
+            let reply = query_extension_reply(instance, &mut stream, order, name);
+            assert_eq!(
+                reply[8],
+                0,
+                "{order:?} {} present without a profile",
+                String::from_utf8_lossy(name)
+            );
+        }
+        send(
+            &mut stream,
+            &get_geometry_request(order, xserver_core::setup::ROOT_WINDOW),
+        );
+        pump(instance);
+        let reply = read_reply(&mut stream, order).expect("GetGeometry reply");
+        let _ = geometry(order, &reply);
+        teardown(instance);
+    }
+}
+
+#[test]
+fn desktop_bridge_profile__carries_a_262144_byte_property_through_big_requests() {
+    let cookie = COOKIE;
+    let payload: Vec<u8> = (0..262_144)
+        .map(|index| ((index * 31 + 7) & 0xFF) as u8)
+        .collect();
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let mut config = base_config(cookie);
+        config.enabled_profiles = (1 << 0) | (1 << 3);
+        config.max_output_bytes = 1 << 20;
+        let instance = create(&config);
+        let (mut stream, base) =
+            open_app(instance, ROLE_APPLICATION, order, cookie, false).expect("bridge setup");
+        let window = base | 1;
+        send(
+            &mut stream,
+            &create_window_request(
+                order,
+                window,
+                xserver_core::setup::ROOT_WINDOW,
+                0,
+                0,
+                16,
+                16,
+                0,
+            ),
+        );
+        pump(instance);
+        let property = intern(instance, &mut stream, order, b"XSEL_DATA");
+        let type_atom = intern(instance, &mut stream, order, b"UTF8_STRING");
+        let big_major = query_extension_reply(instance, &mut stream, order, b"BIG-REQUESTS")[9];
+        send(&mut stream, &wire_request(order, big_major, 0, &[]));
+        pump(instance);
+        let reply = read_reply(&mut stream, order).expect("BIG-REQUESTS Enable reply");
+        assert_eq!(reply[0], 1, "BIG-REQUESTS Enable failed");
+
+        send_dispatch(
+            instance,
+            &mut stream,
+            &big_change_property_request(order, 0, window, property, type_atom, 8, &payload),
+        );
+        send(
+            &mut stream,
+            &full_get_property_request(order, window, property),
+        );
+        pump(instance);
+        let reply = read_reply_pumping(instance, &mut stream, order).expect("GetProperty reply");
+        assert_eq!(
+            reply[0], 1,
+            "{order:?} ChangeProperty before GetProperty failed: {reply:?}"
+        );
+        assert_eq!(reply[1], 8);
+        assert_eq!(
+            order.u32([reply[8], reply[9], reply[10], reply[11]]),
+            type_atom
+        );
+        assert_eq!(
+            order.u32([reply[12], reply[13], reply[14], reply[15]]),
+            0,
+            "bytes_after"
+        );
+        assert_eq!(
+            order.u32([reply[16], reply[17], reply[18], reply[19]]),
+            262_144,
+            "value_len"
+        );
+        assert_eq!(reply.len(), 32 + payload.len());
+        assert_eq!(
+            order.u32([reply[4], reply[5], reply[6], reply[7]]) as usize,
+            payload.len() / 4
+        );
+        assert_eq!(&reply[32..], payload.as_slice());
+
+        send(
+            &mut stream,
+            &delete_property_request(order, window, property),
+        );
+        pump(instance);
+        send(
+            &mut stream,
+            &full_get_property_request(order, window, property),
+        );
+        pump(instance);
+        let reply =
+            read_reply_pumping(instance, &mut stream, order).expect("GetProperty after delete");
+        assert_eq!(reply[0], 1, "{order:?} DeleteProperty failed: {reply:?}");
+        assert_eq!(reply[1], 0, "deleted property kept a format");
+        assert_eq!(reply.len(), 32, "deleted property kept a payload");
+        assert_eq!(order.u32([reply[16], reply[17], reply[18], reply[19]]), 0);
+        teardown(instance);
     }
 }
