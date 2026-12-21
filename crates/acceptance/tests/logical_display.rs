@@ -31,8 +31,8 @@ fn hotplug__degrades_and_recovers_with_fresh_xids() {
 }
 
 #[test]
-fn undelivered_tag3__stays_stale_and_is_preserved_fifo() {
-    acceptance::logical_display::undelivered_tag3_is_stale_and_preserved();
+fn undelivered_config_request__stays_stale_and_is_preserved_fifo() {
+    acceptance::logical_display::undelivered_config_request_is_stale_and_preserved();
 }
 
 #[test]
@@ -62,13 +62,13 @@ fn root_resize__allocation_failure_returns_limit_without_side_effects() {
 }
 
 #[test]
-fn tag4_slot__is_reserved_before_wire_cleanup() {
-    acceptance::logical_display::tag4_slot__is_reserved_before_wire_cleanup();
+fn topology_changed_slot__is_reserved_before_wire_cleanup() {
+    acceptance::logical_display::topology_changed_slot__is_reserved_before_wire_cleanup();
 }
 
 #[test]
-fn tag3_sequence__keeps_full_counter_across_wire_wrap() {
-    acceptance::logical_display::tag3_sequence__keeps_full_counter_across_wire_wrap();
+fn config_request_sequence__keeps_full_counter_across_wire_wrap() {
+    acceptance::logical_display::config_request_sequence__keeps_full_counter_across_wire_wrap();
 }
 
 #[test]

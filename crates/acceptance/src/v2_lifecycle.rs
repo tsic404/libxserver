@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use xserver::{
     xsv_adopt_client_v2, xsv_buffer_done_v2, xsv_create_v2, xsv_destroy, xsv_dispatch,
-    xsv_next_event_v2, xsv_poll_fd, xsv_resolve_window_v2, xsv_stop, XsvConfigV2, XsvEventV2,
+    xsv_next_event_v2, xsv_poll_fd, xsv_resolve_window_v2, xsv_stop, XsvCreateConfigV2, XsvEventV2,
     XsvInstance, XsvWindowResultV2,
 };
 use xserver_core::{PROFILE_CORE_MODERN, PROFILE_XWM_ICCCM_EWMH};
@@ -56,8 +56,8 @@ struct World {
 
 impl World {
     fn create(profiles: u64, max_pending_events: u32, max_windows: u32) -> World {
-        let mut config: XsvConfigV2 = unsafe { std::mem::zeroed() };
-        config.size = size_of::<XsvConfigV2>() as u32;
+        let mut config: XsvCreateConfigV2 = unsafe { std::mem::zeroed() };
+        config.size = size_of::<XsvCreateConfigV2>() as u32;
         config.abi_version = 2;
         config.root_width = 320;
         config.root_height = 240;

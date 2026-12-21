@@ -69,7 +69,7 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
     if profiles & PROFILE_RENDER_ARGB != 0 {
         for descriptor in [
             crate::registry::shape_extension(),
-            crate::registry::render_extension_x04(),
+            crate::registry::render_extension_argb(),
             crate::registry::xfixes_extension(),
             crate::registry::damage_extension(),
         ] {
@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn present_software__keeps_g10_union_without_shape_or_render() {
+    fn present_software__keeps_present_union_without_shape_or_render() {
         let extensions = profile_extensions(PROFILE_PRESENT_SOFTWARE)
             .expect("present_software descriptors must all be complete");
         let mut names: Vec<&str> = extensions
@@ -482,10 +482,10 @@ mod tests {
     }
 
     #[test]
-    fn render_argb_extensions__stay_complete_and_exclude_g13_only_requests() {
-        let g13 = crate::registry::render_extension();
-        assert!(g13.request_minors.contains(&25));
-        assert!(g13.is_complete());
+    fn render_argb_extensions__stay_complete_and_exclude_full_render_only_requests() {
+        let full_render = crate::registry::render_extension();
+        assert!(full_render.request_minors.contains(&25));
+        assert!(full_render.is_complete());
 
         let extensions = profile_extensions(PROFILE_RENDER_ARGB)
             .expect("render_argb descriptors must all be complete");

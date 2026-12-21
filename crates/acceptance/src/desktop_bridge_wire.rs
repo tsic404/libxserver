@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use xserver::{
-    xsv_adopt_client_v2, xsv_create_v2, xsv_destroy, xsv_dispatch, xsv_stop, XsvConfigV2,
+    xsv_adopt_client_v2, xsv_create_v2, xsv_destroy, xsv_dispatch, xsv_stop, XsvCreateConfigV2,
     XsvInstance,
 };
 use xserver_core::{PROFILE_CORE_MODERN, PROFILE_PRESENT_SOFTWARE};
@@ -32,9 +32,9 @@ const BIG_REQUESTS_MAX_UNITS: u32 = 1_048_576;
 const CONVERT_SELECTION: u8 = 24;
 const CHANGE_PROPERTY: u8 = 18;
 
-fn config(profiles: u64, root: u16, max_bytes: u32, max_output_bytes: u32) -> XsvConfigV2 {
-    let mut config: XsvConfigV2 = unsafe { std::mem::zeroed() };
-    config.size = std::mem::size_of::<XsvConfigV2>() as u32;
+fn config(profiles: u64, root: u16, max_bytes: u32, max_output_bytes: u32) -> XsvCreateConfigV2 {
+    let mut config: XsvCreateConfigV2 = unsafe { std::mem::zeroed() };
+    config.size = std::mem::size_of::<XsvCreateConfigV2>() as u32;
     config.abi_version = 2;
     config.root_width = u32::from(root);
     config.root_height = u32::from(root);

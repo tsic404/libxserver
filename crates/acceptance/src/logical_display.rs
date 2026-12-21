@@ -13,7 +13,7 @@ use xserver::{
     set_test_monotonic_clock_ns, set_test_root_backing_allocation_failure,
     test_poll_timer_delay_ns, xsv_adopt_client, xsv_adopt_client_v2, xsv_create, xsv_create_v2,
     xsv_destroy, xsv_dispatch, xsv_inject_input, xsv_next_event_v2, xsv_poll_fd,
-    xsv_resolve_display_config_v2, xsv_stop, xsv_submit_topology_v2, XsvConfig, XsvConfigV2,
+    xsv_resolve_display_config_v2, xsv_stop, xsv_submit_topology_v2, XsvConfig, XsvCreateConfigV2,
     XsvDisplayConfigV2, XsvEventV2, XsvInput, XsvInstance, XsvOutputV2, XsvTopologyV2,
 };
 use xserver_core::{ENABLED_RANDR, PROFILE_RANDR_LOGICAL};
@@ -23,7 +23,6 @@ use crate::randr_wire as randr;
 use crate::wirebytes::{Order, Raw};
 
 const COOKIE: &[u8] = b"logical-display-cookie";
-const PROFILE_X06: u64 = PROFILE_RANDR_LOGICAL;
 
 /// `H = offsetof(xsv_event_v2, payload)` and the fixed record sizes.
 const HEAD: usize = offset_of!(XsvEventV2, payload);
@@ -224,8 +223,8 @@ impl Device {
         max_bytes: u32,
         max_output_bytes: u32,
     ) -> Self {
-        let mut config: XsvConfigV2 = unsafe { std::mem::zeroed() };
-        config.size = size_of::<XsvConfigV2>() as u32;
+        let mut config: XsvCreateConfigV2 = unsafe { std::mem::zeroed() };
+        config.size = size_of::<XsvCreateConfigV2>() as u32;
         config.abi_version = 2;
         config.root_width = root.0;
         config.root_height = root.1;
@@ -896,7 +895,7 @@ fn out(
 
 /// The generation 2 fixture from TC-X06: output 40 primary at (-1920, 0) and
 /// output 41 active non-primary at (0, -360) with scale 2/1.
-fn gen2_outputs() -> Vec<OutRec> {
+fn initial_outputs() -> Vec<OutRec> {
     vec![
         out(
             40,
@@ -927,12 +926,12 @@ fn gen2_outputs() -> Vec<OutRec> {
     ]
 }
 
-const GEN2_ROOT: [u32; 4] = [3200, 1440, 0, 0];
+const INITIAL_ROOT: [u32; 4] = [3200, 1440, 0, 0];
 
-fn gen2(profiles: u64) -> Device {
+fn initial_device(profiles: u64) -> Device {
     let device = Device::create(profiles, (1920, 1080, 0, 0), 16);
     assert_eq!(
-        device.submit(1, 2, GEN2_ROOT, &gen2_outputs()),
+        device.submit(1, 2, INITIAL_ROOT, &initial_outputs()),
         V2_OK,
         "generation 2 submission"
     );
@@ -965,38 +964,44 @@ fn drain_lifecycle(device: &Device) {
 /// Initial snapshot, host submission validation and tag 4 capacity
 /// (C-X06-ABI, C-X06-OUTPUT).
 pub fn initial_snapshot_and_submission() {
-    let device = Device::create(PROFILE_X06, (1920, 1080, 0, 0), 8);
+    let device = Device::create(PROFILE_RANDR_LOGICAL, (1920, 1080, 0, 0), 8);
     // Creation produces no TOPOLOGY_CHANGED event.
     device.assert_no_event();
 
     // Wrong expected generation is stale.
-    assert_eq!(device.submit(9, 2, GEN2_ROOT, &gen2_outputs()), V2_STALE);
+    assert_eq!(
+        device.submit(9, 2, INITIAL_ROOT, &initial_outputs()),
+        V2_STALE
+    );
     // Invalid output flags (PRIMARY without ACTIVE), unknown flag bits,
     // unsorted IDs and the wrong logical width are invalid and keep gen 1.
-    let mut invalid = gen2_outputs();
+    let mut invalid = initial_outputs();
     invalid[1].flags = 0x4;
-    assert_eq!(device.submit(1, 2, GEN2_ROOT, &invalid), V2_INVALID);
-    let mut invalid = gen2_outputs();
+    assert_eq!(device.submit(1, 2, INITIAL_ROOT, &invalid), V2_INVALID);
+    let mut invalid = initial_outputs();
     invalid[1].flags = 0x8;
-    assert_eq!(device.submit(1, 2, GEN2_ROOT, &invalid), V2_INVALID);
-    let mut invalid = gen2_outputs();
+    assert_eq!(device.submit(1, 2, INITIAL_ROOT, &invalid), V2_INVALID);
+    let mut invalid = initial_outputs();
     invalid.reverse();
-    assert_eq!(device.submit(1, 2, GEN2_ROOT, &invalid), V2_INVALID);
-    let mut invalid = gen2_outputs();
+    assert_eq!(device.submit(1, 2, INITIAL_ROOT, &invalid), V2_INVALID);
+    let mut invalid = initial_outputs();
     invalid[1].width = 1440;
-    assert_eq!(device.submit(1, 2, GEN2_ROOT, &invalid), V2_INVALID);
+    assert_eq!(device.submit(1, 2, INITIAL_ROOT, &invalid), V2_INVALID);
     // Non-zero reserved field in the topology record is invalid.
-    let converted: Vec<XsvOutputV2> = gen2_outputs().iter().map(output_to_abi).collect();
+    let converted: Vec<XsvOutputV2> = initial_outputs().iter().map(output_to_abi).collect();
     assert_eq!(
-        device.submit_raw(1, 2, GEN2_ROOT, &converted, 1, false),
+        device.submit_raw(1, 2, INITIAL_ROOT, &converted, 1, false),
         V2_INVALID
     );
     device.assert_no_event();
 
     // A longer input record size is accepted; the exact fixed prefix drives
     // the layout.
-    let valid: Vec<XsvOutputV2> = gen2_outputs().iter().map(output_to_abi).collect();
-    assert_eq!(device.submit_raw(1, 2, GEN2_ROOT, &valid, 0, false), V2_OK);
+    let valid: Vec<XsvOutputV2> = initial_outputs().iter().map(output_to_abi).collect();
+    assert_eq!(
+        device.submit_raw(1, 2, INITIAL_ROOT, &valid, 0, false),
+        V2_OK
+    );
     // Short capacity is LIMIT and leaves tag 4 queued.
     let (code, event) = device.next(HEAD + TOPOLOGY_BYTES - 1);
     assert_eq!(code, V2_LIMIT);
@@ -1012,13 +1017,13 @@ pub fn initial_snapshot_and_submission() {
     assert_eq!(event.status, 0);
     assert_eq!(event.fd_count, 0);
     assert_eq!(event.topology_generation, Some(2));
-    assert_eq!(event.root, Some(GEN2_ROOT));
-    assert_eq!(event.outputs, gen2_outputs());
+    assert_eq!(event.root, Some(INITIAL_ROOT));
+    assert_eq!(event.outputs, initial_outputs());
 
     // Not enabled profile or v1 instance refuses the call without reading.
     let core_only = Device::create(0, (1024, 768, 0, 0), 8);
     assert_eq!(
-        core_only.submit(1, 2, GEN2_ROOT, &gen2_outputs()),
+        core_only.submit(1, 2, INITIAL_ROOT, &initial_outputs()),
         V2_INVALID
     );
 
@@ -1048,15 +1053,15 @@ pub fn initial_snapshot_and_submission() {
         0,
         "v1 create"
     );
-    let converted: Vec<XsvOutputV2> = gen2_outputs().iter().map(output_to_abi).collect();
+    let converted: Vec<XsvOutputV2> = initial_outputs().iter().map(output_to_abi).collect();
     let topology = XsvTopologyV2 {
         size: TOPOLOGY_BYTES as u32,
         abi_version: 2,
         output_count: converted.len() as u32,
         reserved: 0,
         topology_generation: 2,
-        root_width: GEN2_ROOT[0],
-        root_height: GEN2_ROOT[1],
+        root_width: INITIAL_ROOT[0],
+        root_height: INITIAL_ROOT[1],
         root_width_mm: 0,
         root_height_mm: 0,
         outputs: converted.as_ptr(),
@@ -1198,7 +1203,7 @@ fn mode_names(res: &randr::Resources) -> Vec<String> {
 /// Same-generation RANDR and Xinerama projections (C-X06-QUERY).
 pub fn same_generation_projections() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut client = device.adopt(order);
         let (randr_major, event_base, _) = client.query_major(&device, b"RANDR").expect("RANDR");
         let (xin_major, _, _) = client.query_major(&device, b"XINERAMA").expect("XINERAMA");
@@ -1217,10 +1222,10 @@ pub fn same_generation_projections() {
         assert_ne!(res.timestamp, 0);
         assert_eq!(res.timestamp, res.config_timestamp);
         let stamp = res.timestamp;
-        let crtc40 = res.crtcs[0];
-        let crtc41 = res.crtcs[1];
-        let out40 = res.outputs[0];
-        let out41 = res.outputs[1];
+        let primary_crtc = res.crtcs[0];
+        let secondary_crtc = res.crtcs[1];
+        let primary_output = res.outputs[0];
+        let secondary_output = res.outputs[1];
         let mode1920 = res.modes[0].id;
         let mode2560 = res.modes[1].id;
         for mode in &res.modes {
@@ -1240,33 +1245,33 @@ pub fn same_generation_projections() {
         // Output names and links.
         let reply = client.reply(
             &device,
-            &randr::get_output_info(order, randr_major, out40, stamp),
+            &randr::get_output_info(order, randr_major, primary_output, stamp),
         );
         let info = randr::output_info(order, &reply);
         assert_eq!(info.status, 0);
         assert_eq!(info.timestamp, stamp);
-        assert_eq!(info.crtc, crtc40);
+        assert_eq!(info.crtc, primary_crtc);
         assert_eq!(info.mm_width, 0);
         assert_eq!(info.mm_height, 0);
         assert_eq!(info.connection, 0);
         assert_eq!(info.subpixel_order, 0);
         assert_eq!(info.num_preferred, 1);
-        assert_eq!(info.crtcs, vec![crtc40]);
+        assert_eq!(info.crtcs, vec![primary_crtc]);
         assert_eq!(info.modes, vec![mode1920, mode2560]);
         assert_eq!(info.name, b"X11-40");
         let reply = client.reply(
             &device,
-            &randr::get_output_info(order, randr_major, out41, stamp),
+            &randr::get_output_info(order, randr_major, secondary_output, stamp),
         );
         let info = randr::output_info(order, &reply);
-        assert_eq!(info.crtc, crtc41);
+        assert_eq!(info.crtc, secondary_crtc);
         assert_eq!(info.modes, vec![mode2560, mode1920]);
         assert_eq!(info.name, b"X11-41");
         // A stale configuration timestamp answers InvalidConfigTime with the
         // current stamp and empty fields.
         let reply = client.reply(
             &device,
-            &randr::get_output_info(order, randr_major, out40, stamp.wrapping_add(1)),
+            &randr::get_output_info(order, randr_major, primary_output, stamp.wrapping_add(1)),
         );
         let info = randr::output_info(order, &reply);
         assert_eq!(info.status, 1);
@@ -1278,7 +1283,7 @@ pub fn same_generation_projections() {
 
         let reply = client.reply(
             &device,
-            &randr::get_crtc_info(order, randr_major, crtc40, stamp),
+            &randr::get_crtc_info(order, randr_major, primary_crtc, stamp),
         );
         let crtc = randr::crtc_info(order, &reply);
         assert_eq!(crtc.status, 0);
@@ -1293,11 +1298,11 @@ pub fn same_generation_projections() {
             crtc.rotations,
             ROTATE_0 | ROTATE_90 | ROTATE_180 | ROTATE_270
         );
-        assert_eq!(crtc.outputs, vec![out40]);
-        assert_eq!(crtc.possible, vec![out40]);
+        assert_eq!(crtc.outputs, vec![primary_output]);
+        assert_eq!(crtc.possible, vec![primary_output]);
         let reply = client.reply(
             &device,
-            &randr::get_crtc_info(order, randr_major, crtc41, stamp),
+            &randr::get_crtc_info(order, randr_major, secondary_crtc, stamp),
         );
         let crtc = randr::crtc_info(order, &reply);
         assert_eq!(
@@ -1305,11 +1310,11 @@ pub fn same_generation_projections() {
             (1920, 0, 1280, 720)
         );
         assert_eq!(crtc.mode, mode2560);
-        assert_eq!(crtc.outputs, vec![out41]);
-        assert_eq!(crtc.possible, vec![out41]);
+        assert_eq!(crtc.outputs, vec![secondary_output]);
+        assert_eq!(crtc.possible, vec![secondary_output]);
         let reply = client.reply(
             &device,
-            &randr::get_crtc_info(order, randr_major, crtc40, stamp.wrapping_add(1)),
+            &randr::get_crtc_info(order, randr_major, primary_crtc, stamp.wrapping_add(1)),
         );
         let crtc = randr::crtc_info(order, &reply);
         assert_eq!(crtc.status, 1);
@@ -1320,8 +1325,8 @@ pub fn same_generation_projections() {
         assert!(crtc.possible.is_empty());
 
         // Monitors and primary.
-        let name40 = client.intern(&device, b"X11-40");
-        let name41 = client.intern(&device, b"X11-41");
+        let primary_name_atom = client.intern(&device, b"X11-40");
+        let secondary_name_atom = client.intern(&device, b"X11-41");
         let reply = client.reply(
             &device,
             &randr::get_monitors(order, randr_major, client.root, 0),
@@ -1330,10 +1335,10 @@ pub fn same_generation_projections() {
         assert_eq!(mons.timestamp, stamp);
         assert_eq!(mons.n_monitors, 2);
         assert_eq!(mons.n_outputs, 2);
-        assert_eq!(mons.monitors[0].name, name40);
+        assert_eq!(mons.monitors[0].name, primary_name_atom);
         assert_eq!(mons.monitors[0].primary, 1);
         assert_eq!(mons.monitors[0].automatic, 1);
-        assert_eq!(mons.monitors[0].outputs, vec![out40]);
+        assert_eq!(mons.monitors[0].outputs, vec![primary_output]);
         assert_eq!(
             (
                 mons.monitors[0].x,
@@ -1343,9 +1348,9 @@ pub fn same_generation_projections() {
             ),
             (0, 360, 1920, 1080)
         );
-        assert_eq!(mons.monitors[1].name, name41);
+        assert_eq!(mons.monitors[1].name, secondary_name_atom);
         assert_eq!(mons.monitors[1].primary, 0);
-        assert_eq!(mons.monitors[1].outputs, vec![out41]);
+        assert_eq!(mons.monitors[1].outputs, vec![secondary_output]);
         assert_eq!(
             (
                 mons.monitors[1].x,
@@ -1359,19 +1364,19 @@ pub fn same_generation_projections() {
             &device,
             &randr::get_output_primary(order, randr_major, client.root),
         );
-        assert_eq!(order.u32(&reply[8..12]), out40);
+        assert_eq!(order.u32(&reply[8..12]), primary_output);
 
         // XSV_SCALE property.
         let reply = client.reply(
             &device,
-            &randr::list_output_properties(order, randr_major, out41),
+            &randr::list_output_properties(order, randr_major, secondary_output),
         );
         let atoms = randr::output_property_atoms(order, &reply);
         let scale = client.intern(&device, b"XSV_SCALE");
         assert_eq!(atoms, vec![scale]);
         let reply = client.reply(
             &device,
-            &randr::query_output_property(order, randr_major, out41, scale),
+            &randr::query_output_property(order, randr_major, secondary_output, scale),
         );
         assert_eq!(reply[8], 0, "pending");
         assert_eq!(reply[9], 0, "range");
@@ -1386,7 +1391,7 @@ pub fn same_generation_projections() {
         };
         let reply = client.reply(
             &device,
-            &randr::get_output_property(order, randr_major, out41, scale, 0, 0, 2, 0, 0),
+            &randr::get_output_property(order, randr_major, secondary_output, scale, 0, 0, 2, 0, 0),
         );
         let prop = randr::output_property(order, &reply);
         assert_eq!(prop.format, 32);
@@ -1397,14 +1402,24 @@ pub fn same_generation_projections() {
         // delete=1 is BadAccess.
         let err = client.error(
             &device,
-            &randr::get_output_property(order, randr_major, out41, scale, 0, 0, 2, 1, 0),
+            &randr::get_output_property(order, randr_major, secondary_output, scale, 0, 0, 2, 1, 0),
         );
         assert_eq!(err.code, ERROR_BAD_ACCESS);
         // Wrong requested type returns the actual type and 8 trailing bytes.
         let string_atom = client.intern(&device, b"STRING");
         let reply = client.reply(
             &device,
-            &randr::get_output_property(order, randr_major, out41, scale, string_atom, 0, 2, 0, 0),
+            &randr::get_output_property(
+                order,
+                randr_major,
+                secondary_output,
+                scale,
+                string_atom,
+                0,
+                2,
+                0,
+                0,
+            ),
         );
         let prop = randr::output_property(order, &reply);
         assert_eq!(prop.format, 32);
@@ -1415,12 +1430,12 @@ pub fn same_generation_projections() {
         // Offset past the two items is BadValue; offset two returns nothing.
         let err = client.error(
             &device,
-            &randr::get_output_property(order, randr_major, out41, scale, 0, 3, 1, 0, 0),
+            &randr::get_output_property(order, randr_major, secondary_output, scale, 0, 3, 1, 0, 0),
         );
         assert_eq!(err.code, ERROR_BAD_VALUE);
         let reply = client.reply(
             &device,
-            &randr::get_output_property(order, randr_major, out41, scale, 0, 2, 1, 0, 0),
+            &randr::get_output_property(order, randr_major, secondary_output, scale, 0, 2, 1, 0, 0),
         );
         let prop = randr::output_property(order, &reply);
         assert_eq!(prop.num_items, 0);
@@ -1429,7 +1444,7 @@ pub fn same_generation_projections() {
         let edid = client.intern(&device, b"EDID");
         let reply = client.reply(
             &device,
-            &randr::get_output_property(order, randr_major, out41, edid, 0, 0, 2, 0, 0),
+            &randr::get_output_property(order, randr_major, secondary_output, edid, 0, 0, 2, 0, 0),
         );
         let prop = randr::output_property(order, &reply);
         assert_eq!(prop.format, 0);
@@ -1437,7 +1452,7 @@ pub fn same_generation_projections() {
         assert_eq!(prop.num_items, 0);
         let err = client.error(
             &device,
-            &randr::query_output_property(order, randr_major, out41, edid),
+            &randr::query_output_property(order, randr_major, secondary_output, edid),
         );
         assert_eq!(err.code, ERROR_BAD_NAME);
         // The static-style absent property reply for an unconnected output is
@@ -1485,8 +1500,8 @@ pub fn same_generation_projections() {
 
     // Deduplicated mode: output 41 switches to output 44's native mode.
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
-        let mut outputs = gen2_outputs();
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
+        let mut outputs = initial_outputs();
         outputs[1] = out(
             41,
             2,
@@ -1517,7 +1532,7 @@ pub fn same_generation_projections() {
 
     // Connected-only output keeps its record but not an active rectangle.
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let outputs = vec![
             out(
                 40,
@@ -1547,17 +1562,17 @@ pub fn same_generation_projections() {
         );
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
-        let out40 = res.outputs[0];
-        let out41 = res.outputs[1];
-        let crtc41 = res.crtcs[1];
-        let _ = out40;
+        let primary_output = res.outputs[0];
+        let secondary_output = res.outputs[1];
+        let secondary_crtc = res.crtcs[1];
+        let _ = primary_output;
         let reply = client.reply(&device, &randr::get_monitors(order, major, client.root, 1));
         let active = randr::monitors(order, &reply);
         assert_eq!(active.n_monitors, 1);
         let reply = client.reply(&device, &randr::get_monitors(order, major, client.root, 0));
         let all = randr::monitors(order, &reply);
         assert_eq!(all.n_monitors, 2);
-        assert_eq!(all.monitors[1].outputs, vec![out41]);
+        assert_eq!(all.monitors[1].outputs, vec![secondary_output]);
         assert_eq!(
             (
                 all.monitors[1].x,
@@ -1567,18 +1582,24 @@ pub fn same_generation_projections() {
             ),
             (0, 0, 0, 0)
         );
-        let reply = client.reply(&device, &randr::get_output_info(order, major, out41, stamp));
+        let reply = client.reply(
+            &device,
+            &randr::get_output_info(order, major, secondary_output, stamp),
+        );
         let info = randr::output_info(order, &reply);
         assert_eq!(info.crtc, 0);
         assert_eq!(info.connection, 0);
         assert_eq!(info.num_preferred, 1);
-        let reply = client.reply(&device, &randr::get_crtc_info(order, major, crtc41, stamp));
+        let reply = client.reply(
+            &device,
+            &randr::get_crtc_info(order, major, secondary_crtc, stamp),
+        );
         let crtc = randr::crtc_info(order, &reply);
         assert_eq!(crtc.mode, 0);
         assert_eq!(crtc.rotation, ROTATE_0);
         assert_eq!((crtc.x, crtc.y, crtc.width, crtc.height), (0, 0, 0, 0));
         assert!(crtc.outputs.is_empty());
-        assert_eq!(crtc.possible, vec![out41]);
+        assert_eq!(crtc.possible, vec![secondary_output]);
         let reply = client.reply(&device, &xinerama_query_screens(order, xin));
         assert_eq!(
             parse_xinerama_query_screens(order, &reply),
@@ -1594,7 +1615,7 @@ pub fn same_generation_projections() {
 /// (C-X06-WRITE).
 pub fn write_requests_and_candidates() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut a = device.adopt(order);
         let mut b = device.adopt(order);
         let (major, _, error_base) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -1609,23 +1630,23 @@ pub fn write_requests_and_candidates() {
         );
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
-        let crtc40 = res.crtcs[0];
-        let out40 = res.outputs[0];
-        let out41 = res.outputs[1];
+        let primary_crtc = res.crtcs[0];
+        let primary_output = res.outputs[0];
+        let secondary_output = res.outputs[1];
         let mode2560 = res.modes[1].id;
 
         // Candidate derivation for a rotated SetCrtcConfig.
         let seq_write = a.send(&set_crtc_config(
             order,
             major,
-            crtc40,
+            primary_crtc,
             0,
             stamp,
             0,
             360,
             mode2560,
             ROTATE_90,
-            &[out40],
+            &[primary_output],
         ));
         device.pump();
         let event = device.expect_event();
@@ -1637,7 +1658,7 @@ pub fn write_requests_and_candidates() {
         assert_eq!(event.fd_count, 0);
         assert_eq!(event.deadline, Some(event.monotonic_ns + 1_000_000_000));
         assert_eq!(event.root, Some([3200, 2920, 0, 0]));
-        let mut rotated = gen2_outputs();
+        let mut rotated = initial_outputs();
         rotated[0] = out(
             40,
             2,
@@ -1709,7 +1730,7 @@ pub fn write_requests_and_candidates() {
         assert_eq!(event.expected, Some(2));
         assert_eq!(event.sequence, u64::from(seq_ss));
         assert_eq!(event.root, Some([3500, 3000, 0, 0]));
-        assert_eq!(event.outputs, gen2_outputs());
+        assert_eq!(event.outputs, initial_outputs());
         assert_eq!(device.resolve(0, event.request_id, 2, 0, &[]), V2_OK);
         a.pump(&device);
         let err = a.pop_error();
@@ -1719,17 +1740,17 @@ pub fn write_requests_and_candidates() {
         device.assert_no_event();
 
         // SetOutputPrimary candidate and reject.
-        let seq_pr = a.send(&set_output_primary(order, major, a.root, out41));
+        let seq_pr = a.send(&set_output_primary(order, major, a.root, secondary_output));
         device.pump();
         let event = device.expect_event();
         assert_eq!(event.tag, TAG_DISPLAY_CONFIG_REQUEST);
         assert_eq!(event.request_kind, Some(REQUEST_SET_OUTPUT_PRIMARY));
         assert_eq!(event.sequence, u64::from(seq_pr));
-        assert_eq!(event.root, Some(GEN2_ROOT));
-        let mut primary41 = gen2_outputs();
-        primary41[0].flags = 0x3;
-        primary41[1].flags = 0x7;
-        assert_eq!(event.outputs, primary41);
+        assert_eq!(event.root, Some(INITIAL_ROOT));
+        let mut promoted_secondary_topology = initial_outputs();
+        promoted_secondary_topology[0].flags = 0x3;
+        promoted_secondary_topology[1].flags = 0x7;
+        assert_eq!(event.outputs, promoted_secondary_topology);
         assert_eq!(device.resolve(0, event.request_id, 2, 0, &[]), V2_OK);
         a.pump(&device);
         let err = a.pop_error();
@@ -1751,7 +1772,7 @@ pub fn write_requests_and_candidates() {
                 360,
                 mode2560,
                 ROTATE_0,
-                &[out40],
+                &[primary_output],
             ),
         );
         assert_eq!(err.code, error_base + 1, "BadCrtc");
@@ -1760,14 +1781,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp,
                 0,
                 360,
                 mode2560,
                 ROTATE_0,
-                &[out40, 0x00DE_1000],
+                &[primary_output, 0x00DE_1000],
             ),
         );
         assert_eq!(err.code, error_base, "BadOutput");
@@ -1776,14 +1797,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp,
                 0,
                 360,
                 0x00DE_2000,
                 ROTATE_0,
-                &[out40],
+                &[primary_output],
             ),
         );
         assert_eq!(err.code, error_base + 2, "BadMode");
@@ -1792,14 +1813,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp,
                 0,
                 360,
                 mode2560,
                 ROTATE_0 | ROTATE_90,
-                &[out40],
+                &[primary_output],
             ),
         );
         assert_eq!(err.code, ERROR_BAD_VALUE);
@@ -1808,14 +1829,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp.wrapping_add(1),
                 0,
                 360,
                 mode2560,
                 ROTATE_0,
-                &[out40],
+                &[primary_output],
             ),
         );
         assert_eq!(reply[1], 1, "InvalidConfigTime");
@@ -1825,14 +1846,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 stamp.wrapping_add(500_000_000),
                 stamp,
                 0,
                 360,
                 mode2560,
                 ROTATE_0,
-                &[out40],
+                &[primary_output],
             ),
         );
         assert_eq!(reply[1], 2, "InvalidTime");
@@ -1842,14 +1863,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp,
                 0,
                 360,
                 0,
                 ROTATE_0,
-                &[out40],
+                &[primary_output],
             ),
         );
         assert_eq!(err.code, ERROR_BAD_MATCH, "None mode with outputs");
@@ -1858,7 +1879,7 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp,
                 0,
@@ -1874,14 +1895,14 @@ pub fn write_requests_and_candidates() {
             &set_crtc_config(
                 order,
                 major,
-                crtc40,
+                primary_crtc,
                 0,
                 stamp,
                 0,
                 360,
                 mode2560,
                 ROTATE_0,
-                &[out41],
+                &[secondary_output],
             ),
         );
         assert_eq!(err.code, ERROR_BAD_MATCH, "foreign output");
@@ -1904,7 +1925,7 @@ pub fn write_requests_and_candidates() {
         assert_eq!(err.code, ERROR_BAD_MATCH);
         let err = a.error(
             &device,
-            &set_output_primary(order, major, 0x00DE_3001, out41),
+            &set_output_primary(order, major, 0x00DE_3001, secondary_output),
         );
         assert_eq!(err.code, ERROR_BAD_WINDOW);
         let err = a.error(
@@ -1917,7 +1938,7 @@ pub fn write_requests_and_candidates() {
 
     // Primary on an inactive connected output is BadMatch.
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let outputs = vec![
             out(
                 40,
@@ -1961,7 +1982,7 @@ pub fn timeout_and_late_resolution() {
     // a deadline and the deadline itself are exact boundaries.
     for order in [Order::Le, Order::Be] {
         for kind in [REQUEST_SET_CRTC, REQUEST_SET_SCREEN_SIZE] {
-            let device = gen2(PROFILE_X06);
+            let device = initial_device(PROFILE_RANDR_LOGICAL);
             let mut a = device.adopt(order);
             let mut b = device.adopt(order);
             let (major, _, _) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -1974,8 +1995,8 @@ pub fn timeout_and_late_resolution() {
             );
             let res = randr::resources(order, &reply);
             let stamp = res.timestamp;
-            let crtc40 = res.crtcs[0];
-            let out40 = res.outputs[0];
+            let primary_crtc = res.crtcs[0];
+            let primary_output = res.outputs[0];
             let mode2560 = res.modes[1].id;
             let t0 = 10_000_000_000u64;
             device.set_clock(t0);
@@ -1983,14 +2004,14 @@ pub fn timeout_and_late_resolution() {
                 a.send(&set_crtc_config(
                     order,
                     major,
-                    crtc40,
+                    primary_crtc,
                     0,
                     stamp,
                     0,
                     360,
                     mode2560,
                     ROTATE_0,
-                    &[out40],
+                    &[primary_output],
                 ))
             } else {
                 a.send(&set_screen_size(order, major, a.root, 3500, 3000, 0, 0))
@@ -2098,13 +2119,13 @@ pub fn timeout_and_late_resolution() {
             assert!(b.pop_event().is_none());
 
             // No committed change: a fresh read still reports generation 2.
-            let gen2_reply = b.reply(
+            let initial_reply = b.reply(
                 &device,
                 &randr::get_screen_resources_current(order, major, b.root),
             );
-            let gen2_res = randr::resources(order, &gen2_reply);
-            assert_eq!(gen2_res.timestamp, stamp);
-            assert_eq!(gen2_res.outputs.len(), 2);
+            let initial_resources = randr::resources(order, &initial_reply);
+            assert_eq!(initial_resources.timestamp, stamp);
+            assert_eq!(initial_resources.outputs.len(), 2);
             assert!(b.pop_event().is_none());
         }
     }
@@ -2113,7 +2134,7 @@ pub fn timeout_and_late_resolution() {
     // deadline it is stale and the timeout settles once.
     for order in [Order::Le, Order::Be] {
         for at_deadline in [false, true] {
-            let device = gen2(PROFILE_X06);
+            let device = initial_device(PROFILE_RANDR_LOGICAL);
             let mut client = device.adopt(order);
             let (major, _, _) = client.query_major(&device, b"RANDR").expect("RANDR");
             let reply = client.reply(
@@ -2122,7 +2143,7 @@ pub fn timeout_and_late_resolution() {
             );
             let res = randr::resources(order, &reply);
             let old_stamp = res.timestamp;
-            let out41 = res.outputs[1];
+            let secondary_output = res.outputs[1];
             let primary_reply = client.reply(
                 &device,
                 &randr::get_output_primary(order, major, client.root),
@@ -2130,7 +2151,12 @@ pub fn timeout_and_late_resolution() {
             let old_primary = order.u32(&primary_reply[8..12]);
             let t0 = 20_000_000_000u64;
             device.set_clock(t0);
-            let seq = client.send(&set_output_primary(order, major, client.root, out41));
+            let seq = client.send(&set_output_primary(
+                order,
+                major,
+                client.root,
+                secondary_output,
+            ));
             device.pump();
             let event = device.expect_event();
             assert_eq!(event.tag, TAG_DISPLAY_CONFIG_REQUEST);
@@ -2138,7 +2164,7 @@ pub fn timeout_and_late_resolution() {
             let deadline = event.deadline.expect("deadline");
             assert_eq!(deadline, t0 + 1_000_000_000);
             assert_eq!(device.timer_delay_ns(), Some(1_000_000_000));
-            let mut candidate = gen2_outputs();
+            let mut candidate = initial_outputs();
             candidate[0].flags = 0x3;
             candidate[1].flags = 0x7;
             if at_deadline {
@@ -2169,11 +2195,11 @@ pub fn timeout_and_late_resolution() {
                 device.set_clock(deadline - 1);
                 assert_eq!(device.timer_delay_ns(), Some(1));
                 assert_eq!(device.resolve(1, request_id, 2, 3, &candidate), V2_OK);
-                let tag4 = device.expect_event();
-                assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-                assert_eq!(tag4.topology_generation, Some(3));
-                assert_eq!(tag4.root, Some(GEN2_ROOT));
-                assert_eq!(tag4.outputs, candidate);
+                let topology_changed = device.expect_event();
+                assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+                assert_eq!(topology_changed.topology_generation, Some(3));
+                assert_eq!(topology_changed.root, Some(INITIAL_ROOT));
+                assert_eq!(topology_changed.outputs, candidate);
                 device.assert_no_event();
                 client.pump(&device);
                 assert!(
@@ -2191,7 +2217,7 @@ pub fn timeout_and_late_resolution() {
                     &device,
                     &randr::get_output_primary(order, major, client.root),
                 );
-                assert_eq!(order.u32(&reply[8..12]), out41);
+                assert_eq!(order.u32(&reply[8..12]), secondary_output);
             }
         }
     }
@@ -2293,7 +2319,7 @@ fn host_inverse(outputs: &[OutRec], target_id: u32, u: i64, v: i64) -> (i32, i32
 /// events while dropping queued old-mapping input (C-X06-COMMIT).
 pub fn accept_commit_notifications_and_input_mapping() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut a = device.adopt(order);
         let mut b = device.adopt(order);
         let (major, event_base, _) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -2311,24 +2337,24 @@ pub fn accept_commit_notifications_and_input_mapping() {
         );
         let res = randr::resources(order, &reply);
         let old_stamp = res.timestamp;
-        let crtc40 = res.crtcs[0];
-        let crtc41 = res.crtcs[1];
-        let out40 = res.outputs[0];
-        let out41 = res.outputs[1];
+        let primary_crtc = res.crtcs[0];
+        let secondary_crtc = res.crtcs[1];
+        let primary_output = res.outputs[0];
+        let secondary_output = res.outputs[1];
         let mode2560 = res.modes[1].id;
 
         // Rotated candidate accepted field by field.
         let seq_write = a.send(&set_crtc_config(
             order,
             major,
-            crtc40,
+            primary_crtc,
             0,
             old_stamp,
             0,
             360,
             mode2560,
             ROTATE_90,
-            &[out40],
+            &[primary_output],
         ));
         device.pump();
         let request = device.expect_event();
@@ -2377,7 +2403,7 @@ pub fn accept_commit_notifications_and_input_mapping() {
             RandrEvent::CrtcChange {
                 timestamp: new_stamp,
                 window: a.root,
-                crtc: crtc40,
+                crtc: primary_crtc,
                 mode: mode2560,
                 rotation: ROTATE_90,
                 x: 0,
@@ -2393,8 +2419,8 @@ pub fn accept_commit_notifications_and_input_mapping() {
                 timestamp: new_stamp,
                 config_timestamp: new_stamp,
                 window: a.root,
-                output: out40,
-                crtc: crtc40,
+                output: primary_output,
+                crtc: primary_crtc,
                 mode: mode2560,
                 rotation: ROTATE_90,
                 connection: 0,
@@ -2469,10 +2495,10 @@ pub fn accept_commit_notifications_and_input_mapping() {
             &device,
             &randr::get_screen_resources_current(order, major, b.root),
         );
-        let res4 = randr::resources(order, &reply);
-        let stamp4 = res4.timestamp;
+        let updated_resources = randr::resources(order, &reply);
+        let updated_stamp = updated_resources.timestamp;
         assert!(
-            (stamp4.wrapping_sub(new_stamp) as i32) > 0,
+            (updated_stamp.wrapping_sub(new_stamp) as i32) > 0,
             "second commit advances stamp"
         );
 
@@ -2482,8 +2508,8 @@ pub fn accept_commit_notifications_and_input_mapping() {
         assert_eq!(
             parse_randr_event(order, event_base, &screen),
             RandrEvent::ScreenChange {
-                timestamp: stamp4,
-                config_timestamp: stamp4,
+                timestamp: updated_stamp,
+                config_timestamp: updated_stamp,
                 root: a.root,
                 request_window: a.root,
                 width: 4480,
@@ -2496,9 +2522,9 @@ pub fn accept_commit_notifications_and_input_mapping() {
         assert_eq!(
             parse_randr_event(order, event_base, &crtc_event),
             RandrEvent::CrtcChange {
-                timestamp: stamp4,
+                timestamp: updated_stamp,
                 window: a.root,
-                crtc: crtc41,
+                crtc: secondary_crtc,
                 mode: mode2560,
                 rotation: ROTATE_0,
                 x: 1920,
@@ -2512,9 +2538,9 @@ pub fn accept_commit_notifications_and_input_mapping() {
             parse_randr_event(order, event_base, &property_event),
             RandrEvent::OutputProperty {
                 window: a.root,
-                output: out41,
+                output: secondary_output,
                 atom: scale_atom,
-                timestamp: stamp4,
+                timestamp: updated_stamp,
                 status: 0,
             }
         );
@@ -2566,7 +2592,7 @@ fn configure_window_geometry(
 /// degradation and restoration with fresh XIDs (C-X06-COMMIT).
 pub fn hotplug_degradation_and_recovery() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut a = device.adopt(order);
         let mut c = device.adopt(order);
         let (major, event_base, error_base) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -2614,20 +2640,25 @@ pub fn hotplug_degradation_and_recovery() {
             &device,
             &randr::get_screen_resources_current(order, c_major, c.root),
         );
-        let res2 = randr::resources(order, &reply);
-        let out40_old = res2.outputs[0];
-        let out41_old = res2.outputs[1];
-        let crtc40_old = res2.crtcs[0];
-        let crtc41_old = res2.crtcs[1];
-        let mode1920_old = res2.modes[0].id;
-        let mode2560_old = res2.modes[1].id;
+        let initial_resources = randr::resources(order, &reply);
+        let old_primary_output = initial_resources.outputs[0];
+        let old_secondary_output = initial_resources.outputs[1];
+        let old_primary_crtc = initial_resources.crtcs[0];
+        let old_secondary_crtc = initial_resources.crtcs[1];
+        let mode1920_old = initial_resources.modes[0].id;
+        let mode2560_old = initial_resources.modes[1].id;
 
         // Host drains the window's surface events, leaving room for tag 3/4.
         drain_lifecycle(&device);
         // Admit SetOutputPrimary(41) without reading tag 3, then hot-unplug 40.
-        let seq_primary = a.send(&set_output_primary(order, major, a.root, out41_old));
+        let seq_primary = a.send(&set_output_primary(
+            order,
+            major,
+            a.root,
+            old_secondary_output,
+        ));
         device.pump();
-        let gen3_outputs = vec![out(
+        let hotplug_outputs = vec![out(
             41,
             2,
             0x3,
@@ -2641,27 +2672,33 @@ pub fn hotplug_degradation_and_recovery() {
             0,
         )];
         assert_eq!(
-            device.submit(2, 3, [1280, 720, 320, 180], &gen3_outputs),
+            device.submit(2, 3, [1280, 720, 320, 180], &hotplug_outputs),
             V2_OK
         );
 
         // The queued tag 3 is delivered unchanged before the new tag 4.
-        let tag3 = device.expect_event();
-        assert_eq!(tag3.tag, TAG_DISPLAY_CONFIG_REQUEST);
-        assert_eq!(tag3.request_kind, Some(REQUEST_SET_OUTPUT_PRIMARY));
-        assert_eq!(tag3.expected, Some(2));
-        assert_eq!(tag3.status, 0);
-        assert_eq!(tag3.root, Some(GEN2_ROOT));
-        let mut primary41 = gen2_outputs();
-        primary41[0].flags = 0x3;
-        primary41[1].flags = 0x7;
-        assert_eq!(tag3.outputs, primary41);
-        assert_eq!(device.resolve(0, tag3.request_id, 2, 0, &[]), V2_STALE);
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(3));
-        assert_eq!(tag4.root, Some([1280, 720, 320, 180]));
-        assert_eq!(tag4.outputs, gen3_outputs);
+        let config_request = device.expect_event();
+        assert_eq!(config_request.tag, TAG_DISPLAY_CONFIG_REQUEST);
+        assert_eq!(
+            config_request.request_kind,
+            Some(REQUEST_SET_OUTPUT_PRIMARY)
+        );
+        assert_eq!(config_request.expected, Some(2));
+        assert_eq!(config_request.status, 0);
+        assert_eq!(config_request.root, Some(INITIAL_ROOT));
+        let mut promoted_secondary_topology = initial_outputs();
+        promoted_secondary_topology[0].flags = 0x3;
+        promoted_secondary_topology[1].flags = 0x7;
+        assert_eq!(config_request.outputs, promoted_secondary_topology);
+        assert_eq!(
+            device.resolve(0, config_request.request_id, 2, 0, &[]),
+            V2_STALE
+        );
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(3));
+        assert_eq!(topology_changed.root, Some([1280, 720, 320, 180]));
+        assert_eq!(topology_changed.outputs, hotplug_outputs);
         device.assert_no_event();
 
         // A gets the cancelled write error before its ordered notifications.
@@ -2669,10 +2706,10 @@ pub fn hotplug_degradation_and_recovery() {
             &device,
             &randr::get_screen_resources_current(order, c_major, c.root),
         );
-        let res3 = randr::resources(order, &reply);
-        let stamp3 = res3.timestamp;
-        assert_eq!(res3.outputs.len(), 1);
-        assert_eq!(res3.crtcs.len(), 1);
+        let hotplug_resources = randr::resources(order, &reply);
+        let hotplug_stamp = hotplug_resources.timestamp;
+        assert_eq!(hotplug_resources.outputs.len(), 1);
+        assert_eq!(hotplug_resources.crtcs.len(), 1);
         a.packets.clear();
         a.pump(&device);
         let err = a.pop_packet();
@@ -2683,8 +2720,8 @@ pub fn hotplug_degradation_and_recovery() {
         assert_eq!(
             parse_randr_event(order, event_base, &screen),
             RandrEvent::ScreenChange {
-                timestamp: stamp3,
-                config_timestamp: stamp3,
+                timestamp: hotplug_stamp,
+                config_timestamp: hotplug_stamp,
                 root: a.root,
                 request_window: a.root,
                 width: 1280,
@@ -2693,13 +2730,13 @@ pub fn hotplug_degradation_and_recovery() {
                 mheight: 180,
             }
         );
-        let crtc40 = a.pop_packet();
+        let primary_crtc = a.pop_packet();
         assert_eq!(
-            parse_randr_event(order, event_base, &crtc40),
+            parse_randr_event(order, event_base, &primary_crtc),
             RandrEvent::CrtcChange {
-                timestamp: stamp3,
+                timestamp: hotplug_stamp,
                 window: a.root,
-                crtc: crtc40_old,
+                crtc: old_primary_crtc,
                 mode: 0,
                 rotation: ROTATE_0,
                 x: 0,
@@ -2708,13 +2745,13 @@ pub fn hotplug_degradation_and_recovery() {
                 height: 0,
             }
         );
-        let crtc41 = a.pop_packet();
+        let secondary_crtc = a.pop_packet();
         assert_eq!(
-            parse_randr_event(order, event_base, &crtc41),
+            parse_randr_event(order, event_base, &secondary_crtc),
             RandrEvent::CrtcChange {
-                timestamp: stamp3,
+                timestamp: hotplug_stamp,
                 window: a.root,
-                crtc: crtc41_old,
+                crtc: old_secondary_crtc,
                 mode: mode2560_old,
                 rotation: ROTATE_0,
                 x: 0,
@@ -2723,28 +2760,28 @@ pub fn hotplug_degradation_and_recovery() {
                 height: 720,
             }
         );
-        let output40 = a.pop_packet();
+        let primary_output_event = a.pop_packet();
         assert_eq!(
-            parse_randr_event(order, event_base, &output40),
+            parse_randr_event(order, event_base, &primary_output_event),
             RandrEvent::OutputChange {
-                timestamp: stamp3,
-                config_timestamp: stamp3,
+                timestamp: hotplug_stamp,
+                config_timestamp: hotplug_stamp,
                 window: a.root,
-                output: out40_old,
+                output: old_primary_output,
                 crtc: 0,
                 mode: 0,
                 rotation: ROTATE_0,
                 connection: 1,
             }
         );
-        let property40 = a.pop_packet();
+        let primary_property_event = a.pop_packet();
         assert_eq!(
-            parse_randr_event(order, event_base, &property40),
+            parse_randr_event(order, event_base, &primary_property_event),
             RandrEvent::OutputProperty {
                 window: a.root,
-                output: out40_old,
+                output: old_primary_output,
                 atom: scale_atom,
-                timestamp: stamp3,
+                timestamp: hotplug_stamp,
                 status: 1,
             }
         );
@@ -2756,17 +2793,27 @@ pub fn hotplug_degradation_and_recovery() {
         // Retired XIDs are rejected before their metadata is considered.
         let err = c.error(
             &device,
-            &randr::get_output_info(order, c_major, out40_old, stamp3),
+            &randr::get_output_info(order, c_major, old_primary_output, hotplug_stamp),
         );
         assert_eq!(err.code, error_base, "BadOutput");
         let err = c.error(
             &device,
-            &randr::get_crtc_info(order, c_major, crtc40_old, stamp3),
+            &randr::get_crtc_info(order, c_major, old_primary_crtc, hotplug_stamp),
         );
         assert_eq!(err.code, error_base + 1, "BadCrtc");
         let err = c.error(
             &device,
-            &randr::get_output_property(order, c_major, out40_old, scale_atom, 0, 0, 2, 0, 0),
+            &randr::get_output_property(
+                order,
+                c_major,
+                old_primary_output,
+                scale_atom,
+                0,
+                0,
+                2,
+                0,
+                0,
+            ),
         );
         assert_eq!(err.code, error_base, "BadOutput on retired property");
 
@@ -2807,22 +2854,26 @@ pub fn hotplug_degradation_and_recovery() {
 
         // Generation 4: only connected, inactive output 41.  Root must keep
         // the last valid four values and rejects mismatches without advancing.
-        let gen4_outputs = vec![out(41, 2, 0x1, 0, 0, 0, 0, (2560, 1440), 60000, (2, 1), 0)];
-        assert_eq!(device.submit(3, 4, [0, 0, 0, 0], &gen4_outputs), V2_INVALID);
+        let connected_only_outputs =
+            vec![out(41, 2, 0x1, 0, 0, 0, 0, (2560, 1440), 60000, (2, 1), 0)];
         assert_eq!(
-            device.submit(3, 4, [1280, 720, 0, 0], &gen4_outputs),
+            device.submit(3, 4, [0, 0, 0, 0], &connected_only_outputs),
+            V2_INVALID
+        );
+        assert_eq!(
+            device.submit(3, 4, [1280, 720, 0, 0], &connected_only_outputs),
             V2_INVALID
         );
         device.assert_no_event();
         assert_eq!(
-            device.submit(3, 4, [1280, 720, 320, 180], &gen4_outputs),
+            device.submit(3, 4, [1280, 720, 320, 180], &connected_only_outputs),
             V2_OK
         );
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(4));
-        assert_eq!(tag4.root, Some([1280, 720, 320, 180]));
-        assert_eq!(tag4.outputs, gen4_outputs);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(4));
+        assert_eq!(topology_changed.root, Some([1280, 720, 320, 180]));
+        assert_eq!(topology_changed.outputs, connected_only_outputs);
         device.assert_no_event();
 
         // The held button settles on its original target as the topology
@@ -2848,15 +2899,15 @@ pub fn hotplug_degradation_and_recovery() {
             &device,
             &randr::get_screen_resources_current(order, c_major, c.root),
         );
-        let res4 = randr::resources(order, &reply);
-        assert_eq!(res4.outputs.len(), 1);
-        assert_eq!(res4.modes.len(), 1);
+        let updated_resources = randr::resources(order, &reply);
+        assert_eq!(updated_resources.outputs.len(), 1);
+        assert_eq!(updated_resources.modes.len(), 1);
         assert_eq!(
-            res4.modes[0].id, mode2560_old,
+            updated_resources.modes[0].id, mode2560_old,
             "connected-only output keeps its mode resource"
         );
         assert_eq!(
-            res4.outputs[0], out41_old,
+            updated_resources.outputs[0], old_secondary_output,
             "connected-only keeps its resource XID"
         );
 
@@ -2893,29 +2944,33 @@ pub fn hotplug_degradation_and_recovery() {
         assert_eq!(device.submit(4, 5, [1280, 720, 0, 0], &[]), V2_INVALID);
         device.assert_no_event();
         assert_eq!(device.submit(4, 5, [1280, 720, 320, 180], &[]), V2_OK);
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(5));
-        assert_eq!(tag4.root, Some([1280, 720, 320, 180]));
-        assert!(tag4.outputs.is_empty());
-        assert_eq!(tag4.payload_size, TOPOLOGY_BYTES as u32);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(5));
+        assert_eq!(topology_changed.root, Some([1280, 720, 320, 180]));
+        assert!(topology_changed.outputs.is_empty());
+        assert_eq!(topology_changed.payload_size, TOPOLOGY_BYTES as u32);
         device.assert_no_event();
 
         let reply = c.reply(
             &device,
             &randr::get_screen_resources_current(order, c_major, c.root),
         );
-        let res5 = randr::resources(order, &reply);
-        let stamp5 = res5.timestamp;
-        assert!(res5.outputs.is_empty() && res5.crtcs.is_empty() && res5.modes.is_empty());
+        let empty_resources = randr::resources(order, &reply);
+        let empty_stamp = empty_resources.timestamp;
+        assert!(
+            empty_resources.outputs.is_empty()
+                && empty_resources.crtcs.is_empty()
+                && empty_resources.modes.is_empty()
+        );
         let err = c.error(
             &device,
-            &randr::get_output_info(order, c_major, out41_old, stamp5),
+            &randr::get_output_info(order, c_major, old_secondary_output, empty_stamp),
         );
         assert_eq!(err.code, error_base, "retired output 41");
         let err = c.error(
             &device,
-            &randr::get_crtc_info(order, c_major, crtc41_old, stamp5),
+            &randr::get_crtc_info(order, c_major, old_secondary_crtc, empty_stamp),
         );
         assert_eq!(err.code, error_base + 1, "retired CRTC 41");
         let reply = c.reply(&device, &randr::get_output_primary(order, c_major, c.root));
@@ -2943,7 +2998,7 @@ pub fn hotplug_degradation_and_recovery() {
         assert!(c.pop_event().is_none());
 
         // Generation 6: output 40 re-enters at the origin with generation 6.
-        let gen6_outputs = vec![out(
+        let restored_outputs = vec![out(
             40,
             6,
             0x7,
@@ -2957,38 +3012,38 @@ pub fn hotplug_degradation_and_recovery() {
             0,
         )];
         assert_eq!(
-            device.submit(5, 6, [1920, 1080, 0, 0], &gen6_outputs),
+            device.submit(5, 6, [1920, 1080, 0, 0], &restored_outputs),
             V2_OK
         );
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(6));
-        assert_eq!(tag4.root, Some([1920, 1080, 0, 0]));
-        assert_eq!(tag4.outputs, gen6_outputs);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(6));
+        assert_eq!(topology_changed.root, Some([1920, 1080, 0, 0]));
+        assert_eq!(topology_changed.outputs, restored_outputs);
         device.assert_no_event();
 
         let reply = c.reply(
             &device,
             &randr::get_screen_resources_current(order, c_major, c.root),
         );
-        let res6 = randr::resources(order, &reply);
-        let stamp6 = res6.timestamp;
-        assert_eq!(res6.outputs.len(), 1);
-        assert_eq!(res6.crtcs.len(), 1);
-        assert_eq!(res6.modes.len(), 1);
-        let new_out = res6.outputs[0];
-        let new_crtc = res6.crtcs[0];
-        let new_mode = res6.modes[0].id;
-        assert_ne!(new_out, out40_old, "output XID is not reused");
-        assert_ne!(new_out, out41_old);
-        assert_ne!(new_crtc, crtc40_old, "CRTC XID is not reused");
-        assert_ne!(new_crtc, crtc41_old);
+        let restored_resources = randr::resources(order, &reply);
+        let restored_stamp = restored_resources.timestamp;
+        assert_eq!(restored_resources.outputs.len(), 1);
+        assert_eq!(restored_resources.crtcs.len(), 1);
+        assert_eq!(restored_resources.modes.len(), 1);
+        let new_out = restored_resources.outputs[0];
+        let new_crtc = restored_resources.crtcs[0];
+        let new_mode = restored_resources.modes[0].id;
+        assert_ne!(new_out, old_primary_output, "output XID is not reused");
+        assert_ne!(new_out, old_secondary_output);
+        assert_ne!(new_crtc, old_primary_crtc, "CRTC XID is not reused");
+        assert_ne!(new_crtc, old_secondary_crtc);
         assert_ne!(new_mode, mode1920_old, "mode XID is not reused");
         assert_ne!(new_mode, mode2560_old);
-        assert_eq!(mode_names(&res6), vec!["1920x1080@60000mHz"]);
+        assert_eq!(mode_names(&restored_resources), vec!["1920x1080@60000mHz"]);
         let reply = c.reply(
             &device,
-            &randr::get_output_info(order, c_major, new_out, stamp6),
+            &randr::get_output_info(order, c_major, new_out, restored_stamp),
         );
         let info = randr::output_info(order, &reply);
         assert_eq!(info.crtc, new_crtc);
@@ -2996,7 +3051,7 @@ pub fn hotplug_degradation_and_recovery() {
         assert_eq!(info.name, b"X11-40");
         let reply = c.reply(
             &device,
-            &randr::get_crtc_info(order, c_major, new_crtc, stamp6),
+            &randr::get_crtc_info(order, c_major, new_crtc, restored_stamp),
         );
         let crtc = randr::crtc_info(order, &reply);
         assert_eq!(
@@ -3046,9 +3101,13 @@ pub fn hotplug_degradation_and_recovery() {
     }
 }
 
-fn gen2_with_limit(max_pending_events: u32) -> Device {
-    let device = Device::create(PROFILE_X06, (1920, 1080, 0, 0), max_pending_events);
-    assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_OK);
+fn initial_device_with_limit(max_pending_events: u32) -> Device {
+    let device = Device::create(
+        PROFILE_RANDR_LOGICAL,
+        (1920, 1080, 0, 0),
+        max_pending_events,
+    );
+    assert_eq!(device.submit(1, 2, INITIAL_ROOT, &initial_outputs()), V2_OK);
     let event = device.expect_event();
     assert_eq!(event.tag, TAG_TOPOLOGY_CHANGED);
     device
@@ -3057,11 +3116,11 @@ fn gen2_with_limit(max_pending_events: u32) -> Device {
 /// A cancelled or expired decision is stale even while its original tag 3 is
 /// still queued; the tag 3 itself remains unchanged and FIFO
 /// (C-X06-WRITE).
-pub fn undelivered_tag3_is_stale_and_preserved() {
+pub fn undelivered_config_request_is_stale_and_preserved() {
     for order in [Order::Le, Order::Be] {
         // Round 1: initiator disconnects before dispatch.
         {
-            let device = gen2(PROFILE_X06);
+            let device = initial_device(PROFILE_RANDR_LOGICAL);
             let mut a = device.adopt(order);
             let mut b = device.adopt(order);
             let (major, _, _) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -3072,8 +3131,8 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
             );
             let old = randr::resources(order, &reply);
             let old_stamp = old.timestamp;
-            let out41 = old.outputs[1];
-            let _ = a.send(&set_output_primary(order, major, a.root, out41));
+            let secondary_output = old.outputs[1];
+            let _ = a.send(&set_output_primary(order, major, a.root, secondary_output));
             device.pump();
             drop(a);
             device.pump();
@@ -3086,8 +3145,8 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
             assert_eq!(event.request_id, 1);
             assert_eq!(event.expected, Some(2));
             assert_eq!(event.status, 0);
-            assert_eq!(event.root, Some(GEN2_ROOT));
-            let mut candidate = gen2_outputs();
+            assert_eq!(event.root, Some(INITIAL_ROOT));
+            let mut candidate = initial_outputs();
             candidate[0].flags = 0x3;
             candidate[1].flags = 0x7;
             assert_eq!(event.outputs, candidate);
@@ -3106,7 +3165,7 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
 
         // Round 2: deadline expires and dispatch settles the timeout.
         {
-            let device = gen2(PROFILE_X06);
+            let device = initial_device(PROFILE_RANDR_LOGICAL);
             let mut a = device.adopt(order);
             let mut b = device.adopt(order);
             let (major, _, _) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -3119,8 +3178,8 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
             );
             let old = randr::resources(order, &reply);
             let old_stamp = old.timestamp;
-            let out41 = old.outputs[1];
-            let seq = a.send(&set_output_primary(order, major, a.root, out41));
+            let secondary_output = old.outputs[1];
+            let seq = a.send(&set_output_primary(order, major, a.root, secondary_output));
             device.pump();
             sleep_for_ns(1_050_000_000);
             device.pump();
@@ -3132,7 +3191,7 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
             assert_eq!(event.request_kind, Some(REQUEST_SET_OUTPUT_PRIMARY));
             assert_eq!(event.request_id, 1);
             assert_eq!(event.status, 0);
-            assert_eq!(event.root, Some(GEN2_ROOT));
+            assert_eq!(event.root, Some(INITIAL_ROOT));
             assert_eq!(device.next(HEAD + REQUEST_BYTES).0, V2_AGAIN);
             assert_eq!(device.resolve(0, 1, 2, 0, &[]), V2_STALE);
             a.pump(&device);
@@ -3153,7 +3212,7 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
 
         // Round 3: host submits a hotplug topology before the deadline.
         {
-            let device = gen2(PROFILE_X06);
+            let device = initial_device(PROFILE_RANDR_LOGICAL);
             let mut a = device.adopt(order);
             let mut b = device.adopt(order);
             let (major, event_base, _) = a.query_major(&device, b"RANDR").expect("RANDR");
@@ -3165,10 +3224,10 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
                 &randr::get_screen_resources_current(order, major, a.root),
             );
             let old = randr::resources(order, &reply);
-            let out41 = old.outputs[1];
-            let seq = a.send(&set_output_primary(order, major, a.root, out41));
+            let secondary_output = old.outputs[1];
+            let seq = a.send(&set_output_primary(order, major, a.root, secondary_output));
             device.pump();
-            let gen3_outputs = vec![out(
+            let hotplug_outputs = vec![out(
                 41,
                 2,
                 0x3,
@@ -3182,23 +3241,26 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
                 0,
             )];
             assert_eq!(
-                device.submit(2, 3, [1280, 720, 320, 180], &gen3_outputs),
+                device.submit(2, 3, [1280, 720, 320, 180], &hotplug_outputs),
                 V2_OK
             );
             assert_eq!(device.resolve(0, 1, 2, 0, &[]), V2_STALE);
-            let (code, tag3) = device.next(HEAD + REQUEST_BYTES);
+            let (code, config_request) = device.next(HEAD + REQUEST_BYTES);
             assert_eq!(code, V2_OK);
-            let tag3 = tag3.expect("original tag 3 preserved");
-            assert_eq!(tag3.tag, TAG_DISPLAY_CONFIG_REQUEST);
-            assert_eq!(tag3.request_kind, Some(REQUEST_SET_OUTPUT_PRIMARY));
-            assert_eq!(tag3.request_id, 1);
-            assert_eq!(tag3.status, 0);
-            assert_eq!(tag3.root, Some(GEN2_ROOT));
-            let tag4 = device.expect_event();
-            assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-            assert_eq!(tag4.topology_generation, Some(3));
-            assert_eq!(tag4.root, Some([1280, 720, 320, 180]));
-            assert_eq!(tag4.outputs, gen3_outputs);
+            let config_request = config_request.expect("original tag 3 preserved");
+            assert_eq!(config_request.tag, TAG_DISPLAY_CONFIG_REQUEST);
+            assert_eq!(
+                config_request.request_kind,
+                Some(REQUEST_SET_OUTPUT_PRIMARY)
+            );
+            assert_eq!(config_request.request_id, 1);
+            assert_eq!(config_request.status, 0);
+            assert_eq!(config_request.root, Some(INITIAL_ROOT));
+            let topology_changed = device.expect_event();
+            assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+            assert_eq!(topology_changed.topology_generation, Some(3));
+            assert_eq!(topology_changed.root, Some([1280, 720, 320, 180]));
+            assert_eq!(topology_changed.outputs, hotplug_outputs);
             assert_eq!(device.next(HEAD + REQUEST_BYTES).0, V2_AGAIN);
             assert_eq!(device.resolve(0, 1, 2, 0, &[]), V2_STALE);
 
@@ -3206,9 +3268,9 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
                 &device,
                 &randr::get_screen_resources_current(order, major, b.root),
             );
-            let res3 = randr::resources(order, &reply);
-            let stamp3 = res3.timestamp;
-            assert_eq!(res3.outputs.len(), 1);
+            let hotplug_resources = randr::resources(order, &reply);
+            let hotplug_stamp = hotplug_resources.timestamp;
+            assert_eq!(hotplug_resources.outputs.len(), 1);
             a.pump(&device);
             let err = a.pop_error();
             assert_eq!(err.code, ERROR_BAD_ACCESS);
@@ -3225,8 +3287,8 @@ pub fn undelivered_tag3_is_stale_and_preserved() {
             assert_eq!(
                 parse_randr_event(order, event_base, &events[0]),
                 RandrEvent::ScreenChange {
-                    timestamp: stamp3,
-                    config_timestamp: stamp3,
+                    timestamp: hotplug_stamp,
+                    config_timestamp: hotplug_stamp,
                     root: a.root,
                     request_window: a.root,
                     width: 1280,
@@ -3247,17 +3309,17 @@ pub fn full_queue_and_capacity_boundaries() {
     // cancelling the pending request; after reading tag 3 the retry succeeds.
     for order in [Order::Le, Order::Be] {
         {
-            let device = gen2_with_limit(1);
+            let device = initial_device_with_limit(1);
             let mut a = device.adopt(order);
             let (major, _, _) = a.query_major(&device, b"RANDR").expect("RANDR");
             let reply = a.reply(
                 &device,
                 &randr::get_screen_resources_current(order, major, a.root),
             );
-            let out41 = randr::resources(order, &reply).outputs[1];
-            let seq = a.send(&set_output_primary(order, major, a.root, out41));
+            let secondary_output = randr::resources(order, &reply).outputs[1];
+            let seq = a.send(&set_output_primary(order, major, a.root, secondary_output));
             device.pump();
-            let gen3 = vec![out(
+            let hotplug_device = vec![out(
                 41,
                 2,
                 0x3,
@@ -3270,24 +3332,33 @@ pub fn full_queue_and_capacity_boundaries() {
                 (2, 1),
                 0,
             )];
-            assert_eq!(device.submit(2, 3, [1280, 720, 320, 180], &gen3), V2_LIMIT);
+            assert_eq!(
+                device.submit(2, 3, [1280, 720, 320, 180], &hotplug_device),
+                V2_LIMIT
+            );
             assert_eq!(
                 device.resolve(0, 1, 2, 0, &[]),
                 V2_INVALID,
                 "request stays alive and undelivered"
             );
-            let (code, tag3) = device.next(HEAD + REQUEST_BYTES);
+            let (code, config_request) = device.next(HEAD + REQUEST_BYTES);
             assert_eq!(code, V2_OK);
-            let tag3 = tag3.expect("original tag 3 still at the head");
-            assert_eq!(tag3.request_id, 1);
-            assert_eq!(tag3.request_kind, Some(REQUEST_SET_OUTPUT_PRIMARY));
-            assert_eq!(tag3.status, 0);
-            assert_eq!(device.submit(2, 3, [1280, 720, 320, 180], &gen3), V2_OK);
-            let tag4 = device.expect_event();
-            assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-            assert_eq!(tag4.topology_generation, Some(3));
-            assert_eq!(tag4.root, Some([1280, 720, 320, 180]));
-            assert_eq!(tag4.outputs, gen3);
+            let config_request = config_request.expect("original tag 3 still at the head");
+            assert_eq!(config_request.request_id, 1);
+            assert_eq!(
+                config_request.request_kind,
+                Some(REQUEST_SET_OUTPUT_PRIMARY)
+            );
+            assert_eq!(config_request.status, 0);
+            assert_eq!(
+                device.submit(2, 3, [1280, 720, 320, 180], &hotplug_device),
+                V2_OK
+            );
+            let topology_changed = device.expect_event();
+            assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+            assert_eq!(topology_changed.topology_generation, Some(3));
+            assert_eq!(topology_changed.root, Some([1280, 720, 320, 180]));
+            assert_eq!(topology_changed.outputs, hotplug_device);
             device.assert_no_event();
             a.pump(&device);
             let err = a.pop_error();
@@ -3298,7 +3369,7 @@ pub fn full_queue_and_capacity_boundaries() {
 
         // Variant: after reading the queued tag 3, an ordinary reject settles OK.
         {
-            let device = gen2_with_limit(1);
+            let device = initial_device_with_limit(1);
             let mut a = device.adopt(order);
             let (major, _, _) = a.query_major(&device, b"RANDR").expect("RANDR");
             let reply = a.reply(
@@ -3307,10 +3378,10 @@ pub fn full_queue_and_capacity_boundaries() {
             );
             let old = randr::resources(order, &reply);
             let old_stamp = old.timestamp;
-            let out41 = old.outputs[1];
-            let _ = a.send(&set_output_primary(order, major, a.root, out41));
+            let secondary_output = old.outputs[1];
+            let _ = a.send(&set_output_primary(order, major, a.root, secondary_output));
             device.pump();
-            let gen3 = vec![out(
+            let hotplug_device = vec![out(
                 41,
                 2,
                 0x3,
@@ -3323,7 +3394,10 @@ pub fn full_queue_and_capacity_boundaries() {
                 (2, 1),
                 0,
             )];
-            assert_eq!(device.submit(2, 3, [1280, 720, 320, 180], &gen3), V2_LIMIT);
+            assert_eq!(
+                device.submit(2, 3, [1280, 720, 320, 180], &hotplug_device),
+                V2_LIMIT
+            );
             let (code, _) = device.next(HEAD + REQUEST_BYTES);
             assert_eq!(code, V2_OK);
             assert_eq!(device.resolve(0, 1, 2, 0, &[]), V2_OK);
@@ -3345,49 +3419,52 @@ pub fn full_queue_and_capacity_boundaries() {
     // submit is LIMIT, generation 2 remains queryable, and the retry succeeds
     // after the tag 4 is drained.
     for order in [Order::Le, Order::Be] {
-        let device = Device::create(PROFILE_X06, (1920, 1080, 0, 0), 1);
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_OK);
+        let device = Device::create(PROFILE_RANDR_LOGICAL, (1920, 1080, 0, 0), 1);
+        assert_eq!(device.submit(1, 2, INITIAL_ROOT, &initial_outputs()), V2_OK);
         let mut client = device.adopt(order);
         let (major, _, _) = client.query_major(&device, b"RANDR").expect("RANDR");
         let reply = client.reply(
             &device,
             &randr::get_screen_resources_current(order, major, client.root),
         );
-        let res2 = randr::resources(order, &reply);
-        assert_eq!(res2.outputs.len(), 2);
-        assert_eq!(device.submit(2, 3, GEN2_ROOT, &gen2_outputs()), V2_LIMIT);
+        let initial_resources = randr::resources(order, &reply);
+        assert_eq!(initial_resources.outputs.len(), 2);
+        assert_eq!(
+            device.submit(2, 3, INITIAL_ROOT, &initial_outputs()),
+            V2_LIMIT
+        );
         let reply = client.reply(
             &device,
             &randr::get_screen_resources_current(order, major, client.root),
         );
-        let still2 = randr::resources(order, &reply);
-        assert_eq!(still2.timestamp, res2.timestamp);
-        assert_eq!(still2.outputs, res2.outputs);
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(2));
-        assert_eq!(tag4.root, Some(GEN2_ROOT));
-        assert_eq!(tag4.outputs, gen2_outputs());
-        assert_eq!(device.submit(2, 3, GEN2_ROOT, &gen2_outputs()), V2_OK);
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(3));
-        assert_eq!(tag4.root, Some(GEN2_ROOT));
-        assert_eq!(tag4.outputs, gen2_outputs());
+        let unchanged_resources = randr::resources(order, &reply);
+        assert_eq!(unchanged_resources.timestamp, initial_resources.timestamp);
+        assert_eq!(unchanged_resources.outputs, initial_resources.outputs);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(2));
+        assert_eq!(topology_changed.root, Some(INITIAL_ROOT));
+        assert_eq!(topology_changed.outputs, initial_outputs());
+        assert_eq!(device.submit(2, 3, INITIAL_ROOT, &initial_outputs()), V2_OK);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(3));
+        assert_eq!(topology_changed.root, Some(INITIAL_ROOT));
+        assert_eq!(topology_changed.outputs, initial_outputs());
         device.assert_no_event();
     }
 
     // Short and exact inline capacity for tag 3 and tag 4.
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut a = device.adopt(order);
         let (major, _, _) = a.query_major(&device, b"RANDR").expect("RANDR");
         let reply = a.reply(
             &device,
             &randr::get_screen_resources_current(order, major, a.root),
         );
-        let out41 = randr::resources(order, &reply).outputs[1];
-        a.send(&set_output_primary(order, major, a.root, out41));
+        let secondary_output = randr::resources(order, &reply).outputs[1];
+        a.send(&set_output_primary(order, major, a.root, secondary_output));
         device.pump();
         let (code, event) = device.next(HEAD + REQUEST_BYTES - 1);
         assert_eq!(code, V2_LIMIT);
@@ -3402,17 +3479,20 @@ pub fn full_queue_and_capacity_boundaries() {
         );
         assert_eq!(event.request_kind, Some(REQUEST_SET_OUTPUT_PRIMARY));
         assert_eq!(event.expected, Some(2));
-        assert_eq!(event.root, Some(GEN2_ROOT));
-        let mut primary41 = gen2_outputs();
-        primary41[0].flags = 0x3;
-        primary41[1].flags = 0x7;
-        assert_eq!(event.outputs, primary41);
+        assert_eq!(event.root, Some(INITIAL_ROOT));
+        let mut promoted_secondary_topology = initial_outputs();
+        promoted_secondary_topology[0].flags = 0x3;
+        promoted_secondary_topology[1].flags = 0x7;
+        assert_eq!(event.outputs, promoted_secondary_topology);
         assert_eq!(device.next(HEAD + REQUEST_BYTES).0, V2_AGAIN);
         assert_eq!(device.resolve(0, event.request_id, 2, 0, &[]), V2_OK);
         a.pump(&device);
         assert_eq!(a.pop_error().code, ERROR_BAD_ACCESS);
 
-        assert_eq!(device.submit(2, 3, GEN2_ROOT, &primary41), V2_OK);
+        assert_eq!(
+            device.submit(2, 3, INITIAL_ROOT, &promoted_secondary_topology),
+            V2_OK
+        );
         let (code, event) = device.next(HEAD + TOPOLOGY_BYTES - 1);
         assert_eq!(code, V2_LIMIT);
         assert!(event.is_none());
@@ -3425,14 +3505,14 @@ pub fn full_queue_and_capacity_boundaries() {
             TOPOLOGY_BYTES as u32 + 2 * OUTPUT_BYTES as u32
         );
         assert_eq!(event.topology_generation, Some(3));
-        assert_eq!(event.root, Some(GEN2_ROOT));
-        assert_eq!(event.outputs, primary41);
+        assert_eq!(event.root, Some(INITIAL_ROOT));
+        assert_eq!(event.outputs, promoted_secondary_topology);
         assert_eq!(device.next(HEAD + TOPOLOGY_BYTES).0, V2_AGAIN);
     }
 
     // Root four-field validation from generation 1 keeps the initial snapshot.
     for order in [Order::Le, Order::Be] {
-        let device = Device::create(PROFILE_X06, (1920, 1080, 0, 0), 16);
+        let device = Device::create(PROFILE_RANDR_LOGICAL, (1920, 1080, 0, 0), 16);
         let mut client = device.adopt(order);
         let (major, _, _) = client.query_major(&device, b"RANDR").expect("RANDR");
         let reply = client.reply(
@@ -3450,11 +3530,11 @@ pub fn full_queue_and_capacity_boundaries() {
         assert_eq!(info.name, b"X11-1");
         assert_eq!(info.num_preferred, 1);
         assert_eq!(
-            device.submit(1, 2, [100, 100, 0, 0], &gen2_outputs()),
+            device.submit(1, 2, [100, 100, 0, 0], &initial_outputs()),
             V2_INVALID
         );
         assert_eq!(
-            device.submit(1, 2, [3200, 1440, 65536, 0], &gen2_outputs()),
+            device.submit(1, 2, [3200, 1440, 65536, 0], &initial_outputs()),
             V2_INVALID
         );
         device.assert_no_event();
@@ -3465,18 +3545,18 @@ pub fn full_queue_and_capacity_boundaries() {
         let unchanged = randr::resources(order, &reply);
         assert_eq!(unchanged.timestamp, initial.timestamp);
         assert_eq!(unchanged.outputs, initial.outputs);
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_OK);
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(2));
-        assert_eq!(tag4.root, Some(GEN2_ROOT));
-        assert_eq!(tag4.outputs, gen2_outputs());
+        assert_eq!(device.submit(1, 2, INITIAL_ROOT, &initial_outputs()), V2_OK);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(2));
+        assert_eq!(topology_changed.root, Some(INITIAL_ROOT));
+        assert_eq!(topology_changed.outputs, initial_outputs());
     }
 
     // Boundary layout: output 40 at (0,0) and 41 at (1920,0) both scale 1/1;
     // changing 40 to 2560x1440 keeps the root at 4480x1440.
     for order in [Order::Le, Order::Be] {
-        let device = Device::create(PROFILE_X06, (1920, 1080, 0, 0), 16);
+        let device = Device::create(PROFILE_RANDR_LOGICAL, (1920, 1080, 0, 0), 16);
         let layout = vec![
             out(40, 2, 0x7, 0, 0, 1920, 1080, (1920, 1080), 60000, (1, 1), 0),
             out(
@@ -3502,20 +3582,20 @@ pub fn full_queue_and_capacity_boundaries() {
             &randr::get_screen_resources_current(order, major, a.root),
         );
         let res = randr::resources(order, &reply);
-        let crtc40 = res.crtcs[0];
-        let out40 = res.outputs[0];
+        let primary_crtc = res.crtcs[0];
+        let primary_output = res.outputs[0];
         let mode2560 = res.modes[1].id;
         a.send(&set_crtc_config(
             order,
             major,
-            crtc40,
+            primary_crtc,
             0,
             res.timestamp,
             0,
             0,
             mode2560,
             ROTATE_0,
-            &[out40],
+            &[primary_output],
         ));
         device.pump();
         let event = device.expect_event();
@@ -3590,7 +3670,10 @@ pub fn profile_discovery_and_static_fallback() {
         let mut client = device.adopt(order);
         assert!(client.query_major(&device, b"RANDR").is_none());
         assert!(client.query_major(&device, b"XINERAMA").is_none());
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_INVALID);
+        assert_eq!(
+            device.submit(1, 2, INITIAL_ROOT, &initial_outputs()),
+            V2_INVALID
+        );
 
         let device = v1_device(1920, 1080, ENABLED_RANDR);
         let mut client = device.adopt_v1(order);
@@ -3609,7 +3692,10 @@ pub fn profile_discovery_and_static_fallback() {
         );
         assert_eq!(err.code, ERROR_BAD_REQUEST);
         // The v2 logical submission entry rejects the v1 instance without reading.
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_INVALID);
+        assert_eq!(
+            device.submit(1, 2, INITIAL_ROOT, &initial_outputs()),
+            V2_INVALID
+        );
     }
 }
 
@@ -3660,7 +3746,7 @@ fn read_root_pixel(client: &mut WireClient, device: &Device, x: i16, y: i16) -> 
 /// (C-X06-COMMIT, C-12, C-13).
 pub fn root_resize__commits_backing_and_core_notify() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut client = device.adopt(order);
         let gc = client.xid(0x400);
         client.send(&core_wire::change_window_attributes(
@@ -3676,9 +3762,9 @@ pub fn root_resize__commits_backing_and_core_notify() {
             device.submit(2, 3, [4480, 1940, 0, 0], &root_resize_outputs()),
             V2_OK
         );
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(3));
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(3));
         device.pump();
         client.drain();
         let packet = client.pop_event().expect("root ConfigureNotify");
@@ -3709,8 +3795,14 @@ pub fn root_resize__commits_backing_and_core_notify() {
 /// and a pending decision untouched (C-X06-COMMIT / C-X06-WRITE).
 pub fn root_resize__quota_failure_keeps_topology_and_pending() {
     for order in [Order::Le, Order::Be] {
-        let device = Device::create_with(PROFILE_X06, (1920, 1080, 0, 0), 16, 20_000_000, 262_144);
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_OK);
+        let device = Device::create_with(
+            PROFILE_RANDR_LOGICAL,
+            (1920, 1080, 0, 0),
+            16,
+            20_000_000,
+            262_144,
+        );
+        assert_eq!(device.submit(1, 2, INITIAL_ROOT, &initial_outputs()), V2_OK);
         let _ = device.expect_event();
         let mut a = device.adopt(order);
         let mut b = device.adopt(order);
@@ -3721,9 +3813,9 @@ pub fn root_resize__quota_failure_keeps_topology_and_pending() {
         );
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
-        let crtc40 = res.crtcs[0];
-        let out40 = res.outputs[0];
-        let out41 = res.outputs[1];
+        let primary_crtc = res.crtcs[0];
+        let primary_output = res.outputs[0];
+        let secondary_output = res.outputs[1];
         let mode2560 = res.modes[1].id;
         a.send(&core_wire::change_window_attributes(
             order,
@@ -3734,11 +3826,11 @@ pub fn root_resize__quota_failure_keeps_topology_and_pending() {
             },
         ));
         a.pump(&device);
-        a.send(&set_output_primary(order, major, a.root, out41));
+        a.send(&set_output_primary(order, major, a.root, secondary_output));
         a.pump(&device);
-        let tag3 = device.expect_event();
-        assert_eq!(tag3.tag, TAG_DISPLAY_CONFIG_REQUEST);
-        let request_id = tag3.request_id;
+        let config_request = device.expect_event();
+        assert_eq!(config_request.tag, TAG_DISPLAY_CONFIG_REQUEST);
+        let request_id = config_request.request_id;
         assert_eq!(
             device.submit(2, 3, [4480, 1940, 0, 0], &root_resize_outputs()),
             V2_LIMIT
@@ -3766,21 +3858,21 @@ pub fn root_resize__quota_failure_keeps_topology_and_pending() {
         a.send(&set_crtc_config(
             order,
             major,
-            crtc40,
+            primary_crtc,
             0,
             stamp,
             0,
             360,
             mode2560,
             ROTATE_90,
-            &[out40],
+            &[primary_output],
         ));
         a.pump(&device);
-        let tag3 = device.expect_event();
-        assert_eq!(tag3.tag, TAG_DISPLAY_CONFIG_REQUEST);
-        let request_id = tag3.request_id;
-        let candidate = tag3.outputs.clone();
-        let root = tag3.root.expect("candidate root");
+        let config_request = device.expect_event();
+        assert_eq!(config_request.tag, TAG_DISPLAY_CONFIG_REQUEST);
+        let request_id = config_request.request_id;
+        let candidate = config_request.outputs.clone();
+        let root = config_request.root.expect("candidate root");
         assert!(u64::from(root[0]) * u64::from(root[1]) * 4 > 20_000_000);
         assert_eq!(device.resolve(1, request_id, 2, 3, &candidate), V2_LIMIT);
         device.assert_no_event();
@@ -3802,7 +3894,7 @@ pub fn root_resize__quota_failure_keeps_topology_and_pending() {
 /// C-X06-COMMIT).
 pub fn root_resize__allocation_failure_returns_limit_without_side_effects() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut a = device.adopt(order);
         let mut b = device.adopt(order);
         let (major, _, _) = b.query_major(&device, b"RANDR").expect("RANDR");
@@ -3812,8 +3904,8 @@ pub fn root_resize__allocation_failure_returns_limit_without_side_effects() {
         );
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
-        let crtc40 = res.crtcs[0];
-        let out40 = res.outputs[0];
+        let primary_crtc = res.crtcs[0];
+        let primary_output = res.outputs[0];
         let mode2560 = res.modes[1].id;
         a.send(&core_wire::change_window_attributes(
             order,
@@ -3829,22 +3921,22 @@ pub fn root_resize__allocation_failure_returns_limit_without_side_effects() {
         a.send(&set_crtc_config(
             order,
             major,
-            crtc40,
+            primary_crtc,
             0,
             stamp,
             0,
             360,
             mode2560,
             ROTATE_90,
-            &[out40],
+            &[primary_output],
         ));
         a.pump(&device);
-        let tag3 = device.expect_event();
-        assert_eq!(tag3.tag, TAG_DISPLAY_CONFIG_REQUEST);
-        let request_id = tag3.request_id;
-        let candidate = tag3.outputs.clone();
-        let candidate_root = tag3.root.expect("candidate root");
-        assert_ne!(candidate_root, GEN2_ROOT);
+        let config_request = device.expect_event();
+        assert_eq!(config_request.tag, TAG_DISPLAY_CONFIG_REQUEST);
+        let request_id = config_request.request_id;
+        let candidate = config_request.outputs.clone();
+        let candidate_root = config_request.root.expect("candidate root");
+        assert_ne!(candidate_root, INITIAL_ROOT);
         assert!(
             u64::from(candidate_root[0]) * u64::from(candidate_root[1]) * 4 <= 64 * 1024 * 1024
         );
@@ -3893,11 +3985,11 @@ pub fn root_resize__allocation_failure_returns_limit_without_side_effects() {
         // proving its state and deadline were untouched by both failures.
         device.set_root_allocation_failure(false);
         assert_eq!(device.resolve(1, request_id, 2, 3, &candidate), V2_OK);
-        let tag4 = device.expect_event();
-        assert_eq!(tag4.tag, TAG_TOPOLOGY_CHANGED);
-        assert_eq!(tag4.topology_generation, Some(3));
-        assert_eq!(tag4.root, Some(candidate_root));
-        assert_eq!(tag4.outputs, candidate);
+        let topology_changed = device.expect_event();
+        assert_eq!(topology_changed.tag, TAG_TOPOLOGY_CHANGED);
+        assert_eq!(topology_changed.topology_generation, Some(3));
+        assert_eq!(topology_changed.root, Some(candidate_root));
+        assert_eq!(topology_changed.outputs, candidate);
         device.assert_no_event();
         a.pump(&device);
         let reply = a.pop_packet();
@@ -3924,10 +4016,16 @@ pub fn root_resize__allocation_failure_returns_limit_without_side_effects() {
 /// The tag 4 slot is reserved before wire delivery, so a slow client's
 /// overflow cleanup cannot consume it; a full queue fails without side effects
 /// (C-X06-COMMIT).
-pub fn tag4_slot__is_reserved_before_wire_cleanup() {
+pub fn topology_changed_slot__is_reserved_before_wire_cleanup() {
     for order in [Order::Le, Order::Be] {
-        let device = Device::create_with(PROFILE_X06, (1920, 1080, 0, 0), 1, 64 * 1024 * 1024, 200);
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_OK);
+        let device = Device::create_with(
+            PROFILE_RANDR_LOGICAL,
+            (1920, 1080, 0, 0),
+            1,
+            64 * 1024 * 1024,
+            200,
+        );
+        assert_eq!(device.submit(1, 2, INITIAL_ROOT, &initial_outputs()), V2_OK);
         let _ = device.expect_event();
         let mut b = device.adopt(order);
         let (major, _, _) = b.query_major(&device, b"RANDR").expect("RANDR");
@@ -3937,8 +4035,8 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
         );
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
-        let crtc40 = res.crtcs[0];
-        let out40 = res.outputs[0];
+        let primary_crtc = res.crtcs[0];
+        let primary_output = res.outputs[0];
         let mode2560 = res.modes[1].id;
         let mut a = device.adopt(order);
         let window = a.xid(0x500);
@@ -3977,22 +4075,25 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
         a.send(&set_crtc_config(
             order,
             major,
-            crtc40,
+            primary_crtc,
             0,
             stamp,
             0,
             360,
             mode2560,
             ROTATE_0,
-            &[out40],
+            &[primary_output],
         ));
         assert_eq!(xsv_dispatch(device.instance, 8), 0);
-        let tag3 = device.expect_event();
-        assert_eq!(tag3.tag, TAG_DISPLAY_CONFIG_REQUEST);
-        let candidate = tag3.outputs.clone();
-        assert_eq!(device.resolve(1, tag3.request_id, 2, 3, &candidate), V2_OK);
-        let mut tag4_count = 0;
-        let mut first_tag4 = None;
+        let config_request = device.expect_event();
+        assert_eq!(config_request.tag, TAG_DISPLAY_CONFIG_REQUEST);
+        let candidate = config_request.outputs.clone();
+        assert_eq!(
+            device.resolve(1, config_request.request_id, 2, 3, &candidate),
+            V2_OK
+        );
+        let mut topology_changed_count = 0;
+        let mut first_topology_changed = None;
         loop {
             let (code, event) = device.next(size_of::<XsvEventV2>());
             if code == V2_AGAIN {
@@ -4001,14 +4102,17 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
             assert_eq!(code, V2_OK);
             let event = event.expect("event");
             if event.tag == TAG_TOPOLOGY_CHANGED {
-                tag4_count += 1;
-                first_tag4 = Some(event);
+                topology_changed_count += 1;
+                first_topology_changed = Some(event);
             }
         }
-        assert_eq!(tag4_count, 1, "successful commit delivers one tag 4");
-        let tag4 = first_tag4.expect("tag 4 present");
-        assert_eq!(tag4.topology_generation, Some(3));
-        assert_eq!(tag4.outputs, candidate);
+        assert_eq!(
+            topology_changed_count, 1,
+            "successful commit delivers one tag 4"
+        );
+        let topology_changed = first_topology_changed.expect("tag 4 present");
+        assert_eq!(topology_changed.topology_generation, Some(3));
+        assert_eq!(topology_changed.outputs, candidate);
         let reply = b.reply(
             &device,
             &randr::get_screen_resources_current(order, major, b.root),
@@ -4018,13 +4122,13 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
 
     for order in [Order::Le, Order::Be] {
         let device = Device::create_with(
-            PROFILE_X06,
+            PROFILE_RANDR_LOGICAL,
             (1920, 1080, 0, 0),
             1,
             64 * 1024 * 1024,
             262_144,
         );
-        assert_eq!(device.submit(1, 2, GEN2_ROOT, &gen2_outputs()), V2_OK);
+        assert_eq!(device.submit(1, 2, INITIAL_ROOT, &initial_outputs()), V2_OK);
         let _ = device.expect_event();
         let mut a = device.adopt(order);
         let mut b = device.adopt(order);
@@ -4035,11 +4139,11 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
         );
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
-        let out41 = res.outputs[1];
-        a.send(&set_output_primary(order, major, a.root, out41));
+        let secondary_output = res.outputs[1];
+        a.send(&set_output_primary(order, major, a.root, secondary_output));
         a.pump(&device);
-        let tag3 = device.expect_event();
-        let request_id = tag3.request_id;
+        let config_request = device.expect_event();
+        let request_id = config_request.request_id;
         let window = b.xid(0x600);
         b.send(&core_wire::create_window(
             order,
@@ -4055,7 +4159,7 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
         ));
         b.send(&core_wire::map_window(order, window));
         device.pump();
-        let mut candidate = gen2_outputs();
+        let mut candidate = initial_outputs();
         candidate[0].flags = 0x3;
         candidate[1].flags = 0x7;
         assert_eq!(device.resolve(1, request_id, 2, 3, &candidate), V2_LIMIT);
@@ -4080,9 +4184,9 @@ pub fn tag4_slot__is_reserved_before_wire_cleanup() {
 
 /// The tag 3 header keeps the unwrapped connection sequence across the first
 /// 16-bit wire wrap while wire replies keep only its low 16 bits (C-X06-ABI).
-pub fn tag3_sequence__keeps_full_counter_across_wire_wrap() {
+pub fn config_request_sequence__keeps_full_counter_across_wire_wrap() {
     for order in [Order::Le, Order::Be] {
-        let device = gen2(PROFILE_X06);
+        let device = initial_device(PROFILE_RANDR_LOGICAL);
         let mut client = device.adopt(order);
         let (major, _, _) = client.query_major(&device, b"RANDR").expect("RANDR");
         let reply = client.reply(
@@ -4090,13 +4194,18 @@ pub fn tag3_sequence__keeps_full_counter_across_wire_wrap() {
             &randr::get_screen_resources_current(order, major, client.root),
         );
         let res = randr::resources(order, &reply);
-        let out41 = res.outputs[1];
+        let secondary_output = res.outputs[1];
         let need = 65535 - (client.full_requests % 65536);
         client.send_noops(&device, need);
         let expected_full = client.full_requests + 1;
         assert_eq!(expected_full % 65536, 0, "target lands on the wire wrap");
         assert!(expected_full > 0xFFFF, "first wire wrap reached");
-        let seq = client.send(&set_output_primary(order, major, client.root, out41));
+        let seq = client.send(&set_output_primary(
+            order,
+            major,
+            client.root,
+            secondary_output,
+        ));
         assert_eq!(seq, expected_full as u16);
         device.pump();
         let event = device.expect_event();
@@ -4114,7 +4223,7 @@ pub fn tag3_sequence__keeps_full_counter_across_wire_wrap() {
 /// rejects `BadValue` without queueing a tag 3 (C-X06-OUTPUT / C-X06-WRITE).
 pub fn crtc_coordinate__rejects_origin_overflow() {
     for order in [Order::Le, Order::Be] {
-        let device = Device::create(PROFILE_X06, (1920, 1080, 0, 0), 16);
+        let device = Device::create(PROFILE_RANDR_LOGICAL, (1920, 1080, 0, 0), 16);
         let boundary = vec![out(
             40,
             2,
@@ -4139,7 +4248,7 @@ pub fn crtc_coordinate__rejects_origin_overflow() {
         let res = randr::resources(order, &reply);
         let stamp = res.timestamp;
         let crtc = res.crtcs[0];
-        let out40 = res.outputs[0];
+        let primary_output = res.outputs[0];
         let mode = res.modes[0].id;
         client.send(&set_crtc_config(
             order,
@@ -4151,7 +4260,7 @@ pub fn crtc_coordinate__rejects_origin_overflow() {
             0,
             mode,
             ROTATE_0,
-            &[out40],
+            &[primary_output],
         ));
         client.pump(&device);
         assert_eq!(
@@ -4177,7 +4286,7 @@ pub fn crtc_coordinate__rejects_origin_overflow() {
             0,
             mode,
             ROTATE_0,
-            &[out40],
+            &[primary_output],
         ));
         client.pump(&device);
         let event = device.expect_event();
@@ -4219,7 +4328,7 @@ pub fn crtc_coordinate__rejects_origin_overflow() {
             0,
             mode,
             ROTATE_0,
-            &[out40],
+            &[primary_output],
         ));
         client.pump(&device);
         assert_eq!(
@@ -4240,7 +4349,7 @@ pub fn crtc_coordinate__rejects_origin_overflow() {
             0,
             mode,
             ROTATE_0,
-            &[out40],
+            &[primary_output],
         ));
         client.pump(&device);
         let event = device.expect_event();

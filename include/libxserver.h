@@ -355,8 +355,8 @@ typedef struct xsv_config_v2 {
     uint64_t max_buffer_bytes;
     const uint8_t *cookie;
     const xsv_format_v2 *formats;
-    uint32_t x08_name_len;   /* flag bit 0: must be 10; ignored when flags is 0 */
-    const uint8_t *x08_name; /* flag bit 0: exact "X-Resource", no NUL; ignored when flags is 0 */
+    uint32_t xresource_name_len;   /* flag bit 0: must be 10; ignored when flags is 0 */
+    const uint8_t *xresource_name; /* flag bit 0: exact "X-Resource", no NUL; ignored when flags is 0 */
 } xsv_config_v2;
 
 typedef struct xsv_window_request_v2 {
@@ -679,20 +679,20 @@ xsv_status xsv_finish_tracked_press_v2(
  * the v2 instance selects xi2_modern; press_id may be null for ordinary
  * injection or non-null to request a tracked credential.
  */
-#define XSV_X05_KIND_MOTION 1u
-#define XSV_X05_KIND_BUTTON_PRESS 2u
-#define XSV_X05_KIND_BUTTON_RELEASE 3u
-#define XSV_X05_KIND_KEY_PRESS 4u
-#define XSV_X05_KIND_KEY_RELEASE 5u
-#define XSV_X05_KIND_SCROLL 6u
-#define XSV_X05_KIND_TOUCH_BEGIN 7u
-#define XSV_X05_KIND_TOUCH_UPDATE 8u
-#define XSV_X05_KIND_TOUCH_END 9u
-#define XSV_X05_KIND_GRANT_DEVICE 10u
-#define XSV_X05_KIND_REVOKE_DEVICE 11u
-#define XSV_X05_KIND_SET_GROUP 12u
+#define XSV_HOST_INPUT_KIND_MOTION 1u
+#define XSV_HOST_INPUT_KIND_BUTTON_PRESS 2u
+#define XSV_HOST_INPUT_KIND_BUTTON_RELEASE 3u
+#define XSV_HOST_INPUT_KIND_KEY_PRESS 4u
+#define XSV_HOST_INPUT_KIND_KEY_RELEASE 5u
+#define XSV_HOST_INPUT_KIND_SCROLL 6u
+#define XSV_HOST_INPUT_KIND_TOUCH_BEGIN 7u
+#define XSV_HOST_INPUT_KIND_TOUCH_UPDATE 8u
+#define XSV_HOST_INPUT_KIND_TOUCH_END 9u
+#define XSV_HOST_INPUT_KIND_GRANT_DEVICE 10u
+#define XSV_HOST_INPUT_KIND_REVOKE_DEVICE 11u
+#define XSV_HOST_INPUT_KIND_SET_GROUP 12u
 
-typedef struct xsv_x05_input_v2 {
+typedef struct xsv_host_input_v2 {
     uint32_t size;        /* >= 48 */
     uint32_t abi_version; /* 2 */
     uint32_t kind;
@@ -703,36 +703,36 @@ typedef struct xsv_x05_input_v2 {
     uint32_t detail;
     uint32_t reserved; /* must be zero */
     int64_t delta;
-} xsv_x05_input_v2;
+} xsv_host_input_v2;
 
-typedef struct xsv_x05_key_group_v2 {
+typedef struct xsv_host_input_key_group_v2 {
     uint32_t type;
     uint32_t symbols[4];
-} xsv_x05_key_group_v2;
+} xsv_host_input_key_group_v2;
 
-typedef struct xsv_x05_key_v2 {
+typedef struct xsv_host_input_key_v2 {
     uint8_t real_mods;
     uint8_t reserved[3];
-    xsv_x05_key_group_v2 groups[4];
-} xsv_x05_key_v2;
+    xsv_host_input_key_group_v2 groups[4];
+} xsv_host_input_key_v2;
 
-typedef struct xsv_x05_keymap_v2 {
+typedef struct xsv_host_input_keymap_v2 {
     uint32_t size;        /* >= 20984 */
     uint32_t abi_version; /* 2 */
     uint32_t num_groups;  /* 1..4 */
     uint32_t reserved;    /* must be zero */
     uint64_t revision;    /* strictly increasing, nonzero */
     uint8_t group_names[4][32];
-    xsv_x05_key_v2 keys[248];
-} xsv_x05_keymap_v2;
+    xsv_host_input_key_v2 keys[248];
+} xsv_host_input_keymap_v2;
 
 xsv_status xsv_submit_x05_input_v2(
     xsv_instance *instance,
-    const xsv_x05_input_v2 *input,
+    const xsv_host_input_v2 *input,
     uint64_t *press_id);
 xsv_status xsv_set_x05_keymap_v2(
     xsv_instance *instance,
-    const xsv_x05_keymap_v2 *keymap);
+    const xsv_host_input_keymap_v2 *keymap);
 
 #ifdef __cplusplus
 }

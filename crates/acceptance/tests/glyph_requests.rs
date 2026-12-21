@@ -53,7 +53,7 @@ fn glyphs32__classify_errors_in_order_without_state_change() -> Result<(), Strin
 }
 
 #[test]
-fn x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws() -> Result<(), String> {
+fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> Result<(), String> {
     // ADR-020 / C-33: X04 render_argb excludes minor 25; G1–G13 keeps it.
-    acceptance::glyph_requests::x04_glyph_dispatch__rejects_minor_25_and_g13_still_draws()
+    acceptance::glyph_requests::render_argb_dispatch__rejects_minor_25_and_full_render_still_draws()
 }

@@ -362,7 +362,7 @@ struct server {
     uint64_t host_input_keymap_revision;
     uint32_t host_input_next_grant_id;
     uint32_t host_input_next_touch_id;
-    xsv_x05_keymap_v2 pending_keymap;
+    xsv_host_input_keymap_v2 pending_keymap;
     bool pending_keymap_valid;
     uint32_t host_input_layout_group;
     struct xkb_keymap *host_input_last_keymap;
@@ -2576,7 +2576,7 @@ static void host_input_trace_drop(struct server *server, uint32_t kind,
 }
 
 static xsv_status host_input_submit_record(struct server *server,
-                                           const xsv_x05_input_v2 *input) {
+                                           const xsv_host_input_v2 *input) {
     if (!server->host_input_enabled || !server->input_api.available) {
         return XSV_INVALID;
     }
@@ -2584,7 +2584,7 @@ static xsv_status host_input_submit_record(struct server *server,
 }
 
 static xsv_status host_input_install_keymap(struct server *server,
-                                            const xsv_x05_keymap_v2 *keymap) {
+                                            const xsv_host_input_keymap_v2 *keymap) {
     if (!server->host_input_enabled || !server->input_api.available ||
         keymap->revision == 0 ||
         (server->host_input_keymap_revision != 0 &&
@@ -2647,8 +2647,8 @@ static xsv_status host_input_grant_source(struct server *server,
     uint32_t id = server->host_input_next_grant_id;
     xsv_status status = XSV_LIMIT;
     if (id >= 4 && id <= UINT16_MAX) {
-        xsv_x05_input_v2 input;
-        host_input_fill(&input, XSV_X05_KIND_GRANT_DEVICE, id, now_ms(),
+        xsv_host_input_v2 input;
+        host_input_fill(&input, XSV_HOST_INPUT_KIND_GRANT_DEVICE, id, now_ms(),
                         0, 0, source->capabilities, 0);
         status = host_input_submit_record(server, &input);
     }
@@ -2702,8 +2702,8 @@ static xsv_status host_input_revoke_source(struct server *server,
     if (id == 0) {
         status = XSV_NOT_FOUND;
     } else {
-        xsv_x05_input_v2 input;
-        host_input_fill(&input, XSV_X05_KIND_REVOKE_DEVICE, id,
+        xsv_host_input_v2 input;
+        host_input_fill(&input, XSV_HOST_INPUT_KIND_REVOKE_DEVICE, id,
                         now_ms(), 0, 0, 0, 0);
         status = host_input_submit_record(server, &input);
     }
@@ -2791,7 +2791,7 @@ static xsv_status host_input_submit_pointer(struct server *server,
         if (source != NULL) {
             host_input_trace_drop(server, kind, source->grant_id, button,
                                   "locked");
-            if (kind == XSV_X05_KIND_BUTTON_PRESS) {
+            if (kind == XSV_HOST_INPUT_KIND_BUTTON_PRESS) {
                 input_button_put(source->buttons_orphaned, button, true);
             }
         }
@@ -2809,17 +2809,17 @@ static xsv_status host_input_submit_pointer(struct server *server,
                               button, "revoked");
         return XSV_NOT_FOUND;
     }
-    if (kind == XSV_X05_KIND_BUTTON_RELEASE &&
+    if (kind == XSV_HOST_INPUT_KIND_BUTTON_RELEASE &&
         input_button_has(source->buttons_orphaned, button)) {
         input_button_put(source->buttons_orphaned, button, false);
         host_input_trace_drop(server, kind, source->grant_id, button,
                               "orphaned");
         return XSV_NOT_FOUND;
     }
-    xsv_x05_input_v2 input;
+    xsv_host_input_v2 input;
     int32_t x = (int32_t)server->cursor->x;
     int32_t y = (int32_t)server->cursor->y;
-    uint32_t detail = (kind == XSV_X05_KIND_MOTION) ? 0 : button;
+    uint32_t detail = (kind == XSV_HOST_INPUT_KIND_MOTION) ? 0 : button;
     host_input_fill(&input, kind, source->grant_id, time_ms, x, y, detail, 0);
     xsv_status status = host_input_submit_record(server, &input);
     trace_json(server,
@@ -2829,9 +2829,9 @@ static xsv_status host_input_submit_pointer(struct server *server,
                status_name(status));
     if (status == XSV_OK) {
         input_button_put(source->buttons_orphaned, button, false);
-        if (kind == XSV_X05_KIND_BUTTON_PRESS) {
+        if (kind == XSV_HOST_INPUT_KIND_BUTTON_PRESS) {
             input_button_put(source->buttons_held, button, true);
-        } else if (kind == XSV_X05_KIND_BUTTON_RELEASE) {
+        } else if (kind == XSV_HOST_INPUT_KIND_BUTTON_RELEASE) {
             input_button_put(source->buttons_held, button, false);
         }
         xsv_pump(server);
@@ -2844,19 +2844,19 @@ static xsv_status host_input_submit_scroll(struct server *server,
                                            uint32_t axis, int64_t delta,
                                            uint64_t time_ms) {
     if (server->input_locked) {
-        host_input_trace_drop(server, XSV_X05_KIND_SCROLL,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_SCROLL,
                               source != NULL ? source->grant_id : 0, axis,
                               "locked");
         return XSV_BUSY;
     }
     if (!server->seat_active) {
-        host_input_trace_drop(server, XSV_X05_KIND_SCROLL,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_SCROLL,
                               source != NULL ? source->grant_id : 0, axis,
                               "inactive");
         return XSV_BUSY;
     }
     if (source == NULL || source->grant_id == 0) {
-        host_input_trace_drop(server, XSV_X05_KIND_SCROLL,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_SCROLL,
                               source != NULL ? source->grant_id : 0, axis,
                               "revoked");
         return XSV_NOT_FOUND;
@@ -2870,15 +2870,15 @@ static xsv_status host_input_submit_scroll(struct server *server,
         } else if (chunk < -HOST_INPUT_SCROLL_MAX) {
             chunk = -HOST_INPUT_SCROLL_MAX;
         }
-        xsv_x05_input_v2 input;
-        host_input_fill(&input, XSV_X05_KIND_SCROLL, source->grant_id,
+        xsv_host_input_v2 input;
+        host_input_fill(&input, XSV_HOST_INPUT_KIND_SCROLL, source->grant_id,
                         time_ms, 0, 0, axis, chunk);
         status = host_input_submit_record(server, &input);
         trace_json(server,
                    "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
                    "\"detail\":%u,\"x\":0,\"y\":0,\"delta\":%lld,"
                    "\"status\":\"%s\"",
-                   XSV_X05_KIND_SCROLL, input.device_id, input.detail,
+                   XSV_HOST_INPUT_KIND_SCROLL, input.device_id, input.detail,
                    (long long)input.delta, status_name(status));
         if (status != XSV_OK) {
             break;
@@ -2894,7 +2894,7 @@ static xsv_status host_input_submit_key(struct server *server,
                                         uint32_t keycode, bool pressed,
                                         uint64_t time_ms) {
     uint32_t kind =
-        pressed ? XSV_X05_KIND_KEY_PRESS : XSV_X05_KIND_KEY_RELEASE;
+        pressed ? XSV_HOST_INPUT_KIND_KEY_PRESS : XSV_HOST_INPUT_KIND_KEY_RELEASE;
     if (source == NULL) {
         host_input_trace_drop(server, kind, 0, keycode, "revoked");
         return XSV_NOT_FOUND;
@@ -2926,7 +2926,7 @@ static xsv_status host_input_submit_key(struct server *server,
     if (pressed) {
         input_key_put(source->keys_orphaned, keycode, false);
     }
-    xsv_x05_input_v2 input;
+    xsv_host_input_v2 input;
     host_input_fill(&input, kind, source->grant_id, time_ms, 0, 0,
                     keycode, 0);
     xsv_status status = host_input_submit_record(server, &input);
@@ -2962,8 +2962,8 @@ static xsv_status host_input_set_group(struct server *server, uint32_t group,
         return XSV_BUSY;
     }
     uint32_t detail = (group & 0xffu) | (latch ? 0x100u : 0u);
-    xsv_x05_input_v2 input;
-    host_input_fill(&input, XSV_X05_KIND_SET_GROUP, 3, time_ms, 0, 0,
+    xsv_host_input_v2 input;
+    host_input_fill(&input, XSV_HOST_INPUT_KIND_SET_GROUP, 3, time_ms, 0, 0,
                     detail, 0);
     xsv_status status = host_input_submit_record(server, &input);
     trace_json(server,
@@ -2986,7 +2986,7 @@ static xsv_status host_input_reload_keymap(struct server *server) {
     if (server->host_input_keymap_revision == UINT64_MAX) {
         return XSV_LIMIT;
     }
-    xsv_x05_keymap_v2 keymap;
+    xsv_host_input_keymap_v2 keymap;
     host_input_build_fixture_keymap(&keymap,
                                     server->host_input_keymap_revision + 1);
     return host_input_install_keymap(server, &keymap);
@@ -3002,7 +3002,7 @@ static void host_input_host_keymap_changed(struct server *server,
     if (server->host_input_keymap_revision == UINT64_MAX) {
         return;
     }
-    xsv_x05_keymap_v2 keymap;
+    xsv_host_input_keymap_v2 keymap;
     if (!host_input_keymap_from_xkb(keyboard->wlr_keyboard->keymap,
                                     server->host_input_keymap_revision + 1,
                                     &keymap)) {
@@ -3066,60 +3066,60 @@ static void host_input_touch_down(struct server *server,
     }
     if (server->input_locked) {
         host_input_touch_mark_orphaned(source, wlr_id);
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "locked");
         return;
     }
     if (!server->seat_active) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "inactive");
         return;
     }
     if (source->grant_id == 0) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN, 0, 0,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, 0, 0,
                               "revoked");
         return;
     }
     if (host_input_touch_is_orphaned(source, wlr_id)) {
         host_input_touch_clear_orphaned(source, wlr_id);
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "orphaned");
         return;
     }
     if (host_input_touch_find(source, wlr_id) != NULL) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "duplicate_touch");
         return;
     }
     if (wl_list_length(&source->touch_slots) >= 32) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "touch_limit");
         return;
     }
     uint32_t touch_id = server->host_input_next_touch_id;
     if (touch_id == 0) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "touch_id_limit");
         return;
     }
     struct host_input_touch_slot *slot = calloc(1, sizeof(*slot));
     if (slot == NULL) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_BEGIN,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_BEGIN,
                               source->grant_id, 0, "touch_limit");
         return;
     }
     int32_t root_x = 0;
     int32_t root_y = 0;
     host_input_touch_root_coords(server, touch, x, y, &root_x, &root_y);
-    xsv_x05_input_v2 input;
-    host_input_fill(&input, XSV_X05_KIND_TOUCH_BEGIN, source->grant_id,
+    xsv_host_input_v2 input;
+    host_input_fill(&input, XSV_HOST_INPUT_KIND_TOUCH_BEGIN, source->grant_id,
                     time_ms, root_x, root_y, touch_id, 0);
     xsv_status status = host_input_submit_record(server, &input);
     trace_json(server,
                "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
                "\"detail\":%u,\"wlr_touch\":%d,\"x\":%d,\"y\":%d,"
                "\"delta\":0,\"status\":\"%s\"",
-               XSV_X05_KIND_TOUCH_BEGIN, input.device_id, input.detail, wlr_id,
+               XSV_HOST_INPUT_KIND_TOUCH_BEGIN, input.device_id, input.detail, wlr_id,
                input.root_x, input.root_y, status_name(status));
     if (status == XSV_OK) {
         slot->wlr_id = wlr_id;
@@ -3152,28 +3152,28 @@ static void host_input_touch_motion(struct server *server,
                 : !server->seat_active
                       ? "inactive"
                       : source->grant_id == 0 ? "revoked" : "unknown_touch";
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_UPDATE,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_UPDATE,
                               source->grant_id,
                               slot != NULL ? slot->touch_id : 0, reason);
         return;
     }
     if (slot->grant_id != source->grant_id) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_UPDATE,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_UPDATE,
                               source->grant_id, slot->touch_id, "revoked");
         return;
     }
     int32_t root_x = 0;
     int32_t root_y = 0;
     host_input_touch_root_coords(server, touch, x, y, &root_x, &root_y);
-    xsv_x05_input_v2 input;
-    host_input_fill(&input, XSV_X05_KIND_TOUCH_UPDATE, source->grant_id,
+    xsv_host_input_v2 input;
+    host_input_fill(&input, XSV_HOST_INPUT_KIND_TOUCH_UPDATE, source->grant_id,
                     time_ms, root_x, root_y, slot->touch_id, 0);
     xsv_status status = host_input_submit_record(server, &input);
     trace_json(server,
                "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
                "\"detail\":%u,\"wlr_touch\":%d,\"x\":%d,\"y\":%d,"
                "\"delta\":0,\"status\":\"%s\"",
-               XSV_X05_KIND_TOUCH_UPDATE, input.device_id, input.detail,
+               XSV_HOST_INPUT_KIND_TOUCH_UPDATE, input.device_id, input.detail,
                wlr_id, input.root_x, input.root_y, status_name(status));
     if (status == XSV_OK) {
         slot->x = root_x;
@@ -3200,7 +3200,7 @@ static void host_input_touch_end(struct server *server,
             server->seat_active && source->grant_id != 0 &&
             host_input_touch_is_orphaned(source, wlr_id)) {
             host_input_touch_clear_orphaned(source, wlr_id);
-            host_input_trace_drop(server, XSV_X05_KIND_TOUCH_END,
+            host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_END,
                                   source->grant_id, 0, "orphaned");
             return;
         }
@@ -3212,7 +3212,7 @@ static void host_input_touch_end(struct server *server,
                                ? "inactive"
                                : source->grant_id == 0 ? "revoked"
                                                        : "unknown_touch";
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_END,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_END,
                               source->grant_id,
                               slot != NULL ? slot->touch_id : 0, reason);
         if (slot != NULL) {
@@ -3223,21 +3223,21 @@ static void host_input_touch_end(struct server *server,
         return;
     }
     if (slot->grant_id != source->grant_id) {
-        host_input_trace_drop(server, XSV_X05_KIND_TOUCH_END,
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_TOUCH_END,
                               source->grant_id, slot->touch_id, "revoked");
         wl_list_remove(&slot->link);
         free(slot);
         return;
     }
-    xsv_x05_input_v2 input;
-    host_input_fill(&input, XSV_X05_KIND_TOUCH_END, source->grant_id,
+    xsv_host_input_v2 input;
+    host_input_fill(&input, XSV_HOST_INPUT_KIND_TOUCH_END, source->grant_id,
                     time_ms, slot->x, slot->y, slot->touch_id, 0);
     xsv_status status = host_input_submit_record(server, &input);
     trace_json(server,
                "\"event\":\"input_submit\",\"kind\":%u,\"device\":%u,"
                "\"detail\":%u,\"wlr_touch\":%d,\"x\":%d,\"y\":%d,"
                "\"delta\":0,\"status\":\"%s\"",
-               XSV_X05_KIND_TOUCH_END, input.device_id, input.detail, wlr_id,
+               XSV_HOST_INPUT_KIND_TOUCH_END, input.device_id, input.detail, wlr_id,
                input.root_x, input.root_y, status_name(status));
     if (status == XSV_OK || status == XSV_NOT_FOUND) {
         host_input_touch_mark_orphaned(source, wlr_id);
@@ -3504,9 +3504,9 @@ static xsv_status inject_pointer(struct server *server,
                 : host_input_source_first(server, HOST_INPUT_ROLE_POINTER);
         uint32_t input_kind =
             kind == XSV_INPUT_MOTION
-                ? XSV_X05_KIND_MOTION
-                : (kind == XSV_INPUT_BUTTON_PRESS ? XSV_X05_KIND_BUTTON_PRESS
-                                                  : XSV_X05_KIND_BUTTON_RELEASE);
+                ? XSV_HOST_INPUT_KIND_MOTION
+                : (kind == XSV_INPUT_BUTTON_PRESS ? XSV_HOST_INPUT_KIND_BUTTON_PRESS
+                                                  : XSV_HOST_INPUT_KIND_BUTTON_RELEASE);
         return host_input_submit_pointer(server, source, input_kind, button,
                                          time);
     }
@@ -3688,7 +3688,7 @@ static void handle_cursor_motion(struct server *server,
                                  struct wlr_pointer *pointer, double lx,
                                  double ly, uint32_t time) {
     if (server->input_locked) {
-        host_input_trace_drop(server, XSV_X05_KIND_MOTION, 0, 0, "locked");
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_MOTION, 0, 0, "locked");
         return;
     }
     if (server->resize_active) {
@@ -3887,8 +3887,8 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         host_input_trace_drop(
             server,
             event->state == WL_POINTER_BUTTON_STATE_PRESSED
-                ? XSV_X05_KIND_BUTTON_PRESS
-                : XSV_X05_KIND_BUTTON_RELEASE,
+                ? XSV_HOST_INPUT_KIND_BUTTON_PRESS
+                : XSV_HOST_INPUT_KIND_BUTTON_RELEASE,
             pointer_source != NULL ? pointer_source->grant_id : 0,
             event->button, orphaned_release ? "orphaned" : "locked");
         return;
@@ -3922,7 +3922,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
         } else if (pointer_source != NULL &&
                    input_button_has(pointer_source->buttons_orphaned, button)) {
             input_button_put(pointer_source->buttons_orphaned, button, false);
-            host_input_trace_drop(server, XSV_X05_KIND_BUTTON_RELEASE,
+            host_input_trace_drop(server, XSV_HOST_INPUT_KIND_BUTTON_RELEASE,
                                   pointer_source->grant_id, button, "orphaned");
             trace_json(server,
                        "\"event\":\"route\",\"kind\":\"pointer\",\"to\":\"none\",\"action\":3,"
@@ -3950,8 +3950,8 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
             xsv_status injected = host_input_submit_pointer(
                 server, pointer_source,
                 event->state == WL_POINTER_BUTTON_STATE_PRESSED
-                    ? XSV_X05_KIND_BUTTON_PRESS
-                    : XSV_X05_KIND_BUTTON_RELEASE,
+                    ? XSV_HOST_INPUT_KIND_BUTTON_PRESS
+                    : XSV_HOST_INPUT_KIND_BUTTON_RELEASE,
                 button, event->time_msec);
             if (!server->seat_active) {
                 if (injected == XSV_OK) {
@@ -4042,7 +4042,7 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
     struct server *server = wl_container_of(listener, server, cursor_axis);
     struct wlr_pointer_axis_event *event = data;
     if (server->input_locked) {
-        host_input_trace_drop(server, XSV_X05_KIND_SCROLL, 0, 0, "locked");
+        host_input_trace_drop(server, XSV_HOST_INPUT_KIND_SCROLL, 0, 0, "locked");
         return;
     }
     if (server->host_input_enabled) {
@@ -4056,7 +4056,7 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
                 axis = 3;
             }
             if (axis == 0) {
-                host_input_trace_drop(server, XSV_X05_KIND_SCROLL, 0, 0,
+                host_input_trace_drop(server, XSV_HOST_INPUT_KIND_SCROLL, 0, 0,
                                       "unsupported_axis");
                 return;
             }
@@ -4064,7 +4064,7 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
                 host_input_axis_ticks(event->delta, event->delta_discrete);
             int64_t delta = host_input_quantize_ticks(ticks);
             if (delta == 0) {
-                host_input_trace_drop(server, XSV_X05_KIND_SCROLL, 0, axis,
+                host_input_trace_drop(server, XSV_HOST_INPUT_KIND_SCROLL, 0, axis,
                                       "zero_delta");
                 return;
             }
@@ -4159,8 +4159,8 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
                 input_key_put(keyboard->source.keys_orphaned, keycode, false);
             }
             host_input_trace_drop(
-                server, pressed ? XSV_X05_KIND_KEY_PRESS
-                                : XSV_X05_KIND_KEY_RELEASE,
+                server, pressed ? XSV_HOST_INPUT_KIND_KEY_PRESS
+                                : XSV_HOST_INPUT_KIND_KEY_RELEASE,
                 keyboard->source.grant_id, keycode, "orphaned");
             return;
         }
@@ -4169,8 +4169,8 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
                 input_key_put(keyboard->source.keys_orphaned, keycode, true);
             }
             host_input_trace_drop(
-                server, pressed ? XSV_X05_KIND_KEY_PRESS
-                                : XSV_X05_KIND_KEY_RELEASE,
+                server, pressed ? XSV_HOST_INPUT_KIND_KEY_PRESS
+                                : XSV_HOST_INPUT_KIND_KEY_RELEASE,
                 keyboard->source.grant_id, keycode, "locked");
             return;
         }
@@ -5776,7 +5776,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     if (server.host_input_enabled) {
-        xsv_x05_keymap_v2 fixture;
+        xsv_host_input_keymap_v2 fixture;
         host_input_build_fixture_keymap(&fixture, 1);
         if (host_input_install_keymap(&server, &fixture) != XSV_OK) {
             fprintf(stderr, "host input keymap installation failed\n");

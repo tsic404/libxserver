@@ -137,16 +137,16 @@ pub fn copy_region(order: Order, major: u8, source: u32, destination: u32) -> Ve
 pub fn union_region(
     order: Order,
     major: u8,
-    source1: u32,
-    source2: u32,
+    first_source: u32,
+    second_source: u32,
     destination: u32,
 ) -> Vec<u8> {
     Raw::new()
         .u8(major)
         .u8(XFIXES_MINOR_UNION_REGION)
         .u16(order, 4)
-        .u32(order, source1)
-        .u32(order, source2)
+        .u32(order, first_source)
+        .u32(order, second_source)
         .u32(order, destination)
         .done()
 }
@@ -154,16 +154,16 @@ pub fn union_region(
 pub fn intersect_region(
     order: Order,
     major: u8,
-    source1: u32,
-    source2: u32,
+    first_source: u32,
+    second_source: u32,
     destination: u32,
 ) -> Vec<u8> {
     Raw::new()
         .u8(major)
         .u8(XFIXES_MINOR_INTERSECT_REGION)
         .u16(order, 4)
-        .u32(order, source1)
-        .u32(order, source2)
+        .u32(order, first_source)
+        .u32(order, second_source)
         .u32(order, destination)
         .done()
 }
@@ -171,16 +171,16 @@ pub fn intersect_region(
 pub fn subtract_region(
     order: Order,
     major: u8,
-    source1: u32,
-    source2: u32,
+    first_source: u32,
+    second_source: u32,
     destination: u32,
 ) -> Vec<u8> {
     Raw::new()
         .u8(major)
         .u8(XFIXES_MINOR_SUBTRACT_REGION)
         .u16(order, 4)
-        .u32(order, source1)
-        .u32(order, source2)
+        .u32(order, first_source)
+        .u32(order, second_source)
         .u32(order, destination)
         .done()
 }

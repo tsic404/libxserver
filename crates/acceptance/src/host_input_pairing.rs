@@ -20,26 +20,26 @@ const BUTTON_PRESS: u32 = 1 << 2;
 const BUTTON_RELEASE: u32 = 1 << 3;
 const POINTER_MOTION: u32 = 1 << 6;
 
-fn pairing_server(x05: bool) -> Server {
-    pairing_server_with(x05, 64)
+fn pairing_server(enable_xi2_modern: bool) -> Server {
+    pairing_server_with(enable_xi2_modern, 64)
 }
 
-fn pairing_server_with(x05: bool, max_queued_input: usize) -> Server {
-    pairing_server_sized(x05, max_queued_input, 640, 480)
+fn pairing_server_with(enable_xi2_modern: bool, max_queued_input: usize) -> Server {
+    pairing_server_sized(enable_xi2_modern, max_queued_input, 640, 480)
 }
 
 fn pairing_server_sized(
-    x05: bool,
+    enable_xi2_modern: bool,
     max_queued_input: usize,
     root_width: u16,
     root_height: u16,
 ) -> Server {
     pairing_server_with_profiles(
-        x05,
+        enable_xi2_modern,
         max_queued_input,
         root_width,
         root_height,
-        if x05 {
+        if enable_xi2_modern {
             PROFILE_CORE_MODERN | PROFILE_XI2_MODERN
         } else {
             PROFILE_CORE_MODERN
@@ -83,7 +83,7 @@ fn xtest_pairing_server() -> Server {
 }
 
 fn pairing_server_with_profiles(
-    x05: bool,
+    enable_xi2_modern: bool,
     max_queued_input: usize,
     root_width: u16,
     root_height: u16,
@@ -93,7 +93,7 @@ fn pairing_server_with_profiles(
     registry
         .register(big_requests_extension())
         .expect("BIG-REQUESTS descriptor");
-    if x05 {
+    if enable_xi2_modern {
         registry
             .register(xinput_modern_extension())
             .expect("XInputExtension descriptor");
@@ -1145,9 +1145,9 @@ pub fn cross_device_freeze_keyboard_grab_freezes_pointer_press() -> Result<(), S
 
 /// TC-X05-PAIR: core GrabButton/GrabKey passive matching across both profiles.
 pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), String> {
-    for x05 in [false, true] {
+    for enable_xi2_modern in [false, true] {
         let order = Order::Le;
-        let mut server = pairing_server(x05);
+        let mut server = pairing_server(enable_xi2_modern);
         let mut a = Client::connect(&mut server, order);
         let mut b = Client::connect(&mut server, order);
         let parent = map_window(
@@ -1200,83 +1200,89 @@ pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), Stri
         // Matching button press routes to the passive owner, not the child.
         let press_id = server
             .inject_tracked_press(2, 10, 10, 0, 1, 10)
-            .map_err(|status| format!("{x05} tracked button failed: {status:?}"))?;
+            .map_err(|status| format!("{enable_xi2_modern} tracked button failed: {status:?}"))?;
         pump(&mut server);
         let press = a.next_event();
         ensure!(
             press[0] == 4 && order.u32(&press[12..16]) == parent,
-            "x05={x05} passive GrabButton did not route to owner"
+            "x05={enable_xi2_modern} passive GrabButton did not route to owner"
         );
         ensure!(
             !b.has_pending(),
-            "x05={x05} passive GrabButton leaked to child"
+            "x05={enable_xi2_modern} passive GrabButton leaked to child"
         );
         let outcome = server
             .finish_tracked_press(press_id, 20, 1)
-            .map_err(|status| format!("{x05} finish failed: {status:?}"))?;
+            .map_err(|status| format!("{enable_xi2_modern} finish failed: {status:?}"))?;
         ensure!(
             outcome.outcome == 1 && outcome.release_count == 1,
-            "x05={x05} passive button result {outcome:?}"
+            "x05={enable_xi2_modern} passive button result {outcome:?}"
         );
         pump(&mut server);
         let release = a.next_event();
-        ensure!(release[0] == 5, "x05={x05} passive button release missing");
-        ensure!(!b.has_pending(), "x05={x05} passive button release leaked");
+        ensure!(
+            release[0] == 5,
+            "x05={enable_xi2_modern} passive button release missing"
+        );
+        ensure!(
+            !b.has_pending(),
+            "x05={enable_xi2_modern} passive button release leaked"
+        );
         // A non-matching key follows ordinary focus routing to the child.
         set_focus(&mut a, &mut server, order, child);
         pump(&mut server);
         let mismatch = server
             .inject_tracked_press(4, 10, 10, 39, 0, 30)
-            .map_err(|status| format!("{x05} mismatch press failed: {status:?}"))?;
+            .map_err(|status| format!("{enable_xi2_modern} mismatch press failed: {status:?}"))?;
         pump(&mut server);
         let press = b.next_event();
         ensure!(
             press[0] == 2 && press[1] == 39,
-            "x05={x05} non-matching key did not use normal routing"
+            "x05={enable_xi2_modern} non-matching key did not use normal routing"
         );
         ensure!(
             !a.has_pending(),
-            "x05={x05} non-matching key reached grab owner"
+            "x05={enable_xi2_modern} non-matching key reached grab owner"
         );
         let outcome = server
             .finish_tracked_press(mismatch, 40, 1)
-            .map_err(|status| format!("{x05} mismatch finish failed: {status:?}"))?;
+            .map_err(|status| format!("{enable_xi2_modern} mismatch finish failed: {status:?}"))?;
         ensure!(
             outcome.outcome == 1 && outcome.release_count == 1,
-            "x05={x05} mismatch result {outcome:?}"
+            "x05={enable_xi2_modern} mismatch result {outcome:?}"
         );
         pump(&mut server);
         let release = b.next_event();
         ensure!(
             release[0] == 3 && release[1] == 39,
-            "x05={x05} mismatch release missing"
+            "x05={enable_xi2_modern} mismatch release missing"
         );
         // The matching key activates the passive GrabKey on the parent.
         let matched = server
             .inject_tracked_press(4, 10, 10, 38, 0, 50)
-            .map_err(|status| format!("{x05} matching key failed: {status:?}"))?;
+            .map_err(|status| format!("{enable_xi2_modern} matching key failed: {status:?}"))?;
         pump(&mut server);
         let press = a.next_event();
         ensure!(
             press[0] == 2 && press[1] == 38 && order.u32(&press[12..16]) == parent,
-            "x05={x05} passive GrabKey did not route to owner"
+            "x05={enable_xi2_modern} passive GrabKey did not route to owner"
         );
         ensure!(
             !b.has_pending(),
-            "x05={x05} passive GrabKey leaked to child"
+            "x05={enable_xi2_modern} passive GrabKey leaked to child"
         );
         let outcome = server
             .finish_tracked_press(matched, 60, 1)
-            .map_err(|status| format!("{x05} key finish failed: {status:?}"))?;
+            .map_err(|status| format!("{enable_xi2_modern} key finish failed: {status:?}"))?;
         ensure!(
             outcome.outcome == 1 && outcome.release_count == 1,
-            "x05={x05} passive key result {outcome:?}"
+            "x05={enable_xi2_modern} passive key result {outcome:?}"
         );
         pump(&mut server);
         let release = a.next_event();
         ensure!(
             release[0] == 3 && release[1] == 38,
-            "x05={x05} passive key release missing"
+            "x05={enable_xi2_modern} passive key release missing"
         );
     }
     Ok(())
@@ -4267,17 +4273,31 @@ pub fn xi2_freeze_isolation_and_sync_refreezes() -> Result<(), String> {
     server
         .submit_host_input(10, 5, 21, 0, 0, 25, 0, 0, None)
         .map_err(|status| format!("grant pointer 5 failed: {status:?}"))?;
-    let mask4 = xi2::Mask::of(4, &[xi2::EVTYPE_MOTION]);
-    let mask5 = xi2::Mask::of(5, &[xi2::EVTYPE_MOTION]);
+    let first_pointer_mask = xi2::Mask::of(4, &[xi2::EVTYPE_MOTION]);
+    let second_pointer_mask = xi2::Mask::of(5, &[xi2::EVTYPE_MOTION]);
     a.send_and_pump(
         &mut server,
-        &xi2::select_events(order, major, window, &[mask4.clone(), mask5]),
+        &xi2::select_events(
+            order,
+            major,
+            window,
+            &[first_pointer_mask.clone(), second_pointer_mask],
+        ),
     );
     let reply = a.roundtrip(&mut server, &xi2::query_version(order, major, 2, 3));
     ensure!(reply[0] == 1 && reply[1] == 0, "motion selection failed");
     a.send_and_pump(
         &mut server,
-        &xi2::grab_device_with_modes(order, major, window, 4, true, 0, 1, &mask4.words),
+        &xi2::grab_device_with_modes(
+            order,
+            major,
+            window,
+            4,
+            true,
+            0,
+            1,
+            &first_pointer_mask.words,
+        ),
     );
     let reply = a.packet();
     ensure!(
@@ -5969,21 +5989,21 @@ fn create_child_window_at(
     client.send_and_pump(server, &core_wire::map_window(order, window));
 }
 
-fn host_two_group_keymap() -> xserver_core::X05KeymapData {
-    let mut keymap = xserver_core::X05KeymapData {
+fn host_two_group_keymap() -> xserver_core::HostInputKeymapData {
+    let mut keymap = xserver_core::HostInputKeymapData {
         revision: 1,
         num_groups: 2,
         group_names: [[0u8; 32]; 4],
-        keys: std::array::from_fn(|_| xserver_core::X05KeyData::default()),
+        keys: std::array::from_fn(|_| xserver_core::HostInputKeyData::default()),
     };
     keymap.group_names[0][..12].copy_from_slice(b"English (US)");
     keymap.group_names[1][..6].copy_from_slice(b"Second");
     let key = &mut keymap.keys[38 - 8];
-    key.groups[0] = xserver_core::X05KeyGroupData {
+    key.groups[0] = xserver_core::HostInputKeyGroupData {
         kind: 0,
         symbols: [u32::from(b'a'), 0, 0, 0],
     };
-    key.groups[1] = xserver_core::X05KeyGroupData {
+    key.groups[1] = xserver_core::HostInputKeyGroupData {
         kind: 0,
         symbols: [u32::from(b'q'), 0, 0, 0],
     };
@@ -10004,7 +10024,7 @@ pub fn active_mapping_change_settles_frozen_derived_scroll_release() -> Result<(
             rotation: 0,
         }]
     };
-    let scroll_unit = xserver_core::host_input::X05_SCROLL_UNIT;
+    let scroll_unit = xserver_core::host_input::HOST_INPUT_SCROLL_UNIT;
     server
         .submit_host_input(6, 4, 20, 0, 0, 2, 0, scroll_unit, None)
         .map_err(|status| format!("vertical scroll failed: {status:?}"))?;

@@ -348,25 +348,25 @@ impl Server {
         sequence: u16,
         opcode: u8,
         minor: u16,
-        source1: u32,
-        source2: u32,
+        first_source: u32,
+        second_source: u32,
         destination: u32,
         operation: fn(&Region, &Region) -> Region,
     ) {
-        if !self.region_owned(id, source1) {
-            self.bad_region(id, sequence, source1, opcode, minor);
+        if !self.region_owned(id, first_source) {
+            self.bad_region(id, sequence, first_source, opcode, minor);
             return;
         }
-        if !self.region_owned(id, source2) {
-            self.bad_region(id, sequence, source2, opcode, minor);
+        if !self.region_owned(id, second_source) {
+            self.bad_region(id, sequence, second_source, opcode, minor);
             return;
         }
         if !self.region_owned(id, destination) {
             self.bad_region(id, sequence, destination, opcode, minor);
             return;
         }
-        let left = self.region_value(source1).unwrap_or_default();
-        let right = self.region_value(source2).unwrap_or_default();
+        let left = self.region_value(first_source).unwrap_or_default();
+        let right = self.region_value(second_source).unwrap_or_default();
         let result = operation(&left, &right);
         if let Some(resource) = self.regions.get_mut(&destination) {
             resource.region = result;

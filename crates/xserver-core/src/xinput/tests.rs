@@ -96,18 +96,23 @@ fn xi2_change_cursor_shares_one_override_per_window_and_master() {
 
     let base_a = server.clients[&client_a].base;
     let base_b = server.clients[&client_b].base;
-    let a1 = base_a | 0x21;
-    let a2 = base_a | 0x22;
-    let b1 = base_b | 0x21;
-    let a1_image = cursor(client_a, 0xAAAA);
-    let a2_image = cursor(client_a, 0xCCCC);
-    let b1_image = cursor(client_b, 0xBBBB);
-    let a1_ptr = Rc::as_ptr(&a1_image);
-    let a2_ptr = Rc::as_ptr(&a2_image);
-    let b1_ptr = Rc::as_ptr(&b1_image);
+    let client_a_first_cursor = base_a | 0x21;
+    let client_a_second_cursor = base_a | 0x22;
+    let client_b_cursor = base_b | 0x21;
+    let client_a_first_image = cursor(client_a, 0xAAAA);
+    let client_a_second_image = cursor(client_a, 0xCCCC);
+    let client_b_image = cursor(client_b, 0xBBBB);
+    let client_a_first_ptr = Rc::as_ptr(&client_a_first_image);
+    let client_a_second_ptr = Rc::as_ptr(&client_a_second_image);
+    let client_b_ptr = Rc::as_ptr(&client_b_image);
     let before = server.retained_bytes_used;
-    server.retained_bytes_used += a1_image.bytes() + a2_image.bytes() + b1_image.bytes();
-    for (id, image) in [(a1, a1_image), (a2, a2_image), (b1, b1_image)] {
+    server.retained_bytes_used +=
+        client_a_first_image.bytes() + client_a_second_image.bytes() + client_b_image.bytes();
+    for (id, image) in [
+        (client_a_first_cursor, client_a_first_image),
+        (client_a_second_cursor, client_a_second_image),
+        (client_b_cursor, client_b_image),
+    ] {
         server
             .cursors
             .insert(id, CursorResource { image, name: None });
@@ -119,22 +124,22 @@ fn xi2_change_cursor_shares_one_override_per_window_and_master() {
         ByteOrder::Little,
         1,
         42,
-        &change_cursor_request(first_window, a1, MASTER_POINTER),
+        &change_cursor_request(first_window, client_a_first_cursor, MASTER_POINTER),
     );
     assert_eq!(
         Rc::as_ptr(&server.xi2_cursors[&(first_window, MASTER_POINTER)]),
-        a1_ptr
+        client_a_first_ptr
     );
     server.xi2_change_cursor(
         client_b,
         ByteOrder::Little,
         2,
         42,
-        &change_cursor_request(first_window, b1, ALL_MASTER_DEVICES),
+        &change_cursor_request(first_window, client_b_cursor, ALL_MASTER_DEVICES),
     );
     assert_eq!(
         Rc::as_ptr(&server.xi2_cursors[&(first_window, MASTER_POINTER)]),
-        b1_ptr
+        client_b_ptr
     );
 
     // A second window keeps its own override.
@@ -143,11 +148,11 @@ fn xi2_change_cursor_shares_one_override_per_window_and_master() {
         ByteOrder::Little,
         3,
         42,
-        &change_cursor_request(second_window, a2, MASTER_POINTER),
+        &change_cursor_request(second_window, client_a_second_cursor, MASTER_POINTER),
     );
     assert_eq!(
         Rc::as_ptr(&server.xi2_cursors[&(second_window, MASTER_POINTER)]),
-        a2_ptr
+        client_a_second_ptr
     );
 
     // Either connection clearing the first window clears the shared state
@@ -164,14 +169,19 @@ fn xi2_change_cursor_shares_one_override_per_window_and_master() {
         .contains_key(&(first_window, MASTER_POINTER)));
     assert_eq!(
         Rc::as_ptr(&server.xi2_cursors[&(second_window, MASTER_POINTER)]),
-        a2_ptr
+        client_a_second_ptr
     );
 
     // Retiring the second ID keeps its binding and image alive.
-    server.free_cursor(client_a, ByteOrder::Little, 5, &free_cursor_request(a2));
+    server.free_cursor(
+        client_a,
+        ByteOrder::Little,
+        5,
+        &free_cursor_request(client_a_second_cursor),
+    );
     assert_eq!(
         Rc::as_ptr(&server.xi2_cursors[&(second_window, MASTER_POINTER)]),
-        a2_ptr
+        client_a_second_ptr
     );
 
     // Clearing the last binding releases the image; the IDs then release
@@ -184,8 +194,18 @@ fn xi2_change_cursor_shares_one_override_per_window_and_master() {
         &change_cursor_request(second_window, 0, MASTER_POINTER),
     );
     assert!(server.xi2_cursors.is_empty());
-    server.free_cursor(client_b, ByteOrder::Little, 7, &free_cursor_request(b1));
-    server.free_cursor(client_a, ByteOrder::Little, 8, &free_cursor_request(a1));
+    server.free_cursor(
+        client_b,
+        ByteOrder::Little,
+        7,
+        &free_cursor_request(client_b_cursor),
+    );
+    server.free_cursor(
+        client_a,
+        ByteOrder::Little,
+        8,
+        &free_cursor_request(client_a_first_cursor),
+    );
     assert_eq!(server.retained_bytes_used, before);
 }
 #[test]

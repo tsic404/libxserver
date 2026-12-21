@@ -188,14 +188,14 @@ pub enum InputRecord {
         time: u32,
         host_time_ms: u64,
     },
-    X05Motion {
+    HostInputMotion {
         device: u16,
         x: i32,
         y: i32,
         time: u32,
         host_time_ms: u64,
     },
-    X05ButtonPress {
+    HostInputButtonPress {
         device: u16,
         button: u8,
         x: i32,
@@ -212,34 +212,34 @@ pub enum InputRecord {
         time: u32,
         host_time_ms: u64,
     },
-    X05KeyPress {
+    HostInputKeyPress {
         device: u16,
         keycode: u8,
         time: u32,
         host_time_ms: u64,
         press_id: Option<u64>,
     },
-    X05KeyRelease {
+    HostInputKeyRelease {
         device: u16,
         keycode: u8,
         time: u32,
         host_time_ms: u64,
     },
-    X05Scroll {
+    HostInputScroll {
         device: u16,
         axis: u8,
         delta: i64,
         time: u32,
         host_time_ms: u64,
     },
-    X05ScrollButton {
+    HostInputScrollButton {
         device: u16,
         button: u8,
         press: bool,
         time: u32,
         host_time_ms: u64,
     },
-    X05Touch {
+    HostInputTouch {
         device: u16,
         touchid: u32,
         kind: u8,
@@ -248,7 +248,7 @@ pub enum InputRecord {
         time: u32,
         host_time_ms: u64,
     },
-    X05SetGroup {
+    HostInputSetGroup {
         group: u8,
         latch: bool,
         time: u32,
@@ -264,11 +264,11 @@ impl InputRecord {
                 | Self::ButtonPress { .. }
                 | Self::ButtonRelease { .. }
                 | Self::TrackedButtonPress { .. }
-                | Self::X05Motion { .. }
-                | Self::X05ButtonPress { .. }
+                | Self::HostInputMotion { .. }
+                | Self::HostInputButtonPress { .. }
                 | Self::HostButtonRelease { .. }
-                | Self::X05Scroll { .. }
-                | Self::X05ScrollButton { .. }
+                | Self::HostInputScroll { .. }
+                | Self::HostInputScrollButton { .. }
         )
     }
 
@@ -278,9 +278,9 @@ impl InputRecord {
             Self::KeyPress { .. }
                 | Self::KeyRelease { .. }
                 | Self::TrackedKeyPress { .. }
-                | Self::X05KeyPress { .. }
-                | Self::X05KeyRelease { .. }
-                | Self::X05SetGroup { .. }
+                | Self::HostInputKeyPress { .. }
+                | Self::HostInputKeyRelease { .. }
+                | Self::HostInputSetGroup { .. }
         )
     }
 
@@ -289,7 +289,8 @@ impl InputRecord {
             Self::TrackedButtonPress { press_id, .. } | Self::TrackedKeyPress { press_id, .. } => {
                 Some(press_id)
             }
-            Self::X05ButtonPress { press_id, .. } | Self::X05KeyPress { press_id, .. } => press_id,
+            Self::HostInputButtonPress { press_id, .. }
+            | Self::HostInputKeyPress { press_id, .. } => press_id,
             _ => None,
         }
     }
@@ -303,15 +304,15 @@ impl InputRecord {
             | Self::KeyRelease { time, .. }
             | Self::TrackedButtonPress { time, .. }
             | Self::TrackedKeyPress { time, .. }
-            | Self::X05Motion { time, .. }
-            | Self::X05ButtonPress { time, .. }
+            | Self::HostInputMotion { time, .. }
+            | Self::HostInputButtonPress { time, .. }
             | Self::HostButtonRelease { time, .. }
-            | Self::X05KeyPress { time, .. }
-            | Self::X05KeyRelease { time, .. }
-            | Self::X05Scroll { time, .. }
-            | Self::X05ScrollButton { time, .. }
-            | Self::X05Touch { time, .. }
-            | Self::X05SetGroup { time, .. } => time,
+            | Self::HostInputKeyPress { time, .. }
+            | Self::HostInputKeyRelease { time, .. }
+            | Self::HostInputScroll { time, .. }
+            | Self::HostInputScrollButton { time, .. }
+            | Self::HostInputTouch { time, .. }
+            | Self::HostInputSetGroup { time, .. } => time,
         }
     }
 
@@ -326,15 +327,15 @@ impl InputRecord {
             | Self::KeyRelease { host_time_ms, .. }
             | Self::TrackedButtonPress { host_time_ms, .. }
             | Self::TrackedKeyPress { host_time_ms, .. }
-            | Self::X05Motion { host_time_ms, .. }
-            | Self::X05ButtonPress { host_time_ms, .. }
+            | Self::HostInputMotion { host_time_ms, .. }
+            | Self::HostInputButtonPress { host_time_ms, .. }
             | Self::HostButtonRelease { host_time_ms, .. }
-            | Self::X05KeyPress { host_time_ms, .. }
-            | Self::X05KeyRelease { host_time_ms, .. }
-            | Self::X05Scroll { host_time_ms, .. }
-            | Self::X05ScrollButton { host_time_ms, .. }
-            | Self::X05Touch { host_time_ms, .. }
-            | Self::X05SetGroup { host_time_ms, .. } => host_time_ms,
+            | Self::HostInputKeyPress { host_time_ms, .. }
+            | Self::HostInputKeyRelease { host_time_ms, .. }
+            | Self::HostInputScroll { host_time_ms, .. }
+            | Self::HostInputScrollButton { host_time_ms, .. }
+            | Self::HostInputTouch { host_time_ms, .. }
+            | Self::HostInputSetGroup { host_time_ms, .. } => host_time_ms,
         }
     }
 }
