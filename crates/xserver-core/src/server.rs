@@ -1857,6 +1857,9 @@ impl Server {
             ExtensionKind::XInput => self.handle_xinput(id, order, sequence, opcode, minor, frame),
             ExtensionKind::XTest => self.handle_xtest(id, order, sequence, opcode, minor, frame),
             ExtensionKind::BigRequests => self.handle_big_requests(id, order, sequence, frame),
+            ExtensionKind::XResource => {
+                self.handle_xresource(id, order, sequence, opcode, minor, frame)
+            }
             ExtensionKind::MetadataOnly | ExtensionKind::TestEcho32 => {
                 self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor)
             }

@@ -241,7 +241,16 @@ with a v2 event stream, and the v1 and v2 calls do not mix on one instance:
   `max_request_units` accepts 0 (4096) or 4096..=65535, `max_output_bytes`
   accepts 0 (262144) or 1..=67108864, `max_queued_input` accepts 0 (64) or
   1..=65536; every resource quota must be nonzero; `enabled_profiles` must
-  close over its dependencies with no reserved bit.
+  close over its dependencies with no reserved bit. `flags` must be 0 or 1;
+  flags=0 reads no bytes past the 112-byte prefix. Flags=1 requires a
+  complete 128-byte record, nonzero `enabled_profiles`, `x08_name_len == 10`
+  and `x08_name` pointing to the exact bytes `X-Resource` (no NUL or case
+  folding; the 11th byte is never read). Any rejection returns
+  `XSV_V2_INVALID` without an instance.
+  When configuration and capability admission pass with `flags=1` but the
+  instance Atom table cannot allocate all required `X-Resource` type Atoms,
+  `xsv_create_v2` returns `XSV_V2_LIMIT` without publishing an instance or
+  partial Atom table; the host may retry once Atom resources are available.
 - `xsv_adopt_client_v2(instance, fd, role)` checks instance major, role,
   profile and descriptor first and capacity afterwards: a v1 instance, an
   invalid role, a non-Unix/unconnected descriptor, or `XSV_CLIENT_XWM`
@@ -376,10 +385,12 @@ it. Without `shm_fd`, the two minors keep answering `BadRequest`.
 #### Optional `input_pairing_v2` extension
 
 `xsv_create_input_pairing_v2` admits the same v2 records with
-`core_modern` and `xwm_icccm_ewmh` required and returns `xsv_status_v2`:
-`XSV_V2_OK` with a new instance, or `XSV_V2_INVALID` with no instance on a
-null/malformed configuration, missing required profile or incomplete
-request set. `xi2_modern` is optional; selecting it admits the complete X05
+`core_modern` and `xwm_icccm_ewmh` required and `flags == 0` (the optional
+X-Resource selection tail is accepted only by `xsv_create_v2`), returning
+`xsv_status_v2`: `XSV_V2_OK` with a new instance, or `XSV_V2_INVALID` with no
+instance on a null/malformed configuration, nonzero `flags`, missing required
+profile or incomplete request set. `xi2_modern` is optional; selecting it
+admits the complete X05
 host input profile, including the XInput 2.3 request set, Generic Events,
 the XKEYBOARD 1.0 subset with `LatchLockState`, and the two X05 host entry
 points `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2`. A selection
@@ -1158,6 +1169,57 @@ v2 submission entry returns `XSV_V2_INVALID`.
   pixmap complete with mode Skip while still returning Idle; restoring an
   active output reopens input without reconnecting clients. Host fullscreen
   placement remains host policy.
+
+### X08 optional extension discovery and XRes 1.2
+
+The optional X08 tail in `xsv_config_v2` is the only host selection channel.
+With `flags=0` the instance registers only its profile union and ignores any
+tail bytes. Only `xsv_create_v2` accepts `flags=1`; the pairing creation entry
+requires `flags=0` and never registers or preloads `X-Resource` (an explicit
+selection there returns `XSV_V2_INVALID`). With `flags=1` a nonempty profile
+selection also registers
+`X-Resource` 1.2, whose handshake is `QueryVersion` (0), `QueryClients` (1)
+and `QueryClientResources` (2); other minors return `BadRequest` without
+parsing their payloads. `ListExtensions` and `QueryExtension` advertise the
+bytewise-sorted union of the selected profile rows plus `X-Resource`.
+`DAMAGE`, `Generic Event Extension`, `Present`, `XFIXES` and the other
+profile names are deduplicated; `Composite`, `DOUBLE-BUFFER`,
+`MIT-SCREEN-SAVER`, `DPMS`, `XVideo`, `XVideo-MotionCompensation`, `DRI2`
+and `XFree86-VidModeExtension` are never advertised, and an unassigned major
+returns `BadRequest`. Profiles whose handlers are unavailable (currently the
+DRI3/Present timeline bits) are refused with `XSV_V2_INVALID`.
+
+Before any client is accepted, an XRes-selected instance atomically interns
+the complete type-name set `COLORMAP`, `CURSOR`, `DAMAGE`, `DRI3_SYNCOBJ`,
+`FONT`, `GC`, `GLYPHSET`, `PICTURE`, `PIXMAP`, `PRESENT_EVENT`, `REGION`,
+`SHMSEG`, `SYNC_COUNTER`, `SYNC_FENCE` and `WINDOW`, reusing existing IDs.
+If the Atom table cannot hold all names, creation returns `XSV_V2_LIMIT`
+without publishing an instance or partial table. XRes requests do not mutate
+the Atom table. A missing selected handler returns `XSV_V2_INVALID`; clearing
+the XRes selection can still create the profile-only instance.
+
+- `QueryVersion` negotiates the numeric smaller of the client offer
+  `(major, minor)` and `(1,2)` in a 32-byte reply and does not gate the other
+  queries.
+- `QueryClients` lists every Setup-complete active connection (requester and
+  ready XWM included) sorted by unsigned `resource_base`, excluding Setup,
+  failed, disconnected and pending-cleanup clients. Each row carries its
+  Setup `resource_base` and `resource_mask`.
+- `QueryClientResources` treats its `xid` as a connection-range selector:
+  any nonzero XID whose masked high bits equal an active client's base selects
+  that client, including freed, unallocated or base XIDs in its range. Zero,
+  a server XID or any nonmatching XID returns `BadValue` with the supplied
+  XID and no reply. The reply lists only nonzero counts, sorted by type-name
+  bytes, covering live client-owned `COLORMAP`, `CURSOR`, `DAMAGE`, `FONT`,
+  `GC`, `GLYPHSET`, `PICTURE`, `PIXMAP`, `PRESENT_EVENT`, `REGION`,
+  `SHMSEG` attachments and `WINDOW` objects (unmapped and `InputOnly`
+  included, root excluded). Properties, selections, grabs, server objects
+  and released XIDs do not count; disconnect removes the client's rows, and
+  reusing its numeric range never inherits old counts.
+- Wrong payload lengths for admitted minors return `BadLength`, including
+  zero-length extended frames after BIG-REQUESTS `Enable`; replies use the
+  requester's byte order and sequence. XRes emits no events and adds no
+  extension error codes.
 
 
 ## RANDR 1.6

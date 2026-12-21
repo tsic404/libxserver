@@ -13,7 +13,8 @@ pub const PROFILE_CORE_MODERN: u64 = 1 << 0;
 /// `core_modern` and the host XWM role endpoint.
 pub const PROFILE_XWM_ICCCM_EWMH: u64 = 1 << 1;
 /// ABI major 2 profile bits 2-8, named for the admission table so a host can
-/// select them once their handlers exist.  This artifact serves only bits 0-1.
+/// select them once their handlers exist.  Bits 4 and 5 still lack their
+/// X03 handlers and are refused by the admission table.
 pub const PROFILE_RENDER_ARGB: u64 = 1 << 2;
 pub const PROFILE_PRESENT_SOFTWARE: u64 = 1 << 3;
 pub const PROFILE_DRI3_DMABUF: u64 = 1 << 4;
@@ -37,6 +38,7 @@ pub const PROFILE_KNOWN: u64 = PROFILE_CORE_MODERN
 pub const PROFILE_SUPPORTED: u64 = PROFILE_CORE_MODERN
     | PROFILE_XWM_ICCCM_EWMH
     | PROFILE_RENDER_ARGB
+    | PROFILE_PRESENT_SOFTWARE
     | PROFILE_RANDR_LOGICAL
     | PROFILE_SHM_FD
     | PROFILE_XI2_MODERN;
@@ -74,7 +76,29 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
             if !descriptor.is_complete() {
                 return Err(ProfileError::Unavailable("render_argb"));
             }
-            selected.push(descriptor);
+            push_unique(&mut selected, descriptor);
+        }
+    }
+    if profiles & PROFILE_PRESENT_SOFTWARE != 0 {
+        let damage = crate::registry::damage_extension();
+        let xfixes = crate::registry::xfixes_extension();
+        let generic = crate::registry::generic_event_extension();
+        let present = crate::registry::present_extension();
+        if !request_sets_complete(&xfixes, &damage)
+            || !present_request_sets_complete(&generic, &present)
+            || ![
+                damage.clone(),
+                xfixes.clone(),
+                generic.clone(),
+                present.clone(),
+            ]
+            .iter()
+            .all(ExtensionDescriptor::is_complete)
+        {
+            return Err(ProfileError::Unavailable("present_software"));
+        }
+        for descriptor in [damage, xfixes, generic, present] {
+            push_unique(&mut selected, descriptor);
         }
     }
     if profiles & PROFILE_RANDR_LOGICAL != 0 {
@@ -85,7 +109,7 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
             if !descriptor.is_complete() {
                 return Err(ProfileError::Unavailable("randr_logical"));
             }
-            selected.push(descriptor);
+            push_unique(&mut selected, descriptor);
         }
     }
     if profiles & PROFILE_SHM_FD != 0 {
@@ -93,9 +117,18 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
         if !descriptor.is_complete() {
             return Err(ProfileError::Unavailable("shm_fd"));
         }
-        selected.push(descriptor);
+        push_unique(&mut selected, descriptor);
     }
     Ok(selected)
+}
+
+fn push_unique(selected: &mut Vec<ExtensionDescriptor>, descriptor: ExtensionDescriptor) {
+    if !selected
+        .iter()
+        .any(|existing| existing.name == descriptor.name)
+    {
+        selected.push(descriptor);
+    }
 }
 
 /// `enabled_extensions` bit for XC-MISC 1.1 (C-32).
@@ -396,12 +429,47 @@ mod tests {
             Err(ProfileError::UnknownBits(1 << 31))
         );
         assert!(admit_profiles(PROFILE_RENDER_ARGB).is_ok());
+        assert!(admit_profiles(PROFILE_PRESENT_SOFTWARE).is_ok());
         assert!(admit_profiles(PROFILE_RANDR_LOGICAL).is_ok());
         assert!(admit_profiles(PROFILE_SHM_FD).is_ok());
         assert_eq!(
-            admit_profiles(PROFILE_PRESENT_SOFTWARE),
+            admit_profiles(PROFILE_DRI3_DMABUF),
             Err(ProfileError::Unavailable("profile handlers"))
         );
+        assert_eq!(
+            admit_profiles(PROFILE_PRESENT_TIMELINE),
+            Err(ProfileError::Unavailable("profile handlers"))
+        );
+    }
+
+    #[test]
+    fn present_software__keeps_g10_union_without_shape_or_render() {
+        let extensions = profile_extensions(PROFILE_PRESENT_SOFTWARE)
+            .expect("present_software descriptors must all be complete");
+        let mut names: Vec<&str> = extensions
+            .iter()
+            .map(|descriptor| descriptor.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["DAMAGE", "Generic Event Extension", "Present", "XFIXES"]
+        );
+    }
+
+    #[test]
+    fn combined_profiles__register_shared_names_once() {
+        let extensions = profile_extensions(PROFILE_RENDER_ARGB | PROFILE_PRESENT_SOFTWARE)
+            .expect("combined profile descriptors must be complete");
+        let damage = extensions
+            .iter()
+            .filter(|descriptor| descriptor.name == "DAMAGE")
+            .count();
+        let xfixes = extensions
+            .iter()
+            .filter(|descriptor| descriptor.name == "XFIXES")
+            .count();
+        assert_eq!((damage, xfixes), (1, 1));
     }
 
     #[test]

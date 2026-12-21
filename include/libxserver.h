@@ -319,16 +319,21 @@ typedef struct xsv_format_v2 {
 } xsv_format_v2;
 
 /*
- * ABI major 2 creation record.  `size` is sizeof(xsv_config_v2); `cookie` and
+ * ABI major 2 creation record.  `size` is sizeof(xsv_config_v2); the first
+ * 112 bytes (`through formats`) are the legacy prefix, so a flag-zero caller
+ * may pass size >= 112 and have any trailing bytes ignored.  `cookie` and
  * `formats` are borrowed only for the call and deep-copied on success.  A
  * zero `root_width_mm`/`root_height_mm` means floor(pixels / 4); a zero
  * `max_request_units`, `max_output_bytes` or `max_queued_input` selects the
- * documented default.
+ * documented default.  Configuration, flag, name, profile or handler
+ * admission failures return XSV_V2_INVALID without an instance.  When the
+ * host selects X-Resource, insufficient Atom-table capacity for the required
+ * type Atoms returns XSV_V2_LIMIT without an instance or partial Atom table.
  */
 typedef struct xsv_config_v2 {
     uint32_t size;
     uint32_t abi_version; /* 2 */
-    uint32_t flags;       /* must be zero */
+    uint32_t flags;       /* xsv_create_v2: bit 0 selects X08 tail; pairing: 0 */
     uint32_t root_width;  /* 1..=65535 pixels */
     uint32_t root_height;
     uint32_t root_width_mm;  /* 0..=65535 millimetres, 0 means pixels/4 */
@@ -350,6 +355,8 @@ typedef struct xsv_config_v2 {
     uint64_t max_buffer_bytes;
     const uint8_t *cookie;
     const xsv_format_v2 *formats;
+    uint32_t x08_name_len;   /* flag bit 0: must be 10; ignored when flags is 0 */
+    const uint8_t *x08_name; /* flag bit 0: exact "X-Resource", no NUL; ignored when flags is 0 */
 } xsv_config_v2;
 
 typedef struct xsv_window_request_v2 {
@@ -583,6 +590,9 @@ typedef struct xsv_window_result_v2 {
 
 /* ABI major 2 entry points (X02). */
 uint32_t xsv_abi_version_v2(void);
+/* The only creation entry that accepts flags bit 0 (X-Resource selection):
+ * validation failures return XSV_V2_INVALID; insufficient Atom capacity for
+ * the selected type Atoms returns XSV_V2_LIMIT, with no instance delivered. */
 xsv_status_v2 xsv_create_v2(const xsv_config_v2 *config, xsv_instance **out_instance);
 xsv_status_v2 xsv_adopt_client_v2(xsv_instance *instance, int fd, uint32_t role);
 xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
@@ -650,7 +660,8 @@ typedef struct xsv_press_result_v2 {
     uint32_t reserved;    /* written zero */
 } xsv_press_result_v2;
 
-/* `input_pairing_v2` entry points. */
+/* `input_pairing_v2` entry points; creation requires `flags == 0` and does
+ * not accept the optional X-Resource tail. */
 xsv_status_v2 xsv_create_input_pairing_v2(
     const xsv_config_v2 *config,
     xsv_instance **out_instance);
