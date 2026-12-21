@@ -10,8 +10,8 @@ use xserver_wire::ByteOrder;
 
 const COOKIE: &[u8] = b"v2-cookie";
 
-fn base_config(cookie: &[u8]) -> XsvConfigV2 {
-    XsvConfigV2 {
+fn base_config(cookie: &[u8]) -> XsvCreateConfigV2 {
+    XsvCreateConfigV2 {
         size: CONFIG_V2_ABI_BYTES as u32,
         abi_version: 2,
         flags: 0,
@@ -41,7 +41,7 @@ fn base_config(cookie: &[u8]) -> XsvConfigV2 {
     }
 }
 
-fn try_create(config: &XsvConfigV2) -> Result<*mut XsvInstance, u32> {
+fn try_create(config: &XsvCreateConfigV2) -> Result<*mut XsvInstance, u32> {
     let mut out = std::ptr::null_mut();
     let code = xsv_create_v2(config, &mut out);
     if code == 0 {
@@ -53,7 +53,7 @@ fn try_create(config: &XsvConfigV2) -> Result<*mut XsvInstance, u32> {
     }
 }
 
-fn create(config: &XsvConfigV2) -> *mut XsvInstance {
+fn create(config: &XsvCreateConfigV2) -> *mut XsvInstance {
     try_create(config).expect("v2 config should be accepted")
 }
 
@@ -586,7 +586,7 @@ fn resolve(
 fn config_bounds__reject_negative_cases_without_instance() {
     let cookie = COOKIE;
     let base = base_config(cookie);
-    let mut cases: Vec<(&str, Box<dyn Fn(&mut XsvConfigV2)>)> = Vec::new();
+    let mut cases: Vec<(&str, Box<dyn Fn(&mut XsvCreateConfigV2)>)> = Vec::new();
     cases.push(("root_width 0", Box::new(|c| c.root_width = 0)));
     cases.push(("root_height 0", Box::new(|c| c.root_height = 0)));
     cases.push(("root_width 65536", Box::new(|c| c.root_width = 65_536)));
@@ -2512,7 +2512,7 @@ fn software_frame__capacity_lease_and_teardown_matrix() {
 
 // --------------------------------------------------- input_pairing_v2 ABI
 
-fn pairing_config(enable_xi2_modern: bool) -> XsvConfigV2 {
+fn pairing_config(enable_xi2_modern: bool) -> XsvCreateConfigV2 {
     let mut config = base_config(COOKIE);
     config.max_clients = 8;
     config.max_pending_events = 64;
@@ -2526,7 +2526,7 @@ fn pairing_config(enable_xi2_modern: bool) -> XsvConfigV2 {
     config
 }
 
-fn create_pairing(config: &XsvConfigV2) -> *mut XsvInstance {
+fn create_pairing(config: &XsvCreateConfigV2) -> *mut XsvInstance {
     let mut out = std::ptr::null_mut();
     let code = xsv_create_input_pairing_v2(config, &mut out);
     assert_eq!(code, 0, "pairing create returned {code}");
@@ -3465,7 +3465,7 @@ impl Drop for XresourceHookGuard {
     }
 }
 
-fn xresource_selection_config(cookie: &[u8], profiles: u64, name: &[u8]) -> XsvConfigV2 {
+fn xresource_selection_config(cookie: &[u8], profiles: u64, name: &[u8]) -> XsvCreateConfigV2 {
     let mut config = base_config(cookie);
     config.size = CONFIG_V2_EXTENSION_TAIL_BYTES as u32;
     config.flags = 1;
@@ -4107,7 +4107,7 @@ impl Drop for GuardedBytes {
 
 /// The fixed 112-byte legacy prefix of `xsv_config_v2`, serialized without
 /// reading any padding bytes from the Rust record.
-fn legacy_config_prefix_bytes(config: &XsvConfigV2) -> Vec<u8> {
+fn legacy_config_prefix_bytes(config: &XsvCreateConfigV2) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(CONFIG_V2_ABI_BYTES);
     for value in [
         config.size,

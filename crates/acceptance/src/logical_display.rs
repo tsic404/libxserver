@@ -13,7 +13,7 @@ use xserver::{
     set_test_monotonic_clock_ns, set_test_root_backing_allocation_failure,
     test_poll_timer_delay_ns, xsv_adopt_client, xsv_adopt_client_v2, xsv_create, xsv_create_v2,
     xsv_destroy, xsv_dispatch, xsv_inject_input, xsv_next_event_v2, xsv_poll_fd,
-    xsv_resolve_display_config_v2, xsv_stop, xsv_submit_topology_v2, XsvConfig, XsvConfigV2,
+    xsv_resolve_display_config_v2, xsv_stop, xsv_submit_topology_v2, XsvConfig, XsvCreateConfigV2,
     XsvDisplayConfigV2, XsvEventV2, XsvInput, XsvInstance, XsvOutputV2, XsvTopologyV2,
 };
 use xserver_core::{ENABLED_RANDR, PROFILE_RANDR_LOGICAL};
@@ -223,8 +223,8 @@ impl Device {
         max_bytes: u32,
         max_output_bytes: u32,
     ) -> Self {
-        let mut config: XsvConfigV2 = unsafe { std::mem::zeroed() };
-        config.size = size_of::<XsvConfigV2>() as u32;
+        let mut config: XsvCreateConfigV2 = unsafe { std::mem::zeroed() };
+        config.size = size_of::<XsvCreateConfigV2>() as u32;
         config.abi_version = 2;
         config.root_width = root.0;
         config.root_height = root.1;

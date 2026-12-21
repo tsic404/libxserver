@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use xserver::{
     xsv_adopt_client_v2, xsv_buffer_done_v2, xsv_create_v2, xsv_destroy, xsv_dispatch,
-    xsv_next_event, xsv_next_event_v2, xsv_resolve_window_v2, xsv_stop, XsvConfigV2, XsvEventV2,
-    XsvInstance, XsvWindowResultV2,
+    xsv_next_event, xsv_next_event_v2, xsv_resolve_window_v2, xsv_stop, XsvCreateConfigV2,
+    XsvEventV2, XsvInstance, XsvWindowResultV2,
 };
 
 use xserver_core::{PROFILE_CORE_MODERN, PROFILE_RENDER_ARGB, PROFILE_XWM_ICCCM_EWMH};
@@ -117,8 +117,8 @@ impl Host {
         max_pending_events: u32,
         max_buffer_bytes: u64,
     ) -> Host {
-        let mut config: XsvConfigV2 = unsafe { std::mem::zeroed() };
-        config.size = size_of::<XsvConfigV2>() as u32;
+        let mut config: XsvCreateConfigV2 = unsafe { std::mem::zeroed() };
+        config.size = size_of::<XsvCreateConfigV2>() as u32;
         config.abi_version = 2;
         config.root_width = root.0;
         config.root_height = root.1;

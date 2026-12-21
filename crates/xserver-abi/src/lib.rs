@@ -209,7 +209,7 @@ pub struct XsvFormatV2 {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct XsvConfigV2 {
+pub struct XsvCreateConfigV2 {
     pub size: u32,
     pub abi_version: u32,
     pub flags: u32,
@@ -238,10 +238,11 @@ pub struct XsvConfigV2 {
     pub xresource_name: *const u8,
 }
 
-const _: () = assert!(std::mem::size_of::<XsvConfigV2>() == CONFIG_V2_EXTENSION_TAIL_BYTES);
-const _: () = assert!(std::mem::offset_of!(XsvConfigV2, formats) == 104);
-const _: () = assert!(std::mem::offset_of!(XsvConfigV2, xresource_name_len) == CONFIG_V2_ABI_BYTES);
-const _: () = assert!(std::mem::offset_of!(XsvConfigV2, xresource_name) == 120);
+const _: () = assert!(std::mem::size_of::<XsvCreateConfigV2>() == CONFIG_V2_EXTENSION_TAIL_BYTES);
+const _: () = assert!(std::mem::offset_of!(XsvCreateConfigV2, formats) == 104);
+const _: () =
+    assert!(std::mem::offset_of!(XsvCreateConfigV2, xresource_name_len) == CONFIG_V2_ABI_BYTES);
+const _: () = assert!(std::mem::offset_of!(XsvCreateConfigV2, xresource_name) == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1145,21 +1146,24 @@ pub extern "C" fn xsv_abi_version_v2() -> u32 {
 /// Create one ABI major 2 instance (X02, Profile admission).  Every record
 /// field is validated before any resource is reserved.
 #[no_mangle]
-pub extern "C" fn xsv_create_v2(config: *const XsvConfigV2, out: *mut *mut XsvInstance) -> u32 {
+pub extern "C" fn xsv_create_v2(
+    config: *const XsvCreateConfigV2,
+    out: *mut *mut XsvInstance,
+) -> u32 {
     create_v2_instance(config, out, false)
 }
 
 /// Create an ABI major 2 instance that also exports `input_pairing_v2`.
 #[no_mangle]
 pub extern "C" fn xsv_create_input_pairing_v2(
-    config: *const XsvConfigV2,
+    config: *const XsvCreateConfigV2,
     out: *mut *mut XsvInstance,
 ) -> u32 {
     create_v2_instance(config, out, true)
 }
 
 fn create_v2_instance(
-    config: *const XsvConfigV2,
+    config: *const XsvCreateConfigV2,
     out: *mut *mut XsvInstance,
     input_pairing: bool,
 ) -> u32 {
