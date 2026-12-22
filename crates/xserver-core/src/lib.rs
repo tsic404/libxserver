@@ -12,6 +12,7 @@
 pub mod atoms;
 pub mod bitmap;
 pub mod color;
+pub mod core_modern;
 pub mod damage;
 pub mod display;
 pub mod draw;
@@ -38,7 +39,6 @@ pub mod setup;
 pub mod shape;
 pub mod shm;
 pub mod wm;
-pub mod x01;
 pub mod xfixes;
 pub mod xinput;
 pub mod xkb;

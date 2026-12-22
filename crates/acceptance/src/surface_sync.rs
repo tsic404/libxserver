@@ -239,7 +239,7 @@ pub fn circulate__updates_host_surface_stacking() -> Result<(), String> {
 
     client.send_and_pump(
         &mut server,
-        &crate::x01_core_modern::circulate_window(order, 0, root),
+        &crate::core_modern::circulate_window(order, 0, root),
     );
     let mut restacked: Vec<UpsertRecord> = Vec::new();
     let steps = drain_stream(&mut server, &mut restacked);
@@ -387,7 +387,7 @@ pub fn reparent__invalidates_the_old_top_level_surface() -> Result<(), String> {
     // Move the mapped child to the other root child.
     client.send_and_pump(
         &mut server,
-        &crate::x01_core_modern::reparent_window(order, child, right, 5, 5),
+        &crate::core_modern::reparent_window(order, child, right, 5, 5),
     );
     let moved = host_steps(&mut server);
     let (old_width, _, old_pixels) =
