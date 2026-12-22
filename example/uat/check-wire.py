@@ -161,10 +161,12 @@ def check_gtk_core(wire, reference):
     result = check_errors(wire, reference)
     if result:
         return result
-    # The harness gives the probe X focus after seat activation (TC-161), so
-    # SetInputFocus is expected here even though the WM-less Xvfb reference
-    # never sends it.
-    unexpected = wire.core_opcodes() - reference_core_opcodes(reference) - {42}
+    # The host owns the _XSETTINGS_S0 window (C-166), so GTK3 reads that
+    # window and queries its tree (C-171); the WM-less Xvfb reference has no
+    # settings owner and never sends QueryTree (15).  The harness gives the
+    # probe X focus after seat activation (TC-161), so SetInputFocus (42) is
+    # expected here even though the reference never sends it.
+    unexpected = wire.core_opcodes() - reference_core_opcodes(reference) - {15, 42}
     if unexpected:
         return fail(f"core opcodes absent from the reference: {sorted(unexpected)}")
     extensions = {request["name"] for request in wire.extension_requests()}
