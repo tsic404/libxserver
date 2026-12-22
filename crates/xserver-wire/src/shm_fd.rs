@@ -1,8 +1,8 @@
-//! MIT-SHM `shm_fd` tier codecs (X04).
+//! MIT-SHM `shm_fd` tier codecs.
 //!
 //! The two requests carry a file descriptor outside the byte stream: the
 //! descriptor travels as `SCM_RIGHTS` alongside the request's first byte and
-//! is therefore never part of the wire layout here (X04).  Only the remaining
+//! is therefore never part of the wire layout here.  Only the remaining
 //! fields are encoded and decoded.
 
 use crate::{ByteOrder, WireError, WireResult};
@@ -86,7 +86,7 @@ pub fn decode_create_segment_request(
 }
 
 /// `CreateSegment` reply: one descriptor follows the envelope as `SCM_RIGHTS`,
-/// so the reply body only reports `nfd` (X04).
+/// so the reply body only reports `nfd`.
 pub fn encode_create_segment_reply(order: ByteOrder, sequence: u16) -> Vec<u8> {
     let mut reply = vec![0u8; 32];
     reply[0] = 1;

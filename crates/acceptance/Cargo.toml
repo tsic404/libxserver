@@ -3,7 +3,7 @@ name = "acceptance"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Headless G1/G2 framework tests and the G3 C-host acceptance driver"
+description = "Headless framework tests and the C-host acceptance driver"
 
 [dependencies]
 xcbproto-gen = { path = "../xcbproto-gen" }

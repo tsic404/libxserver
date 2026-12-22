@@ -1,4 +1,4 @@
-//! TC-X04 software frames through the public ABI major 2 stream.
+//! Software frames through the public ABI major 2 stream (C-X04-FRAME).
 
 use acceptance::software_frames as frames;
 

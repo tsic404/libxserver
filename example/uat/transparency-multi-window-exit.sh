@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# X04 transparency: multi-window exit (TC-V2-LIFECYCLE, U).
+# ARGB transparency: multi-window exit (U).
 #
 # One authenticated X11 connection opens two distinguishable transparent
 # top-levels over different regions of the native blue background.  The client
@@ -15,17 +15,17 @@ FRAME_CHECK="python3 $EXDIR/uat/check-transparency-frame.py"
 TRACE_CHECK="python3 $EXDIR/uat/check-transparency-trace.py"
 
 setup_work transparency-multi-window-exit
-say "TC-V2-LIFECYCLE: nested ABI v2 session under weston $WORK"
+say "ARGB multi-window exit: nested ABI v2 session under weston $WORK"
 start_parent
 start_compositor --profiles=core_modern,render_argb --x11-above-native \
     --width=1024 --height=600 --native-x=0 --native-y=0
 wait_for_line "$WORK/trace.jsonl" '"event":"ready".*"abi":2'
 wait_for_line "$WORK/trace.jsonl" '"event":"host_xwm".*"status":"OK"'
 
-say "TC-V2-LIFECYCLE: solid blue native background over the whole output"
+say "ARGB multi-window exit: solid blue native background over the whole output"
 start_native_window background 60000 --width=1024 --height=600 --color=0066ff
 
-say "TC-V2-LIFECYCLE: one X11 connection opens two transparent top-levels"
+say "ARGB multi-window exit: one X11 connection opens two transparent top-levels"
 start_x11_log pair --no-popup --argb-view 1 --main 120,120,256,192 \
     --argb-second 600,320,256,192 --exit-after-ms 60000
 wait_for_line "$WORK/pair.jsonl" '"event":"argb_mapped".*"view":1'
@@ -39,7 +39,7 @@ $FRAME_CHECK window --ppm "$both_windows_frame" --geometry 120,120,256,192 --vie
 $FRAME_CHECK window --ppm "$both_windows_frame" --geometry 600,320,256,192 --view 2 \
     --background 0066ff
 
-say "TC-V2-LIFECYCLE: the client exits normally; both full footprints return to blue"
+say "ARGB multi-window exit: the client exits normally; both full footprints return to blue"
 kill -TERM "$x11_pid" 2>/dev/null || true
 wait "$x11_pid" 2>/dev/null || true
 count=0
@@ -58,7 +58,7 @@ retired_pair_frame=$(capture 2)
 $FRAME_CHECK background --ppm "$retired_pair_frame" --rect 108,92,280,232 --color 0066ff
 $FRAME_CHECK background --ppm "$retired_pair_frame" --rect 588,292,280,232 --color 0066ff
 
-say "TC-V2-LIFECYCLE: replacement window from the same launch path"
+say "ARGB multi-window exit: replacement window from the same launch path"
 frames_before=$(grep -c '"event":"frame_v2"' "$WORK/trace.jsonl" || true)
 start_x11_log replacement --no-popup --argb-view 2 --main 120,120,256,192 \
     --exit-after-ms 60000
@@ -74,7 +74,7 @@ $FRAME_CHECK window --ppm "$replacement_window_frame" --geometry 120,120,256,192
 # of its old content while the replacement is mapped.
 $FRAME_CHECK background --ppm "$replacement_window_frame" --rect 588,292,280,232 --color 0066ff
 
-say "TC-V2-LIFECYCLE: per-window Surface/FRAME/DESTROY trace"
+say "ARGB multi-window exit: per-window Surface/FRAME/DESTROY trace"
 [ "$(grep -c '"event":"ready"' "$WORK/trace.jsonl" || true)" -eq 1 ] ||
     fail "the host was restarted"
 $TRACE_CHECK multi-window-exit --trace "$WORK/trace.jsonl" \
@@ -85,4 +85,4 @@ grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 end_session
 
-say "TC-V2-LIFECYCLE multi-window exit PASS"
+say "ARGB multi-window exit PASS"

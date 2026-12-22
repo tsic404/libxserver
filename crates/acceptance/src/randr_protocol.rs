@@ -1,4 +1,4 @@
-//! G11 gate: RANDR 1.6 static read subset (C-114-C-125).
+//! RANDR 1.6 static read subset acceptance carriers (C-114-C-125).
 //!
 //! Every case drives the protocol from the independent fixtures in
 //! `randr_wire`; expected layout and topology come from the frozen design,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert the X06 delayed-presentation transition from A to B.
+"""Assert the logical-display delayed-presentation transition from A to B.
 
 A fullscreen frame held for output A must not attach to the scene or settle
 as PRESENTED once the committed mapping no longer contains A's identity.  Its

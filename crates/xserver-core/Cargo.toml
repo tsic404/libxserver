@@ -3,7 +3,7 @@ name = "xserver-core"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Minimal X11 core sessions and explicit extension registration for libxserver G2"
+description = "Minimal X11 core sessions and explicit extension registration for libxserver"
 
 [dependencies]
 xserver-wire = { path = "../xserver-wire" }

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# X06 logical display UAT (SCN-X06): a real nested ABI v2 host exposes two
+# Logical-display UAT: a real nested ABI v2 host exposes two
 # logical outputs, accepts or rejects client primary changes, migrates and
 # restores a fullscreen X11 window without reconnecting the client.
 set -eu

@@ -2,7 +2,7 @@
 # Runs the headless suite: the in-process unit tests, then the carriers marked
 # `#[ignore = "integration: ..."]` (real SysV shared memory, the independent
 # pixman oracle process, the C host over the installed library and a real XCB
-# client), then the G3 C-host installation carriers.  The real-compositor UAT
+# client), then the headless C-host installation carriers.  The real-compositor UAT
 # carriers (TC-34, TC-35) need a nested Wayland session and run separately from
 # run-uat.sh.  Every stage must pass before the final line prints.
 set -eu

@@ -1,4 +1,4 @@
-//! G9 GTK3 probe core closure gate (AC-143–AC-153).
+//! GTK3 probe core closure gate (AC-143–AC-153).
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

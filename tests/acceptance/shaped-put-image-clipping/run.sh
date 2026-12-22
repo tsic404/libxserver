@@ -53,7 +53,7 @@ PY
     tail -15 "$CONTROL_LOG"
     echo "--- control exit: $STATUS ---"
     if [ "$STATUS" -eq 0 ]; then
-        echo "CONTROL DID NOT FAIL: the probe has no discriminating power for TC-209"
+        echo "CONTROL DID NOT FAIL: the probe has no discriminating power for shaped PutImage clipping"
         exit 1
     fi
     echo "CONTROL FAILED AS EXPECTED: the probe rejects a broken fully-clipped-write contract"

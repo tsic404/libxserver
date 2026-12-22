@@ -1,4 +1,4 @@
-//! MIT-SHM `shm_fd` tier (X04): `AttachFd` and `CreateSegment`.
+//! MIT-SHM `shm_fd` tier: `AttachFd` and `CreateSegment`.
 //!
 //! Descriptors travel as `SCM_RIGHTS` alongside the request's first byte, so
 //! these carriers drive a raw Unix stream instead of the byte-only session
@@ -50,7 +50,7 @@ const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const MFD_CLOEXEC: u32 = 1;
 /// The server seals a received backing against shrink, so the descriptor must
-/// be created sealable (X04 backing lifetime).
+/// be created sealable (FD-backed SHM lifetime).
 const MFD_ALLOW_SEALING: u32 = 2;
 
 fn fd_server() -> Server {
@@ -204,7 +204,7 @@ fn session(server: &mut Server, order: Order) -> (UnixStream, u8, u32) {
 }
 
 /// Send one frame and drive the server to idle, so each descriptor arrives
-/// in its own read chunk (X04 attributes it to that chunk's first byte).
+/// in its own read chunk (`shm_fd` attributes it to that chunk's first byte).
 fn send_and_pump(server: &mut Server, client: &mut UnixStream, bytes: &[u8], fd: Option<RawFd>) {
     send_frame(client, bytes, fd);
     crate::session::pump(server);
@@ -450,7 +450,7 @@ pub fn attach_fd__read_only_descriptor_is_admitted() -> Result<(), String> {
 }
 
 /// A backing that cannot take a seal is rejected: the mapping would outlive a
-/// shrink it cannot observe (X04 backing lifetime).
+/// shrink it cannot observe (FD-backed SHM lifetime).
 pub fn attach_fd__unsealable_backing_is_rejected() -> Result<(), String> {
     let mut server = fd_server();
     let (mut client, major, base) = session(&mut server, Order::Le);

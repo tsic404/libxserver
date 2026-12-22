@@ -1,4 +1,4 @@
-//! G13 gate: thin lines, GC clips, depth-1 packed uploads, bit gravity and
+//! Thin lines, GC clips, depth-1 packed uploads, bit gravity and
 //! the RENDER/XFIXES cursor requests.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the

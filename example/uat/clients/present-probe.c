@@ -1,5 +1,5 @@
 /*
- * Present + XFIXES/DAMAGE probe for the G10 UAT.
+ * Present + XFIXES/DAMAGE probe for the Present UAT.
  *
  * A real Xlib client: maps a window, accumulates pixmap DAMAGE, turns it into
  * an update region with Subtract, presents it, reuses the pixmap after Idle,

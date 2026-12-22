@@ -274,7 +274,7 @@ in the package come from that commit's sources.
 
 ## D fixture
 
-`verification/x11-modern-d-host/` is the standalone C host for the X01/X02/X04
+`verification/x11-modern-d-host/` is the standalone C host for the modern-profile
 D checks. It is not part of the package and links only the installed library
 and headers. Rebuild it after each package change:
 
@@ -299,7 +299,7 @@ documented in the fixture's `README.md`.
 ## Evidence boundary
 
 This document defines how the package is built, signed, published, installed,
-upgraded and rolled back. The X01/X02/X04 D-row acceptance runs from an
+upgraded and rolled back. The modern-profile D-row acceptance runs from an
 official Arch Linux `x86_64` environment with the provisioned keyring, records
 the signatures and fingerprints, package digests, provenance and metadata,
 library identity, the discovered profile set, endpoint authentication and the

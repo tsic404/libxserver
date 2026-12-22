@@ -31,10 +31,10 @@ pub fn run() -> Result<(), String> {
         ))
         .current_dir(&work)
         .output()
-        .map_err(|error| format!("TC-47: compile fixture: {error}"))?;
+        .map_err(|error| format!("xcb-xcmisc-grant: compile fixture: {error}"))?;
     ensure!(
         build.status.success(),
-        "TC-47: XCB fixture failed to build: {}",
+        "xcb-xcmisc-grant: XCB fixture failed to build: {}",
         String::from_utf8_lossy(&build.stderr)
     );
 
@@ -68,7 +68,7 @@ pub fn run() -> Result<(), String> {
     }
     let mut child = command
         .spawn()
-        .map_err(|error| format!("TC-47: run fixture: {error}"))?;
+        .map_err(|error| format!("xcb-xcmisc-grant: run fixture: {error}"))?;
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
@@ -80,7 +80,7 @@ pub fn run() -> Result<(), String> {
             let _ = child.kill();
             let _ = child.wait();
             let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
-            return Err(format!("TC-47: fixture timed out: {stderr}"));
+            return Err(format!("xcb-xcmisc-grant: fixture timed out: {stderr}"));
         }
         sleep(Duration::from_millis(1));
     };
@@ -88,8 +88,8 @@ pub fn run() -> Result<(), String> {
     let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
     let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
     ensure!(
-        status.success() && stdout.contains("PASS TC-47"),
-        "TC-47: XCB fixture failed ({status}): {stdout}{stderr}"
+        status.success() && stdout.contains("PASS xcb-xcmisc-grant"),
+        "xcb-xcmisc-grant: XCB fixture failed ({status}): {stdout}{stderr}"
     );
     print!("{stdout}");
     Ok(())

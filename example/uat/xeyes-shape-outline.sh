@@ -14,7 +14,7 @@ set -eu
 build_probes
 
 setup_work xeyes-shape-outline
-say "TC-70: nested session under weston $WORK"
+say "xeyes SHAPE outline: nested session under weston $WORK"
 start_parent
 start_compositor --extensions=shape --width=800 --height=600
 start_wire
@@ -40,7 +40,7 @@ PY
 )
 [ -n "$shaped_window" ] || fail "could not read the shaped window id from the wire"
 
-say "TC-70: read the Bounding region from another connection"
+say "xeyes SHAPE outline: read the Bounding region from another connection"
 "$PROBE_BIN/shape-inspect" "$shaped_window" >"$WORK/shape.json" ||
     fail "the shape inspector failed"
 python3 - "$WORK/shape.json" <<'PY' || fail "the Bounding region is not a nonempty shape with cut-outs"
@@ -60,7 +60,7 @@ capture 1 >/dev/null
 "$EXDIR/ppm-check" "$WORK/frames/frame-1.ppm" 5 5 000000 8 ||
     fail "pixels outside the shape are not black"
 
-say "TC-70: host pointer motion moves the pupils"
+say "xeyes SHAPE outline: host pointer motion moves the pupils"
 start_driver
 query_before=$(grep -c "op38" "$WORK/wire.log" || true)
 driver_send "motion 40 50"
@@ -101,10 +101,10 @@ query_after=$(grep -c "op38" "$WORK/wire.log" || true)
 [ "$query_after" -gt "$query_before" ] ||
     fail "pointer motion did not trigger QueryPointer"
 
-say "TC-70: mask, Expose order and zero errors"
+say "xeyes SHAPE outline: mask, Expose order and zero errors"
 wire_check xeyes
 
-say "TC-70: close the client and observe surface retirement"
+say "xeyes SHAPE outline: close the client and observe surface retirement"
 kill -TERM "$xeyes_pid" 2>/dev/null || true
 wait "$xeyes_pid" 2>/dev/null || true
 wait_for_line "$WORK/trace.jsonl" '"event":"destroy"'
@@ -118,4 +118,4 @@ grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 end_session
 
-say "TC-70 PASS"
+say "xeyes SHAPE outline PASS"

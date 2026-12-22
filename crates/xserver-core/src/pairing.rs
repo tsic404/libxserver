@@ -126,7 +126,7 @@ pub(crate) struct PressRecipient {
     pub(crate) device: u16,
     /// Event `sourceid` for XI2 recipients.
     pub(crate) sourceid: u16,
-    /// Authorized X05 slave that produced this view, if any.
+    /// Authorized host-input slave that produced this view, if any.
     pub(crate) host_input_source: Option<u16>,
     pub(crate) device_generation: u64,
     pub(crate) grab_generation: Option<u64>,

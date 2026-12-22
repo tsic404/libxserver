@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-226, TC-227 (G12 UAT / AC-136, AC-137): the cairo X11 probe draws the
+# TC-226, TC-227 (AC-136, AC-137): the cairo X11 probe draws the
 # same scene through RENDER with and without MIT-SHM, then through the packed
 # core fallback.
 #
@@ -24,7 +24,7 @@ run_cairo() {
     start_y=$7
     expect_shm=$8
     setup_work "$name"
-    say "TC-226: $name (extensions $profile, ${width}x${height})"
+    say "cairo RENDER and core fallback: $name (extensions $profile, ${width}x${height})"
     start_parent
     start_compositor --extensions="$profile"
     start_wire
@@ -60,4 +60,4 @@ if xdpyinfo >/dev/null 2>&1; then
     fail "the stopped host is still reachable"
 fi
 
-say "TC-226/TC-227 PASS"
+say "cairo RENDER and core fallback PASS"

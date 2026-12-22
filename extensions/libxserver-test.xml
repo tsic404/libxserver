@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  G1 extension input. It is separate from the locked core XML and uses the
-  same upstream schema. Registration and advertisement belong to G2; this
+  Extension input. It is separate from the locked core XML and uses the
+  same upstream schema. Registration and advertisement belong to the registry; this
   file proves that extension definitions share the generator pipeline.
 -->
 <xcb header="libxserver-test"

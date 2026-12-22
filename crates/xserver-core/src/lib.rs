@@ -1,11 +1,11 @@
 //! Minimal X11 core sessions, explicit extension registration, and the
-//! embedded host surface (G2, G3).
+//! embedded host surface.
 //!
-//! G2 runs local clients in both byte orders against one root window: setup,
+//! Local sessions run clients in both byte orders against one root window: setup,
 //! framing, envelopes, selected core requests, software fills and read-back,
 //! disconnect cleanup, and explicit test-extension registration.
 //!
-//! G3 adds the owner-driven host: surfaces and versioned events, CPU frame
+//! The owner-driven host adds surfaces and versioned events, CPU frame
 //! leases, seat input and focus, and a bounded dispatch loop behind the C ABI
 //! exported by `xserver-abi`.
 

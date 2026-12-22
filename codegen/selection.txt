@@ -1,4 +1,4 @@
-# Selected core requests (xproto.xml). G2: session; G3: input, focus,
+# Selected core requests (xproto.xml). Sessions; input, focus,
 # grabs; the native xeyes startup subset: atoms, properties, mapping,
 # clearing, depth-1 upload, and default-map color queries (C-47-C-57).
 # ListExtensions has no request fields and its reply is written by the
@@ -6,8 +6,8 @@
 core CreateWindow
 core ConfigureWindow
 core ChangeWindowAttributes
-# G9 core startup subset, available in every profile (C-138-C-141), plus
-# the G13 selection conversion request (C-164).
+# Core startup subset, available in every profile (C-138-C-141), plus
+# the selection conversion request (C-164).
 core GetWindowAttributes
 core DeleteProperty
 core SetSelectionOwner
@@ -29,11 +29,11 @@ core FreePixmap
 core CreateGC
 core ChangeGC
 core FreeGC
-# G13 solid polygon fill for real Xt clients (C-159) and thin lines (C-198,
+# Solid polygon fill for real Xt clients (C-159) and thin lines (C-198,
 # C-199).
 core FillPoly
 core PolyFillRectangle
-# G13 calculator button outlines (C-195).
+# Calculator button outlines (C-195).
 core PolyRectangle
 core PolyFillArc
 core PolyLine
@@ -64,7 +64,7 @@ core GetKeyboardMapping
 core GetModifierMapping
 core QueryExtension
 
-# X01 core_modern request family (xproto.xml).  These stay outside the
+# `core_modern` request family (xproto.xml).  These stay outside the
 # core-only profile and answer BadRequest unless `core_modern` is selected.
 core DestroySubwindows
 core ChangeSaveSet
@@ -81,7 +81,7 @@ core WarpPointer
 # Standard extensions qualify each request with the input's extension-xname.
 # XFIXES imports SHAPE and DAMAGE imports XFIXES, so several inputs declare a
 # `QueryVersion`; the qualifier names the input that admits the request.
-# G2 test extension (extensions/libxserver-test.xml).
+# Test extension (extensions/libxserver-test.xml).
 extension Echo32
 
 # Standard XC-MISC 1.1 (vendor/xcb-proto-1.17.0/src/xc_misc.xml).
@@ -186,7 +186,7 @@ extension GetCrtcGamma
 extension GetScreenResourcesCurrent
 extension GetPanning
 extension GetOutputPrimary
-# X06 logical display configuration writes and the Xinerama snapshot.
+# Logical display configuration writes and the Xinerama snapshot.
 extension RANDR:SetScreenSize
 extension RANDR:SetCrtcConfig
 extension RANDR:SetOutputPrimary
@@ -227,7 +227,7 @@ extension XInputExtension:XIUngrabDevice
 # in XC-MISC, and the generator's collision prefix would rename that codec.
 extension FakeInput
 
-# G13 bounded core bitmap fonts (C-157).  OpenFont resolves the shipped
+# Bounded core bitmap fonts (C-157).  OpenFont resolves the shipped
 # catalog by alias or XLFD pattern; ListFonts names the same catalog without
 # adding the ListFontsWithInfo listing service (C-8).
 core OpenFont
@@ -236,7 +236,7 @@ core QueryFont
 core PolyText8
 core ImageText8
 core CreateGlyphCursor
-# G13 core bitmap cursors (C-215): the caller's depth-1 source and optional
+# Core bitmap cursors (C-215): the caller's depth-1 source and optional
 # same-size depth-1 mask become one retained cursor image.
 core CreateCursor
 core FreeCursor

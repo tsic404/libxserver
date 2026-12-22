@@ -1,4 +1,4 @@
-//! ABI major 2 and X02 tests (TC-X01 bounds/adoption, TC-X02 policy).
+//! ABI major 2 tests covering bounds, adoption and window policy.
 
 use super::*;
 use std::io::{ErrorKind, Read, Write};
@@ -518,8 +518,8 @@ fn next_policy_event(instance: *mut XsvInstance) -> Option<XsvEventV2> {
     None
 }
 
-/// Settle any delivered software frame the helper dequeued: these X02 tests
-/// read window and surface events, while the X04 lease carriers cover returning
+/// Settle any delivered software frame the helper dequeued: these window tests
+/// read window and surface events, while the frame lease carriers cover returning
 /// a `FRAME` token through `xsv_buffer_done_v2`.
 fn settle_frame(instance: *mut XsvInstance, event: &XsvEventV2) {
     if event.header.tag != EVENT_V2_FRAME {
@@ -662,7 +662,7 @@ fn config_bounds__reject_negative_cases_without_instance() {
         let code = try_create(&config).expect_err(name);
         assert_eq!(code, 3, "{name}: expected XSV_V2_INVALID");
     }
-    // X04's `render_argb` and `shm_fd` profiles are implemented: creation
+    // The `render_argb` and `shm_fd` profiles are implemented: creation
     // succeeds and the instance keeps both the RENDER and MIT-SHM request
     // sets the profile depends on.
     let mut argb = base;
@@ -2298,7 +2298,7 @@ fn output_overflow__disconnects_the_slow_client_from_another_connection() {
     teardown(instance);
 }
 
-// ---------------------------------------------------- X04 software frames
+// ---------------------------------------------------- software frames
 
 /// `H = offsetof(xsv_event_v2, payload)` of the public record.
 const EVENT_H: usize = EVENT_V2_PAYLOAD_OFFSET;

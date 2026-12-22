@@ -1,4 +1,4 @@
-//! Deterministic Rust code emission for the selected G1 definitions.
+//! Deterministic Rust code emission for the selected wire protocol definitions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

@@ -7,8 +7,8 @@
 
 use core::fmt;
 
-/// How the server dispatches a registered extension's requests.  G2 ships
-/// the `LIBXSERVER-TEST` handler and G5b the standard XC-MISC handler; a
+/// How the server dispatches a registered extension's requests.  The core
+/// session ships the `LIBXSERVER-TEST` handler and the standard XC-MISC handler; a
 /// metadata-only descriptor names an extension without a handler and cannot
 /// be served (C-9, C-33).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +46,8 @@ impl ExtensionKind {
             Self::Render => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
-                // The G1–G13 `render` profile additionally adopts the bounded
-                // transform and gradient requests (ADR-016, ADR-017); X04's
+                // The full `render` profile additionally adopts the bounded
+                // transform and gradient requests (ADR-016, ADR-017); the
                 // `render_argb` profile does not (C-X04 RENDER boundary).
                 declared
                     == [
@@ -78,7 +78,7 @@ impl ExtensionKind {
             Self::Randr => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
-                // C-115 static read subset and the X06 logical superset, which
+                // C-115 static read subset and the logical-display superset, which
                 // adds the three host-mediated write requests (C-X06-QUERY).
                 declared == [0, 4, 5, 6, 8, 9, 10, 11, 15, 20, 22, 23, 25, 27, 28, 31, 42]
                     || declared
@@ -89,14 +89,14 @@ impl ExtensionKind {
             // Xinerama 1.1's complete six-request snapshot (C-X06-QUERY).
             Self::Xinerama => minors.iter().all(|minor| *minor <= 5),
             // The SysV request set is all-or-nothing (C-128, C-129); the
-            // `shm_fd` profile's descriptor adds the two FD minors (X04).
+            // `shm_fd` profile's descriptor adds the two FD minors.
             Self::Shm => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
                 declared == [0, 1, 2, 3, 4, 5] || declared == [0, 1, 2, 3, 4, 5, 6, 7]
             }
             // The XI2 subset declares exactly its admitted minors (C-173);
-            // the modern X05 profile adds the grab and allow-event requests.
+            // the `xi2_modern` profile adds the grab and allow-event requests.
             Self::XInput => {
                 let mut declared = minors.to_vec();
                 declared.sort_unstable();
@@ -159,10 +159,10 @@ impl ExtensionDescriptor {
     }
 }
 
-/// The X04 `render_argb` subset: the baseline RENDER requests without the
-/// G1–G13-only `CompositeGlyphs32` (25), `SetPictureTransform` (28) and
-/// `CreateLinearGradient` (34).  Those forms belong to the G1–G13 `render`
-/// profile only, so an X04 instance never advertises or accepts them
+/// The `render_argb` subset: the baseline RENDER requests without
+/// `CompositeGlyphs32` (25), `SetPictureTransform` (28) and
+/// `CreateLinearGradient` (34).  Those forms belong to the full `render`
+/// profile only, so a `render_argb` instance never advertises or accepts them
 /// (C-X04 RENDER boundary).
 pub fn render_extension_argb() -> ExtensionDescriptor {
     let mut descriptor = render_extension();
@@ -172,12 +172,12 @@ pub fn render_extension_argb() -> ExtensionDescriptor {
     descriptor
 }
 
-/// The G2 test extension. `Echo32` is request minor 1 (C-10).
+/// The `LIBXSERVER-TEST` extension. `Echo32` is request minor 1 (C-10).
 pub fn test_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("LIBXSERVER-TEST", &[1], ExtensionKind::TestEcho32)
 }
-/// BIG-REQUESTS 1.0: `Enable` (minor 0) negotiates the 4 MiB request cap
-/// (X01).  The extension has no events or errors.
+/// BIG-REQUESTS 1.0: `Enable` (minor 0) negotiates the 4 MiB request cap.
+/// The extension has no events or errors.
 pub fn big_requests_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("BIG-REQUESTS", &[0], ExtensionKind::BigRequests)
 }
@@ -327,7 +327,7 @@ pub fn randr_extension() -> ExtensionDescriptor {
     descriptor
 }
 
-/// The X06 logical-display RANDR superset (C-X06-QUERY): C-115's read and
+/// The logical-display RANDR superset (C-X06-QUERY): C-115's read and
 /// selection requests plus the host-mediated `SetScreenSize` (7),
 /// `SetCrtcConfig` (21) and `SetOutputPrimary` (30).
 pub fn randr_logical_extension() -> ExtensionDescriptor {
@@ -345,7 +345,7 @@ pub fn randr_logical_extension() -> ExtensionDescriptor {
     descriptor
 }
 
-/// Xinerama 1.1, advertised only by the X06 logical-display profile
+/// Xinerama 1.1, advertised only by the logical-display profile
 /// (C-X06-QUERY).  It has no events or error codes.
 pub fn xinerama_extension() -> ExtensionDescriptor {
     let mut descriptor =
@@ -369,8 +369,8 @@ pub fn shm_extension() -> ExtensionDescriptor {
 }
 
 /// MIT-SHM with the `shm_fd` tier's `AttachFd` (6) and `CreateSegment` (7)
-/// minors (X04).  The version reply stays 1.2: the FD tier is not advertised
-/// through it (X04).
+/// minors.  The version reply stays 1.2: the FD tier is not advertised
+/// through it.
 pub fn shm_fd_extension() -> ExtensionDescriptor {
     let mut descriptor =
         ExtensionDescriptor::new("MIT-SHM", &[0, 1, 2, 3, 4, 5, 6, 7], ExtensionKind::Shm);
@@ -399,7 +399,7 @@ pub fn xinput_extension() -> ExtensionDescriptor {
 }
 
 /// The XInput 2.3 cooked-input subset for the ABI v2 `xi2_modern` profile.
-/// X05 adds the touch/scroll classes, passive grabs and `XIAllowEvents`;
+/// `xi2_modern` adds the touch/scroll classes, passive grabs and `XIAllowEvents`;
 /// Raw event masks remain refused.
 pub fn xinput_modern_extension() -> ExtensionDescriptor {
     let mut descriptor = ExtensionDescriptor::new(

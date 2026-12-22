@@ -1,4 +1,4 @@
-//! X05 host input records, device authorization, scroll, touch and keymap
+//! Host input records, device authorization, scroll, touch and keymap
 //! state (C-X05-*).  The wire-side request/event subset stays in `xinput` and
 //! `xkb`; this module owns the host-authorized state those views consume.
 
@@ -301,7 +301,7 @@ impl Server {
         self.host_input.devices.contains_key(&device)
     }
 
-    /// Validate and queue one host X05 record.  The record prefix has already
+    /// Validate and queue one host input record.  The record prefix has already
     /// been checked by the ABI layer; all other fields are validated here in
     /// contract order before any state changes.
     pub fn submit_host_input(

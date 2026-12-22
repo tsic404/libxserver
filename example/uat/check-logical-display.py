@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert the SCN-X06 UAT evidence from the host trace, client log and wire log.
+"""Assert the logical-display UAT evidence from the host trace, client log and wire log.
 
 One run records three raw artifacts.  The host trace carries the committed
 topology generations, host display requests and decisions, fullscreen

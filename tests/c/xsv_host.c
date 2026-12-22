@@ -1,7 +1,7 @@
 /*
  * Headless C host for the libxserver v0 ABI.
  *
- * One scenario per executable run (`xsv_host TC-xx`).  The host links the
+ * One scenario per executable run (`xsv_host <scenario>`).  The host links the
  * shared library, speaks raw X11 on socketpairs it hands to xsv_adopt_client,
  * and drives the loop exactly the way a compositor does: poll the borrowed
  * descriptor, dispatch a budget, drain versioned events.  It never uses a

@@ -1,4 +1,4 @@
-//! XWM policy and instance quota acceptance carriers (X01, X02, ABI v2).
+//! XWM policy and instance quota acceptance carriers (`core_modern`, XWM, ABI v2).
 //!
 //! The XWM role is adopted through the public `adopt_role_stream` entry, and
 //! every reply, error, property byte and v2 event is read back from its own

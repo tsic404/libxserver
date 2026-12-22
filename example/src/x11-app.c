@@ -1,5 +1,5 @@
 /*
- * x11-app: a real X11 client for the G4 UAT.
+ * x11-app: a real X11 client for the real-compositor UAT.
  *
  * It speaks the declared libxserver subset directly over the compositor's
  * adopted Unix socket: authenticated setup, window creation, attribute and
@@ -1129,7 +1129,7 @@ static int render_demo_loop(struct client *client, int exit_after_ms) {
 
 /* ---------------------------------------------- ABI v2 transparency fixture */
 
-/* One depth-32 ARGB top-level of the X04 UAT.  The two known views use the
+/* One depth-32 ARGB top-level of the ARGB UAT.  The two known views use the
  * same patch layout; only the opaque marker colour and the half-alpha patch
  * differ, so a replacement window over the same background is unambiguous. */
 struct argb_window {

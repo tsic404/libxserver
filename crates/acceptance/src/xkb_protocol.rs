@@ -1,4 +1,4 @@
-//! G9 gate: XKEYBOARD 1.0 read subset (C-85-C-99).
+//! XKEYBOARD 1.0 read subset acceptance carriers (C-85-C-99).
 //!
 //! Every case drives the protocol from independent fixtures in `xkb_wire`;
 //! the static map and state are checked against the contract, not against the
@@ -247,7 +247,7 @@ pub fn profile__advertises_xkb_only_when_selected() -> Result<(), String> {
     Ok(())
 }
 
-/// The G9 core startup requests and XKB share one dispatch table, so both
+/// The core startup requests and XKB share one dispatch table, so both
 /// answer on an xkb-only profile without desynchronizing the stream.
 pub fn core_startup_requests__coexist_with_xkb() -> Result<(), String> {
     for order in ORDERS {

@@ -79,7 +79,8 @@
 /* A dispatch step can compose a whole frame: full-window uploads, moves and
  * resizes do.  A large step budget therefore lets one X client's request
  * stream keep the loop here for many seconds while seat, pointer and frame
- * callbacks wait (SCN-14 GTK4 starved a motion roundtrip for 48 s).  One step
+ * callbacks wait (a GTK4 software-render session starved a motion roundtrip
+ * for 48 s).  One step
  * per loop iteration keeps the Wayland side serviced; the library descriptor
  * reports the remaining X work immediately.
  *
@@ -5798,7 +5799,7 @@ int main(int argc, char *argv[]) {
     /* The host's own authenticated X11 connection: it is how window
      * operations address a visible window without the ABI exposing an XID
      * (C-16, C-167).  With `xwm_icccm_ewmh` it is the role-XWM connection and
-     * owns the X02 root selections, properties and redirect.  In that profile
+     * owns the XWM root selections, properties and redirect.  In that profile
      * the application endpoint stays closed until role and root ownership
      * are verified; other profiles keep the optional-host behavior. */
     server.xwm = open_host_xwm(&server);

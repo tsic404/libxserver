@@ -1,4 +1,4 @@
-//! Unit tests for the enclosing X05 host-input module.
+//! Unit tests for the enclosing host-input module.
 
 use super::*;
 use crate::host::Status;

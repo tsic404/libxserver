@@ -1,4 +1,4 @@
-//! TC-V2-LIFECYCLE through the public ABI major 2 stream.
+//! Lifecycle and back-pressure carriers through the public ABI major 2 stream.
 
 use acceptance::v2_lifecycle as lifecycle;
 

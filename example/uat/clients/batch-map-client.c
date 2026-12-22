@@ -1,5 +1,5 @@
 /*
- * batch-map-client: an independent X11 client for the X02 batch-map UAT.
+ * batch-map-client: an independent X11 client for the XWM batch-map UAT.
  *
  * It connects through the compositor's authenticated X11 endpoint, creates
  * exactly two distinguishable managed top-levels A and B, and sends one

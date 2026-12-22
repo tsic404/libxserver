@@ -34,13 +34,13 @@ pub const EVTYPE_TOUCH_OWNERSHIP: u16 = 21;
 pub const MINOR_SELECT_EVENTS: u16 = 46;
 /// `XIQueryDevice` request minor (C-173).
 pub const MINOR_QUERY_DEVICE: u16 = 48;
-/// `XIAllowEvents` and passive grab request minors (X05).
+/// `XIAllowEvents` and passive grab request minors (`xi2_modern`).
 pub const MINOR_ALLOW_EVENTS: u16 = 53;
 pub const MINOR_PASSIVE_GRAB_DEVICE: u16 = 54;
 pub const MINOR_PASSIVE_UNGRAB_DEVICE: u16 = 55;
 /// `XIGetProperty` request minor (C-173).
 pub const MINOR_GET_PROPERTY: u16 = 59;
-/// `XIGetSelectedEvents` request minor (X05).
+/// `XIGetSelectedEvents` request minor (`xi2_modern`).
 pub const MINOR_GET_SELECTED_EVENTS: u16 = 60;
 
 /// One `EVENTMASK` in an `XISelectEvents` request.
@@ -636,7 +636,7 @@ fn put_u32(order: ByteOrder, bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&order.put_u32(value));
 }
 
-/// `XIAllowEvents` request fields (X05).
+/// `XIAllowEvents` request fields (`xi2_modern`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XiAllowEventsRequest {
     pub time: u32,
@@ -669,7 +669,7 @@ pub fn decode_xiallow_events_request(
     })
 }
 
-/// `XIPassiveGrabDevice` request fields (X05).
+/// `XIPassiveGrabDevice` request fields (`xi2_modern`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XiPassiveGrabRequest {
     pub time: u32,
@@ -734,7 +734,7 @@ pub fn decode_xipassive_grab_device_request(
     })
 }
 
-/// `XIPassiveUngrabDevice` request fields (X05).
+/// `XIPassiveUngrabDevice` request fields (`xi2_modern`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XiPassiveUngrabRequest {
     pub grab_window: u32,

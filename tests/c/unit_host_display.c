@@ -1,5 +1,5 @@
 /*
- * Isolated unit tests for the G4 host logical-display policy (C-X06).
+ * Isolated unit tests for the example host logical-display policy (C-X06).
  *
  * No library, compositor or Wayland loop: every test supplies the committed
  * output snapshot and checks the pure decisions the host makes — profile

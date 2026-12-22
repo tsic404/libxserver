@@ -1,5 +1,5 @@
 /*
- * Shared X11 wire helpers for the X01/X02/X04 D host fixture.
+ * Shared X11 wire helpers for the ABI v2 D host fixture.
  *
  * The fixture links the installed libxserver.so and includes the installed
  * headers; it never reads the build tree.  Only the core X11 requests needed
@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* One VisualType record from the Setup reply.  X04 carries the alpha channel
+/* One VisualType record from the Setup reply.  `render_argb` carries the alpha channel
  * mask in the trailing VisualType word, which the core protocol leaves unused. */
 typedef struct {
     int present;

@@ -1,4 +1,4 @@
-//! G9 gate: XKEYBOARD 1.0 read subset.
+//! XKEYBOARD 1.0 read subset.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

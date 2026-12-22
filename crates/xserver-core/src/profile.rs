@@ -6,7 +6,7 @@
 
 use crate::registry::ExtensionDescriptor;
 /// ABI major 2 profile bit 0: `core_modern` (Profile admission).  Adds the
-/// X01 core request family and BIG-REQUESTS; the core-only profile is the
+/// core request family and BIG-REQUESTS; the core-only profile is the
 /// absence of this bit.
 pub const PROFILE_CORE_MODERN: u64 = 1 << 0;
 /// ABI major 2 profile bit 1: `xwm_icccm_ewmh`.  It depends on
@@ -14,7 +14,7 @@ pub const PROFILE_CORE_MODERN: u64 = 1 << 0;
 pub const PROFILE_XWM_ICCCM_EWMH: u64 = 1 << 1;
 /// ABI major 2 profile bits 2-8, named for the admission table so a host can
 /// select them once their handlers exist.  Bits 4 and 5 still lack their
-/// X03 handlers and are refused by the admission table.
+/// handlers and are refused by the admission table.
 pub const PROFILE_RENDER_ARGB: u64 = 1 << 2;
 pub const PROFILE_PRESENT_SOFTWARE: u64 = 1 << 3;
 pub const PROFILE_DRI3_DMABUF: u64 = 1 << 4;
@@ -58,7 +58,7 @@ pub fn admit_profiles(enabled: u64) -> Result<u64, ProfileError> {
     Ok(enabled)
 }
 
-/// Extensions a selected profile brings with it (X04).  An ABI major 2
+/// Extensions a selected profile brings with it.  An ABI major 2
 /// instance has no separate `enabled_extensions` field, so the profile itself
 /// admits the request sets it depends on: `render_argb` reuses RENDER, XFIXES,
 /// DAMAGE and SHAPE (C-38–C-45, C-62–C-83), and `shm_fd` adds the MIT-SHM FD

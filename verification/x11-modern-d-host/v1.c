@@ -1,5 +1,5 @@
 /*
- * X01/X02/X04 D host, v1-only build.
+ * ABI v2 D host, v1-only build.
  *
  * Compiles and runs against the installed 0.1.0 base package and against the
  * candidate: it uses only the v1 ABI declared by the installed

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Assert that X06 host policy stays off without the randr_logical profile.
+"""Assert that logical-display host policy stays off without the randr_logical profile.
 
 A v2 instance with core_modern + xwm_icccm_ewmh must resolve an X11 fullscreen
 request through the ordinary window-policy path without hiding the host
-frame/close chrome, relocating the window, or recording any X06 policy or
+frame/close chrome, relocating the window, or recording any logical-display policy or
 placement events.
 """
 import argparse

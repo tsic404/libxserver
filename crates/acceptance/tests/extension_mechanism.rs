@@ -1,7 +1,8 @@
-//! G5a gate: profile selection and the extension mechanism.
+//! Profile selection and the extension mechanism.
 //!
 //! Each test maps to one design TC; the design number stays in the comment so
-//! the test name can describe the observable result.  The frozen G1-G4 gates
+//! the test name can describe the observable result.  The wire-generation,
+//! core-session, C-host and example gates
 //! keep running unchanged in the other test files (TC-36).
 
 #[test]

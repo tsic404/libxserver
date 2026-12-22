@@ -51,7 +51,7 @@
 #define WINDOW_TYPE_NAME "WINDOW"
 #define CARDINAL_TYPE_NAME "CARDINAL"
 
-/* X02: the role XWM owns the seven protected root management properties. */
+/* The role XWM owns the seven protected root management properties. */
 #define ROOT_PROPERTY_COUNT 7
 static const char *const ROOT_PROPERTY_NAMES[ROOT_PROPERTY_COUNT] = {
     "_NET_SUPPORTING_WM_CHECK",
@@ -520,7 +520,7 @@ static bool query_property_equals(struct host_x11 *x11, uint32_t window,
 
 /* Take the screen's WM roles and management state on the role connection:
  * one XWM owner per screen, selections, protected root properties and the
- * root redirect selection (X02).  Ownership is checked before takeover and
+ * root redirect selection.  Ownership is checked before takeover and
  * the committed state is read back through this connection's own view. */
 static bool claim_root_screen(struct host_xwm *xwm) {
     struct host_x11 *x11 = xwm->x11;

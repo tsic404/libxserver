@@ -1,4 +1,4 @@
-//! G1 gate: generator determinism and independently checked wire records.
+//! Generator determinism and independently checked wire records.
 //!
 //! Each test maps to one design TC; the design number stays in the comment so
 //! the test name can describe the observable result instead.

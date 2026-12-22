@@ -327,7 +327,7 @@ pub struct XsvFrameDescriptorV2 {
     pub damage: *const XsvDamageRectV2,
 }
 
-/// Inline `XSV_EVENT_V2_BUFFER` payload (X03).  A software frame never uses
+/// Inline `XSV_EVENT_V2_BUFFER` payload.  A software frame never uses
 /// it; `BUFFER` stays the GPU descriptor event.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -871,7 +871,7 @@ pub extern "C" fn xsv_poll_fd(instance: *const XsvInstance) -> i32 {
 }
 
 /// Test harness hook, not part of the C ABI: pin this instance's monotonic
-/// clock so X06 deadline boundaries are deterministic.
+/// clock so logical-display deadline boundaries are deterministic.
 #[doc(hidden)]
 pub fn set_test_monotonic_clock_ns(instance: *mut XsvInstance, now_ns: u64) {
     if instance.is_null() || !usable_by_caller(instance) {
@@ -1143,7 +1143,7 @@ pub extern "C" fn xsv_abi_version_v2() -> u32 {
     ABI_VERSION_V2
 }
 
-/// Create one ABI major 2 instance (X02, Profile admission).  Every record
+/// Create one ABI major 2 instance (Profile admission).  Every record
 /// field is validated before any resource is reserved.
 #[no_mangle]
 pub extern "C" fn xsv_create_v2(
@@ -1308,7 +1308,7 @@ fn create_v2_instance(
     // SAFETY: `cookie_len` was checked against the readable buffer bound.
     let cookie = unsafe { std::slice::from_raw_parts(cookie_ptr, cookie_len as usize) }.to_vec();
     let mut server_config = ServerConfig::new(cookie);
-    // X04: a profile selection also admits the request sets it depends on,
+    // A profile selection also admits the request sets it depends on,
     // because an ABI major 2 instance has no separate `enabled_extensions`.
     let Ok(profile_extensions) = xserver_core::profile::profile_extensions(profiles) else {
         return V2_INVALID;
@@ -2002,7 +2002,7 @@ pub extern "C" fn xsv_buffer_done_v2(
     inst.server.finish_lease_v2(token, release_sync_fd)
 }
 
-/// Commit the host decision for one pending window request (X02).
+/// Commit the host decision for one pending window request.
 #[no_mangle]
 pub extern "C" fn xsv_resolve_window_v2(
     instance: *mut XsvInstance,

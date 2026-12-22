@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# SCN-X05 UAT: real nested ABI v2 host with xi2_modern enabled.
+# Host-input UAT: real nested ABI v2 host with xi2_modern enabled.
 #
 # Two X11 observation windows A and B are driven through the real wlroots
 # pointer/keyboard/touch seat path by input-driver.  The host records every

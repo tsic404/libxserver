@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Runs the G3 headless C-host acceptance carriers.  Each carrier installs the
+# Runs the headless C-host acceptance carriers.  Each carrier installs the
 # built libxserver.so into a clean directory, compiles tests/c/xsv_host.c
 # against the public header, and runs one scenario without a Wayland session.
 set -eu

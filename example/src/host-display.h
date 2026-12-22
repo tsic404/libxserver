@@ -1,5 +1,5 @@
 /*
- * Pure logical-display policy for the G4 host (C-X06-COMMIT).
+ * Pure logical-display policy for the example host (C-X06-COMMIT).
  *
  * The library owns the committed topology; the host only decides where a
  * fullscreen window goes, which output a frame belongs to, and whether an old

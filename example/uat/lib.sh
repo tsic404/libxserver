@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Shared environment for the real-compositor UAT (G4, G9, G11, G12).
+# Shared environment for the real-compositor UAT.
 #
 # The example compositor runs nested inside a real weston headless session:
 # weston owns the outer display and Wayland socket, the example is a genuine
@@ -144,7 +144,7 @@ start_native() {
     wait_for_line "$WORK/native.out" 'NATIVE_READY'
 }
 
-# A native toplevel with explicit size, colour or move behaviour (X04
+# A native toplevel with explicit size, colour or move behaviour (ARGB
 # transparency: the blue background and the covering window).
 start_native_window() {
     START_LOG=$1
@@ -165,7 +165,7 @@ start_x11() {
     pids="$pids $x11_pid"
 }
 
-# A second X11 connection with its own log (the X04 replacement window).
+# A second X11 connection with its own log (the ARGB replacement window).
 start_x11_log() {
     START_LOG=$1
     shift
@@ -226,8 +226,8 @@ stop_compositor() {
 build_probes() {
     PROBE_BIN="$EXDIR/build/probes"
     mkdir -p "$PROBE_BIN"
-    pkg-config --exists gtk+-3.0 || fail "GTK3 development files are required for the G9 probes"
-    pkg-config --exists cairo-xlib || fail "cairo-xlib development files are required for the G12 probes"
+    pkg-config --exists gtk+-3.0 || fail "GTK3 development files are required for the GTK3 probes"
+    pkg-config --exists cairo-xlib || fail "cairo-xlib development files are required for the cairo probes"
     cc -Wall -Wextra -Wno-unused-parameter $(pkg-config --cflags gtk+-3.0) \
         -o "$PROBE_BIN/gtk-probe" "$EXDIR/uat/clients/gtk-probe.c" \
         $(pkg-config --libs gtk+-3.0) || fail "cannot build gtk-probe"

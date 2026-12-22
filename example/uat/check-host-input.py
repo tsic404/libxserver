@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert the SCN-X05 host/entry/wire evidence from an host-input.sh run.
+"""Assert the host-input host/entry/wire evidence from a host-input.sh run.
 
 The checks compare the host trace (ABI v2 records and results), the independent
 Xlib/XInput2 client log, the input-driver log, and the recorded wire frames.

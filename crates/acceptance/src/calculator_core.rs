@@ -2288,7 +2288,7 @@ fn exact_far_edge_case(
 }
 
 /// The pinned `symb12.bdf` (font-adobe-75dpi 1.0.4) records the four label
-/// bytes the SCN-14 flow draws.
+/// bytes the calculator flow draws.
 struct SymbolGlyph {
     code: u8,
     left: i16,

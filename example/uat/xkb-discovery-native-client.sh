@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-148 (G9 UAT, AC-88): with `xkb` alone, a native libX11 client opens and
+# TC-148 (AC-88): with `xkb` alone, a native libX11 client opens and
 # closes a display against the libxserver host.  Capture the XKB discovery
 # (QueryExtension "XKEYBOARD"), the UseExtension(1,0) exchange answered with
 # supported=true, and a clean exit without errors.
@@ -19,7 +19,7 @@ if has_extension RANDR; then
     fail "RANDR is advertised by the xkb-only profile"
 fi
 
-say "TC-148: build and run the native libX11 open/close client"
+say "XKB discovery native client: build and run the native libX11 open/close client"
 pkg-config --exists x11 || fail "libX11 development files are required for the xkb-discovery-native-client client"
 mkdir -p "$EXDIR/build/probes"
 cc -Wall -Wextra -o "$EXDIR/build/probes/xkb-discovery-client" \
@@ -39,7 +39,7 @@ cat "$WORK/xkb-discovery-client.out"
 [ -s "$WORK/xkb-discovery-client.err" ] &&
     fail "the native client wrote to stderr: $(cat "$WORK/xkb-discovery-client.err")"
 
-say "TC-148: wire evidence of XKB discovery and UseExtension(1,0) supported=true"
+say "XKB discovery native client: wire evidence of XKB discovery and UseExtension(1,0) supported=true"
 python3 - "$WORK/wire.log" <<'PY'
 import re, struct, sys
 log = open(sys.argv[1]).read()
@@ -83,11 +83,11 @@ if not ok:
     sys.exit("FAIL: no UseExtension(1,0) reply with supported=true")
 PY
 
-say "TC-148: clean exit"
+say "XKB discovery native client: clean exit"
 grep -qE "^[0-9]+ eof$" "$WORK/wire.log" ||
     fail "the native client did not close its connection cleanly"
 
 stop_compositor
 end_session
 
-say "TC-148 PASS"
+say "XKB discovery native client PASS"

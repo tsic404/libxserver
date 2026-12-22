@@ -1,4 +1,4 @@
-//! G13 calculator core requests.
+//! Calculator core requests.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

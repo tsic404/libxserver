@@ -11,7 +11,7 @@ set -eu
 . "$(dirname "$0")/lib.sh"
 
 setup_work delayed-presentation-recovery
-say "TC-35: nested session under weston $WORK"
+say "delayed presentation recovery: nested session under weston $WORK"
 start_parent
 start_compositor --present-delay-ms 2000
 start_native 20000
@@ -36,7 +36,7 @@ wait "$x11_pid" 2>/dev/null || true
 wait_for_line "$WORK/trace.jsonl" '"event":"destroy"'
 wait_for_line "$WORK/trace.jsonl" '"event":"lease_retired"'
 
-say "TC-35: native input works after the X surface disappeared, before the lease returns"
+say "delayed presentation recovery: native input works after the X surface disappeared, before the lease returns"
 driver_send "motion 700 150"
 sleep 0.2
 driver_send "key 30 press"
@@ -45,7 +45,7 @@ wait_for_line "$WORK/trace.jsonl" '"event":"route","kind":"key","to":"native"'
 wait_for_line "$WORK/native.jsonl" '"event":"key","keycode":30'
 wait_for_line "$WORK/trace.jsonl" '"event":"frame_done".*"status":"STALE"'
 
-say "TC-35: a fresh X connection must not revive the retired surface"
+say "delayed presentation recovery: a fresh X connection must not revive the retired surface"
 start_x11 --no-popup --main 600,300,200,150 --main-color 22cc55 \
     --exit-after-ms 20000
 count=0
@@ -76,4 +76,4 @@ stop_compositor
 grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "leases were not reclaimed at teardown"
 
-say "TC-35 PASS"
+say "delayed presentation recovery PASS"

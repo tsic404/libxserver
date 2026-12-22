@@ -1,4 +1,4 @@
-//! G9 core startup requests: window attributes, property deletion, selection
+//! Core startup requests: window attributes, property deletion, selection
 //! owner lookup and the void server-grab pair (C-138–C-141, AC-138–AC-142,
 //! TC-230–TC-236).
 //!

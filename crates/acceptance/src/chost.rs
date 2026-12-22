@@ -1,4 +1,4 @@
-//! Build and run the headless C host against the exported ABI (G3).
+//! Build and run the headless C host against the exported ABI.
 //!
 //! The library and host are installed into a clean per-case directory; the
 //! host is compiled independently against `include/libxserver.h` and linked

@@ -4,36 +4,35 @@ An embeddable X11 server for Linux compositors, written in Rust and exposed to
 the host through a C ABI. The default profile serves the X11 core protocol
 without depending on Xorg, Xwayland, libxcb, or a Wayland runtime.
 
-This repository currently contains **G1 through G9** plus the native `xeyes`
-1.3.1 startup subset. G1 is the reproducible generator and its wire-byte
-proof. G2 adds a minimal X11 core session over
-local Unix streams: two client byte orders, one root, resources and window
-tree, software fills and read-back, disconnect cleanup, and explicit extension
-registration. G3 adds the `libxserver.so` C ABI, host surfaces and CPU frame
-leases, popup input and seat cancellation, and a headless C test host. G4 adds
-a real wlroots compositor example that embeds the library through the C ABI and
-runs native Wayland clients together with X11 clients in one scene inside a
-clean nested session. G5a adds version 2 of `xsv_config` so a host selects
-extension profiles per instance; the default stays core-only. G5b adds the
-standard XC-MISC 1.1 profile with its XID grants over the same artifact. G6
-adds depth-1 bitmaps with `XYBitmap` read-back and arc fills, plus the standard
-SHAPE 1.1 profile with client regions, effective clip/input, notifications,
-and shape-aware frames. G7 adds the standard RENDER 0.11 subset: picture
-formats, per-owner pictures with clips, software compositing and trapezoid
-coverage, depth-8/32 pixmaps, and RENDER writes in host frames. G8 adds the
-standard XFIXES 2.0 subset with `SelectSelectionInput`, `SetGCClipRegion` and
-DAMAGE 1.1 on one paired profile: selection ownership changes and retirement
-reach subscribing windows as `SelectionNotify`, region geometry and GC clips
-restrict core fills, and committed writes produce owner-scoped `DamageNotify`
-reports at four levels.
-G10 adds the restricted Generic Event envelope and the Present 1.0 software
-copy subset on the paired profile: version negotiation, `SelectInput`,
-`PresentPixmap`, `NotifyMSC`, `QueryCapabilities`, the four Present events,
-software MSC/UST, and XFIXES/DAMAGE-linked pixel commits with no display
-feedback.
-G9 adds the XKEYBOARD 1.0 read subset: one static single-group keyboard, map,
-name, control, compatibility and indicator reads, committed `GetState`
-snapshots, and `StateNotify` for clients that select it.
+This repository contains the reproducible generator and its wire-byte proof,
+the minimal X11 core session and the native `xeyes` 1.3.1 startup subset. The
+core session runs over local Unix streams: two client byte orders, one root,
+resources and window tree, software fills and read-back, disconnect cleanup,
+and explicit extension registration. The `libxserver.so` C ABI provides host
+surfaces and CPU frame leases, popup input and seat cancellation, and a
+headless C test host, while a real wlroots compositor example embeds the
+library through the C ABI and runs native Wayland clients together with X11
+clients in one scene inside a clean nested session. Version 2 of `xsv_config`
+lets a host select extension profiles per instance; the default stays
+core-only, and the standard XC-MISC 1.1 profile provides its XID grants over
+the same artifact. Depth-1 bitmaps support `XYBitmap` read-back and arc fills,
+plus the standard SHAPE 1.1 profile with client regions, effective
+clip/input, notifications, and shape-aware frames. The standard RENDER 0.11
+subset covers picture formats, per-owner pictures with clips, software
+compositing and trapezoid coverage, depth-8/32 pixmaps, and RENDER writes in
+host frames. The standard XFIXES 2.0 subset with `SelectSelectionInput`,
+`SetGCClipRegion` and DAMAGE 1.1 on one paired profile makes selection
+ownership changes and retirement reach subscribing windows as
+`SelectionNotify`, installs region-defined GC clip snapshots that restrict
+covered destination drawing, and produces owner-scoped `DamageNotify` reports
+at four levels from committed writes. The restricted Generic Event envelope
+and the Present 1.0 software copy subset on the paired profile provide
+version negotiation, `SelectInput`, `PresentPixmap`, `NotifyMSC`,
+`QueryCapabilities`, the four Present events, software MSC/UST, and
+XFIXES/DAMAGE-linked pixel commits with no display feedback. The XKEYBOARD
+1.0 read subset provides one static single-group
+keyboard, map, name, control, compatibility and indicator reads, committed
+`GetState` snapshots, and `StateNotify` for clients that select it.
 The input tooling addendum adds the fixed core keyboard reads
 (`GetModifierMapping` and `GetKeyboardMapping`), the opt-in XTEST 2.1 input
 tooling subset, and the combined XKEYBOARD group lock the tooling needs. The
@@ -51,7 +50,7 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
 - A generator owned by this project emits server codecs and dispatch metadata.
 - Generated codecs are checked against independent X11 wire records in both
   client byte orders.
-- The G2 crate runs real local clients through setup, framing, selected core
+- The acceptance crate runs real local clients through setup, framing, selected core
   requests, `InputOnly`/`InputOutput` window behavior, software drawing and
   `GetImage` read-back, and default close-down cleanup.
 - Extension registration is explicit and sealed before service, and only
@@ -73,7 +72,7 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetProperty`, the depth-1 `XYPixmap` upload, the `ClearArea` /
   `MapSubwindows` / `Expose` visibility sequence, and default-map color
   queries; the unit cases live in `tests/native_startup.rs`.
-- The G9 core startup requests are served in every profile:
+- The core startup requests are served in every profile:
   `GetWindowAttributes`, `DeleteProperty` with `Deleted` notifications, and
   the void `GrabServer`/`UngrabServer` pair; the unit cases live in
   `tests/core_startup_requests.rs`.
@@ -98,18 +97,18 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `GetWindowAttributes` reports it, defaulting to `False`; the hint saves no
   pixels, and an invalid boolean is `BadValue` and creates no window; the unit
   cases live in `tests/save_under.rs`.
-- The G13 glyph requests draw A8 glyph sets uploaded with padded rows and
+- The glyph requests draw A8 glyph sets uploaded with padded rows and
   metrics-only advances; an empty set, `FreeGlyphSet` and owner disconnect
   retire the storage charge. The isolated codec and placement rules are unit
   tests beside `crates/xserver-wire/src/glyph.rs` and
   `crates/xserver-core/src/glyph.rs`; the headless technical cases live in
   `tests/glyph_requests.rs`.
-- The G13 GTK4 software presentation and close-time seat and window errors
+- The GTK4 software presentation and close-time seat and window errors
   hold on the `render` profile: packed depth-24 uploads reach a live host
   frame, an inactive seat refuses `SetInputFocus` with `BadImplementation`,
   and a retired window answers `ChangeWindowAttributes` with `BadWindow`; the
   headless technical cases live in `tests/cairo_seat.rs`.
-- The G13 core font requests are served in every profile: `OpenFont`,
+- The core font requests are served in every profile: `OpenFont`,
   `CloseFont` and `QueryFont` over a shipped public-domain bitmap catalog
   (`fixed`, `8x13`, `7x13bold`, `cursor` and XLFD `*`/`?` patterns),
   `ListFonts`, glyph cursors, and `PolyText8`/`ImageText8` with glyph
@@ -132,7 +131,7 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   read reports the eight fixed rows with two keycodes per modifier; both
   reads change no state and emit no event, and the corresponding writes stay
   out; the unit cases live in `tests/keyboard_mapping.rs`.
-- The G9 GTK3 probe closure is served in every profile: `GetAtomName`,
+- The GTK3 probe closure is served in every profile: `GetAtomName`,
   `SendEvent` for `ClientMessage` formats 8/16/32 and the ICCCM withdrawal
   notice, `TranslateCoordinates`, `CopyArea` with window sources, exposure
   and DAMAGE reporting, and client colormaps with `CreateColormap`,
@@ -193,34 +192,38 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   `CreatePixmap`, one `Completion` event, owned segment lifetime across detach
   and disconnect, and packed core `PutImage` at depths 4, 8, 24 and 32;
   `AttachFd`, `CreateSegment` and unknown minors return `BadRequest`.
-- G3 exports the ten C ABI entry points from `libxserver.so`. A compositor
+- The library exports the ten C ABI entry points from `libxserver.so`. A compositor
   adopts connected nonblocking Unix streams, polls the borrowed descriptor,
   dispatches a bounded work budget, and drains versioned surface and frame
   events. Mapped root children get opaque surface identities; frames are
   immutable B, G, R, X CPU leases returned with `xsv_frame_done`.
-- G4 is a real small compositor in `example/` (wlroots 0.20.2, adapted from
+- The example in `example/` is a real small compositor (wlroots 0.20.2, adapted from
   upstream `tinywl`, MIT) that embeds `libxserver.so`, presents native and X11
-  surfaces in one scene, routes real seat input, and produces the TC-34/TC-35
-  UAT evidence (presented frames, focus/stacking trace, lease reclamation).
+  surfaces in one scene, routes real seat input, and produces the real-compositor
+  UAT evidence (TC-34, TC-35: presented frames, focus/stacking trace, lease reclamation).
 
 The frozen v0 design is
 [`tsic/libxserver-design`](https://gitea.tsic.top/tsic/libxserver-design) at
 commit `12caf1df061affab8c1f07a95901afa9412570f2` (`01-scope`, `02-contracts`,
-`03-acceptance`, and `ADR-001`). G1 covers C-1–C-3 and AC-1–AC-5
-(TC-1–TC-10); G2 covers C-4–C-13 and AC-6–AC-11 (TC-11–TC-19); G3 covers
-C-14–C-27 and AC-12–AC-19 (TC-20–TC-33); G4 covers AC-20–AC-21 (TC-34,
-TC-35). G5a and G5b are pinned to the same repository at
+`03-acceptance`, and `ADR-001`). Its generator proof covers C-1–C-3 and
+AC-1–AC-5 (TC-1–TC-10); the minimal core session covers C-4–C-13 and
+AC-6–AC-11 (TC-11–TC-19); the headless C host covers C-14–C-27 and
+AC-12–AC-19 (TC-20–TC-33); and the real-compositor example covers
+AC-20–AC-21 (TC-34, TC-35). The profile-selection and XC-MISC addenda are
+pinned to the same repository at
 `10844118a97ec01be3ec9016714d5e82c8173d3a` (C-32–C-35; AC-22–AC-31;
-ADR-002). G6 is pinned at `186f107c2042c2cd523e1f7795ddcef7c1d6a021`
-(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). G8 is pinned at
+ADR-002). The bitmap and SHAPE 1.1 addendum is pinned at
+`186f107c2042c2cd523e1f7795ddcef7c1d6a021`
+(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78). The XFIXES and DAMAGE
+addendum is pinned at
 `d7db6e81491f9d8d5061ca698218f126d934ce02` (C-72–C-84; AC-73–AC-84;
 TC-121–TC-142). The native `xeyes` startup addendum is pinned at
 `536cd848ddf887a233808458c093331e43ed34f4` (C-47–C-57; AC-43,
 AC-50–AC-55; TC-70, TC-79–TC-86), ADR-003 landed at
 `6aed8215a645762276f75bb0717f2c4740eca8eb` (C-13, C-36–C-37, C-60–C-61;
-AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and the G9 core startup addendum
+AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and the core startup addendum
 is pinned at `806d9e61c70badf542ec70393ab7722d22823776` (C-138–C-141;
-AC-138–AC-142). G11 is pinned at
+AC-138–AC-142). The RANDR 1.6 addendum is pinned at
 `9180b0d3d1cb800dd37004ef54394b36321ee271` (C-114–C-125; AC-113–AC-124). The
 core keyboard and XTEST addendum is pinned at
 `0407d9ffd73e874a681c9a8425161d6811108366` (C-179–C-186; AC-187–AC-193;
@@ -273,21 +276,21 @@ explicit multi-reply terminator policy.
 
 ## Build and test
 
-Requirements: a Rust toolchain, `cargo`, and a C compiler (`cc`) for the G3
+Requirements: a Rust toolchain, `cargo`, and a C compiler (`cc`) for the
 host. The XFIXES/DAMAGE acceptance tests also use the pixman development
 package as an independent region oracle; pixman is never linked into the
 library. The library itself has no external crates and no system X11, XCB, Xorg,
-or Wayland development packages. The G4 example separately needs wlroots 0.20.2
+or Wayland development packages. The example compositor separately needs wlroots 0.20.2
 plus Wayland, xkbcommon and pixman development packages, and the UAT needs
 weston 15.0.1 as the nested-session parent; see `example/deps.lock`.
 
-The TC-47 XCB fixture additionally needs the libxcb development headers; they
+The XCB grant fixture (TC-47) additionally needs the libxcb development headers; they
 are client-side test inputs, not runtime dependencies of the library.
 
 ```sh
 cargo build --workspace
-cargo test --workspace      # G1/G2 framework tests
-tests/acceptance/run-all.sh # build + framework tests + G3/G5b/G6 C-host carriers
+cargo test --workspace      # framework tests
+tests/acceptance/run-all.sh # build + framework tests + headless C-host carriers
 ```
 
 Two kinds of checks cover the same contracts and are reported separately.
@@ -303,7 +306,7 @@ tests: each opens a real `UnixStream`, completes setup and drives the dispatch
 loop (some also drive the embedded host) to observe wire results. Passing one
 does not stand in for the other, and both run in `cargo test --workspace`.
 
-G1 and G2 assertions are framework tests under `crates/acceptance/tests/`.
+Framework assertions are under `crates/acceptance/tests/`.
 Each test is named for its observable result and keeps the design TC in a
 comment. Filter one case with, for example:
 
@@ -311,11 +314,11 @@ comment. Filter one case with, for example:
 cargo test -p acceptance get_geometry_request_reply
 ```
 
-The G3 headless C-host cases remain per-case executable carriers because they
+The headless C-host cases remain per-case executable carriers because they
 install the built `libxserver.so`, compile `tests/c/xsv_host.c` independently
 against the public header, and run one scenario per case with no Wayland
-session. The G6 UAT carrier (`TC-78`) additionally builds `x11-app` and its
-`xsv_shape_demo` host to drive the SHAPE demo end to end. The G7 UAT carrier
+session. The SHAPE 1.1 UAT carrier (`TC-78`) additionally builds `x11-app` and its
+`xsv_shape_demo` host to drive the SHAPE demo end to end. The RENDER 0.11 UAT carrier
 (`TC-119`) builds `x11-app --render-demo` and its `xsv_render_demo` host to
 compare the blue and drawn frames with X11 read-back, then restarts the demo on
 the default profile. `run-abi.sh` runs them all; each case is also executable
@@ -325,7 +328,7 @@ on its own:
 tests/acceptance/core-session/run.sh
 ```
 
-The G4 real-compositor UAT runs separately because it needs a nested Wayland
+The real-compositor UAT runs separately because it needs a nested Wayland
 session:
 
 ```sh
@@ -346,7 +349,7 @@ metadata. The release version comes from `crates/xserver-abi/Cargo.toml`, and
 `PKGBUILD` refuses to build while the two disagree. Building, signing,
 installing from the repository, in-place upgrade from the 0.1.0 compatibility
 base and rollback are described in [`docs/packaging.md`](docs/packaging.md);
-the X01/X02/X04 D host fixture lives in
+the ABI v2 D host fixture lives in
 [`verification/x11-modern-d-host/`](verification/x11-modern-d-host/).
 
 ## Regenerating the codecs
@@ -359,7 +362,7 @@ cargo run --offline -p xcbproto-gen
 ```
 
 The generator test regenerates twice in separate clean locations, compares the
-artifacts byte for byte, and checks them against the checked-in copy. The G2
+artifacts byte for byte, and checks them against the checked-in copy. The
 `ListExtensions` reply is written by the extension registry because the
 upstream schema expresses it as a list of variable-length `STR` records; the
 `GetImage` reply data is a rest-of-frame byte list from the same schema.
@@ -373,10 +376,10 @@ crates/xserver-core/     sessions, resources, drawing, extension registry,
                          embedded surfaces, frames, and seat input
 crates/xserver-abi/      the `libxserver.so` C ABI
 include/libxserver.h     public declarations, records, and numeric values
-crates/acceptance/       G1/G2 framework tests and the G3 C-host driver
+crates/acceptance/       headless framework tests and the C-host driver
 tests/c/xsv_host.c       headless C host for abort, frames, and input
 example/                 real wlroots compositor host and its UAT clients
-tests/acceptance/        G3 per-case carriers and G4 UAT carriers
+tests/acceptance/        headless per-case carriers and real-compositor UAT carriers
 docs/                    declared protocol subset and behavior notes
 vendor/                  unmodified locked xcb-proto 1.17.0 input
 extensions/              separate extension XML input

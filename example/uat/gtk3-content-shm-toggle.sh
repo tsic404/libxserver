@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-225 (G12 UAT / AC-135): the GTK3 probe draws the same content with or
+# TC-225 (AC-135): the GTK3 probe draws the same content with or
 # without MIT-SHM.
 #
 # RENDER stays selected in both instances; the first enables `shm`, the second
@@ -16,7 +16,7 @@ run_probe() {
     name=$2
     expect_shm=$3
     setup_work "$name"
-    say "TC-225: $name (extensions $profile)"
+    say "GTK3 content SHM toggle: $name (extensions $profile)"
     start_parent
     start_compositor --extensions="$profile"
     start_wire
@@ -41,4 +41,4 @@ run_probe() {
 run_probe "xkb,render,shm" gtk3-content-shm-toggle-shm on
 run_probe "xkb,render" gtk3-content-shm-toggle-noshm off
 
-say "TC-225 PASS"
+say "GTK3 content SHM toggle PASS"

@@ -1,4 +1,4 @@
-# X01/X02/X04 D host fixture
+# ABI v2 D host fixture
 
 Standalone C host used by the D evidence for `xserver-abi`. It is not part of
 the package: it links the installed `/usr/lib/libxserver.so` and includes the

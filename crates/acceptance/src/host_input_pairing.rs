@@ -1,4 +1,4 @@
-//! Host per-press pairing acceptance (C-XINPUT-PAIR, AC-X02-PAIR, AC-X05-PAIR).
+//! Host per-press pairing acceptance (C-XINPUT-PAIR).
 
 use xserver_core::display::{Output, FLAG_ACTIVE, FLAG_CONNECTED, FLAG_PRIMARY};
 use xserver_core::{
@@ -372,7 +372,7 @@ fn set_focus(client: &mut Client, server: &mut Server, order: Order, window: u32
     client.send_and_pump(server, &core_wire::set_input_focus(order, 1, window, 0));
 }
 
-/// TC-X02-PAIR-1 (button): an implicit pointer grab keeps motion on A while an
+/// Button pairing: an implicit pointer grab keeps motion on A while an
 /// async keyboard grab stays in place, and finish releases only A.
 pub fn button_pair_paired_release_keeps_original_recipient() -> Result<(), String> {
     let order = Order::Le;
@@ -479,7 +479,7 @@ pub fn button_pair_paired_release_keeps_original_recipient() -> Result<(), Strin
     Ok(())
 }
 
-/// TC-X02-PAIR-1 (key): a paired key release follows the original recipient
+/// Key pairing: a paired key release follows the original recipient
 /// after X focus moves to another window.
 pub fn key_pair_paired_release_follows_original_focus_owner() -> Result<(), String> {
     let order = Order::Le;
@@ -551,7 +551,7 @@ pub fn key_pair_paired_release_follows_original_focus_owner() -> Result<(), Stri
     Ok(())
 }
 
-/// TC-X02-PAIR-2: unproven release, grab takeover, output limit, and old
+/// Pairing failures: unproven release, grab takeover, output limit, and old
 /// credentials after a same-code press.
 pub fn pairing_failures_cancel_with_reason_and_preserve_other_state() -> Result<(), String> {
     let order = Order::Le;
@@ -668,10 +668,10 @@ pub fn pairing_failures_cancel_with_reason_and_preserve_other_state() -> Result<
     Ok(())
 }
 
-/// AC-X05-PAIR: two cooked subscribers receive the release together, and
+/// Cooked pairing: two cooked subscribers receive the release together, and
 /// losing one view cancels the whole paired release.
 pub fn cooked_subscribers_release_together_or_cancel() -> Result<(), String> {
-    // Traces to AC-X05-PAIR in the frozen host input pairing design.
+    // Traces to the frozen host input pairing design.
     use crate::xi2_wire as xi2;
     let order = Order::Le;
     let mut server = pairing_server(true);
@@ -763,7 +763,7 @@ pub fn cooked_subscribers_release_together_or_cancel() -> Result<(), String> {
     Ok(())
 }
 
-/// TC-X05-PAIR (c): a synchronous grab freezes a press; finish cancels it,
+/// Synchronous-grab pairing: a synchronous grab freezes a press; finish cancels it,
 /// and thawing later delivers only the unrelated queued event.
 pub fn freeze_cancel_drops_press_and_delivers_other_events() -> Result<(), String> {
     let order = Order::Le;
@@ -824,7 +824,7 @@ pub fn freeze_cancel_drops_press_and_delivers_other_events() -> Result<(), Strin
     Ok(())
 }
 
-/// TC-X05-PAIR (d): a frozen press delivered after AllowEvents thaws can be
+/// Frozen-press pairing: a frozen press delivered after AllowEvents thaws can be
 /// paired and released normally.
 pub fn thaw_delivered_press_pairs_and_releases() -> Result<(), String> {
     let order = Order::Le;
@@ -880,7 +880,7 @@ pub fn thaw_delivered_press_pairs_and_releases() -> Result<(), String> {
     Ok(())
 }
 
-/// TC-X05-PAIR (e): `AllowEvents` replay re-processes only a reported press
+/// AllowEvents pairing: `AllowEvents` replay re-processes only a reported press
 /// that froze a synchronous passive grab, at a valid request time.
 pub fn replay_invalidates_press_receipt() -> Result<(), String> {
     let order = Order::Le;
@@ -1009,7 +1009,7 @@ pub fn explicit_grab_replay_is_rejected_without_a_reported_trigger() -> Result<(
     Ok(())
 }
 
-/// TC-X05-PAIR: explicit grab generation matching and mismatch on reacquire.
+/// Explicit grab generation matching and mismatch on reacquire.
 pub fn explicit_grab_matches_generation_and_rejects_reacquire() -> Result<(), String> {
     let order = Order::Le;
     let mut server = pairing_server(false);
@@ -1105,7 +1105,7 @@ pub fn explicit_grab_matches_generation_and_rejects_reacquire() -> Result<(), St
     Ok(())
 }
 
-/// TC-X05-PAIR (c): a synchronous keyboard grab freezes pointer presses too.
+/// Synchronous keyboard-grab pairing: a synchronous keyboard grab freezes pointer presses too.
 pub fn cross_device_freeze_keyboard_grab_freezes_pointer_press() -> Result<(), String> {
     let order = Order::Le;
     let mut server = pairing_server(false);
@@ -1143,7 +1143,7 @@ pub fn cross_device_freeze_keyboard_grab_freezes_pointer_press() -> Result<(), S
     Ok(())
 }
 
-/// TC-X05-PAIR: core GrabButton/GrabKey passive matching across both profiles.
+/// Core GrabButton/GrabKey passive matching across both profiles.
 pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), String> {
     for enable_xi2_modern in [false, true] {
         let order = Order::Le;
@@ -1288,7 +1288,7 @@ pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), Stri
     Ok(())
 }
 
-/// TC-XINPUT-REVOKE: DEACTIVATE returns OK, finish is BUSY until the dispatch
+/// DEACTIVATE returns OK, finish is BUSY until the dispatch
 /// barrier, and old credentials expire with the new activation period.
 pub fn revocation_deactivate_busy_and_period_isolation() -> Result<(), String> {
     let order = Order::Le;
@@ -1598,7 +1598,7 @@ pub fn single_device_revoke_preserves_grab_and_unrelated_fifo() -> Result<(), St
         "retired grab owner still received a key event"
     );
 
-    // A tracked X05 press cancelled without a release clears the held control
+    // A tracked host-input press cancelled without a release clears the held control
     // without emitting a KeyRelease, so the passive master grab it activated
     // can only be retired by source-directed cleanup when its source device
     // is revoked.
@@ -1685,7 +1685,7 @@ pub fn single_device_revoke_preserves_grab_and_unrelated_fifo() -> Result<(), St
     Ok(())
 }
 
-/// AC-X05: Raw selections are refused with BadAccess and no side effect.
+/// Raw selections are refused with BadAccess and no side effect.
 pub fn modern_selection_raw_mask_is_refused() -> Result<(), String> {
     use crate::xi2_wire as xi2;
     let order = Order::Le;
@@ -2723,7 +2723,7 @@ pub fn modern_xi2_advertises_scroll_touch_and_handles_selection_and_passive_grab
     Ok(())
 }
 
-/// TC-X05: each granted slave reports its wire type, classes, and role name
+/// Each granted slave reports its wire type, classes, and role name
 /// with the same decimal device ID.
 pub fn authorized_slaves_report_role_names_with_same_id() -> Result<(), String> {
     use crate::xi2_wire as xi2;
@@ -2810,7 +2810,7 @@ pub fn authorized_slaves_report_role_names_with_same_id() -> Result<(), String> 
     Ok(())
 }
 
-/// TC-X05-PAIR (extension records): one connection selecting the authorized
+/// Extension records: one connection selecting the authorized
 /// slave, master XI2 and core receives both cooked XI2 views and no core copy.
 pub fn authorized_keyboard_slave_press_releases_slave_and_master_views() -> Result<(), String> {
     use crate::xi2_wire as xi2;
@@ -2929,7 +2929,7 @@ pub fn authorized_keyboard_slave_press_releases_slave_and_master_views() -> Resu
     Ok(())
 }
 
-/// TC-X05-PAIR extension records: without a master XI2 release selection the
+/// Extension records: without a master XI2 release selection the
 /// master path falls back to core, while the authorized slave view still
 /// pairs through its own XI2 selection.
 pub fn slave_key_press_falls_back_to_core_for_master_view() -> Result<(), String> {
@@ -3012,7 +3012,7 @@ pub fn slave_key_press_falls_back_to_core_for_master_view() -> Result<(), String
     Ok(())
 }
 
-/// TC-X05-PAIR extension records: every selected cooked receiver is released,
+/// Extension records: every selected cooked receiver is released,
 /// and losing one receiver cancels the whole finish without partial delivery.
 pub fn paired_release_covers_every_receiver_or_none() -> Result<(), String> {
     use crate::xi2_wire as xi2;
@@ -9239,7 +9239,8 @@ pub fn touch_owner_disconnect_preserves_later_ownership_candidates() -> Result<(
     Ok(())
 }
 
-/// Combined X06 topology barrier with X05/pairing: no-active outputs refuse
+/// Combined logical-display topology barrier with host input and pairing:
+/// no-active outputs refuse
 /// new ordinary input, mapping/no-active changes retire dropped credentials
 /// and frozen records, and restoring outputs accepts fresh input.
 pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), String> {
@@ -9330,7 +9331,7 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
         ));
     }
 
-    // Freeze a press and an X05 motion behind a synchronous grab, then enter
+    // Freeze a press and a host-input motion behind a synchronous grab, then enter
     // no-active outputs; neither the frozen records nor the credential may
     // survive the barrier.
     let pointer_mask = xi2::Mask::of(2, &[xi2::EVTYPE_BUTTON_PRESS]);
@@ -9415,7 +9416,7 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
     );
 
     // Restoring an output must not replay the discarded/frozen records, and
-    // new tracked and X05 input must work again.
+    // new tracked and host-input records must work again.
     let restored = vec![Output {
         output_id: 1,
         generation: 4,
@@ -9476,7 +9477,7 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
     );
     ensure!(!a.has_pending(), "extra events after restored input");
 
-    // A held X05 slave press is settled on its original view when outputs go
+    // A held host-input slave press is settled on its original view when outputs go
     // inactive and its credential is retired rather than left pending.
     let held_buttons = xi2::Mask::of(4, &[xi2::EVTYPE_BUTTON_PRESS, xi2::EVTYPE_BUTTON_RELEASE]);
     a.send_and_pump(
@@ -9804,7 +9805,7 @@ pub fn active_mapping_change_settles_queued_touch_begins_and_ends() -> Result<()
     Ok(())
 }
 
-/// Active-to-active mapping changes settle pending ordinary X05 button and
+/// Active-to-active mapping changes settle pending ordinary host-input button and
 /// key releases for committed down controls and keep the codes usable.
 pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
 ) -> Result<(), String> {

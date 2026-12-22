@@ -1,4 +1,4 @@
-//! G6 gate: depth-1 pixmaps, bitmap read-back, and depth-1 fills.
+//! Depth-1 pixmaps, bitmap read-back, and depth-1 fills.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

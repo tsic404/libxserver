@@ -1,4 +1,4 @@
-//! G2 gate: headless X11 core sessions and explicit extension registration.
+//! Headless X11 core sessions and explicit extension registration.
 //!
 //! Each test maps to one design TC; the design number stays in the comment so
 //! the test name can describe the observable result instead.

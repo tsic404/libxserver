@@ -328,7 +328,7 @@ fn cursor_name__records_the_atom_without_changing_the_image() {
     let bound_ptr = Rc::as_ptr(bound);
     let pixels = bound.argb.clone().expect("cursor pixels");
     let hotspot = (bound.x_hot, bound.y_hot);
-    let name = b"g13-core-name";
+    let name = b"core-cursor-name";
     assert!(server.atoms.id(name).is_none());
     let before = server.retained_bytes_used;
     server.xfixes_set_cursor_name(

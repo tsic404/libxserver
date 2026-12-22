@@ -883,7 +883,7 @@ impl Server {
                         if let Some(record) = self.windows.get_mut(&window) {
                             record.pixels[index] = result;
                         }
-                        // X04: the comparison keeps the destination's depth
+                        // The comparison keeps the destination's depth
                         // bits, so a changed alpha channel on a depth-32 window
                         // still reports damage.
                         let changed_mask = crate::draw::depth_mask(destination_format.depth());
@@ -1181,8 +1181,8 @@ impl Server {
     }
 
     /// Whether this instance may admit the bounded Picture transform and
-    /// two-stop gradient that ADR-016 and ADR-017 add to the G1–G13 `render`
-    /// profile.  X04's `render_argb` profile reuses the baseline RENDER request
+    /// two-stop gradient that ADR-016 and ADR-017 add to the full `render`
+    /// profile.  The `render_argb` profile reuses the baseline RENDER request
     /// set and must not adopt them (C-X04 RENDER boundary).
     fn render_bounded_forms_admitted(&self) -> bool {
         self.abi_major != 2
@@ -1762,7 +1762,7 @@ impl Server {
                     self.send_error(id, ERROR_MATCH, sequence, request.drawable, opcode, 4);
                     return;
                 }
-                // X04: a depth-32 ARGB window takes ARGB32 pictures; the
+                // A depth-32 ARGB window takes ARGB32 pictures; the
                 // depth-24 window keeps its existing XRGB24 picture.
                 let window_format_ok = match window.depth {
                     32 => format == RenderFormat::Argb32,

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# X06 isolation regression: the new fullscreen policy belongs to the
+# Logical-display isolation regression: the new fullscreen policy belongs to the
 # randr_logical profile only.  With xwm_icccm_ewmh alone, an X11
 # fullscreen request is still resolved as a window request, but must not hide
 # the host frame/close chrome or relocate the window.

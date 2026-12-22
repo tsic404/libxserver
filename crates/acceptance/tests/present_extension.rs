@@ -1,4 +1,4 @@
-//! G10 gate: Generic Events for Present and the software copy subset.
+//! Generic Events for Present and the software copy subset.
 //!
 //! Each test owns one design TC; the TC/AC references stay in comments and the
 //! test names describe the observable result.

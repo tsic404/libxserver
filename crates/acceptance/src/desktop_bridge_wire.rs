@@ -1,4 +1,4 @@
-//! Desktop bridge library wire surface (C-X07-ADMIT, C-X07-XWIRE, TC-X07).
+//! Desktop bridge library wire surface (C-X07-ADMIT, C-X07-XWIRE).
 //!
 //! The desktop bridge itself (offers, transfer IDs, deadlines and results)
 //! belongs to the Seatloom domain host (`tsic404/seatloom`); this module
@@ -565,7 +565,7 @@ fn expect_empty_property(
     Ok(())
 }
 
-/// TC-X07 library wire row: bits 0 and 3 are admitted together, reserved
+/// Desktop bridge library wire: bits 0 and 3 are admitted together, reserved
 /// bit 9 is rejected, and `enabled_profiles = 0` stays core-only.
 pub fn bridge_profiles__admit_wire_bits_and_keep_core_only() -> Result<(), String> {
     for invalid in [1u64 << 9, (1u64 << 9) | BRIDGE_PROFILES, 1u64 << 31] {
@@ -685,7 +685,7 @@ pub fn bridge_profiles__admit_wire_bits_and_keep_core_only() -> Result<(), Strin
     Ok(())
 }
 
-/// TC-X07 library wire row: XFIXES subscriptions report committed ownership
+/// Desktop bridge library wire: XFIXES subscriptions report committed ownership
 /// changes for the three bridge selections, while stale stamps, rejected
 /// declarations and forged synthetic events do not.
 pub fn selection_observation__tracks_live_owners_and_rejects_forgeries() -> Result<(), String> {
@@ -906,7 +906,7 @@ pub fn selection_observation__tracks_live_owners_and_rejects_forgeries() -> Resu
     Ok(())
 }
 
-/// TC-X07 library wire row: ConvertSelection routes standard requests to a
+/// Desktop bridge library wire: ConvertSelection routes standard requests to a
 /// live owner and answers an unowned selection with property `None`; the
 /// server never invents a fallback property.
 pub fn selection_conversion__routes_owned_and_unowned_requests() -> Result<(), String> {
@@ -1156,7 +1156,7 @@ pub fn selection_conversion__routes_owned_and_unowned_requests() -> Result<(), S
     Ok(())
 }
 
-/// TC-X07 library wire row: format 8 and 32 properties, the INCR marker and
+/// Desktop bridge library wire: format 8 and 32 properties, the INCR marker and
 /// Delete handshake, and a quota failure that commits nothing.
 pub fn properties__carry_typed_values_incr_markers_and_reject_quota() -> Result<(), String> {
     for (owner_order, requestor_order) in [
@@ -1460,7 +1460,7 @@ pub fn properties__carry_typed_values_incr_markers_and_reject_quota() -> Result<
     Ok(())
 }
 
-/// TC-X07 library wire row: 32-bit XDND ClientMessages route verbatim in both
+/// Desktop bridge library wire: 32-bit XDND ClientMessages route verbatim in both
 /// byte orders and the server never synthesizes a service receipt.
 pub fn client_messages__route_xdnd_payloads_without_receipts() -> Result<(), String> {
     for (sender_order, target_order) in [

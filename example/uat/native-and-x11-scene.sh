@@ -11,7 +11,7 @@ set -eu
 . "$(dirname "$0")/lib.sh"
 
 setup_work native-and-x11-scene
-say "TC-34: nested session under weston $WORK"
+say "native and X11 scene: nested session under weston $WORK"
 start_parent
 start_compositor
 start_native 20000
@@ -38,7 +38,7 @@ popup_scene_frame=$(capture 2)
 "$EXDIR/ppm-check" "$popup_scene_frame" 120 160 0055cc 24 ||
     fail "X11 window disappeared under the popup"
 
-say "TC-34: popup click, grab, and release outside the popup"
+say "native and X11 scene: popup click, grab, and release outside the popup"
 start_driver
 driver_send "motion 150 180"
 sleep 0.3
@@ -62,7 +62,7 @@ if grep -q '"event":"pointer_button"' "$WORK/native.jsonl"; then
     fail "the native client received a pointer button without a press"
 fi
 
-say "TC-34: compositor shortcut and an ordinary key while X owns the seat"
+say "native and X11 scene: compositor shortcut and an ordinary key while X owns the seat"
 driver_send "key 56 press"
 driver_send "key 59 press"
 driver_send "key 59 release"
@@ -75,7 +75,7 @@ if grep -q '"event":"key".*"keycode":67' "$WORK/x11.jsonl"; then
     fail "the compositor shortcut key leaked into the X11 client"
 fi
 
-say "TC-34: end the X session, focus must return to the native application"
+say "native and X11 scene: end the X session, focus must return to the native application"
 kill -TERM "$x11_pid" 2>/dev/null || true
 wait "$x11_pid" 2>/dev/null || true
 wait_for_line "$WORK/trace.jsonl" '"event":"destroy"'
@@ -113,4 +113,4 @@ stop_compositor
 grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 
-say "TC-34 PASS"
+say "native and X11 scene PASS"
