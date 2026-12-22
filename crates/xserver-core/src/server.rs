@@ -75,7 +75,7 @@ use crate::draw::{
 use crate::glyph::GlyphSet;
 use crate::host::{Damage, HostState, Limits};
 use crate::poll::PollSet;
-use crate::present::{PresentContext, PresentWork, RetainedSource};
+use crate::present::{DeferredSourceEnd, PresentContext, PresentWork, RetainedSource};
 use crate::registry::{test_extension, ExtensionKind, ExtensionRegistry, RegistryError};
 use crate::render::{Picture, RetiredPixmap};
 use crate::setup;
@@ -209,6 +209,9 @@ pub(crate) struct Client {
     /// The pause comes from this connection's pending display decision, so
     /// lifecycle wakeups must leave it held (C-X06-WRITE).
     pub(crate) display_pause: bool,
+    /// The next request is a GPU Present waiting for bounded GPU work,
+    /// snapshot or delivered-token credit (C-X03-COMMIT).
+    pub(crate) gpu_pause: bool,
     /// A connection released from back-pressure gets its buffered policy work
     /// ahead of new event producers on the next dispatch.
     pub(crate) resumed_priority: bool,
@@ -230,6 +233,13 @@ pub(crate) struct Client {
     pub(crate) randr: crate::randr::RandrClientState,
     /// Last `Present` version this connection negotiated (C-103).
     pub(crate) present_version: Option<(u32, u32)>,
+    /// Last `DRI3` version this connection negotiated (C-X03-WIRE).
+    pub(crate) dri3_version: Option<(u32, u32)>,
+    /// Last `SYNC` version this connection negotiated (C-X03-WIRE).
+    pub(crate) sync_version: Option<(u8, u8)>,
+    /// An `Await`/`AwaitFence` parked this connection; later requests wait in
+    /// the bounded decoder buffer without executing (C-X03-WIRE).
+    pub(crate) sync_paused: bool,
     /// MIT-SHM attachments; only this connection may name them (C-131).
     pub(crate) shm: crate::shm::ShmClientState,
     /// XI2 version and live subscriptions (C-173, C-175).
@@ -249,7 +259,18 @@ pub(crate) struct Client {
     pub(crate) pending_fds: Vec<(usize, Vec<RawFd>)>,
     /// Descriptors attached to queued reply bytes, keyed by their offset in
     /// the output buffer.
-    pub(crate) output_fds: Vec<(usize, RawFd)>,
+    pub(crate) output_fds: Vec<(usize, Vec<RawFd>)>,
+}
+
+/// One complete request frame held while its connection is parked on an
+/// `Await`/`AwaitFence` (C-X03-WIRE).  The frame and its attributed
+/// descriptors execute in order once the wait settles.
+pub(crate) struct ParkedRequest {
+    pub(crate) frame: Vec<u8>,
+    pub(crate) fds: Vec<RawFd>,
+    pub(crate) bytes: usize,
+    /// Declared length units when the framer rejected an oversized frame.
+    pub(crate) bad_length: Option<u32>,
 }
 
 pub(crate) struct Window {
@@ -328,9 +349,18 @@ pub(crate) struct Pixmap {
     pub(crate) bytes: usize,
     /// SysV-backed pixels instead of `pixels` (C-135).
     pub(crate) shared: Option<crate::shm::SharedPixels>,
+    /// DMA-BUF backing of a DRI3-imported or GPU-exported pixmap.
+    pub(crate) gpu: Option<crate::gpu::GpuPixmapBacking>,
 }
 
 impl Pixmap {
+    /// Whether the X11 pixels live only in a GPU backing (DRI3 import or
+    /// export).  A software pixmap may cache an export copy, but its X11
+    /// storage stays authoritative for later draws.
+    pub(crate) fn is_gpu_backed(&self) -> bool {
+        self.gpu.is_some() && self.shared.is_none() && self.pixels.borrow().is_empty()
+    }
+
     /// Current pixel value at a row-major index; shared storage is read from
     /// the mapped segment (C-137).
     pub(crate) fn read_pixel(&self, index: usize) -> u32 {
@@ -517,6 +547,8 @@ pub struct ServerConfig {
     pub max_pixmaps: usize,
     /// `input_pairing_v2` capability requested by the creating symbol.
     pub input_pairing: bool,
+    /// GPU broker constructed from an explicit render-node authorization.
+    pub gpu: Option<crate::gpu::GpuBroker>,
 }
 
 impl ServerConfig {
@@ -539,6 +571,7 @@ impl ServerConfig {
             max_windows: 0,
             max_pixmaps: 0,
             input_pairing: false,
+            gpu: None,
         }
     }
 
@@ -670,10 +703,23 @@ pub struct Server {
     pub(crate) damage_monitors: BTreeMap<u32, crate::damage::DamageMonitor>,
     /// Present event selection contexts by client-owned context XID (C-104).
     pub(crate) present_contexts: BTreeMap<u32, PresentContext>,
+    /// GPU broker and its unique-allocation ledger.
+    pub(crate) gpu: crate::gpu::GpuBroker,
+    /// SYNC counters, fences, sync objects and parked waits.
+    pub(crate) sync: crate::sync::SyncState,
+    /// Next instance-unique Present identifier (C-X03-COMMIT).
+    pub(crate) present_next_id: u64,
     /// Queued Present operations ordered by due tick then request order.
     pub(crate) present_work: Vec<PresentWork>,
+    /// Source end-of-use notifications held until the GPU reader settles.
+    pub(crate) deferred_source_ends: Vec<DeferredSourceEnd>,
     /// Admitted pixmap allocations still read by queued work (C-108, C-25).
     pub(crate) present_retained: BTreeMap<u64, RetainedSource>,
+    /// Software bytes reserved by cancelled base fallbacks whose readback
+    /// holds are still settling; each entry refunds exactly once
+    /// (C-X03-BUDGET).
+    pub(crate) pending_software_refunds: Vec<(u64, usize)>,
+    pub(crate) next_software_reservation: u64,
     /// Instance creation time for the software presentation clock (C-107).
     pub(crate) present_epoch: Instant,
     pub(crate) present_next_order: u64,
@@ -880,8 +926,14 @@ impl Server {
             selection_inputs: BTreeMap::new(),
             damage_monitors: BTreeMap::new(),
             present_contexts: BTreeMap::new(),
+            gpu: config.gpu.unwrap_or_else(crate::gpu::GpuBroker::disabled),
+            sync: crate::sync::SyncState::default(),
+            present_next_id: 1,
             present_work: Vec::new(),
+            deferred_source_ends: Vec::new(),
             present_retained: BTreeMap::new(),
+            pending_software_refunds: Vec::new(),
+            next_software_reservation: 1,
             next_pixmap_identity: 1,
             present_epoch: Instant::now(),
             present_next_order: 1,
@@ -950,8 +1002,10 @@ impl Server {
         let id = self.next_client_id;
         let used: BTreeSet<u32> = self.clients.values().map(|client| client.base).collect();
         let shift = 32 - self.xid_mask.leading_zeros();
+        // Keep every client base inside the 29-bit X11 resource space.
+        let slot_count = (0x2000_0000u32 - XID_BASE_START) >> shift;
         let Some(slot) =
-            (0..64u32).find(|slot| !used.contains(&(XID_BASE_START | (slot << shift))))
+            (0..slot_count).find(|slot| !used.contains(&(XID_BASE_START + (slot << shift))))
         else {
             return Err((stream, ServerError::TooManyClients));
         };
@@ -962,7 +1016,7 @@ impl Server {
             }
         }
         self.next_client_id += 1;
-        let base = XID_BASE_START | (slot << shift);
+        let base = XID_BASE_START + (slot << shift);
         self.clients.insert(
             id,
             Client {
@@ -982,6 +1036,7 @@ impl Server {
                 wants_read: true,
                 paused: false,
                 display_pause: false,
+                gpu_pause: false,
                 resumed_priority: false,
                 pending_cleanup: false,
                 grants: BTreeSet::new(),
@@ -989,6 +1044,9 @@ impl Server {
                 xfixes_version: None,
                 damage_version: None,
                 present_version: None,
+                dri3_version: None,
+                sync_version: None,
+                sync_paused: false,
                 xkb: crate::xkb::XkbClientState::default(),
                 randr: crate::randr::RandrClientState::default(),
                 shm: crate::shm::ShmClientState::default(),
@@ -1083,6 +1141,19 @@ impl Server {
     /// One nonblocking read; reports whether it moved bytes or closed a client.
     pub(crate) fn read_chunk(&mut self, id: ClientId) -> bool {
         let mut buffer = [0u8; 8192];
+        let paused = self.sync_paused(id);
+        let allowance = if paused {
+            self.sync_read_allowance(id)
+        } else {
+            buffer.len()
+        };
+        if allowance == 0 {
+            if paused {
+                self.sync_output_interest();
+            }
+            return false;
+        }
+        let limit = allowance.min(buffer.len());
         let Some(fd) = self
             .clients
             .get(&id)
@@ -1093,7 +1164,7 @@ impl Server {
         // `recvmsg` keeps `SCM_RIGHTS` descriptors with the byte they
         // accompany; each is attributed to the request whose first byte
         // shares that stream offset.
-        match recv_with_fds(fd, &mut buffer) {
+        match recv_with_fds(fd, &mut buffer[..limit]) {
             Ok(None) => false,
             Ok(Some((0, fds))) => {
                 close_fds(fds);
@@ -1108,6 +1179,10 @@ impl Server {
                         client.pending_fds.push((offset, fds));
                     }
                     client.decoder.feed(&buffer[..count]);
+                }
+                if paused {
+                    self.sync_collect_parked(id);
+                    self.sync_output_interest();
                 }
                 true
             }
@@ -1132,7 +1207,8 @@ impl Server {
             .clients
             .iter()
             .filter(|(_, client)| {
-                !client.pending_cleanup && (client.paused || client.resumed_priority)
+                !client.pending_cleanup
+                    && (client.paused || client.resumed_priority || client.sync_paused)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -1160,6 +1236,54 @@ impl Server {
         };
         if state == ClientState::Closing {
             return false;
+        }
+        if self.sync_paused(id) {
+            return false;
+        }
+        if self.clients.get(&id).is_some_and(|client| client.gpu_pause) {
+            return false;
+        }
+        // GPU credit gates a parked connection's replay too: the parked
+        // queue head is the next request that would run, so it must clear the
+        // same admission a freshly decoded frame needs (C-X03-COMMIT).
+        if self.abi_major == 2 && self.gpu.enabled {
+            if let Some(request) = self.pending_gpu_present(id) {
+                if !self.gpu_admission_open(request.surface) {
+                    if let Some(client) = self.clients.get_mut(&id) {
+                        client.gpu_pause = true;
+                    }
+                    return false;
+                }
+            }
+        }
+        if let Some(parked) = self
+            .sync
+            .parked
+            .get_mut(&id)
+            .and_then(|queue| queue.pop_front())
+        {
+            if let Some(units) = parked.bad_length {
+                let sequence = self.take_sequence(id);
+                let (major, minor) = match parked.frame.first() {
+                    Some(opcode) => (
+                        *opcode,
+                        if *opcode >= 128 {
+                            parked.frame.get(1).copied().unwrap_or(0) as u16
+                        } else {
+                            0
+                        },
+                    ),
+                    None => (0, 0),
+                };
+                close_fds(parked.fds);
+                self.send_error(id, ERROR_LENGTH, sequence, units, major, minor);
+            } else {
+                self.request_fds = parked.fds;
+                self.handle_request(id, &parked.frame);
+                self.close_request_fd();
+                self.disconnect_overflowed_clients();
+            }
+            return true;
         }
         // A connection holding a pending display decision keeps its later
         // requests in input order until the decision settles (C-X06-WRITE).
@@ -1318,25 +1442,29 @@ impl Server {
                     _ => client.output.len(),
                 };
                 if fd_at == Some(client.output_pos) {
-                    let (_, fd) = client.output_fds.remove(0);
+                    let (_, fds) = client.output_fds.remove(0);
                     let sent = {
                         let bytes = &client.output[client.output_pos..limit];
-                        send_with_fd(client.stream.as_raw_fd(), bytes, fd)
+                        send_with_fds(client.stream.as_raw_fd(), bytes, &fds)
                     };
                     match sent {
-                        Ok(0) => client.output_fds.insert(0, (client.output_pos, fd)),
+                        Ok(0) => client.output_fds.insert(0, (client.output_pos, fds)),
                         Ok(count) => {
                             client.output_pos += count;
                             progress = true;
-                            // SAFETY: the descriptor travelled with the bytes.
-                            unsafe { close(fd) };
+                            // SAFETY: the descriptors travelled with the bytes.
+                            for fd in fds {
+                                unsafe { close(fd) };
+                            }
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                            client.output_fds.insert(0, (client.output_pos, fd));
+                            client.output_fds.insert(0, (client.output_pos, fds));
                         }
                         Err(_) => {
-                            // SAFETY: the descriptor is released once.
-                            unsafe { close(fd) };
+                            // SAFETY: each descriptor is released once.
+                            for fd in fds {
+                                unsafe { close(fd) };
+                            }
                             drop = true;
                         }
                     }
@@ -1361,9 +1489,11 @@ impl Server {
                 client.output_pos = 0;
                 // A descriptor whose bytes never left cannot be paired with a
                 // later reply: close it with the buffer.
-                for (_, fd) in std::mem::take(&mut client.output_fds) {
-                    // SAFETY: the queued descriptor is owned by this client.
-                    unsafe { close(fd) };
+                for (_, fds) in std::mem::take(&mut client.output_fds) {
+                    for fd in fds {
+                        // SAFETY: the queued descriptor is owned by this client.
+                        unsafe { close(fd) };
+                    }
                 }
             }
         }
@@ -1682,13 +1812,26 @@ impl Server {
         // A request's wire definition fixes how many descriptors it
         // carries.  A missing or extra descriptor closes the extras and
         // refuses the request before it commits.
-        let expects_fd = opcode >= 128
-            && frame.len() >= 2
-            && self.profiles & crate::profile::PROFILE_SHM_FD != 0
-            && self.registry.find_opcode(opcode).is_some_and(|extension| {
-                extension.descriptor.kind == crate::registry::ExtensionKind::Shm && frame[1] == 6
-            });
-        if self.request_fds.len() != usize::from(expects_fd) {
+        let mut expects_fd = 0usize;
+        if opcode >= 128 && frame.len() >= 2 {
+            if let Some(extension) = self.registry.find_opcode(opcode) {
+                let minor = frame[1];
+                expects_fd = match extension.descriptor.kind {
+                    crate::registry::ExtensionKind::Shm
+                        if minor == 6 && self.profiles & crate::profile::PROFILE_SHM_FD != 0 =>
+                    {
+                        1
+                    }
+                    crate::registry::ExtensionKind::Dri3 => match minor {
+                        2 | 4 | 10 => 1,
+                        7 => frame.get(12).copied().unwrap_or(0) as usize,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+            }
+        }
+        if self.request_fds.len() != expects_fd {
             close_fds(std::mem::take(&mut self.request_fds));
             self.send_error(
                 id,
@@ -1843,6 +1986,8 @@ impl Server {
             ExtensionKind::Present => {
                 self.handle_present(id, order, sequence, opcode, minor, frame)
             }
+            ExtensionKind::Dri3 => self.handle_dri3(id, order, sequence, opcode, minor, frame),
+            ExtensionKind::Sync => self.handle_sync(id, order, sequence, opcode, minor, frame),
             ExtensionKind::Randr => {
                 if self.logical_display_enabled() {
                     self.handle_randr_logical(id, order, sequence, opcode, minor, frame)
@@ -6190,6 +6335,7 @@ impl Server {
                 bitmap,
                 bytes: pixel_bytes,
                 shared: None,
+                gpu: None,
             },
         );
         self.consume_grant(id, request.pid);
@@ -6221,6 +6367,7 @@ impl Server {
                 entry.freed = true;
             } else {
                 self.retained_bytes_used = self.retained_bytes_used.saturating_sub(pixmap.bytes);
+                self.wake_base_fallbacks();
             }
         } else {
             self.send_error(id, ERROR_PIXMAP, sequence, request.pixmap, 54, 0);
@@ -7700,7 +7847,11 @@ impl Server {
     /// current stream position.  A descriptor whose control message did
     /// not accompany the request's first byte is a framing violation and
     /// closes the connection.
-    fn attribute_frame_fds(&mut self, id: ClientId, frame_len: usize) -> Option<Vec<RawFd>> {
+    pub(crate) fn attribute_frame_fds(
+        &mut self,
+        id: ClientId,
+        frame_len: usize,
+    ) -> Option<Vec<RawFd>> {
         let Some(client) = self.clients.get_mut(&id) else {
             return Some(Vec::new());
         };
@@ -7732,7 +7883,11 @@ impl Server {
 
     /// Take the descriptor the current request carries, if any.
     pub(crate) fn take_request_fd(&mut self) -> Option<RawFd> {
-        self.request_fds.pop()
+        if self.request_fds.is_empty() {
+            None
+        } else {
+            Some(self.request_fds.remove(0))
+        }
     }
 
     /// Close a descriptor the handler did not consume.
@@ -7742,25 +7897,32 @@ impl Server {
 
     /// Queue a reply whose first byte carries one descriptor.
     pub(crate) fn queue_reply_with_fd(&mut self, id: ClientId, bytes: Vec<u8>, fd: RawFd) {
+        self.queue_reply_with_fds(id, bytes, vec![fd]);
+    }
+
+    /// Queue a reply whose first byte carries `fds` through `SCM_RIGHTS`.
+    pub(crate) fn queue_reply_with_fds(&mut self, id: ClientId, bytes: Vec<u8>, fds: Vec<RawFd>) {
         let limit = self.host.limits.max_output_bytes;
         let mut overflowed = false;
-        let mut orphan = false;
+        let mut fds = Some(fds);
         if let Some(client) = self.clients.get_mut(&id) {
             if client.output.len() + bytes.len() > limit {
                 client.overflow = true;
                 overflowed = true;
-                orphan = true;
             } else {
                 let offset = client.output.len();
                 client.output.extend_from_slice(&bytes);
-                client.output_fds.push((offset, fd));
+                let queued = fds.take().expect("descriptor list present");
+                if !queued.is_empty() {
+                    client.output_fds.push((offset, queued));
+                }
             }
-        } else {
-            orphan = true;
         }
-        if orphan && !overflowed {
-            // SAFETY: the descriptor was created for this reply only.
-            unsafe { close(fd) };
+        if let Some(orphan) = fds {
+            // SAFETY: the descriptors were created for this reply only.
+            for fd in orphan {
+                unsafe { close(fd) };
+            }
         }
         if overflowed {
             self.disconnect_overflowed_clients();
@@ -7797,6 +7959,9 @@ impl Server {
             || self.regions.contains_key(&xid)
             || self.damage_monitors.contains_key(&xid)
             || self.present_contexts.contains_key(&xid)
+            || self.sync.counters.contains_key(&xid)
+            || self.sync.fences.contains_key(&xid)
+            || self.sync.syncobjs.contains_key(&xid)
             || self
                 .clients
                 .values()
@@ -7819,6 +7984,11 @@ impl Server {
             }
             current = window.parent;
         }
+    }
+
+    /// Whether `id` names a live Window or Pixmap drawable.
+    pub(crate) fn drawable_exists(&self, id: u32) -> bool {
+        self.windows.contains_key(&id) || self.pixmaps.contains_key(&id)
     }
 
     /// Root-space origin of a window's interior; every ancestor border shifts
@@ -8720,11 +8890,14 @@ impl Server {
             for (_, fds) in std::mem::take(&mut client.pending_fds) {
                 close_fds(fds);
             }
-            for (_, fd) in std::mem::take(&mut client.output_fds) {
-                // SAFETY: the queued descriptor is owned by this client.
-                unsafe { close(fd) };
+            for (_, fds) in std::mem::take(&mut client.output_fds) {
+                for fd in fds {
+                    // SAFETY: the queued descriptor is owned by this client.
+                    unsafe { close(fd) };
+                }
             }
         }
+        self.sync_client_gone(id);
         self.drop_client_selection_inputs(id);
         self.drop_selection_owners_for_client(id);
         self.release_shm_attachments(id);
@@ -8767,6 +8940,7 @@ impl Server {
             .filter(|(_, pixmap)| pixmap.owner == id)
             .map(|(pixmap, _)| *pixmap)
             .collect();
+        let mut freed_pixmap = false;
         for pixmap in owned_pixmaps {
             self.drop_damage_monitors(pixmap);
             // Another owner's picture keeps the pixels charged (C-64).
@@ -8775,7 +8949,11 @@ impl Server {
             }
             if let Some(record) = self.pixmaps.remove(&pixmap) {
                 self.retained_bytes_used = self.retained_bytes_used.saturating_sub(record.bytes);
+                freed_pixmap = true;
             }
+        }
+        if freed_pixmap {
+            self.wake_base_fallbacks();
         }
         self.gcs.retain(|_, gc| gc.owner != id);
         self.fonts.retain(|_, font| font.owner != id);
@@ -9088,7 +9266,7 @@ pub(crate) fn owns_xid(client: &Client, xid: u32) -> bool {
 }
 
 /// Close every descriptor of one list exactly once.
-fn close_fds(fds: Vec<RawFd>) {
+pub(crate) fn close_fds(fds: Vec<RawFd>) {
     for fd in fds {
         // SAFETY: each descriptor is owned by the list it came from.
         unsafe { close(fd) };
@@ -9115,6 +9293,7 @@ struct MsgHdr {
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+const MSG_CTRUNC: i32 = 0x0008;
 const POLLHUP: i16 = 0x0010;
 const POLLERR: i16 = 0x0008;
 const POLLRDHUP: i16 = 0x2000;
@@ -9146,7 +9325,7 @@ fn peer_disconnected(fd: i32) -> bool {
 
 /// One nonblocking `recvmsg`: the bytes and the descriptors that arrived with
 /// them.  `None` is `EAGAIN`.
-fn recv_with_fds(fd: i32, buffer: &mut [u8; 8192]) -> std::io::Result<Option<(usize, Vec<RawFd>)>> {
+fn recv_with_fds(fd: i32, buffer: &mut [u8]) -> std::io::Result<Option<(usize, Vec<RawFd>)>> {
     let mut control = [0u8; 256];
     let mut iov = Iovec {
         base: buffer.as_mut_ptr(),
@@ -9171,6 +9350,7 @@ fn recv_with_fds(fd: i32, buffer: &mut [u8; 8192]) -> std::io::Result<Option<(us
         return Err(error);
     }
     let mut fds = Vec::new();
+    let mut truncated = message.flags & MSG_CTRUNC != 0 || message.controllen > control.len();
     let control_len = message.controllen.min(control.len());
     let mut offset = 0usize;
     while offset + 16 <= control_len {
@@ -9179,30 +9359,46 @@ fn recv_with_fds(fd: i32, buffer: &mut [u8; 8192]) -> std::io::Result<Option<(us
         let level = i32::from_ne_bytes(control[offset + 8..offset + 12].try_into().expect("level"));
         let kind = i32::from_ne_bytes(control[offset + 12..offset + 16].try_into().expect("type"));
         if len < 16 || offset + len > control_len {
+            truncated = true;
             break;
         }
-        if level == SOL_SOCKET && kind == SCM_RIGHTS {
-            let mut cursor = offset + 16;
-            while cursor + 4 <= offset + len {
-                fds.push(i32::from_ne_bytes(
-                    control[cursor..cursor + 4].try_into().expect("fd"),
-                ));
-                cursor += 4;
-            }
+        if level != SOL_SOCKET || kind != SCM_RIGHTS || (len - 16) % 4 != 0 {
+            truncated = true;
+            break;
+        }
+        let mut cursor = offset + 16;
+        while cursor + 4 <= offset + len {
+            fds.push(i32::from_ne_bytes(
+                control[cursor..cursor + 4].try_into().expect("fd"),
+            ));
+            cursor += 4;
         }
         offset += (len + 7) & !7;
+    }
+    if offset < control_len && !truncated {
+        truncated = true;
+    }
+    if truncated {
+        close_fds(fds);
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "truncated or unsupported SCM_RIGHTS control message",
+        ));
     }
     Ok(Some((count as usize, fds)))
 }
 
-/// Send `bytes` with one descriptor attached to their first byte.
-fn send_with_fd(fd: i32, bytes: &[u8], carried: RawFd) -> std::io::Result<usize> {
-    let mut control = [0u8; 24];
-    let cmsg_len: usize = 16 + 4;
+/// Send `bytes` with `carried` descriptors attached to their first byte.
+fn send_with_fds(fd: i32, bytes: &[u8], carried: &[RawFd]) -> std::io::Result<usize> {
+    let cmsg_len: usize = 16 + 4 * carried.len();
+    let mut control = vec![0u8; (cmsg_len + 7) & !7];
     control[0..8].copy_from_slice(&cmsg_len.to_ne_bytes());
     control[8..12].copy_from_slice(&SOL_SOCKET.to_ne_bytes());
     control[12..16].copy_from_slice(&SCM_RIGHTS.to_ne_bytes());
-    control[16..20].copy_from_slice(&carried.to_ne_bytes());
+    for (index, carried) in carried.iter().enumerate() {
+        let offset = 16 + index * 4;
+        control[offset..offset + 4].copy_from_slice(&carried.to_ne_bytes());
+    }
     let mut iov = Iovec {
         base: bytes.as_ptr() as *mut u8,
         len: bytes.len(),
@@ -12257,6 +12453,7 @@ mod tests {
             bitmap: Some(Bitmap::new(width, height)),
             bytes: Bitmap::storage_bytes(width, height),
             shared: None,
+            gpu: None,
         }
     }
 
@@ -12271,6 +12468,7 @@ mod tests {
             bitmap: None,
             bytes: width as usize * height as usize * 4,
             shared: None,
+            gpu: None,
         }
     }
 

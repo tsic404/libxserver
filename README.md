@@ -160,6 +160,13 @@ application needs, and the core pixmap depths 4, 8 and 32 those clients probe.
   pixmap through XFIXES regions and child/SHAPE clipping on the synthetic
   60 Hz clock. Completions never wait for host frames or lease returns, and
   other Generic Event users stay absent.
+- The GPU tiers (`dri3_dmabuf` and `present_timeline`) are created only
+  through `xsv_create_gpu_v2` with an explicit render-node authorization:
+  DRI3 1.2/1.4 and Present 1.2/1.4 wire subsets, `BUFFER=8` immutable GPU
+  snapshots with canonical damage, SYNC 3.1 parked `Await`/`AwaitFence`,
+  kernel-length GPU budget accounting, and on-demand full-damage CPU `FRAME`
+  fallback. Physical flip and vblank evidence stays with the host; software
+  `FRAME=9` remains the fallback when no GPU profile is selected.
 - The `xkb` profile registers the XKEYBOARD 1.0 read subset: twelve admitted
   requests over one fixed device 3, the core-keyboard identity read, a static
   group-1 map and modifier table, names in the shared atom table, committed

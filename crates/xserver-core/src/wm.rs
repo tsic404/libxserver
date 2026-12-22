@@ -150,10 +150,27 @@ pub enum V2Event {
         window_generation: u64,
     },
     Frame(SoftwareFrame),
+    Buffer(BufferEvent),
     /// Tag 3: candidate display configuration awaiting the host decision.
     DisplayConfigRequest(crate::display::DisplayConfigRequestEvent),
     /// Tag 4: committed logical topology snapshot.
     TopologyChanged(crate::display::TopologyChangedEvent),
+}
+
+/// One queued immutable full-Surface GPU snapshot for a delivered `BUFFER`
+/// (C-X03-COMMIT).
+#[derive(Clone, Debug)]
+pub struct BufferEvent {
+    pub instance_generation: u64,
+    pub surface: u64,
+    pub xid: u32,
+    pub window_generation: u64,
+    pub frame_sequence: u64,
+    pub token: u64,
+    pub snapshot: std::rc::Rc<crate::gpu::GpuSnapshot>,
+    pub damage: Vec<crate::host::Damage>,
+    pub present_id: u64,
+    pub present_serial: u32,
 }
 
 /// What a window-tree request needs from the v2 event queue before it runs
@@ -924,6 +941,7 @@ impl Server {
             .iter()
             .filter(|queued| match &queued.event {
                 V2Event::Frame(frame) => affected.contains(&frame.surface),
+                V2Event::Buffer(event) => affected.contains(&event.surface),
                 _ => false,
             })
             .count()
@@ -1067,9 +1085,14 @@ impl Server {
     /// Drop the undelivered frames of one Surface, releasing their pool charge.
     fn drop_queued_frames(&mut self, surface: u64) {
         let mut dropped = Vec::new();
+        let mut dropped_buffers = Vec::new();
         self.wm.events.retain(|queued| match &queued.event {
             V2Event::Frame(frame) if frame.surface == surface => {
                 dropped.push(frame.pixel_bytes());
+                false
+            }
+            V2Event::Buffer(event) if event.surface == surface => {
+                dropped_buffers.push(std::rc::Rc::clone(&event.snapshot));
                 false
             }
             _ => true,
@@ -1077,6 +1100,10 @@ impl Server {
         for bytes in dropped {
             self.host
                 .release_v2_frame(crate::host::SurfaceId(surface), bytes);
+        }
+        for snapshot in dropped_buffers {
+            self.retain_unsettled_snapshot(&snapshot);
+            self.host.release_v2_buffer(crate::host::SurfaceId(surface));
         }
     }
 
@@ -1116,17 +1143,26 @@ impl Server {
             .wm
             .events
             .iter()
-            .rposition(|queued| matches!(queued.event, V2Event::Frame(_)))
+            .rposition(|queued| matches!(queued.event, V2Event::Frame(_) | V2Event::Buffer(_)))
         else {
             return false;
         };
         let Some(queued) = self.wm.events.remove(index) else {
             return false;
         };
-        if let V2Event::Frame(frame) = queued.event {
-            let surface = crate::host::SurfaceId(frame.surface);
-            self.host.release_v2_frame(surface, frame.pixel_bytes());
-            self.restore_damage(surface, frame.damage);
+        match queued.event {
+            V2Event::Frame(frame) => {
+                let surface = crate::host::SurfaceId(frame.surface);
+                self.host.release_v2_frame(surface, frame.pixel_bytes());
+                self.restore_damage(surface, frame.damage);
+            }
+            V2Event::Buffer(event) => {
+                let surface = crate::host::SurfaceId(event.surface);
+                self.retain_unsettled_snapshot(&event.snapshot);
+                self.host.release_v2_buffer(surface);
+                self.restore_damage(surface, event.damage);
+            }
+            _ => {}
         }
         true
     }
@@ -1200,6 +1236,27 @@ impl Server {
                 frame.pixels.clone(),
                 frame.damage.clone(),
             );
+        } else if let V2Event::Buffer(buffer) = &event.event {
+            let surface = crate::host::SurfaceId(buffer.surface);
+            self.host.deliver_v2_buffer(
+                surface,
+                buffer.token,
+                std::rc::Rc::clone(&buffer.snapshot),
+                buffer.damage.clone(),
+            );
+        }
+        if self.abi_major == 2 {
+            self.resume_gpu_presents();
+        }
+        if self
+            .present_work
+            .iter()
+            .any(|work| work.base_fallback.is_some())
+        {
+            // A released queue slot or token can unblock a pending
+            // authoritative-base fallback without another host request.
+            self.refresh_poll_timer();
+            self.wake();
         }
         Some(event)
     }
@@ -2017,6 +2074,24 @@ impl Server {
             .present_contexts
             .values()
             .filter(|context| context.owner == id)
+            .count();
+        count += self
+            .sync
+            .counters
+            .values()
+            .filter(|record| record.owner == id)
+            .count();
+        count += self
+            .sync
+            .fences
+            .values()
+            .filter(|record| record.owner == id)
+            .count();
+        count += self
+            .sync
+            .syncobjs
+            .values()
+            .filter(|record| record.owner == id)
             .count();
         count
     }
