@@ -1,5 +1,4 @@
-//! X04 software frames on the public ABI major 2 stream (`TC-X04 software
-//! frames`).
+//! Software frames on the public ABI major 2 stream (C-X04-FRAME).
 //!
 //! Every carrier drives the exported C ABI (`xsv_create_v2`,
 //! `xsv_adopt_client_v2`, `xsv_dispatch`, `xsv_next_event_v2`,
@@ -1589,7 +1588,7 @@ pub fn lease__holding_survives_destroy_and_retires_once() -> Result<(), String> 
     Ok(())
 }
 
-/// A pre-X04 configuration still hands out v2 `FRAME` tickets; the v1 return
+/// A non-ARGB configuration still hands out v2 `FRAME` tickets; the v1 return
 /// entry must reject them without consuming the lease.
 fn legacy_v1_entry_rejects_v2_ticket(profiles: u64) -> Result<(), String> {
     let mut host = Host::create(profiles, (64, 64), 16 << 20, 64, 1 << 20);
@@ -1694,7 +1693,7 @@ fn caller_fd_from_raw(raw: i32) -> UnixStream {
 /// and an oversized wire resize fails with `BadAlloc` leaving the geometry.
 pub fn storage__frame_byte_len_and_wire_resize_bad_alloc() -> Result<(), String> {
     // The frozen configuration pins the GPU budget at 1 MiB while an 8.3 MB
-    // software snapshot must still be delivered (X04 frame storage).
+    // software snapshot must still be delivered (C-X04-FRAME storage).
     let mut host = Host::create(PROFILE_RENDER_ARGB, (1920, 1080), 128 << 20, 64, 1 << 20);
     let window = host.xid(2);
     create_opaque_window(&mut host, window, 1920, 1080)?;

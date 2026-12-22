@@ -1,4 +1,4 @@
-//! G6 gate: SHAPE 1.1 discovery, client regions, notifications, rejection,
+//! SHAPE 1.1 discovery, client regions, notifications, rejection,
 //! frames, and pointer routing.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the

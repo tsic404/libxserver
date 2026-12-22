@@ -1,5 +1,5 @@
 /*
- * GTK3 X11 probe for the G9/G11/G12 UAT.
+ * GTK3 X11 probe for the XKB, RANDR and MIT-SHM UATs.
  *
  * A real GTK3 client on its native X11 backend.  It maps a toplevel that
  * paints a solid background plus a contrasting rectangle, reports every

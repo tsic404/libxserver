@@ -1,4 +1,4 @@
-//! G3 C-host acceptance driver. One scenario per invocation; each carrier
+//! Headless C-host acceptance driver. One scenario per invocation; each carrier
 //! script under `tests/acceptance/<scenario>/` calls this binary with its own
 //! scenario name.
 

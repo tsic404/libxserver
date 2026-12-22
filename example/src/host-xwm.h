@@ -42,7 +42,7 @@ enum host_xwm_close {
 struct host_xwm *host_xwm_open(int fd, const uint8_t *cookie, size_t cookie_len,
                                host_xwm_pump_fn pump, void *pump_context);
 /* Open the host's role-XWM connection on an XWM-role stream (empty-auth
- * Setup).  On success the connection owns WM_S0, _NET_WM_CM_S0, the X02
+ * Setup).  On success the connection owns WM_S0, _NET_WM_CM_S0, the XWM
  * protected root properties and root SubstructureRedirect. */
 struct host_xwm *host_xwm_open_role(int fd, host_xwm_pump_fn pump,
                                     void *pump_context);

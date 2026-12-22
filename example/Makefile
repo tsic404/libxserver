@@ -1,4 +1,4 @@
-# Builds the G4 example only.  The library itself is a cargo artifact; this
+# Builds the example compositor only.  The library itself is a cargo artifact; this
 # Makefile never becomes part of the cargo workspace and only links against
 # the already built libxserver.so.
 

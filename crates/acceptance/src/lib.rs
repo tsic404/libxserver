@@ -1,7 +1,7 @@
-//! Headless assertions for G1/G2 plus the G3 C-host driver.
+//! Headless wire and core-session assertions plus the C-host ABI driver.
 //!
-//! G1 and G2 are in-process protocol checks and are exposed to `cargo test`
-//! through `tests/`. G3 installs `libxserver.so` and runs an independently
+//! Wire-codec and core-session checks run in-process and are exposed to `cargo test`
+//! through `tests/`. The C-host driver installs `libxserver.so` and runs an independently
 //! built C host, so its per-case executable carriers stay under
 //! `tests/acceptance/` and this crate only provides the driver.
 

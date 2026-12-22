@@ -2,7 +2,7 @@
 # Isolated unit tests that need no library, server, socket or host loop.
 #
 # `tests/c/unit_host_wait.c` exercises the shipped `example/src/host-wait.h`
-# wait policy; `unit_host_display.c` covers the X06 host display policy
+# wait policy; `unit_host_display.c` covers the logical-display host policy
 # (`host-display.h`); `unit_host_control.c` covers control-FIFO ownership
 # (`host-control.h`); `unit_host_x11.c` includes the shipped host-X11
 # connection and drives its reply framing over a socketpair.  The C host

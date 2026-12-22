@@ -9,12 +9,12 @@ use xserver_wire::{ByteOrder, WireError, WireResult};
 pub const ROOT_WINDOW: u32 = 0x0000_0025;
 pub const ROOT_VISUAL: u32 = 0x0000_0021;
 pub const ROOT_COLORMAP: u32 = 0x0000_0020;
-/// The depth-32 TrueColor ARGB `InputOutput` Window Visual (X04): 8-bit
+/// The depth-32 TrueColor ARGB `InputOutput` Window Visual: 8-bit
 /// channels with `alphaMask=0xff`, reported only on an `render_argb`
 /// instance.  Root windows keep the depth-24 `ROOT_VISUAL`.
 pub const ARGB_VISUAL: u32 = 0x0000_0022;
 
-/// Channel masks of `ARGB_VISUAL` (X04).
+/// Channel masks of `ARGB_VISUAL`.
 pub const ARGB_VISUAL_RED_MASK: u32 = 0x00FF_0000;
 pub const ARGB_VISUAL_GREEN_MASK: u32 = 0x0000_FF00;
 pub const ARGB_VISUAL_BLUE_MASK: u32 = 0x0000_00FF;
@@ -173,7 +173,7 @@ pub fn success(
     for depth in [1u8, 4, 8] {
         body.extend_from_slice(&[depth, 0, 0, 0, 0, 0, 0, 0]);
     }
-    // x11-modern-compatibility X04: depth 32 carries the ARGB Window Visual
+    // Depth 32 carries the ARGB Window Visual
     // only when `render_argb` is selected; otherwise it stays pixmap storage
     // with no visual.  The trailing word is the visual's alpha mask.
     if argb_visual {

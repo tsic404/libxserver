@@ -17,7 +17,7 @@ use crate::wirebytes::{Order, Raw};
 
 const ORDERS: [Order; 2] = [Order::Le, Order::Be];
 
-/// The SCN-14 GTK4 profile: `render,xfixes_damage,xkb,randr,xi2` without the
+/// The GTK4 software-presentation profile: `render,xfixes_damage,xkb,randr,xi2` without the
 /// shared-memory extension (C-211, C-32).
 fn gtk4_server() -> Server {
     let selection =

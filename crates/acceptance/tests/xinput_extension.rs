@@ -1,4 +1,4 @@
-//! G13 gate: the XInput 2.0 single-seat subset (AC-174, C-173–C-178).
+//! The XInput 2.0 single-seat subset (AC-174, C-173–C-178).
 //!
 //! Each test names the observable result it proves; the TC/AC references stay
 //! in comments so the design traceability survives without numbering the

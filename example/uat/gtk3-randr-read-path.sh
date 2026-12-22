@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-205 (G11 UAT / AC-124): the GTK3 probe maps and draws through the RANDR
+# TC-205 (AC-124): the GTK3 probe maps and draws through the RANDR
 # read path.
 #
 # The host runs with `xkb` and `randr`; the wire log must show RANDR 1.6
@@ -15,7 +15,7 @@ REFERENCE_CORE="$REPO/docs/probes/real-extension-requests/sessions/gtk3-all-exte
 build_probes
 
 setup_work gtk3-randr-read-path
-say "TC-205: nested session under weston $WORK"
+say "GTK3 RANDR read path: nested session under weston $WORK"
 start_parent
 start_compositor --extensions=xkb,randr
 start_wire
@@ -30,11 +30,11 @@ frame=$(capture 1)
 "$EXDIR/ppm-check" "$frame" 80 60 e6331a 24 ||
     fail "the GTK probe rectangle is not in the presented frame"
 
-say "TC-205: RANDR 1.6 negotiation and static reads"
+say "GTK3 RANDR read path: RANDR 1.6 negotiation and static reads"
 wire_check gtk-xrandr --reference "$REFERENCE" "$REFERENCE_CORE"
 grep -q "RANDR" "$WORK/wire.log" || fail "no RANDR traffic was recorded"
 
-say "TC-205: close the probe and confirm surface retirement"
+say "GTK3 RANDR read path: close the probe and confirm surface retirement"
 stop_probe
 sleep 0.3
 retired_gtk_frame=$(capture 2)
@@ -45,4 +45,4 @@ grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 end_session
 
-say "TC-205 PASS"
+say "GTK3 RANDR read path PASS"

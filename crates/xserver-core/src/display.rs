@@ -1,4 +1,4 @@
-//! X06 logical display state, host topology submission, display decisions and
+//! Logical display state, host topology submission, display decisions and
 //! the committed RANDR/Xinerama projection (C-X06-ABI/OUTPUT/QUERY/WRITE/COMMIT).
 //!
 //! The display module owns the single committed topology snapshot: RANDR,
@@ -279,7 +279,7 @@ impl DisplayState {
     }
 }
 
-/// `CLOCK_MONOTONIC` in nanoseconds, the clock both X06 event timestamps use.
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock both display event timestamps use.
 pub fn monotonic_now_ns() -> u64 {
     #[repr(C)]
     struct Timespec {
@@ -991,7 +991,7 @@ impl Server {
         &self.display.topology.outputs
     }
 
-    /// The clock X06 deadlines and commit timestamps read.  A test harness can
+    /// The clock display deadlines and commit timestamps read.  A test harness can
     /// pin it so boundary assertions do not depend on real-time scheduling.
     fn display_now_ns(&self) -> u64 {
         self.test_clock_ns.unwrap_or_else(monotonic_now_ns)

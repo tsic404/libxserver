@@ -1,12 +1,14 @@
-# Declared protocol subset (G2, G3, G5a, G5b, G6, G7, G8, G9 core startup, probe closure and native xeyes startup, G13 selection and core fonts)
+# Declared protocol subset
 
 This document locks the observable X11 subset and host ABI served by libxserver
 against `tsic/libxserver-design@12caf1df061affab8c1f07a95901afa9412570f2`
-(C-4–C-27, AC-6–AC-19, TC-11–TC-33), its G5a addendum, its G5b addendum at
+(C-4–C-27, AC-6–AC-19, TC-11–TC-33), the profile-selection and XC-MISC
+addenda, the second at
 `tsic/libxserver-design@10844118a97ec01be3ec9016714d5e82c8173d3a`
-(C-32–C-35; AC-22–AC-31), and the G6 addendum at
+(C-32–C-35; AC-22–AC-31), and the bitmap and SHAPE 1.1 addendum at
 `tsic/libxserver-design@186f107c2042c2cd523e1f7795ddcef7c1d6a021`
-(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78), the G8 addendum at
+(C-36–C-46; AC-32–AC-42, AC-44–AC-49; TC-54–TC-78), the XFIXES/DAMAGE
+addendum at
 `tsic/libxserver-design@d7db6e81491f9d8d5061ca698218f126d934ce02`
 (C-72–C-84; AC-73–AC-84; TC-121–TC-142), the native xeyes 1.3.1 startup
 addendum at
@@ -14,9 +16,9 @@ addendum at
 (C-47–C-57; AC-43, AC-50–AC-55; TC-70, TC-79–TC-86), the ADR-003 landing at
 `tsic/libxserver-design@6aed8215a645762276f75bb0717f2c4740eca8eb`
 (C-13, C-36–C-37, C-60–C-61; AC-62, AC-85–AC-86; TC-104, TC-143–TC-144), and
-the G9 core startup addendum at
+the core startup addendum at
 `tsic/libxserver-design@806d9e61c70badf542ec70393ab7722d22823776`
-(C-138–C-141; AC-138–AC-142), and the G9 GTK3 probe core closure addendum at
+(C-138–C-141; AC-138–AC-142), and the GTK3 probe core-closure addendum at
 `tsic/libxserver-design@9180b0d3d1cb800dd37004ef54394b36321ee271`
 (C-142–C-153; AC-143–AC-154; TC-237–TC-255), and the XKEYBOARD addendum at
 `tsic/libxserver-design@fa7cbf68de0995d587daefbabcc7a3a415b1762a`
@@ -35,7 +37,8 @@ at
 `tsic/libxserver-design@e4f6f675bef78f61743ee65350ecc945c4909198`
 (C-67/C-70; AC-135; TC-120, TC-260), the core size query addendum at
 `tsic/libxserver-design@4b00a1cf91efcb702f7d7cbd453077cb9d7548bd`
-(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), the G13 addendum at
+(C-32, C-155–C-156; AC-157–AC-160; TC-261–TC-264), the application-compatibility
+addendum at
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
 (C-72, C-84, C-140, C-161, C-162, C-163–C-165, C-171, C-172; AC-140, AC-165,
 AC-166, AC-167–AC-169, AC-171; TC-234, TC-270, TC-271, TC-272–TC-274,
@@ -63,7 +66,7 @@ face, and ADR-011 wide DAMAGE (accepted) at
 (C-73, C-74, C-76, C-79–C-83, C-195; AC-76, AC-78–AC-79, AC-201; TC-313,
 TC-326–TC-328).
 
-The G13 glyph, GTK4 software-presentation and close-accounting landing is
+The glyph, GTK4 software-presentation and close-accounting landing is
 declared at
 `tsic/lume-design@7ff8c5087000f929881d2f9226ebbb386cb130e3`
 (ADR-012; C-62, C-70, C-208–C-215; AC-210–AC-215, TC-326–TC-333).
@@ -71,14 +74,14 @@ declared at
 `CompositeGlyphs32` (minor 25) is declared at
 `tsic/lume-design@ece671e89cce59d5c3c5e3961ef5830f1779cd87`
 (ADR-020; C-62, C-208–C-210; AC-211–AC-212; TC-327–TC-329). It is admitted
-only in the G1–G13 `render` profile; an X04 `render_argb` instance excludes it.
+only in the full `render` profile; a `render_argb` instance excludes it.
 
 The bounded RENDER Picture transform and two-stop gradient source are declared
 at `tsic/lume-design@026637b54fcd691fe75b479fc1cbe579964a04b3`
 (ADR-016, ADR-017; C-62, C-64–C-71, C-204; AC-63, AC-66, AC-68, AC-69,
 AC-72; TC-106, TC-116, TC-343–TC-347).
 
-The solid polygon fill contract is declared separately, on the same G13
+The solid polygon fill contract is declared separately, on the same application-compatibility
 design commit:
 `tsic/libxserver-design@f01e22f536c7b6637b0d186f1dab0334a0db0f29`
 (C-159; AC-163; TC-268).
@@ -199,7 +202,7 @@ replies carry 32 bytes with zero extra length. Neither request reserves a
 cell or XID, changes a map, window or drawable, or emits an event, and the
 default map's `QueryColors` still answers `BadValue` for an allocated pixel.
 
-### X01 core_modern requests
+### `core_modern` requests
 
 The `core_modern` profile adds one core request family. The core-only profile
 keeps its existing surface and answers every opcode below with `BadRequest`
@@ -273,7 +276,7 @@ with a v2 event stream, and the v1 and v2 calls do not mix on one instance:
   duplicate or unknown request returns `XSV_V2_NOT_FOUND`, and a destroyed or
   recreated window cannot be changed by a late completion.
 
-#### X02 ICCCM/EWMH role policy
+#### ICCCM/EWMH role policy
 
 With `xwm_icccm_ewmh` selected, one XWM role connection per instance owns the
 screen's window policy:
@@ -303,7 +306,7 @@ screen's window policy:
   well as the instance total; over that sub-quota the create answers
   `BadAlloc`.
 
-### X04 ARGB Window Visual and `shm_fd`
+### ARGB Window Visual and `shm_fd`
 
 With `render_argb` selected, Setup advertises one depth-32 ARGB Window Visual
 besides the depth-24 root visual, and with `shm_fd` selected MIT-SHM gains the
@@ -314,7 +317,7 @@ two descriptor-carrying minors. An ABI major 2 instance selects both through
 
 - The `render_argb` RENDER set is the baseline request set without
   `CompositeGlyphs32` (25), `SetPictureTransform` (28) and
-  `CreateLinearGradient` (34); those minors answer `BadRequest` on an X04
+  `CreateLinearGradient` (34); those minors answer `BadRequest` on a `render_argb`
   instance without reaching their handlers.
 - The depth-32 Visual is a TrueColor `InputOutput` visual with
   `alphaMask=0xff` and 8-bit channels: red `0x00ff0000`, green
@@ -390,18 +393,18 @@ X-Resource selection tail is accepted only by `xsv_create_v2`), returning
 `xsv_status_v2`: `XSV_V2_OK` with a new instance, or `XSV_V2_INVALID` with no
 instance on a null/malformed configuration, nonzero `flags`, missing required
 profile or incomplete request set. `xi2_modern` is optional; selecting it
-admits the complete X05
-host input profile, including the XInput 2.3 request set, Generic Events,
-the XKEYBOARD 1.0 subset with `LatchLockState`, and the two X05 host entry
+admits the complete host input
+profile, including the XInput 2.3 request set, Generic Events,
+the XKEYBOARD 1.0 subset with `LatchLockState`, and the two host input entry
 points `xsv_submit_host_input_v2` and `xsv_set_host_keymap_v2`. A selection
 missing any required symbol, request or event source is refused with
 `XSV_V2_INVALID` and no instance.
-`XIGetSelectedEvents` (minor 60) remains outside the frozen X05 request set
+`XIGetSelectedEvents` (minor 60) remains outside the frozen host input request set
 and is refused with `BadRequest`.
 The pairing entry points and core `AllowEvents` (35) are available only on
 this instance type; other v1/v2 instances keep their existing behavior.
 The two press calls reject them with `xsv_status` value `XSV_INVALID`, while
-`xsv_create_input_pairing_v2` returns `XSV_V2_INVALID`. X05 ABI calls also
+`xsv_create_input_pairing_v2` returns `XSV_V2_INVALID`. Host input ABI calls also
 require a v2 instance with `xi2_modern` selected and return `XSV_INVALID`
 otherwise.
 
@@ -748,7 +751,7 @@ glyph requests need prior negotiation at any supported version, and
 - `CompositeGlyphs8`, `CompositeGlyphs16` and `CompositeGlyphs32` (23, 24, 25)
   draw the glyph-element stream with `Over` only, from a supported Picture
   including a solid fill, to a live XRGB24 or ARGB32 Picture. Minor 25 is
-  admitted only in the G1–G13 `render` profile; an X04 `render_argb` instance
+  admitted only in the full `render` profile; a `render_argb` instance
   answers `BadRequest`. A gradient
   Picture is not a supported source or destination and gives `BadMatch`. The
   pen starts at the drawable origin, each element's signed deltas apply before
@@ -840,7 +843,7 @@ extension or a host dependency (C-47–C-57).
   first visibility follow C-55 and C-56, and a depth-24 `PolyFillArc` draws
   full ellipses inside the parent's effective shape.
 
-## G9 GTK3 probe core closure
+## GTK3 probe core closure
 
 These core requests are served in every profile and need no extension
 negotiation (C-142–C-153).
@@ -1108,11 +1111,11 @@ present returns `XSV_INVALID` without creating an instance.
   minor stays outside the set and answers `BadRequest`.
 
 
-### X06 logical display (`randr_logical`)
+### Logical display (`randr_logical`)
 
 An ABI major 2 instance selects `randr_logical` with `enabled_profiles` bit 7
 (`0x80`); it admits `RANDR` and `XINERAMA` together from one committed topology
-snapshot and does not depend on XWM, X05 or GPU profiles. The static
+snapshot and does not depend on XWM, host input or GPU profiles. The static
 single-output selection (`XSV_EXTENSION_RANDR`) keeps its read-only surface:
 it advertises no `XINERAMA`, no write minors and no topology changes, and the
 v2 submission entry returns `XSV_V2_INVALID`.
@@ -1175,12 +1178,12 @@ v2 submission entry returns `XSV_V2_INVALID`.
   active output reopens input without reconnecting clients. Host fullscreen
   placement remains host policy.
 
-### X07 wire profile (`core_modern` + `present_software`)
+### Desktop bridge wire profile (`core_modern` + `present_software`)
 
-An ABI major 2 instance selects the X07 bridge wire surface with the existing
+An ABI major 2 instance selects the desktop bridge wire surface with the existing
 bits 0 and 3 (`0x9`): `core_modern` provides attributes and BIG-REQUESTS, and
-`present_software` admits the G10 closure of XFIXES and DAMAGE with Present and
-Generic Event Extension. There is no X07 profile bit, extension or C entry
+`present_software` admits the complete XFIXES and DAMAGE set with Present and
+Generic Event Extension. There is no desktop-bridge profile bit, extension or C entry
 point; bit 9 and every other reserved bit remain rejected, and
 `enabled_profiles=0` stays core-only. The desktop bridge itself (offers, MIME
 mapping, transfer IDs, limits, timers, and XIM/XSETTINGS/Portal integration)
@@ -1205,9 +1208,9 @@ belongs to the compositor host, not this library.
   XDND format-32 `ClientMessage` payloads route unchanged through `SendEvent`;
   the server synthesizes no service receipts.
 
-### X08 optional extension discovery and XRes 1.2
+### Optional extension discovery and XRes 1.2
 
-The optional X08 tail in `xsv_config_v2` is the only host selection channel.
+The optional extension-discovery tail in `xsv_config_v2` is the only host selection channel.
 With `flags=0` the instance registers only its profile union and ignores any
 tail bytes. Only `xsv_create_v2` accepts `flags=1`; the pairing creation entry
 requires `flags=0` and never registers or preloads `X-Resource` (an explicit

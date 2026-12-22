@@ -1,7 +1,7 @@
 //! Minimal X11 core sessions (C-4 - C-13) driven over local Unix streams.
 //!
-//! G2 owners adopt streams and call `run_until_idle`.  The embedded host
-//! (G3) instead drives `dispatch` with a work budget and drains host events;
+//! Local-session owners adopt streams and call `run_until_idle`.  The embedded host
+//! instead drives `dispatch` with a work budget and drains host events;
 //! both share the same request handling, so resources, commits, and cleanup
 //! mean the same thing in either mode.
 
@@ -98,7 +98,7 @@ pub(crate) const SUPPORTED_CW: u32 = CW_BACK_PIXMAP
     | CW_EVENT_MASK
     | CW_COLORMAP
     | CW_CURSOR;
-/// `ChangeWindowAttributes` keeps the G2 attribute set, the core
+/// `ChangeWindowAttributes` keeps the local-session attribute set, the core
 /// `BackgroundPixmap=None` form GTK3 sends before mapping, the live
 /// glyph-cursor references C-157 admits and the two bit gravities of C-203.
 pub(crate) const SUPPORTED_CW_CHANGE: u32 = CW_BACK_PIXMAP
@@ -151,7 +151,7 @@ pub(crate) enum ClientState {
     Closing,
 }
 
-/// One registered passive grab (X01).  `device` 0 is a button grab, 1 a key
+/// One registered passive grab.  `device` 0 is a button grab, 1 a key
 /// grab; `code` 0 means `AnyButton` or `AnyKey`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PassiveGrabKey {
@@ -175,7 +175,7 @@ pub(crate) const PASSIVE_BUTTON: u8 = 0;
 pub(crate) const PASSIVE_KEY: u8 = 1;
 
 /// Adopted connection role: ordinary application or the unique XWM role
-/// endpoint (X02).
+/// endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientRole {
     Application,
@@ -206,13 +206,13 @@ pub(crate) struct Client {
     /// A lifecycle request is waiting in this connection's input order for
     /// the host to drain the committed batch (C-V2-LIFECYCLE).
     pub(crate) paused: bool,
-    /// The pause comes from this connection's pending X06 display decision, so
+    /// The pause comes from this connection's pending display decision, so
     /// lifecycle wakeups must leave it held (C-X06-WRITE).
     pub(crate) display_pause: bool,
     /// A connection released from back-pressure gets its buffered policy work
     /// ahead of new event producers on the next dispatch.
     pub(crate) resumed_priority: bool,
-    /// The connection is gone but its X01 cleanup is held back by the same
+    /// The connection is gone but its cleanup is held back by the same
     /// budget; it keeps its resources until the cleanup commits.
     pub(crate) pending_cleanup: bool,
     /// IDs reserved by XC-MISC replies that no successful create consumed.
@@ -235,20 +235,20 @@ pub(crate) struct Client {
     /// XI2 version and live subscriptions (C-173, C-175).
     pub(crate) xi2: crate::xinput::Xi2ClientState,
     /// BIG-REQUESTS `Enable` was answered; a zero 16-bit length now carries
-    /// a `CARD32` total length (X01).
+    /// a `CARD32` total length.
     pub(crate) big_requests: bool,
-    /// Windows this connection added to its save set (X01).
+    /// Windows this connection added to its save set.
     pub(crate) save_set: BTreeSet<u32>,
-    /// Connection role bound by the adopt call (X02).
+    /// Connection role bound by the adopt call.
     pub(crate) role: ClientRole,
-    /// Absolute stream offset of the next byte fed to the framer (X04).
+    /// Absolute stream offset of the next byte fed to the framer.
     /// Descriptors delivered by `SCM_RIGHTS` are attributed to the request
     /// whose first byte shares this offset.
     pub(crate) stream_offset: usize,
     /// Descriptors that arrived with a stream offset, in arrival order.
     pub(crate) pending_fds: Vec<(usize, Vec<RawFd>)>,
     /// Descriptors attached to queued reply bytes, keyed by their offset in
-    /// the output buffer (X04).
+    /// the output buffer.
     pub(crate) output_fds: Vec<(usize, RawFd)>,
 }
 
@@ -264,7 +264,7 @@ pub(crate) struct Window {
     pub(crate) height: u16,
     pub(crate) border_width: u16,
     pub(crate) depth: u8,
-    /// Advertised visual this window was created with (X04).  `ROOT_VISUAL`
+    /// Advertised visual this window was created with.  `ROOT_VISUAL`
     /// for depth 24; the depth-32 `ARGB_VISUAL` only under `render_argb`.
     pub(crate) visual: u32,
     pub(crate) input_only: bool,
@@ -542,7 +542,7 @@ impl ServerConfig {
         }
     }
 
-    /// Register the G2 test extension before service starts (C-9, C-10).
+    /// Register the test extension before service starts (C-9, C-10).
     pub fn with_test_extension(mut self) -> Self {
         self.registry = ExtensionRegistry::new();
         self.registry
@@ -557,7 +557,7 @@ pub enum ServerError {
     Registry(RegistryError),
     Io(std::io::Error),
     TooManyClients,
-    /// The requested connection role is unavailable in this profile (X02).
+    /// The requested connection role is unavailable in this profile.
     RoleUnavailable,
 }
 
@@ -597,8 +597,8 @@ pub struct Server {
     pub(crate) xid_mask: u32,
     /// Admitted ABI major 2 profiles; `0` is the core-only surface.
     pub(crate) profiles: u64,
-    /// Registered passive grabs keyed by window, modifiers and device code
-    /// (X01).  A conflicting grab answers `BadAccess` and changes nothing.
+    /// Registered passive grabs keyed by window, modifiers and device code.
+    /// A conflicting grab answers `BadAccess` and changes nothing.
     pub(crate) passive_grabs: BTreeMap<PassiveGrabKey, PassiveGrab>,
     /// ABI major of this instance (1 or 2).
     pub(crate) abi_major: u32,
@@ -612,7 +612,7 @@ pub struct Server {
     pub(crate) max_pixmaps: usize,
     /// ABI major 2 window/XWM policy state and host event queue.
     pub(crate) wm: crate::wm::WmState,
-    /// X06 logical display topology, configuration stamp and pending decision.
+    /// Logical display topology, configuration stamp and pending decision.
     pub(crate) display: crate::display::DisplayState,
     /// Full sequence of the request currently being handled (C-X06-ABI).
     pub(crate) current_request_sequence: u64,
@@ -658,10 +658,10 @@ pub struct Server {
     /// Current selection owners by atom, including cleared last-change
     /// times (C-140, C-163).
     pub(crate) selection_owners: BTreeMap<u32, SelectionOwner>,
-    /// Descriptor-backed MIT-SHM segments bound on this instance (X04).
+    /// Descriptor-backed MIT-SHM segments bound on this instance.
     pub(crate) fd_attachments: usize,
-    /// Descriptors delivered with the request currently being dispatched
-    /// (X04); the handler consumes them or `handle_request` closes them.
+    /// Descriptors delivered with the request currently being dispatched;
+    /// the handler consumes them or `handle_request` closes them.
     pub(crate) request_fds: Vec<RawFd>,
     /// XFIXES `SelectSelectionInput` subscriptions keyed by
     /// `(client, window, selection)` (C-165).
@@ -721,7 +721,7 @@ impl Server {
             registry.seal()?;
         }
         // Advertise only complete implementations (C-9, C-33).  Registration
-        // still accepts metadata-only descriptors so G2 allocation rules keep
+        // still accepts metadata-only descriptors so local-session allocation rules keep
         // their frozen verdicts, but such a registry cannot serve clients.
         if let Some(incomplete) = registry
             .extensions()
@@ -911,7 +911,7 @@ impl Server {
     }
 
     /// Take ownership of a connected local stream and begin setup. The stream
-    /// becomes nonblocking; a G2 caller keeps ownership only on error.
+    /// becomes nonblocking; a local-session caller keeps ownership only on error.
     pub fn adopt(&mut self, stream: UnixStream) -> Result<ClientId, ServerError> {
         self.try_adopt(stream).map_err(|(_, error)| error)
     }
@@ -922,7 +922,7 @@ impl Server {
         self.try_adopt_role(stream, ClientRole::Application)
     }
 
-    /// Adopt a connected stream with its connection role (X02).  The XWM
+    /// Adopt a connected stream with its connection role.  The XWM
     /// role is unique per instance and only admitted when `xwm_icccm_ewmh`
     /// is enabled.
     pub fn try_adopt_role(
@@ -1009,7 +1009,7 @@ impl Server {
 
     /// Pre-check an ABI major 2 role without touching a descriptor: returns
     /// `0` when the role may be adopted, `3` for an invalid role or profile,
-    /// `2` when capacity or the single XWM role is already taken (X02).
+    /// `2` when capacity or the single XWM role is already taken.
     pub fn role_admission(&self, role: u32) -> u32 {
         let role = match role {
             crate::wm::ROLE_APPLICATION => ClientRole::Application,
@@ -1029,7 +1029,7 @@ impl Server {
     }
 
     /// Adopt a connected stream for the ABI major 2 role code: `1` is an
-    /// application and `2` the XWM role (X02).
+    /// application and `2` the XWM role.
     pub fn adopt_role_stream(
         &mut self,
         stream: UnixStream,
@@ -1092,7 +1092,7 @@ impl Server {
         };
         // `recvmsg` keeps `SCM_RIGHTS` descriptors with the byte they
         // accompany; each is attributed to the request whose first byte
-        // shares that stream offset (X04).
+        // shares that stream offset.
         match recv_with_fds(fd, &mut buffer) {
             Ok(None) => false,
             Ok(Some((0, fds))) => {
@@ -1161,7 +1161,7 @@ impl Server {
         if state == ClientState::Closing {
             return false;
         }
-        // A connection holding a pending X06 display decision keeps its later
+        // A connection holding a pending display decision keeps its later
         // requests in input order until the decision settles (C-X06-WRITE).
         if self
             .clients
@@ -1181,7 +1181,7 @@ impl Server {
             return match polled {
                 Ok(Some(frame)) => {
                     // Setup never carries a descriptor; one here is a
-                    // transport violation (X04).
+                    // transport violation.
                     let carried = self
                         .clients
                         .get_mut(&id)
@@ -1311,7 +1311,7 @@ impl Server {
         if let Some(client) = self.clients.get_mut(&id) {
             if client.output_pos < client.output.len() {
                 // A queued descriptor travels with the first byte it
-                // accompanies: never write past its offset (X04).
+                // accompanies: never write past its offset.
                 let fd_at = client.output_fds.first().map(|(offset, _)| *offset);
                 let limit = match fd_at {
                     Some(offset) if offset > client.output_pos => offset.min(client.output.len()),
@@ -1416,7 +1416,7 @@ impl Server {
                 Some(b"X11 protocol 11.0 required")
             }
             // The XWM role endpoint completes standard Setup with empty auth
-            // name and data and never reuses an application cookie (X02).
+            // name and data and never reuses an application cookie.
             Ok(request)
                 if role == ClientRole::Xwm
                     && (!request.auth_name.is_empty() || !request.auth_data.is_empty()) =>
@@ -1679,7 +1679,7 @@ impl Server {
             self.display_settle_expired();
         }
         let opcode = frame[0];
-        // X04: a request's wire definition fixes how many descriptors it
+        // A request's wire definition fixes how many descriptors it
         // carries.  A missing or extra descriptor closes the extras and
         // refuses the request before it commits.
         let expects_fd = opcode >= 128
@@ -1705,7 +1705,7 @@ impl Server {
             self.close_request_fd();
             return;
         }
-        // X01's incremental core requests belong to `core_modern` only; the
+        // The incremental core requests belong to `core_modern` only; the
         // default core-only surface answers BadRequest exactly as before.
         if self.profiles & crate::profile::PROFILE_CORE_MODERN == 0
             && matches!(opcode, 5 | 6 | 7 | 11 | 13 | 21 | 28 | 29 | 33 | 34 | 41)
@@ -1865,7 +1865,7 @@ impl Server {
             }
         }
     }
-    /// BIG-REQUESTS 1.0 `Enable` (X01): the one request in the extension.
+    /// BIG-REQUESTS 1.0 `Enable`: the one request in the extension.
     /// A successful reply fixes the frame cap at 4 MiB for this connection;
     /// later zero-length frames carry their total length in the next
     /// `CARD32`.
@@ -2082,7 +2082,7 @@ impl Server {
             client.grants.remove(&xid);
         }
     }
-    // ------------------------------------------------------- startup core (G7)
+    // ------------------------------------------------------- startup core
 
     /// `InternAtom`: exact-name lookup and instance-wide creation (C-47).
     fn intern_atom(&mut self, id: ClientId, order: ByteOrder, sequence: u16, frame: &[u8]) {
@@ -2144,7 +2144,7 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.mode as u32, 18, 0);
             return;
         }
-        // `core_modern` adds Append (X01); Prepend stays outside the admitted
+        // `core_modern` adds Append; Prepend stays outside the admitted
         // core forms.
         if request.mode == 1 {
             self.send_error(
@@ -3279,7 +3279,7 @@ impl Server {
             self.send_error(id, ERROR_WINDOW, sequence, request.window, 78, 0);
             return;
         }
-        // X04: a depth-32 window binds a Colormap for the ARGB visual; the
+        // A depth-32 window binds a Colormap for the ARGB visual; the
         // depth-24 root visual keeps its existing map.
         let visual_known = request.visual == setup::ROOT_VISUAL
             || (request.visual == setup::ARGB_VISUAL
@@ -3987,7 +3987,7 @@ impl Server {
         } else {
             request.depth
         };
-        // X04 admits exactly two `InputOutput` depths: the depth-24 root
+        // The server admits exactly two `InputOutput` depths: the depth-24 root
         // visual and, only under `render_argb`, the depth-32 ARGB visual.
         // Depth 32 without the profile stays a `BadMatch`, and a depth-32
         // Pixmap is never a Window substitute.
@@ -3998,7 +3998,7 @@ impl Server {
         }
         // `visual=CopyFromParent` inherits the parent's visual, so a window
         // whose depth differs from its parent's must name the visual
-        // explicitly (X04: no cross-depth window through `CopyFromParent`).
+        // explicitly (no cross-depth window through `CopyFromParent`).
         let visual = if request.visual == 0 {
             parent_visual
         } else {
@@ -4120,7 +4120,7 @@ impl Server {
             self.send_error(id, ERROR_VALUE, sequence, request.width as u32, 1, 0);
             return;
         }
-        // X04: a depth-32 window keeps its alpha channel, so the creation
+        // A depth-32 window keeps its alpha channel, so the creation
         // colours are masked to the window's depth rather than 24 bits.
         let pixel_mask = depth_mask(depth);
         let background = request.value_list.background_pixel.unwrap_or(0) & pixel_mask;
@@ -4298,7 +4298,7 @@ impl Server {
                 && self.xwm_enabled()
                 && mask & SUBSTRUCTURE_REDIRECT != 0
             {
-                // X02: the unique XWM role owns root SubstructureRedirect; a
+                // The unique XWM role owns root SubstructureRedirect; a
                 // selection by any other connection (or while another owner
                 // holds it) is BadAccess and leaves every attribute intact.
                 let other_owner = self
@@ -5259,7 +5259,7 @@ impl Server {
     /// Release the role-owned root state when the unique XWM disconnects or
     /// exits.  The management properties were written by the XWM, and the
     /// policy state derived from them; neither outlives the role, so a new
-    /// XWM starts from the live compositor tree (X02).
+    /// XWM starts from the live compositor tree.
     pub(crate) fn release_xwm_root_state(&mut self) {
         let root = self.root;
         let atoms: Vec<u32> = self
@@ -7174,7 +7174,7 @@ impl Server {
                     .unwrap_or(false)
         };
         if let Some(window) = self.windows.get_mut(&drawable) {
-            // X04: a depth-32 window keeps its alpha channel, so every fill
+            // A depth-32 window keeps its alpha channel, so every fill
             // masks to the drawable's depth instead of a fixed 24 bits.
             let window_mask = depth_mask(window.depth);
             match shape {
@@ -7636,7 +7636,7 @@ impl Server {
     /// Disconnect every client whose queued output exceeded
     /// `max_output_bytes`.  Runs after any enqueue, so a slow recipient
     /// pushed over the bound by another connection's events is dropped
-    /// immediately instead of silently losing output (X01/TC-X01).
+    /// immediately instead of silently losing output.
     pub(crate) fn disconnect_overflowed_clients(&mut self) {
         if self.draining_overflow {
             return;
@@ -7697,7 +7697,7 @@ impl Server {
     }
 
     /// Attribute the descriptors that arrived before the frame ending at the
-    /// current stream position (X04).  A descriptor whose control message did
+    /// current stream position.  A descriptor whose control message did
     /// not accompany the request's first byte is a framing violation and
     /// closes the connection.
     fn attribute_frame_fds(&mut self, id: ClientId, frame_len: usize) -> Option<Vec<RawFd>> {
@@ -7730,17 +7730,17 @@ impl Server {
         Some(frame_fds)
     }
 
-    /// Take the descriptor the current request carries, if any (X04).
+    /// Take the descriptor the current request carries, if any.
     pub(crate) fn take_request_fd(&mut self) -> Option<RawFd> {
         self.request_fds.pop()
     }
 
-    /// Close a descriptor the handler did not consume (X04).
+    /// Close a descriptor the handler did not consume.
     pub(crate) fn close_request_fd(&mut self) {
         close_fds(std::mem::take(&mut self.request_fds));
     }
 
-    /// Queue a reply whose first byte carries one descriptor (X04).
+    /// Queue a reply whose first byte carries one descriptor.
     pub(crate) fn queue_reply_with_fd(&mut self, id: ClientId, bytes: Vec<u8>, fd: RawFd) {
         let limit = self.host.limits.max_output_bytes;
         let mut overflowed = false;
@@ -8650,7 +8650,7 @@ impl Server {
     }
 
     /// Close one connection.  An ABI v2 disconnect cancels its unsettled
-    /// policy requests first.  Its X01 cleanup is a lifecycle transaction and
+    /// policy requests first.  Its cleanup is a lifecycle transaction and
     /// is held back while the notification budget is closed; a cleanup with
     /// no lifecycle-producing surface runs without waiting for queue room
     /// (C-V2-WINDOW-REQUEST cancellation).
@@ -8728,7 +8728,7 @@ impl Server {
         self.drop_client_selection_inputs(id);
         self.drop_selection_owners_for_client(id);
         self.release_shm_attachments(id);
-        // X01 cleanup: passive grabs end with the connection, and save-set
+        // Cleanup: passive grabs end with the connection, and save-set
         // windows move to the closest ancestor that is not being destroyed.
         self.drop_passive_grabs_for(id);
         self.release_save_set(id);
@@ -9145,7 +9145,7 @@ fn peer_disconnected(fd: i32) -> bool {
 }
 
 /// One nonblocking `recvmsg`: the bytes and the descriptors that arrived with
-/// them.  `None` is `EAGAIN` (X04).
+/// them.  `None` is `EAGAIN`.
 fn recv_with_fds(fd: i32, buffer: &mut [u8; 8192]) -> std::io::Result<Option<(usize, Vec<RawFd>)>> {
     let mut control = [0u8; 256];
     let mut iov = Iovec {
@@ -9195,7 +9195,7 @@ fn recv_with_fds(fd: i32, buffer: &mut [u8; 8192]) -> std::io::Result<Option<(us
     Ok(Some((count as usize, fds)))
 }
 
-/// Send `bytes` with one descriptor attached to their first byte (X04).
+/// Send `bytes` with one descriptor attached to their first byte.
 fn send_with_fd(fd: i32, bytes: &[u8], carried: RawFd) -> std::io::Result<usize> {
     let mut control = [0u8; 24];
     let cmsg_len: usize = 16 + 4;

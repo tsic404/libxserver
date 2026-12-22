@@ -1,4 +1,4 @@
-//! ABI major 2 window/XWM policy state (X02 · ICCCM, EWMH and host XWM).
+//! ABI major 2 window/XWM policy state (ICCCM, EWMH and host XWM).
 //!
 //! The compositor owns window policy: `libxserver` records managed window
 //! requests, hands them to the host as `WINDOW_REQUEST`/`WINDOW_CLOSE_REQUEST`
@@ -150,9 +150,9 @@ pub enum V2Event {
         window_generation: u64,
     },
     Frame(SoftwareFrame),
-    /// X06 tag 3: candidate display configuration awaiting the host decision.
+    /// Tag 3: candidate display configuration awaiting the host decision.
     DisplayConfigRequest(crate::display::DisplayConfigRequestEvent),
-    /// X06 tag 4: committed logical topology snapshot.
+    /// Tag 4: committed logical topology snapshot.
     TopologyChanged(crate::display::TopologyChangedEvent),
 }
 
@@ -1453,7 +1453,7 @@ impl Server {
         }
         // An accepted decision that would exceed the instance's pixel budget
         // returns LIMIT and keeps the request pending, so the host can retry
-        // with a fitting geometry (X04 frame storage).
+        // with a fitting geometry (frame storage).
         if result.decision == 1
             && matches!(
                 self.wm
@@ -1668,7 +1668,7 @@ impl Server {
         if self.wm.xwm == Some(id) {
             self.wm.xwm = None;
             // The role-owned root properties and policy state do not outlive
-            // the XWM; a new XWM starts from the live compositor tree (X02).
+            // the XWM; a new XWM starts from the live compositor tree.
             self.release_xwm_root_state();
         }
         self.cancel_client_policy_requests(id);
@@ -1781,7 +1781,7 @@ impl Server {
         });
     }
 
-    /// Protected root management property (X02): only the XWM role may write
+    /// Protected root management property: only the XWM role may write
     /// or delete it.
     pub(crate) fn protected_root_property(&self, atom: u32) -> bool {
         matches!(
@@ -1806,7 +1806,7 @@ impl Server {
     /// Whether an ordinary connection may not touch this property on `window`.
     /// The XWM role owns the root management properties and every managed
     /// client's `_NET_WM_DESKTOP`; ordinary clients keep their own window
-    /// properties such as `_NET_WM_NAME` (X02).
+    /// properties such as `_NET_WM_NAME`.
     pub(crate) fn property_write_denied(&self, id: ClientId, window: u32, atom: u32) -> bool {
         if !self.xwm_enabled() || self.is_xwm_client(id) {
             return false;
@@ -1866,7 +1866,7 @@ impl Server {
     }
 
     /// Inspect a `SendEvent` ClientMessage to the root for EWMH/ICCCM window
-    /// policy input (X02).  The wire `SendEvent` still succeeds unchanged.
+    /// policy input.  The wire `SendEvent` still succeeds unchanged.
     pub(crate) fn wm_client_message(
         &mut self,
         id: ClientId,
@@ -1942,7 +1942,7 @@ impl Server {
                 }
                 let window_generation = window.identity;
                 // Every close request carries its own monotonic request id so
-                // a host can associate, deduplicate and trace it (X02).
+                // a host can associate, deduplicate and trace it.
                 let request_id = self.wm.next_request_id;
                 let close = WindowCloseRequest {
                     protocol: CLOSE_PROTOCOL_EWMH,
@@ -1962,7 +1962,7 @@ impl Server {
 
     /// Enforce the separate `max_xwm_resources` sub-quota for the XWM role.
     /// Every resource family the role can create counts, so no creation path
-    /// can spend instance quota the sub-quota does not see (X02).
+    /// can spend instance quota the sub-quota does not see.
     pub(crate) fn xwm_resource_room(&self, id: ClientId) -> bool {
         if !self.is_xwm_client(id) || self.xwm_max_resources == 0 {
             return true;

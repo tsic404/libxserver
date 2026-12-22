@@ -1,4 +1,4 @@
-//! G13 drawing, clipping, bitmap upload and cursor requests
+//! Core drawing, clipping, bitmap upload and cursor requests
 //! (C-198-C-207; AC-203-AC-210, TC-315-TC-325).
 //!
 //! Each expected value is the observable wire result stated by the frozen
@@ -3398,7 +3398,7 @@ pub fn cursor_name__interns_exact_bytes_for_a_live_cursor() -> Result<(), String
         let cursor = client.xid(1);
         let font = client.xid(2);
         open_glyph_cursor(&mut client, &mut server, font, cursor)?;
-        let name = b"g13-cursor-fresh";
+        let name = b"fresh-cursor-name";
         let absent = core_wire::parse_intern_atom_reply(
             order,
             &client.roundtrip(&mut server, &core_wire::intern_atom_flag(order, 1, name)),
@@ -3433,7 +3433,7 @@ pub fn cursor_name__interns_exact_bytes_for_a_live_cursor() -> Result<(), String
             depth_24_pixmap(&mut client, &mut server, pixmap, 4, 4)?;
             pixmap
         }] {
-            let fresh = b"g13-fresh-name";
+            let fresh = b"rejected-cursor-name";
             let request = xfixes_set_cursor_name(order, xfixes_major, bad, fresh);
             let error = expect_error(&mut client, &mut server, &request);
             ensure!(
@@ -3454,7 +3454,8 @@ pub fn cursor_name__interns_exact_bytes_for_a_live_cursor() -> Result<(), String
         let foreign = other.xid(52);
         let other_font = other.xid(53);
         open_glyph_cursor(&mut other, &mut server, other_font, foreign)?;
-        let request = xfixes_set_cursor_name(order, xfixes_major, foreign, b"g13-foreign");
+        let foreign_name = b"foreign-cursor-name";
+        let request = xfixes_set_cursor_name(order, xfixes_major, foreign, foreign_name);
         let error = expect_error(&mut client, &mut server, &request);
         ensure!(
             error.code == ERROR_BAD_CURSOR,
@@ -3466,7 +3467,7 @@ pub fn cursor_name__interns_exact_bytes_for_a_live_cursor() -> Result<(), String
                 order,
                 &client.roundtrip(
                     &mut server,
-                    &core_wire::intern_atom_flag(order, 1, b"g13-foreign")
+                    &core_wire::intern_atom_flag(order, 1, foreign_name)
                 )
             ) == 0,
             "{order:?} a rejected foreign name interned an atom"
@@ -3617,7 +3618,12 @@ pub fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
         let before = expect_error(
             &mut client,
             &mut server,
-            &xfixes_set_cursor_name(order, xfixes_major, cursor, b"gate-1"),
+            &xfixes_set_cursor_name(
+                order,
+                xfixes_major,
+                cursor,
+                b"before-negotiation-cursor-name",
+            ),
         );
         ensure!(
             before.code == ERROR_BAD_REQUEST,
@@ -3637,7 +3643,7 @@ pub fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
         let one = expect_error(
             &mut client,
             &mut server,
-            &xfixes_set_cursor_name(order, xfixes_major, cursor, b"gate-2"),
+            &xfixes_set_cursor_name(order, xfixes_major, cursor, b"xfixes-1-0-cursor-name"),
         );
         ensure!(
             one.code == ERROR_BAD_REQUEST,
@@ -3656,7 +3662,7 @@ pub fn new_minors__follow_selection_and_negotiation() -> Result<(), String> {
         );
         client.send_and_pump(
             &mut server,
-            &xfixes_set_cursor_name(order, xfixes_major, cursor, b"gate-3"),
+            &xfixes_set_cursor_name(order, xfixes_major, cursor, b"xfixes-2-0-cursor-name"),
         );
         ensure!(
             !client.has_pending(),

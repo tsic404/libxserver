@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# X06 delayed presentation across A->B (C-X06-COMMIT): the host holds frames
+# Logical-display delayed presentation across A->B (C-X06-COMMIT): the host holds frames
 # for a fixed delay.  A fullscreen frame still pending on A when A is removed
 # must be discarded and returned as DROPPED, never attached to the new layout
 # or settled as PRESENTED, while B's fresh frame still reaches the scene.

@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-264 (G12 UAT): unmodified xdpyinfo with default options on an
+# TC-264: unmodified xdpyinfo with default options on an
 # authenticated 1024x768 core-only display.  Requires exit success and a
 # largest cursor size of 1024x768, plus wire evidence of a root QueryBestSize
 # request (core opcode 15) reaching the server.
@@ -17,7 +17,7 @@ start_parent
 start_compositor --extensions=core
 start_wire
 
-say "TC-264: unmodified xdpyinfo, default options, core-only 1024x768"
+say "xdpyinfo core display: unmodified xdpyinfo, default options, core-only 1024x768"
 set +e
 DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" xdpyinfo >"$WORK/xdpyinfo.out" 2>"$WORK/xdpyinfo.err"
 xdpyinfo_status=$?
@@ -39,11 +39,11 @@ esac
 [ "$(sed -n 's/^number of extensions: *//p' "$WORK/xdpyinfo.out")" = 0 ] ||
     fail "the core-only profile advertised extensions"
 
-say "TC-264: wire evidence of a root QueryBestSize request"
+say "xdpyinfo core display: wire evidence of a root QueryBestSize request"
 # A root QueryBestSize is core opcode 15; xwire logs the request as
 # `<prefix> op15 bytes=.. hex=..`, so match the numeric opcode.
 
-say "TC-264: build and run the QueryBestSize wire probe"
+say "xdpyinfo core display: build and run the QueryBestSize wire probe"
 pkg-config --exists x11 || fail "libX11 development files are required for the qbs-probe"
 mkdir -p "$EXDIR/build/probes"
 cc -Wall -Wextra -o "$EXDIR/build/probes/qbs-probe" \
@@ -88,4 +88,4 @@ PY
 stop_compositor
 end_session
 
-say "TC-264 PASS"
+say "xdpyinfo core display PASS"

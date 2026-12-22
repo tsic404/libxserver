@@ -1,4 +1,4 @@
-//! X01 `core_modern` request family (X01 · Core, transport and resources).
+//! `core_modern` request family (Core, transport and resources).
 //!
 //! These requests are admitted only when the instance selects the
 //! `core_modern` profile; the core-only surface keeps answering `BadRequest`
@@ -759,7 +759,7 @@ impl crate::server::Server {
         self.passive_grabs.retain(|key, _| key.window != window);
     }
 
-    /// Drop every passive grab a closing connection owns (X01 cleanup).
+    /// Drop every passive grab a closing connection owns (cleanup).
     pub(crate) fn drop_passive_grabs_for(&mut self, owner: ClientId) {
         self.passive_grabs.retain(|_, grab| grab.owner != owner);
     }
@@ -792,7 +792,7 @@ impl crate::server::Server {
     }
 
     /// The passive button grab that applies to `button` in `state`, searching
-    /// from `pointer_window` upward (X01 activation).
+    /// from `pointer_window` upward (activation).
     pub(crate) fn passive_button_grab(&self, button: u8, state: u16) -> Option<PassiveGrab> {
         self.passive_button_grab_at(button, state, self.pointer_window())
     }
@@ -895,7 +895,7 @@ fn circulate_notify(
 
 impl crate::server::Server {
     /// Move the closing connection's save-set windows to the closest ancestor
-    /// that is not being destroyed, preserving their root-space origin (X01).
+    /// that is not being destroyed, preserving their root-space origin.
     pub(crate) fn release_save_set(&mut self, id: ClientId) {
         let save_set: Vec<u32> = self
             .clients

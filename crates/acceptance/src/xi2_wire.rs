@@ -253,7 +253,7 @@ pub fn get_property(order: Order, major: u8, deviceid: u16, property: u32) -> Ve
         .done()
 }
 
-/// `XIAllowEvents` request (X05).
+/// `XIAllowEvents` request (`xi2_modern`).
 pub fn allow_events(
     order: Order,
     major: u8,
@@ -276,7 +276,7 @@ pub fn allow_events(
         .done()
 }
 
-/// `XIPassiveGrabDevice` request (X05).
+/// `XIPassiveGrabDevice` request (`xi2_modern`).
 #[allow(clippy::too_many_arguments)]
 pub fn passive_grab_device(
     order: Order,
@@ -319,7 +319,7 @@ pub fn passive_grab_device(
     raw.done()
 }
 
-/// `XIPassiveUngrabDevice` request (X05).
+/// `XIPassiveUngrabDevice` request (`xi2_modern`).
 pub fn passive_ungrab_device(
     order: Order,
     major: u8,
@@ -346,7 +346,7 @@ pub fn passive_ungrab_device(
     raw.done()
 }
 
-/// `XIGetSelectedEvents` request (X05).
+/// `XIGetSelectedEvents` request (`xi2_modern`).
 pub fn get_selected_events(order: Order, major: u8, window: u32) -> Vec<u8> {
     Raw::new()
         .u8(major)

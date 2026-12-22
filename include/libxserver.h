@@ -245,7 +245,7 @@ xsv_status xsv_inject_input(xsv_instance *instance, const xsv_input *input);
 xsv_status xsv_frame_done(xsv_instance *instance, uint64_t token, uint32_t outcome);
 
 /*
- * ABI major 2 (X02, Profile admission).  `xsv_abi_version()` keeps returning
+ * ABI major 2 (profile admission).  `xsv_abi_version()` keeps returning
  * 1; `xsv_abi_version_v2()` reports 2.  An ABI major 2 instance has its own
  * event stream, its own adopt call and its own window decisions; mixing the
  * v1 and v2 calls on one instance returns XSV_V2_INVALID and consumes
@@ -333,7 +333,7 @@ typedef struct xsv_format_v2 {
 typedef struct xsv_config_v2 {
     uint32_t size;
     uint32_t abi_version; /* 2 */
-    uint32_t flags;       /* xsv_create_v2: bit 0 selects X08 tail; pairing: 0 */
+    uint32_t flags;       /* xsv_create_v2: bit 0 selects the extension-discovery tail; pairing: 0 */
     uint32_t root_width;  /* 1..=65535 pixels */
     uint32_t root_height;
     uint32_t root_width_mm;  /* 0..=65535 millimetres, 0 means pixels/4 */
@@ -463,7 +463,7 @@ typedef struct xsv_buffer_descriptor_v2 {
 } xsv_buffer_descriptor_v2;
 
 /*
- * X06 logical display records (C-X06-ABI / C-X06-OUTPUT).  `xsv_output_v2`
+ * Logical display records (C-X06-ABI / C-X06-OUTPUT).  `xsv_output_v2`
  * is the shared output record; `xsv_topology_v2` is the host submission and
  * the tag 4 `TOPOLOGY_CHANGED` payload; `xsv_display_config_request_v2` is
  * the tag 3 payload (the existing prefix plus the candidate root fields).
@@ -588,7 +588,7 @@ typedef struct xsv_window_result_v2 {
     uint32_t reserved;
 } xsv_window_result_v2;
 
-/* ABI major 2 entry points (X02). */
+/* ABI major 2 entry points. */
 uint32_t xsv_abi_version_v2(void);
 /* The only creation entry that accepts flags bit 0 (X-Resource selection):
  * validation failures return XSV_V2_INVALID; insufficient Atom capacity for
@@ -599,7 +599,7 @@ xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
 xsv_status_v2 xsv_resolve_window_v2(
     xsv_instance *instance,
     const xsv_window_result_v2 *result);
-/* X06 host topology submission and pending RandR decision (C-X06-ABI/WRITE). */
+/* Logical-display host topology submission and pending RandR decision (C-X06-ABI/WRITE). */
 xsv_status_v2 xsv_submit_topology_v2(
     xsv_instance *instance,
     uint64_t expected_topology_generation,
@@ -615,7 +615,7 @@ enum {
     XSV_BUFFER_DROPPED = 2
 };
 
-/* Return one delivered v2 lease (X04, X03).  FRAME tokens require
+/* Return one delivered v2 lease (software frame or GPU buffer).  FRAME tokens require
  * release_sync_fd == -1; a known token with an unusable fd argument returns
  * XSV_V2_INVALID and keeps the lease and the caller's fd. */
 xsv_status_v2 xsv_buffer_done_v2(
@@ -675,7 +675,7 @@ xsv_status xsv_finish_tracked_press_v2(
     xsv_press_result_v2 *result);
 
 /*
- * X05 host input records and keymap (C-X05-ABI, C-X05-XKB).  Available when
+ * Host input records and keymap (C-X05-ABI, C-X05-XKB).  Available when
  * the v2 instance selects xi2_modern; press_id may be null for ordinary
  * injection or non-null to request a tracked credential.
  */

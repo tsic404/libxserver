@@ -1,4 +1,4 @@
-//! G13 gate: GTK4 software presentation and the C-212 seat and window-lifetime
+//! GTK4 software presentation and the C-212 seat and window-lifetime
 //! errors a named close interval depends on.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the

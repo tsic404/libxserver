@@ -1,4 +1,4 @@
-//! X11 server wire layer for libxserver G1.
+//! X11 server wire layer for libxserver.
 //!
 //! `generated` is emitted by `xcbproto-gen` from the locked xcb-proto 1.17.0
 //! release. Everything else here is hand-written framing, envelope, and

@@ -1,4 +1,4 @@
-//! Host per-press pairing acceptance (C-XINPUT-PAIR, AC-X02/X05-PAIR).
+//! Host per-press pairing acceptance (C-XINPUT-PAIR).
 
 #[test]
 fn button_pair_paired_release_keeps_original_recipient() -> Result<(), String> {
@@ -17,7 +17,7 @@ fn pairing_failures_cancel_with_reason_and_preserve_other_state() -> Result<(), 
 
 #[test]
 fn cooked_subscribers_release_together_or_cancel() -> Result<(), String> {
-    // Traces to AC-X05-PAIR in the frozen host input pairing design.
+    // Traces to the frozen host input pairing design.
     acceptance::host_input_pairing::cooked_subscribers_release_together_or_cancel()
 }
 
@@ -120,7 +120,7 @@ fn single_device_revoke_preserves_grab_and_unrelated_fifo() -> Result<(), String
 
 #[test]
 fn modern_selection_raw_mask_is_refused() -> Result<(), String> {
-    // Traces to AC-X05 in the frozen compatibility design.
+    // Traces to the frozen compatibility design.
     acceptance::host_input_pairing::modern_selection_raw_mask_is_refused()
 }
 

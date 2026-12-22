@@ -1,4 +1,4 @@
-//! X06 logical-display RANDR and Xinerama projections (C-X06-QUERY,
+//! Logical-display RANDR and Xinerama projections (C-X06-QUERY,
 //! C-X06-WRITE).
 //!
 //! Every query reads the single committed snapshot owned by `display`; the

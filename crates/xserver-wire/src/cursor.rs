@@ -154,7 +154,7 @@ impl<'a> Cursor<'a> {
         }
         // After BIG-REQUESTS `Enable`, a zero 16-bit length means the next
         // CARD32 is the total length including both headers; the request
-        // fields then start after that word (X01).
+        // fields then start after that word.
         self.position = if units == 0 {
             if self.bytes.len() < 8 {
                 return Err(WireError::bad_length(
@@ -184,7 +184,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Declared length in units, following the BIG-REQUESTS CARD32 form when
-    /// the 16-bit field is zero (X01).
+    /// the 16-bit field is zero.
     fn declared_units_wide(&self) -> WireResult<u32> {
         let units = self.declared_units()?;
         if units != 0 {

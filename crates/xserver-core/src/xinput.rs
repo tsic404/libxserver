@@ -153,7 +153,7 @@ pub(crate) struct Xi2Grab {
     pub(crate) mask: Vec<u32>,
     pub(crate) generation: u64,
     pub(crate) owner_events: bool,
-    /// X05 grab modes: 0 synchronous, 1 asynchronous, 2 touch.
+    /// Host-input grab modes: 0 synchronous, 1 asynchronous, 2 touch.
     pub(crate) mode: u8,
     pub(crate) paired_mode: u8,
     pub(crate) grab_time: u64,
@@ -206,7 +206,7 @@ impl Xi2Grab {
     }
 }
 
-/// One admitted X05 passive XI2 grab.
+/// One admitted host-input passive XI2 grab.
 #[derive(Clone, Debug)]
 pub(crate) struct Xi2PassiveGrab {
     pub(crate) owner: ClientId,

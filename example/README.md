@@ -1,6 +1,6 @@
-# Real compositor example (G4)
+# Real compositor example
 
-`example/` is a small but real Wayland compositor used as the G4 host. It is a
+`example/` is a small but real Wayland compositor used as the real compositor host. It is a
 genuine compositor built on wlroots 0.20.2, not a test double:
 
 - run nested inside another Wayland session (a real Wayland client itself),
@@ -57,11 +57,11 @@ that only links `-lxserver`.
 - With `xi2_modern` (ABI v2 profile bit 6) the host resolves
   `xsv_submit_host_input_v2` and `xsv_set_host_keymap_v2` from the loaded
   library, installs a two-group keymap (revision 1, group 0 `a/A` with Shift
-  at keycode 50, group 1 `q` at keycode 38) and drives X05 kinds 1–12 from the
+  at keycode 50, group 1 `q` at keycode 38) and drives host input kinds 1–12 from the
   real wlroots seat: pointer motion/button, keyboard keys, smooth scroll
   quantized to 32.32 ticks, direct touch begin/update/end, device
   grant/revoke and host group changes. `--profiles` advertises `xi2_modern`
-  and refuses it when the linked library lacks the X05 symbols
+  and refuses it when the linked library lacks the host input symbols
   (`modern input unsupported`, trace `host_input_capability` `UNSUPPORTED`,
   non-zero exit)
   instead of publishing a fake host-input-ready profile. Hosts that still
@@ -141,7 +141,7 @@ untouched; removing A moves a fullscreen window to B, removing B enters the
 no-active state (root and mapping preserved, frames dropped, input `BUSY`) and
 restoring A puts the same window back fullscreen on A.
 
-With `xi2_modern`, `--control-fifo PATH` adds host-side X05 operator commands
+With `xi2_modern`, `--control-fifo PATH` adds host-side input operator commands
 for the UAT carrier: `input-status` prints the keymap revision and current
 grants (with an optional tag), `input-reload-keymap` installs revision N+1
 with the same two groups and resets the group state, `input-set-group <n> [latch]` submits a lock or latch
@@ -158,11 +158,11 @@ replayed.
 
 `--x11-above-native` is a UAT stacking policy: an X top-level mapping raises
 the X tree above native toplevels, so a native window can sit behind an X
-client (used by the X04 transparency carriers).
+client (used by the ARGB transparency carriers).
 
 `--test-input` exposes the UAT virtual input protocols (`xsv-virtual-pointer`,
 `xsv-virtual-keyboard`, `xsv-virtual-touch`); without it the host never
-publishes those Wayland globals, and the X05 virtual touch slave is not
+publishes those Wayland globals, and the host input virtual touch slave is not
 created.  `HOST_PROFILE_MASK` includes ABI v2 profile bit 6 (`xi2_modern`),
 and `--profiles` help text and rejection messages list it alongside the other
 supported profiles.
@@ -182,13 +182,13 @@ protocol).
 | `batch-map-client --oversized-configure` | limit-settlement mode: sends ConfigureWindow(A, 65535x65535) and MapWindow(B) in one write, then asserts ConfigureNotify(A) keeps the old geometry, MapNotify(B) arrives, and both windows remain queryable |
 | `ppm-check` | asserts one pixel in a captured frame |
 | `uat/clients/gtk-probe.c` | real GTK3 client on the X11 backend, built on demand: reports map, draw, focus and key events |
-| `uat/clients/cairo-probe.c` | real Xlib + cairo client, built on demand: paints the G12 scene through RENDER/SHM or the core fallback |
+| `uat/clients/cairo-probe.c` | real Xlib + cairo client, built on demand: paints the cairo scene through RENDER/SHM or the core fallback |
 | `uat/clients/shape-inspect.c` | second X11 connection for the xeyes UAT: reads the Bounding region of a shaped window |
 | `uat/clients/present-probe.c` | real Xlib/XFIXES/DAMAGE/Present client, built on demand: presents pixmap damage, reuses the pixmap and issues NotifyMSC |
-| `uat/clients/logical-display-client.c` | real Xlib/Xrandr/Xinerama client for `SCN-X06`, built on demand: one connection and one window, paired RANDR/Xinerama queries, window moves, primary-output requests, fullscreen and input-driven repaints |
-| `uat/clients/host-input-client.c` | real Xlib/XInput2 2.3 client for `SCN-X05`, built on demand: opens windows A and B, selects one or two granted host pointer slaves plus keyboard/touch, logs XI2 events, XKB state, keyboard mapping and core key symbols, and accepts `select`/`select2`/`devices`/`query-keys`/`query-state`/`quit` commands |
+| `uat/clients/logical-display-client.c` | real Xlib/Xrandr/Xinerama client for the logical-display UAT, built on demand: one connection and one window, paired RANDR/Xinerama queries, window moves, primary-output requests, fullscreen and input-driven repaints |
+| `uat/clients/host-input-client.c` | real Xlib/XInput2 2.3 client for the host-input UAT, built on demand: opens windows A and B, selects one or two granted host pointer slaves plus keyboard/touch, logs XI2 events, XKB state, keyboard mapping and core key symbols, and accepts `select`/`select2`/`devices`/`query-keys`/`query-state`/`quit` commands |
 
-`x11-app --shape-demo` is a separate mode used by the headless G6 UAT carrier
+`x11-app --shape-demo` is a separate mode used by the headless SHAPE 1.1 UAT carrier
 (`tests/acceptance/shape-demo/run.sh`): two overlapping windows select motion, and
 an `apply` line on stdin draws an inset ellipse into a depth-1 pixmap and sets
 the front window's SHAPE bounding mask.
@@ -202,24 +202,24 @@ drives real clients and asserts the observable evidence:
 
 | Carrier | Cases |
 | --- | --- |
-| `native-and-x11-scene.sh`, `delayed-presentation-recovery.sh` | G4 scene, popup/grab and delayed present |
+| `native-and-x11-scene.sh`, `delayed-presentation-recovery.sh` | real-compositor scene, popup/grab and delayed present |
 | `xeyes-shape-outline.sh` | native xeyes with the default SHAPE outline: mask offsets, Expose order, Bounding read-back, pupils and retirement |
 | `present-pixmap-damage.sh` | Present with pixmap DAMAGE, pixmap reuse and NotifyMSC while the frame is leased |
-| `gtk3-keys-under-xkb.sh` | G9 GTK3 probe with only `xkb`: key negotiation, frame, keys, retirement, core-only restart |
-| `xrandr-screen-inspection.sh` | G11 `xrandr --query` with `randr`, the core-only failure and a dimension change |
+| `gtk3-keys-under-xkb.sh` | GTK3 probe with only `xkb`: key negotiation, frame, keys, retirement, core-only restart |
+| `xrandr-screen-inspection.sh` | RANDR `xrandr --query` with `randr`, the core-only failure and a dimension change |
 | `gtk3-randr-read-path.sh` | GTK3 over the RANDR 1.6 read path |
 | `gtk3-content-shm-toggle.sh` | GTK3 content with and without MIT-SHM |
 | `cairo-render-and-core-fallback.sh` | cairo RENDER/SHM comparison and the packed core fallback |
-| `transparency-live-composition.sh` | X04 U: ABI v2 host with `render_argb`; blue native background, two transparency views, native cover moved aside (plus invalid/stale move probes and an unmap cancel), host resize, close and same-geometry replacement, public v2 `FRAME`/Surface trace |
-| `transparency-multi-window-exit.sh` | X04 U / `TC-V2-LIFECYCLE`: one X11 connection opens two transparent top-levels, exits normally, both full footprints restored without restarting the host, replacement window shows only its own content |
-| `window-request-batch-mapping.sh` | X02 batch mapping U: `core_modern,xwm_icccm_ewmh`, N=1 W=2, role-XWM ownership; one client `MapSubwindows(root)` delivers two ordered requests, exercises `XSV_V2_LIMIT` retry with the same request ID, accepts both, emits both `UPSERT`, and queries both windows |
+| `transparency-live-composition.sh` | ARGB U: ABI v2 host with `render_argb`; blue native background, two transparency views, native cover moved aside (plus invalid/stale move probes and an unmap cancel), host resize, close and same-geometry replacement, public v2 `FRAME`/Surface trace |
+| `transparency-multi-window-exit.sh` | ARGB multi-window exit U: one X11 connection opens two transparent top-levels, exits normally, both full footprints restored without restarting the host, replacement window shows only its own content |
+| `window-request-batch-mapping.sh` | XWM batch mapping U: `core_modern,xwm_icccm_ewmh`, N=1 W=2, role-XWM ownership; one client `MapSubwindows(root)` delivers two ordered requests, exercises `XSV_V2_LIMIT` retry with the same request ID, accepts both, emits both `UPSERT`, and queries both windows |
 | `window-request-limit-settlement.sh` | drained `XSV_V2_LIMIT` retry settles the oversized ConfigureWindow(A) as `REJECT` with the same request ID, then accepts and `UPSERT`s the following MapWindow(B); A stays unmapped, B is viewable, connection stays open |
 | `host-roundtrip-policy-overlap.sh` | shared XWM connection regression: while a host focus round trip awaits its reply, another client's `MapWindow` policy event arrives; event draining is deferred during the round trip, both replies are consumed, the new window is accepted, and the same connection still focuses it later |
 | `window-request-retry-backfill.sh` | retry-readback backfill: N=1 W=4 with an already-mapped C connection; C closes during the pending head's `window_pre_state` readback pump, `DESTROY(C)` is drained before the FIFO retry so A and B are accepted in request order and both `UPSERT` |
-| `logical-display.sh` | X06 `SCN-X06` U: `randr_logical` host with logical outputs A/B over the nested surface; a real X11 client queries both extensions, moves across outputs, gets a rejected then accepted primary change, and the host restores A; fullscreen on A migrates to B when A is removed, degrades to no-active when B is removed without dropping the connection or mapping, then re-fullscreens the same window when A is restored |
-| `logical-display-delayed.sh` | X06 delayed presentation: with `--present-delay-ms`, a frame still held for A when A is removed is returned once as `DROPPED`/`mapping_changed` and never attached or settled as `PRESENTED`; B's fresh frame is held and then attached at its own size |
-| `logical-display-isolation.sh` | X06 profile isolation: with `core_modern,xwm_icccm_ewmh` but no `randr_logical`, a fullscreen request follows the ordinary window-policy path without hiding the host frame/close chrome, moving the window, or emitting any X06 policy/placement trace |
-| `host-input.sh` | X05 `SCN-X05` U: `core_modern,xi2_modern` ABI v2 host over the nested wlroots seat; smooth scroll on both axes and reverse with exact 32.32 deltas and emulated button pair, direct touch A→B not leaking to B, host group switch and latch with the same key producing `a` then `q`, keymap revision replacement including rejected unrepresentable layouts, two interleaved pointer sources with per-source revoke/regrant, pointer/keyboard/touch revoke with late-input drop, lock/unlock and seat-switch barriers with fresh grant IDs, and clean instance teardown |
+| `logical-display.sh` | Logical-display U: `randr_logical` host with logical outputs A/B over the nested surface; a real X11 client queries both extensions, moves across outputs, gets a rejected then accepted primary change, and the host restores A; fullscreen on A migrates to B when A is removed, degrades to no-active when B is removed without dropping the connection or mapping, then re-fullscreens the same window when A is restored |
+| `logical-display-delayed.sh` | Logical-display delayed presentation: with `--present-delay-ms`, a frame still held for A when A is removed is returned once as `DROPPED`/`mapping_changed` and never attached or settled as `PRESENTED`; B's fresh frame is held and then attached at its own size |
+| `logical-display-isolation.sh` | Logical-display profile isolation: with `core_modern,xwm_icccm_ewmh` but no `randr_logical`, a fullscreen request follows the ordinary window-policy path without hiding the host frame/close chrome, moving the window, or emitting any logical-display policy/placement trace |
+| `host-input.sh` | Host-input U: `core_modern,xi2_modern` ABI v2 host over the nested wlroots seat; smooth scroll on both axes and reverse with exact 32.32 deltas and emulated button pair, direct touch A→B not leaking to B, host group switch and latch with the same key producing `a` then `q`, keymap revision replacement including rejected unrepresentable layouts, two interleaved pointer sources with per-source revoke/regrant, pointer/keyboard/touch revoke with late-input drop, lock/unlock and seat-switch barriers with fresh grant IDs, and clean instance teardown |
 
 The batch-map carrier checks its host trace and client log with
 `uat/check-batch-map.py`; its evidence stays under
@@ -239,9 +239,9 @@ and restore evidence across the host trace, client log and wire log with
 `example/build/logical-display/`.  The delayed carrier checks token
 settlement and fresh-frame delivery with `uat/check-logical-delayed.py`
 (`example/build/logical-display-delayed/`); the isolation carrier checks the
-non-X06 trace and unchanged chrome pixels with `uat/check-logical-isolation.py`
+non-logical-display trace and unchanged chrome pixels with `uat/check-logical-isolation.py`
 (`example/build/logical-display-isolation/`).
-The X05 carrier checks the host ABI trace, client log, driver log and wire log
+The host-input carrier checks the host ABI trace, client log, driver log and wire log
 with `uat/check-host-input.py`; its evidence stays under
 `example/build/host-input/`.
 Because the server reports `XInputExtension` `first_event=0` (C-174), libXi
@@ -253,7 +253,7 @@ button/modifier bits (no XKB group bits), so the client takes the
 pre-consumption effective group from the matching XI2 key event (same server
 time and keycode) before resolving the core symbol.
 
-The G9/G11/G12 carriers route the unmodified Xlib clients through
+The GTK3, RANDR and cairo carriers route the unmodified Xlib clients through
 `uat/xwire.py`, which records both directions of every connection.  The wire
 log is checked by `uat/check-wire.py` against the frozen GTK3 Xvfb traces under
 `docs/probes/`.  They are invoked through the executable acceptance carriers:

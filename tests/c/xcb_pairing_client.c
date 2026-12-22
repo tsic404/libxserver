@@ -418,7 +418,7 @@ static uint32_t expect_host_view(xcb_connection_t *connection,
 }
 
 /*
- * Buttons bitmap word of an X05 device event.  The wire layout places the
+ * Buttons bitmap word of a host input device event.  The wire layout places the
  * buttons word after the fixed header; libxcb inserts the full sequence at
  * in-memory offset 32, so this reads wire offset 80 + 4.
  */

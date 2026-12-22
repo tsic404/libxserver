@@ -3,7 +3,7 @@ name = "xserver-abi"
 version = "0.2.0"
 edition = "2021"
 publish = false
-description = "C ABI for embedding libxserver in a compositor (G3)"
+description = "C ABI for embedding libxserver in a compositor"
 
 [lib]
 name = "xserver"

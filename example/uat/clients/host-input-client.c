@@ -1,8 +1,8 @@
 /*
- * host-input-client: an independent Xlib/XInput2 client for SCN-X05 UAT.
+ * host-input-client: an independent Xlib/XInput2 client for the host-input UAT.
  *
  * It opens two mapped windows A and B, negotiates XI2 2.3, selects the
- * session-local X05 slaves by ID, and logs every XI2/core event and query.
+ * session-local host input slaves by ID, and logs every XI2/core event and query.
  */
 #define _POSIX_C_SOURCE 200809L
 

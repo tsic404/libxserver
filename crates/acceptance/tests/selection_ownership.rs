@@ -1,4 +1,4 @@
-//! G13 selection ownership on the wire (AC-167).
+//! Selection ownership on the wire (AC-167).
 //!
 //! The design TC stays in the comment so the test name describes the
 //! observable result.

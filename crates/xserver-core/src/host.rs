@@ -13,7 +13,7 @@ pub const EVENT_UPSERT_BYTES: usize = EVENT_HEADER_BYTES + 32;
 pub const EVENT_FRAME_BYTES: usize = EVENT_HEADER_BYTES + 104;
 pub const MAX_DAMAGE_RECTS: usize = 4;
 pub const FRAME_FORMAT_BGRX8888: u32 = 1;
-/// X04: a depth-32 ARGB surface exports premultiplied B,G,R,A per pixel.  The
+/// A depth-32 ARGB surface exports premultiplied B,G,R,A per pixel.  The
 /// layout matches `BGRX8888`; the fourth byte carries alpha instead of padding.
 pub const FRAME_FORMAT_ARGB8888: u32 = 2;
 
@@ -46,7 +46,7 @@ impl Status {
 }
 
 /// A delivered host read ticket (C-17, C-18).  `Frame` is the CPU software
-/// frame of ABI major 1 and of ABI major 2; `Buffer` is the X03 GPU buffer.
+/// frame of ABI major 1 and of ABI major 2; `Buffer` is the GPU buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseKind {
     Frame,
@@ -59,7 +59,7 @@ pub struct Limits {
     pub max_clients: usize,
     pub max_request_units: u16,
     pub max_pixmap_bytes: usize,
-    /// Pixel bytes the software frame pool may hold at once (X04 frame
+    /// Pixel bytes the software frame pool may hold at once (frame
     /// storage).  The same value still bounds X11 drawables and attributes;
     /// `max_buffer_bytes` stays GPU-only.  Zero disables the charge.
     pub max_frame_bytes: usize,
@@ -68,10 +68,10 @@ pub struct Limits {
     pub max_leases: usize,
     pub max_queued_input: usize,
     pub max_output_bytes: usize,
-    /// Undelivered v2 host event queue bound (X02; `xsv_config_v2`
+    /// Undelivered v2 host event queue bound (`xsv_config_v2`
     /// `max_pending_events`).
     pub max_pending_events: usize,
-    /// Concurrent descriptor-backed MIT-SHM segments (X04;
+    /// Concurrent descriptor-backed MIT-SHM segments (
     /// `xsv_config_v2` `max_fds`).
     pub max_fds: usize,
 }
@@ -146,7 +146,7 @@ pub struct Surface {
     /// Window generation this surface identity belongs to
     /// (C-X04-FRAME `object_generation`).
     pub window_generation: u64,
-    /// Frame pixel format of this surface (X04).  Depth-24 surfaces keep
+    /// Frame pixel format of this surface.  Depth-24 surfaces keep
     /// `FRAME_FORMAT_BGRX8888`; a depth-32 ARGB surface reports
     /// `FRAME_FORMAT_ARGB8888` with premultiplied alpha in the fourth byte.
     pub format: u32,
@@ -154,7 +154,7 @@ pub struct Surface {
 
 impl Surface {
     /// Pixel bytes one full snapshot of this surface occupies: the frame pool
-    /// charge of a queued or delivered frame (X04 frame storage).
+    /// charge of a queued or delivered frame (frame storage).
     pub fn format_bytes(&self) -> usize {
         self.rect.width as usize * self.rect.height as usize * 4
     }
@@ -163,7 +163,7 @@ impl Surface {
 /// The last composed snapshot of a surface.  The buffer is shared with the
 /// queued or delivered frame it came from, so an idle cache costs no storage
 /// the frame pool has not already counted; `finish_lease` drops the cache once
-/// no queued frame and no lease references it (X04 frame storage).
+/// no queued frame and no lease references it (frame storage).
 #[derive(Debug)]
 pub struct FrameCache {
     pub width: u32,
@@ -199,7 +199,7 @@ pub enum HostEvent {
         stride: u32,
         pixels: Arc<Vec<u8>>,
         damage: Vec<Damage>,
-        /// Frame pixel format (X04).
+        /// Frame pixel format.
         format: u32,
     },
 }
@@ -258,7 +258,7 @@ pub struct HostState {
     pub next_surface: u64,
     pub next_token: u64,
     /// Pixel bytes charged to the software frame pool: queued frames plus
-    /// delivered leases, one snapshot counted once (X04 frame storage).
+    /// delivered leases, one snapshot counted once (frame storage).
     pub frame_bytes_used: usize,
     /// Undelivered v2 software frames; the v2 queue holds them, so the shared
     /// credit and lease bounds count them separately from the v1 queue.
@@ -366,7 +366,7 @@ impl HostState {
     /// UPSERT or HIDE and drops that surface's queued frames (C-16, C-18).
     fn drop_surface_events(&mut self, surface: SurfaceId, keep_notification: bool) {
         // An undelivered frame is dropped with its surface, so its bytes leave
-        // the frame pool immediately (X04 frame storage).
+        // the frame pool immediately (frame storage).
         let dropped = self.dropped_frame_bytes(surface);
         let removed_frames = self
             .events
@@ -505,7 +505,7 @@ impl HostState {
             record.damage.clear();
         }
         // A queued snapshot is charged once; its delivered lease keeps the
-        // charge until the token is returned (X04 frame storage).
+        // charge until the token is returned (frame storage).
         self.frame_bytes_used += frame_bytes;
     }
 
@@ -543,7 +543,7 @@ impl HostState {
 
     /// Reserve one queued slot for a v2 software frame: the shared credit and
     /// lease bounds plus the frame pool decide, and a reservation charges the
-    /// pool once (X04 frame storage).  The caller owns the resulting token.
+    /// pool once (frame storage).  The caller owns the resulting token.
     pub fn reserve_v2_frame(
         &mut self,
         surface: SurfaceId,
@@ -575,7 +575,7 @@ impl HostState {
     }
 
     /// Drop the composed snapshot when nothing references it any more: the
-    /// frame pool may only retain queued or delivered storage (X04 frame
+    /// frame pool may only retain queued or delivered storage (frame
     /// storage), and an idle cache would hold a full snapshot the pool does
     /// not count.
     pub fn drop_idle_cache(&mut self, surface: SurfaceId) {
@@ -589,7 +589,7 @@ impl HostState {
         let cached = Arc::as_ptr(&cache.pixels);
         // Only the readers of this very allocation keep it resident: a lease or
         // queued frame of an older snapshot on the same surface must not pin a
-        // refunded one that nothing counts any more (X04 frame storage).
+        // refunded one that nothing counts any more (frame storage).
         let referenced = self
             .events
             .iter()
@@ -607,7 +607,7 @@ impl HostState {
     }
 
     /// Give back a v2 queued-frame reservation whose frame was dropped before
-    /// delivery, e.g. by `SURFACE_HIDE` (X04 frame storage).
+    /// delivery, e.g. by `SURFACE_HIDE` (frame storage).
     pub fn release_v2_frame(&mut self, surface: SurfaceId, bytes: usize) {
         self.v2_queued_frames = self.v2_queued_frames.saturating_sub(1);
         self.frame_bytes_used = self.frame_bytes_used.saturating_sub(bytes);
@@ -615,13 +615,13 @@ impl HostState {
             record.queued_frames = record.queued_frames.saturating_sub(1);
         }
         // The refunded snapshot is regenerable, so the composed cache must not
-        // outlive the reservation that paid for it (X04 frame storage).
+        // outlive the reservation that paid for it (frame storage).
         self.drop_idle_cache(surface);
     }
 
     /// Whether one more frame can be queued or coalesced for this surface.
     /// The frame pool is part of the answer: a full pool defers the snapshot
-    /// instead of dropping it (X04 frame storage).
+    /// instead of dropping it (frame storage).
     pub fn can_accept_frame(&self, surface: SurfaceId) -> bool {
         let Some(record) = self.surfaces.get(&surface) else {
             return false;
@@ -757,7 +757,7 @@ impl HostState {
             lease.retired = true;
         }
         // Only the delivered leases still hold storage; a queued v2 frame was
-        // dropped with the event queue (X04 frame storage).
+        // dropped with the event queue (frame storage).
         self.frame_bytes_used = self
             .leases
             .values()
@@ -882,7 +882,7 @@ mod tests {
         );
     }
 
-    /// X04 frame storage: the software frame pool charges one snapshot once,
+    /// Frame storage: the software frame pool charges one snapshot once,
     /// refuses a second one, and releases it on return or teardown.
     #[test]
     fn frame_pool__charges_one_snapshot_and_releases_it_once() {

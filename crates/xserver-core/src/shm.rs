@@ -36,7 +36,7 @@ pub(crate) const ZPIXMAP: u8 = 2;
 const COMPLETION_MINOR: u8 = 3;
 
 /// One mapped segment.  `shmdt` runs when the last attachment ID and shared
-/// pixmap reference are gone (C-131, C-135); an FD-backed segment (X04) is
+/// pixmap reference are gone (C-131, C-135); an FD-backed segment is
 /// unmapped instead and owns no kernel object of its own.
 pub(crate) enum SegmentBacking {
     SysV(*mut u8),
@@ -56,7 +56,7 @@ impl Segment {
         }
     }
 
-    /// One received descriptor mapped at offset zero (X04).  The descriptor
+    /// One received descriptor mapped at offset zero.  The descriptor
     /// itself was closed after `mmap`; the mapping outlives it.
     fn mapped(addr: *mut u8, len: usize) -> Self {
         Self {
@@ -116,7 +116,7 @@ pub(crate) struct ShmAttachment {
     pub(crate) read_only: bool,
     /// Segment bytes charged to the instance pixel budget.
     pub(crate) bytes: usize,
-    /// The segment was bound from a descriptor (X04) and counts against the
+    /// The segment was bound from a descriptor and counts against the
     /// instance's FD quota.
     pub(crate) fd_backed: bool,
 }
@@ -301,7 +301,7 @@ const STAT_BYTES: usize = 144;
 const STAT_SIZE_OFFSET: usize = 48;
 
 /// `st_size` of a received descriptor, or `None` for a zero-length file
-/// (X04 rejects a zero-size backing with `BadValue`).
+/// (a zero-size backing is rejected with `BadValue`).
 fn fd_size(fd: i32) -> Option<usize> {
     let mut stat = [0u8; STAT_BYTES];
     // SAFETY: `stat` is writable for the kernel's `struct stat` layout.
@@ -320,7 +320,7 @@ fn fd_size(fd: i32) -> Option<usize> {
 /// of a file that may be truncated later faults with `SIGBUS` on the removed
 /// range, so a received or generated segment is only admitted once
 /// `F_SEAL_SHRINK` holds; the seal is added when the memfd still allows it
-/// (X04 MIT-SHM backing lifetime).
+/// (MIT-SHM backing lifetime).
 fn seal_against_shrink(fd: i32) -> bool {
     // SAFETY: `fcntl` with one integer argument.
     let seals = unsafe { fcntl(fd, F_GET_SEALS) };
@@ -332,7 +332,7 @@ fn seal_against_shrink(fd: i32) -> bool {
 }
 
 /// Whether the descriptor was opened for writing, so the server may map it
-/// writable (X04).
+/// writable.
 fn fd_writable(fd: i32) -> bool {
     // SAFETY: `fcntl` with no pointer argument.
     let flags = unsafe { fcntl(fd, F_GETFL) };
@@ -340,7 +340,7 @@ fn fd_writable(fd: i32) -> bool {
 }
 
 /// Map one descriptor read-only or read-write and close the descriptor: the
-/// mapping stays valid after the close (X04).
+/// mapping stays valid after the close.
 fn map_fd(fd: i32, len: usize, read_only: bool) -> Option<Segment> {
     let prot = if read_only {
         PROT_READ
@@ -421,7 +421,7 @@ impl Server {
         frame: &[u8],
     ) {
         // The FD minors exist only on a `shm_fd` instance; the SysV set
-        // keeps answering `BadRequest` for them (C-129, X04).
+        // keeps answering `BadRequest` for them (C-129).
         let fd_tier = self.profiles & crate::profile::PROFILE_SHM_FD != 0;
         if (!fd_tier && (minor == 6 || minor == 7)) {
             self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor);
@@ -434,7 +434,7 @@ impl Server {
             3 => self.shm_put_image(id, order, sequence, opcode, minor, frame),
             4 => self.shm_get_image(id, order, sequence, opcode, minor, frame),
             5 => self.shm_create_pixmap(id, order, sequence, opcode, minor, frame),
-            // X04 adds the two FD minors; unknown minors stay `BadRequest`.
+            // The two FD minors are admitted; unknown minors stay `BadRequest`.
             6 => self.shm_attach_fd(id, order, sequence, opcode, minor, frame),
             7 => self.shm_create_segment(id, order, sequence, opcode, minor, frame),
             _ => self.send_error(id, ERROR_REQUEST, sequence, opcode as u32, opcode, minor),
@@ -534,7 +534,7 @@ impl Server {
         self.consume_grant(id, request.shmseg);
     }
 
-    /// `AttachFd` (X04): the descriptor arrived as `SCM_RIGHTS` with this
+    /// `AttachFd`: the descriptor arrived as `SCM_RIGHTS` with this
     /// request's first byte.  A failed validation closes it and binds no
     /// `ShmSeg`.
     fn shm_attach_fd(
@@ -584,10 +584,10 @@ impl Server {
         }
         // Seal before sizing: only a backing that cannot shrink has a length the
         // mapping may trust, so the size is read after the seal and that same
-        // length is what admission and `mmap` use (X04).
+        // length is what admission and `mmap` use.
         if !seal_against_shrink(fd) {
             // A backing that can still shrink would fault the mapping the
-            // server keeps past this request (X04).
+            // server keeps past this request.
             // SAFETY: the received descriptor is closed once on rejection.
             unsafe { close(fd) };
             self.send_error(id, ERROR_VALUE, sequence, request.shmseg, opcode, minor);
@@ -625,7 +625,7 @@ impl Server {
         self.consume_grant(id, request.shmseg);
     }
 
-    /// `CreateSegment` (X04): the server allocates a `memfd` of `size`, maps
+    /// `CreateSegment`: the server allocates a `memfd` of `size`, maps
     /// it and returns the descriptor with the reply.
     fn shm_create_segment(
         &mut self,
@@ -674,7 +674,7 @@ impl Server {
         }
         if !seal_against_shrink(fd) {
             // The descriptor is handed to the client, so the mapping must
-            // survive a later truncate attempt (X04).
+            // survive a later truncate attempt.
             // SAFETY: the descriptor is released once on this failure path.
             unsafe { close(fd) };
             self.send_error(id, ERROR_ALLOC, sequence, 0, opcode, minor);
@@ -717,7 +717,7 @@ impl Server {
         self.queue_reply_with_fd(id, reply, fd);
     }
 
-    /// The instance's descriptor-backed segment quota and byte budget (X04).
+    /// The instance's descriptor-backed segment quota and byte budget.
     fn fd_attachment_room(&self, len: usize) -> Result<(), ()> {
         if self.fd_attachments >= self.host.limits.max_fds {
             return Err(());

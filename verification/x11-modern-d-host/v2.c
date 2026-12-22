@@ -1,5 +1,5 @@
 /*
- * X01/X02/X04 D host, v2 build.
+ * ABI v2 D host, v2 build.
  *
  * Targets the candidate package: it links the installed /usr/lib/libxserver.so
  * and includes the installed /usr/include/libxserver/libxserver.h.  The v2
@@ -644,7 +644,7 @@ int main(int argc, char **argv)
         x_fail("teardown failed");
     }
 
-    /* X04 v2: a separate instance enables render_argb with the GPU profiles
+    /* ARGB v2: a separate instance enables render_argb with the GPU profiles
      * disabled and must use a different fresh cookie. */
     uint8_t second_cookie[32];
     fresh_cookie(second_cookie);

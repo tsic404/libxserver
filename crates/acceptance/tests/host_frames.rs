@@ -1,4 +1,4 @@
-//! G13 host-frame carriers: the composed frame must follow every change the
+//! Host-frame carriers: the composed frame must follow every change the
 //! composition samples, must keep surfaces wider than `i16`, and must release
 //! its cache on HIDE without touching delivered leases.
 //!

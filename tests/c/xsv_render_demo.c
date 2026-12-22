@@ -41,7 +41,7 @@ static void fail_line(int line, const char *format, ...)
 {
     va_list args;
     va_start(args, format);
-    fprintf(stderr, "FAIL TC-119:%d: ", line);
+    fprintf(stderr, "FAIL render-demo:%d: ", line);
     vfprintf(stderr, format, args);
     fprintf(stderr, "\n");
     va_end(args);

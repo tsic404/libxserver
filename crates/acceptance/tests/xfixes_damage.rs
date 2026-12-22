@@ -1,4 +1,4 @@
-//! G8 gate: XFIXES regions, GC region clips, and DAMAGE 1.1.
+//! XFIXES regions, GC region clips, and DAMAGE 1.1.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

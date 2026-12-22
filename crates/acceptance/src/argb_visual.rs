@@ -1,4 +1,4 @@
-//! X04 ARGB Window Visual, premultiplied composition and surface frames.
+//! ARGB Window Visual, premultiplied composition and surface frames.
 //!
 //! Every carrier reads the wire bytes the server emits, so a missing depth-32
 //! ARGB visual, a composition that drops the alpha channel, a depth-24-only
@@ -416,7 +416,7 @@ pub fn depth_32_window__needs_the_argb_profile_and_a_matching_colormap() -> Resu
         );
 
         // `visual=CopyFromParent` under the depth-24 root cannot name a
-        // depth-32 window (X04: no cross-depth `CopyFromParent`).
+        // depth-32 window (no cross-depth `CopyFromParent`).
         let wid = client.xid(5);
         client.send_and_pump(
             &mut server,
@@ -467,7 +467,7 @@ pub fn depth_32_window__needs_the_argb_profile_and_a_matching_colormap() -> Resu
 
 // ------------------------------------------------------------ composition
 
-/// The `Over` oracle of the X04 pixel example: a half-alpha red source over an
+/// The `Over` oracle of the premultiplied ARGB pixel example: a half-alpha red source over an
 /// opaque blue destination is premultiplied once, and a zero-alpha source
 /// contributes no colour at all.
 pub fn composite_over__matches_the_premultiplied_alpha_oracle() -> Result<(), String> {

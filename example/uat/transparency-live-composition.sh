@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
-# X04 transparency: live composition steps 1 and 2 (U).
+# ARGB transparency: live composition steps 1 and 2 (U).
 #
-# The nested desktop runs the G4 compositor as an ABI major 2 host with
+# The nested desktop runs the example compositor as an ABI major 2 host with
 # `core_modern` and `render_argb` selected and no GPU profile.  A solid blue
 # native Wayland window is the background; an independent X11 fixture opens a
 # depth-32 ARGB Window Visual top-level on the compositor's authenticated X11
@@ -31,17 +31,17 @@ FRAME_CHECK="python3 $EXDIR/uat/check-transparency-frame.py"
 TRACE_CHECK="python3 $EXDIR/uat/check-transparency-trace.py"
 
 setup_work transparency-live-composition
-say "TC-X04: nested ABI v2 session under weston $WORK"
+say "ARGB live composition: nested ABI v2 session under weston $WORK"
 start_parent
 start_compositor --profiles=core_modern,render_argb --x11-above-native \
     --width=1024 --height=600 --native-x=200 --native-y=100
 wait_for_line "$WORK/trace.jsonl" '"event":"ready".*"abi":2'
 wait_for_line "$WORK/trace.jsonl" '"event":"host_xwm".*"status":"OK"'
 
-say "TC-X04: solid blue native background over both X11 window footprints"
+say "ARGB live composition: solid blue native background over both X11 window footprints"
 start_native_window background 60000 --width=600 --height=400 --color=0000ff
 
-say "TC-X04: first transparency view on the authenticated X11 endpoint"
+say "ARGB live composition: first transparency view on the authenticated X11 endpoint"
 start_x11_log view1 --no-popup --argb-view 1 --main 240,140,320,240 \
     --exit-after-ms 60000
 wait_for_line "$WORK/view1.jsonl" '"event":"argb_mapped".*"view":1'
@@ -51,7 +51,7 @@ first_view_frame=$(capture 1)
 $FRAME_CHECK window --ppm "$first_view_frame" --geometry 240,140,320,240 --view 1 \
     --background 0000ff
 
-say "TC-X04: cover the X11 window with a second mapped native window"
+say "ARGB live composition: cover the X11 window with a second mapped native window"
 start_native_window cover 60000 --width=600 --height=400 --color=d08020 \
     --move-on-press --probe-bad-move --probe-stale-move
 cover_pid=$native_pid
@@ -61,7 +61,7 @@ sleep 0.4
 covered_frame=$(capture 2)
 $FRAME_CHECK background --ppm "$covered_frame" --rect 240,140,320,240 --color d08020
 
-say "TC-X04: move the cover aside (client-requested host move)"
+say "ARGB live composition: move the cover aside (client-requested host move)"
 start_driver
 driver_send "motion 400 300"
 sleep 0.3
@@ -78,7 +78,7 @@ uncovered_frame=$(capture 3)
 $FRAME_CHECK window --ppm "$uncovered_frame" --geometry 240,140,320,240 --view 1 \
     --background 0000ff
 
-say "TC-X04: resize the X11 window from the host frame edge"
+say "ARGB live composition: resize the X11 window from the host frame edge"
 driver_send "motion 234 260"
 sleep 0.2
 driver_send "button 1 press"
@@ -93,7 +93,7 @@ resized_frame=$(capture 4)
 $FRAME_CHECK window --ppm "$resized_frame" --geometry 240,140,360,280 --view 1 \
     --background 0000ff
 
-say "TC-X04: cancel an in-flight move; its release stays with the native press"
+say "ARGB live composition: cancel an in-flight move; its release stays with the native press"
 driver_send "motion 900 300"
 sleep 0.2
 driver_send "button 1 press"
@@ -121,7 +121,7 @@ tail_release=$(grep '"event":"native_press_release"' "$WORK/trace.jsonl" | tail 
 echo "$tail_release" | grep -q '"seat_buttons":0' ||
     fail "the cancelled content release left wlroots pressed state: $tail_release"
 
-say "TC-X04: cancel another move; its release stays off X chrome"
+say "ARGB live composition: cancel another move; its release stays off X chrome"
 driver_send "motion 700 300"
 sleep 0.3
 start_native_window cancel_cover 60000 --width=600 --height=400 --color=909090 \
@@ -164,7 +164,7 @@ tail_release=$(grep '"event":"native_press_release"' "$WORK/trace.jsonl" | tail 
 echo "$tail_release" | grep -q '"seat_buttons":0' ||
     fail "the cancelled press release left wlroots pressed state: $tail_release"
 
-say "TC-X04: later X and native clicks pair after the cancelled press"
+say "ARGB live composition: later X and native clicks pair after the cancelled press"
 driver_send "motion 400 300"
 sleep 0.2
 driver_send "button 1 press"
@@ -189,7 +189,7 @@ wait_for_line "$WORK/background.jsonl" '"event":"pointer_button","button":1,"sta
 [ "$(grep -c '"event":"pointer_button","button":1,"state":0' "$WORK/background.jsonl" || true)" -eq 1 ] ||
     fail "native click delivered more than one release"
 
-say "TC-X04: close the first X11 window and observe the blue background"
+say "ARGB live composition: close the first X11 window and observe the blue background"
 kill -TERM "$x11_pid" 2>/dev/null || true
 wait "$x11_pid" 2>/dev/null || true
 wait_for_line "$WORK/trace.jsonl" '"event":"destroy".*"abi":2'
@@ -199,7 +199,7 @@ closed_window_frame=$(capture 5)
 # 28 px title strip above the client interior.
 $FRAME_CHECK background --ppm "$closed_window_frame" --rect 228,112,384,320 --color 0000ff
 
-say "TC-X04: open the replacement view at the closed window's final geometry"
+say "ARGB live composition: open the replacement view at the closed window's final geometry"
 frames_before=$(grep -c '"event":"frame_v2"' "$WORK/trace.jsonl" || true)
 start_x11_log view2 --no-popup --argb-view 2 --main 240,140,360,280 \
     --exit-after-ms 60000
@@ -212,7 +212,7 @@ replacement_view_frame=$(capture 6)
 $FRAME_CHECK window --ppm "$replacement_view_frame" --geometry 240,140,360,280 --view 2 \
     --background 0000ff
 
-say "TC-X04: public v2 Surface/FRAME trace tied to the client windows"
+say "ARGB live composition: public v2 Surface/FRAME trace tied to the client windows"
 $TRACE_CHECK live-composition --trace "$WORK/trace.jsonl" \
     --client-log "$WORK/view1.jsonl" --replacement-log "$WORK/view2.jsonl"
 [ "$(grep -c '"event":"native_move_begin"' "$WORK/trace.jsonl" || true)" -eq 3 ] ||
@@ -234,4 +234,4 @@ grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 end_session
 
-say "TC-X04 live composition PASS"
+say "ARGB live composition PASS"

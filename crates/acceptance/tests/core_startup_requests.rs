@@ -1,4 +1,4 @@
-//! G9 core startup gate (AC-138–AC-142).
+//! Core startup acceptance carriers (AC-138–AC-142).
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

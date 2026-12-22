@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-203, TC-204 (G11 UAT / AC-123): an operator inspects the configured
+# TC-203, TC-204 (AC-123): an operator inspects the configured
 # screen with the real xrandr client.
 #
 # One RANDR-only host: `xrandr --query` reports one connected X11-1 at (0,0)
@@ -12,7 +12,7 @@ set -eu
 . "$(dirname "$0")/lib.sh"
 
 setup_work xrandr-screen-inspection
-say "TC-203: RANDR-only host, xrandr --query"
+say "RANDR screen inspection: RANDR-only host, xrandr --query"
 start_parent
 start_compositor --extensions=randr --width=1024 --height=600
 start_wire
@@ -34,7 +34,7 @@ wire_check xrandr-query
 stop_compositor
 end_session
 
-say "TC-204: core-only restart reports RANDR missing"
+say "RANDR screen inspection: core-only restart reports RANDR missing"
 setup_work xrandr-screen-inspection-core
 start_parent
 start_compositor --extensions=core
@@ -50,7 +50,7 @@ grep -q "RandR extension missing" "$WORK/xrandr-core.txt" ||
 stop_compositor
 end_session
 
-say "TC-204: RANDR restart with different dimensions"
+say "RANDR screen inspection: RANDR restart with different dimensions"
 setup_work xrandr-screen-inspection-dims
 start_parent
 start_compositor --extensions=randr --width=800 --height=600
@@ -68,4 +68,4 @@ if xdpyinfo >/dev/null 2>&1; then
     fail "the stopped host is still reachable"
 fi
 
-say "TC-203/TC-204 PASS"
+say "RANDR screen inspection PASS"

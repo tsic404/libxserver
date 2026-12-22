@@ -1,4 +1,4 @@
-//! Embedded host surface synchronisation for X01 restacking (C-16).
+//! Embedded host surface synchronisation for `core_modern` restacking (C-16).
 //!
 //! These carriers read the host's own `Upsert`/`Frame` events and, on an ABI
 //! major 2 instance, the `SURFACE_UPSERT` stream, so stale stacking, a missing

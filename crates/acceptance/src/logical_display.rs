@@ -1,4 +1,4 @@
-//! X06 logical display carriers (TC-X06 T): host topology submission, pending
+//! Logical display acceptance carriers: host topology submission, pending
 //! display decisions, RANDR/Xinerama projections, notifications, timeout and
 //! hotplug degradation through the public ABI v2 and independent wire codecs.
 
@@ -588,7 +588,7 @@ struct WireClient {
     width: u16,
     height: u16,
     requests: u16,
-    /// Unwrapped request count on this connection (X06 ABI sequence).
+    /// Unwrapped request count on this connection (logical-display ABI sequence).
     full_requests: u64,
     pending: Vec<u8>,
     replies: VecDeque<Vec<u8>>,
@@ -893,7 +893,7 @@ fn out(
     }
 }
 
-/// The generation 2 fixture from TC-X06: output 40 primary at (-1920, 0) and
+/// Generation 2 multi-output fixture: output 40 primary at (-1920, 0) and
 /// output 41 active non-primary at (0, -360) with scale 2/1.
 fn initial_outputs() -> Vec<OutRec> {
     vec![

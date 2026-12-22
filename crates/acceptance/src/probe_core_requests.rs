@@ -1,4 +1,4 @@
-//! G9 GTK3 probe core closure (C-142–C-153, AC-143–AC-154).
+//! GTK3 probe core closure (C-142–C-153, AC-143–AC-154).
 //!
 //! Requests and events are assembled and inspected independently in
 //! `core_wire`; DAMAGE expectations reuse the XFIXES/DAMAGE wire helpers.
@@ -338,11 +338,11 @@ pub fn atom_name_lookups_survive_the_creator() -> Result<(), String> {
         let mut reader = Client::connect(&mut server, opposite(order));
         let reader_order = reader.order;
 
-        let atom = intern(&mut creator, &mut server, b"TSI49");
+        let atom = intern(&mut creator, &mut server, b"PROBE");
         ensure!(atom > 68, "{order:?} interned atom {atom} is not fresh");
         let reply = creator.roundtrip(&mut server, &core_wire::get_atom_name(order, atom));
         ensure!(
-            core_wire::parse_atom_name(order, &reply) == b"TSI49",
+            core_wire::parse_atom_name(order, &reply) == b"PROBE",
             "{order:?} creator read a different five-byte name"
         );
         let reply = creator.roundtrip(&mut server, &core_wire::get_atom_name(order, PRIMARY_ATOM));
@@ -356,7 +356,7 @@ pub fn atom_name_lookups_survive_the_creator() -> Result<(), String> {
 
         let reply = reader.roundtrip(&mut server, &core_wire::get_atom_name(reader_order, atom));
         ensure!(
-            core_wire::parse_atom_name(reader_order, &reply) == b"TSI49",
+            core_wire::parse_atom_name(reader_order, &reply) == b"PROBE",
             "{reader_order:?} atom name did not survive the creator"
         );
 
@@ -382,7 +382,7 @@ pub fn atom_name_lookups_survive_the_creator() -> Result<(), String> {
         );
         let reply = reader.roundtrip(&mut server, &core_wire::get_atom_name(reader_order, atom));
         ensure!(
-            core_wire::parse_atom_name(reader_order, &reply) == b"TSI49",
+            core_wire::parse_atom_name(reader_order, &reply) == b"PROBE",
             "valid lookup after BadAtom failed"
         );
         ensure!(!reader.has_pending(), "atom lookups emitted an event");

@@ -1,4 +1,4 @@
-//! G7 gate: RENDER 0.11 discovery, formats, pictures, compositing,
+//! RENDER 0.11 discovery, formats, pictures, compositing,
 //! trapezoids, errors, and frame delivery.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the

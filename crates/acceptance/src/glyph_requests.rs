@@ -79,7 +79,7 @@ fn glyph_server_framed() -> Server {
     Server::new(config).expect("framed RENDER profile starts")
 }
 
-/// X04 `render_argb` instance with its profile descriptors and ABI major 2.
+/// `render_argb` instance with its profile descriptors and ABI major 2.
 fn render_argb_server() -> Server {
     let descriptors = xserver_core::profile::profile_extensions(xserver_core::PROFILE_RENDER_ARGB)
         .expect("render_argb extension set");
@@ -1540,7 +1540,7 @@ fn combined_profile__serves_glyph_composition_and_cursor_requests(
         &mut server,
         &crate::core_fonts::create_glyph_cursor(order, cursor, font, 0, 'X' as u16, 0),
     );
-    let name = b"g13-combined-cursor";
+    let name = b"combined-cursor-name";
     client.send_and_pump(
         &mut server,
         &xfixes_set_cursor_name(order, xfixes_major, cursor, name),
@@ -4476,9 +4476,9 @@ pub fn glyphs32__classify_errors_in_order_without_state_change() -> Result<(), S
     Ok(())
 }
 
-/// X04 `render_argb` dispatches only its declared RENDER requests: a
+/// `render_argb` dispatches only its declared RENDER requests: a
 /// negotiated complete minor 25 request is `BadRequest` and paints nothing,
-/// while the G1–G13 profile still draws it.
+/// while the full `render` profile still draws it.
 pub fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> Result<(), String> {
     for order in ORDERS {
         let mut render_argb = render_argb_server();
@@ -4564,7 +4564,7 @@ pub fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> R
         );
         ensure!(
             !rig.client.has_pending(),
-            "{order:?} the G1–G13 glyph upload was refused"
+            "{order:?} the full render profile glyph upload was refused"
         );
         rig.draw_with(
             &mut full_render,
@@ -4584,7 +4584,7 @@ pub fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> R
         let painted = rig.rgb(&mut full_render, window, 0, 0);
         ensure!(
             painted == (255, 0, 0),
-            "{order:?} the G1–G13 minor 25 draw painted {painted:?}"
+            "{order:?} the full render profile minor 25 draw painted {painted:?}"
         );
     }
     Ok(())

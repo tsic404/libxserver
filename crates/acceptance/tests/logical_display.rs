@@ -1,4 +1,4 @@
-//! X06 logical display / ABI v2 carriers (TC-X06 T).
+//! Logical display / ABI v2 carriers.
 
 #[test]
 fn initial_snapshot_and_submission__validate_and_report_generation() {

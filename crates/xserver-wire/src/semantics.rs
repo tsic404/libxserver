@@ -62,7 +62,7 @@ impl Sequence {
     }
 }
 
-/// X11 error codes used by the G1 wire proof.
+/// X11 error codes used by the wire proof.
 pub const ERROR_CODE_BAD_VALUE: u8 = 2;
 pub const ERROR_CODE_BAD_LENGTH: u8 = 16;
 

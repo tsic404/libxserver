@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Assert captured transparency frames against the expected view footprint.
 
-The X04 transparency views have a fixed window-local layout: a clear patch, a
+The ARGB transparency views have a fixed window-local layout: a clear patch, a
 half-alpha red patch and an opaque marker, over an opaque base.  The visible
 output is that view composited once over a solid native background.  Comparing
 the whole footprint (not a few probe points) catches stale pixels and content

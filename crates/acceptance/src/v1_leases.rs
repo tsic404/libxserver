@@ -1,4 +1,4 @@
-//! ABI major 1 live tickets across the version boundary (TC-X04 retirement).
+//! ABI major 1 live tickets across the version boundary (software-frame retirement).
 //!
 //! The instance comes from `xsv_create`, whose record is the public
 //! `xsv_config` of the C header; this module mirrors that layout instead of

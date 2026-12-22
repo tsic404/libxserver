@@ -1,5 +1,5 @@
 /*
- * logical-display-client: an independent Xlib client for the SCN-X06 UAT.
+ * logical-display-client: an independent Xlib client for the logical-display UAT.
  *
  * It connects through the authenticated X11 endpoint, opens one mapped
  * managed window, queries RANDR and Xinerama in the same command, moves the

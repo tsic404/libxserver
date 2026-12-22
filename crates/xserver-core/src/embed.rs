@@ -2,7 +2,7 @@
 //! (C-14 - C-25).
 //!
 //! Every host-facing behavior lives here so `server.rs` keeps the wire state
-//! machine and G2 session drive unchanged.  The store is inert unless the
+//! machine and core session drive unchanged.  The store is inert unless the
 //! instance was created in embedded mode.
 
 use std::collections::BTreeSet;
@@ -98,7 +98,7 @@ impl Server {
                 width: width as u32,
                 height: height as u32,
             };
-            // X04: a depth-32 surface exports premultiplied alpha, so the
+            // A depth-32 surface exports premultiplied alpha, so the
             // frame format is fixed by the window's depth.
             let format = if depth == 32 {
                 crate::host::FRAME_FORMAT_ARGB8888
@@ -609,7 +609,7 @@ impl Server {
         }
         // The cache, the queued frame and the delivered lease share one
         // allocation, so the pool charge of the snapshot is also the charge of
-        // every later reader of it (X04 frame storage).
+        // every later reader of it (frame storage).
         let frame = Arc::new(pixels);
         if let Some(record) = self.host.surfaces.get_mut(&surface) {
             record.frame = Some(crate::host::FrameCache {
@@ -690,7 +690,7 @@ impl Server {
         let Some((token, frame_sequence, bytes)) = self.host.reserve_v2_frame(surface, queue_room)
         else {
             // No credit, queue room or pool space right now: keep the damage so
-            // the next dequeue or lease return delivers it (X04 frame storage).
+            // the next dequeue or lease return delivers it (frame storage).
             // The freshly composed buffer is not queued and not counted, so it
             // must not stay resident either.
             self.host.drop_idle_cache(surface);
@@ -715,7 +715,7 @@ impl Server {
         if !self.push_v2_event(event) {
             // The queue filled up between the reservation and the push: give
             // the reservation back and keep the damage for the next attempt
-            // (X04 frame storage).
+            // (frame storage).
             self.host.release_v2_frame(surface, bytes);
             self.host.drop_idle_cache(surface);
             self.restore_damage(surface, retained);
@@ -1402,7 +1402,7 @@ impl Server {
         )
     }
 
-    /// Apply the input-visible part of an X06 topology commit (C-X06-COMMIT):
+    /// Apply the input-visible part of a topology commit (C-X06-COMMIT):
     /// entering no-active outputs settles held buttons/keys and grabs without
     /// revoking the seat; a mapping change discards queued old-coordinate
     /// records; restoring outputs reopens normal input.
@@ -1766,12 +1766,12 @@ impl Server {
         self.hit_test(x, y)
     }
 
-    /// The window under the logical pointer, for passive-grab lookup (X01).
+    /// The window under the logical pointer, for passive-grab lookup.
     pub(crate) fn pointer_window(&self) -> u32 {
         self.pointer_target()
     }
 
-    /// The window a key event is delivered to, for passive-grab lookup (X01).
+    /// The window a key event is delivered to, for passive-grab lookup.
     pub(crate) fn key_target(&self) -> u32 {
         match self.host.seat.focus {
             FocusTarget::None => self.root,
@@ -3181,7 +3181,7 @@ impl Server {
         }
         let (_, retired, _) = self.host.finish_lease(token).expect("lease exists");
         // A freed snapshot delivers the accumulated damage without new
-        // drawing (X04 frame storage).  A retired ticket releases the same
+        // drawing (frame storage).  A retired ticket releases the same
         // bytes, so the replacement Surface's deferred first frame is retried
         // here too.
         if !self.host.stopped && !self.host.fatal {

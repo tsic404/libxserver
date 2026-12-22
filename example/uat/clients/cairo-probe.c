@@ -1,5 +1,5 @@
 /*
- * cairo X11 probe for the G12 UAT.
+ * cairo X11 probe for the packed-upload UAT.
  *
  * A real Xlib client that paints through cairo's X11 surface: a solid
  * background, a filled disc, and optionally a small solid square.  cairo picks

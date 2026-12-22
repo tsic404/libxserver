@@ -1,4 +1,4 @@
-//! Local-session harness for G2 acceptance. Request and reply bytes are built
+//! Local-session harness for core-session acceptance. Request and reply bytes are built
 //! and inspected here with independent field offsets, never with libxserver
 //! codecs.
 

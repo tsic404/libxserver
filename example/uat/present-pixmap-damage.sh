@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-185 (G10 UAT / AC-112): a real C client presents and reuses a damaged
+# TC-185 (AC-112): a real C client presents and reuses a damaged
 # pixmap without display feedback.
 #
 # The host runs with `present` and `xfixes_damage`.  The probe negotiates
@@ -15,7 +15,7 @@ set -eu
 build_probes
 
 setup_work present-pixmap-damage
-say "TC-185: nested session under weston $WORK"
+say "present pixmap DAMAGE: nested session under weston $WORK"
 start_parent
 start_compositor --extensions=xfixes-damage,present --present-delay-ms 600 \
     --width=400 --height=300
@@ -30,7 +30,7 @@ probe_pid=$!
 pids="$pids $probe_pid"
 wait_for_line "$WORK/present.jsonl" '"event":"extensions"'
 
-say "TC-185: first present from the DAMAGE update region"
+say "present pixmap DAMAGE: first present from the DAMAGE update region"
 wait_for_line "$WORK/present.jsonl" '"serial":1'
 count=0
 while [ "$(grep -c '"event":"frame_attach"' "$WORK/trace.jsonl" || true)" -lt 1 ]; do
@@ -47,7 +47,7 @@ wait_for_line "$WORK/present.jsonl" '"event":"readback","serial":1'
 grep -q '"event":"readback","serial":1,"pixels":\["3366cc","ff8800"\]' \
     "$WORK/present.jsonl" || fail "the window read-back differs from the host frame"
 
-say "TC-185: reuse the pixmap after Idle"
+say "present pixmap DAMAGE: reuse the pixmap after Idle"
 wait_for_line "$WORK/present.jsonl" '"serial":2'
 sleep 0.35
 capture 2 >/dev/null
@@ -104,7 +104,7 @@ fi
 wait_for_line "$WORK/present.jsonl" '"event":"exit"'
 wait "$probe_pid" 2>/dev/null || true
 
-say "TC-185: wire evidence"
+say "present pixmap DAMAGE: wire evidence"
 wire_check present
 wait_for_line "$WORK/trace.jsonl" '"event":"destroy"'
 stop_compositor
@@ -112,7 +112,7 @@ grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 end_session
 
-say "TC-185: restart without present, both names absent"
+say "present pixmap DAMAGE: restart without present, both names absent"
 setup_work present-pixmap-damage-nopresent
 start_parent
 start_compositor --extensions=xfixes-damage
@@ -128,4 +128,4 @@ fi
 stop_compositor
 end_session
 
-say "TC-185 PASS"
+say "present pixmap DAMAGE PASS"

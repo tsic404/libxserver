@@ -18,7 +18,7 @@
 #define CHECK(condition, ...)                                                  \
     do {                                                                       \
         if (!(condition)) {                                                    \
-            fprintf(stderr, "FAIL TC-47: ");                                   \
+            fprintf(stderr, "FAIL xcb-xcmisc-grant: ");                        \
             fprintf(stderr, __VA_ARGS__);                                      \
             fprintf(stderr, "\n");                                             \
             exit(1);                                                           \
@@ -181,6 +181,6 @@ int main(void)
     }
 
     xcb_disconnect(connection);
-    printf("PASS TC-47\n");
+    printf("PASS xcb-xcmisc-grant\n");
     return 0;
 }

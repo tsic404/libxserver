@@ -1,4 +1,4 @@
-//! G13 selection conversion on the wire (AC-168).
+//! Selection conversion on the wire (AC-168).
 //!
 //! The design TC stays in the comment so the test name describes the
 //! observable result.

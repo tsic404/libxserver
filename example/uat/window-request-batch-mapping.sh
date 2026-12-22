@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
-# X02 real batch mapping (U): an independent X11 client on the nested host.
+# XWM real batch mapping (U): an independent X11 client on the nested host.
 #
-# The G4 compositor runs as an ABI major 2 host with `core_modern` and
+# The example compositor runs as an ABI major 2 host with `core_modern` and
 # `xwm_icccm_ewmh` selected, N=1 and W=2, and no GPU profile.  The host's
 # authenticated XWM-role connection owns WM_S0, _NET_WM_CM_S0, the seven
 # protected root properties and root SubstructureRedirect.  An independent

@@ -1,8 +1,8 @@
-//! G5b gate: XC-MISC 1.1 wire behavior and XID grants.
+//! XC-MISC 1.1 wire behavior and XID grants.
 //!
 //! Each test maps to one design TC; the design number stays in the comment so
-//! the test name describes the observable result.  TC-51 stays in the G5a
-//! file because the default profile's verdict is unchanged; TC-52 runs its
+//! the test name describes the observable result.  TC-51 stays in the
+//! profile-selection file because the default profile's verdict is unchanged; TC-52 runs its
 //! installed C-host carrier through `tests/acceptance/extension-selection/run.sh` instead.
 
 #[test]

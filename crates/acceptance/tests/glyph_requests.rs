@@ -1,4 +1,4 @@
-//! G13 gate: RENDER glyph set lifetimes, composition and the C-210 error
+//! RENDER glyph set lifetimes, composition and the C-210 error
 //! table, plus GTK4 software presentation and the two C-212 close-time errors.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
@@ -54,6 +54,6 @@ fn glyphs32__classify_errors_in_order_without_state_change() -> Result<(), Strin
 
 #[test]
 fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> Result<(), String> {
-    // ADR-020 / C-33: X04 render_argb excludes minor 25; G1–G13 keeps it.
+    // ADR-020 / C-33: render_argb excludes minor 25; the full render profile keeps it.
     acceptance::glyph_requests::render_argb_dispatch__rejects_minor_25_and_full_render_still_draws()
 }

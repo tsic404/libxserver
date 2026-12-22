@@ -1,4 +1,4 @@
-//! G11 gate: RANDR 1.6 static read subset.
+//! RANDR 1.6 static read subset.
 //!
 //! Each test owns one design TC; the TC number stays in the comment so the
 //! test name describes the observable result.

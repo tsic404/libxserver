@@ -411,7 +411,7 @@ static void scenario_tracked_key_state(const char *binary)
     stop_instance(instance);
 }
 
-/* Old v1 entry and tracked button with X05 enabled: events carry the state
+/* Old v1 entry and tracked button with host input enabled: events carry the state
  * before the commit and queries observe it after the commit. */
 static void scenario_old_entry_button_state(const char *binary)
 {
@@ -603,7 +603,7 @@ static void scenario_admission_and_plain(void)
     CHECK(xsv_destroy(instance) == XSV_OK, "plain destroy failed");
 }
 
-/* X05 host records and keymap through the shared library. */
+/* Host input records and keymap through the shared library. */
 static void scenario_host_input_abi_and_errors(void)
 {
     xsv_config_v2 config;

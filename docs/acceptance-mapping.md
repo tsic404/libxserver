@@ -28,7 +28,7 @@ per-case report lines and the comments are where the design number stays.
 - gaps: 21 TC
 - unresolved: 0 TC
 
-## G1: Generator Proof
+## Generator Proof
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-9 | AC-5 | wire_generation.rs::list_fonts_with_info_item_and_terminator__match_independent_records | unit |  |
 | TC-10 | AC-5 | wire_generation.rs::list_fonts_with_info_stream__carries_one_sequence_and_stops_at_terminator | unit |  |
 
-## G2: Minimal Core and Extension Discovery
+## Minimal Core and Extension Discovery
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -59,7 +59,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-256 | AC-155 | crates/acceptance/tests/create_window_class.rs::create_window__copy_from_parent_inherits_class | unit |  |
 | TC-257 | AC-156 | crates/acceptance/tests/create_window_class.rs::create_window__undefined_class_leaves_the_xid_free | unit |  |
 
-## G3: Headless C Host
+## Headless C Host
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -78,18 +78,18 @@ per-case report lines and the comments are where the design number stays.
 | TC-32 | AC-18 | tests/acceptance/deactivation-period-isolation/run.sh (independent C host) | contract | no rule-level unit; ordered releases stay contract-only |
 | TC-33 | AC-19 | tests/acceptance/bounded-resources/run.sh (independent C host) | contract | rule-level unit: `root_larger_than_the_pixmap_budget__...` and `reserved_zero_dimensions_and_zero_limits__...` cover admission bounds only |
 
-## G5a: Extension Mechanism
+## Extension Mechanism
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
-| TC-36 | AC-22 | tests/acceptance/run-all.sh + tests/acceptance/run-uat.sh (G1-G3 and G4 separately) | contract | the two scripts must both run: `run-all.sh` covers G1-G3, `run-uat.sh` covers G4 |
+| TC-36 | AC-22 | tests/acceptance/run-all.sh + tests/acceptance/run-uat.sh (headless and real-compositor carriers separately) | contract | the two scripts must both run: `run-all.sh` covers the headless carriers, `run-uat.sh` covers the real-compositor UAT |
 | TC-37 | AC-23 | extension_mechanism.rs::test_extension_toggle__lists_only_the_exact_registered_name | unit |  |
 | TC-38 | AC-23 | extension_mechanism.rs::incomplete_or_unavailable_selection__is_rejected_before_service | unit |  |
 | TC-39 | AC-24 | extension_mechanism.rs::discovery_and_echo32__follow_the_dynamically_allocated_major | unit |  |
 | TC-40 | AC-24 | extension_mechanism.rs::framed_extension_errors__keep_opcode_minor_and_sequence_and_session | unit |  |
 | TC-51 | AC-22 | extension_mechanism.rs::selection_zero_artifact__keeps_core_only_discovery_and_geometry | unit |  |
 
-## G5b: XC-MISC 1.1 and XID Grants
+## XC-MISC 1.1 and XID Grants
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -108,7 +108,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-262 | AC-158 | query_best_size.rs::query_best_size__rejects_invalid_requests_and_keeps_the_stream_aligned | unit |  |
 | TC-263 | AC-159 | query_best_size.rs::query_best_size__leaves_drawables_and_events_unchanged | unit |  |
 
-## G6: Core Bitmaps and SHAPE 1.1
+## Core Bitmaps and SHAPE 1.1
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -136,7 +136,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-76 | AC-47 | shape_extension.rs::root_bounding_edit__leaves_the_root_unshaped | unit |  |
 | TC-77 | AC-48 | shape_extension.rs::combine__falls_back_to_the_source_default_region | unit |  |
 
-## G7: TrueColor and RENDER 0.11
+## TrueColor and RENDER 0.11
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -168,7 +168,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-348 | AC-66 | render_extension.rs::gradient_composites__register_absolute_destination_pixels_and_clip | unit |  |
 | TC-349 | AC-72 | render_extension.rs::gradient_composites__reject_forbidden_roles_masks_and_operators_in_order; render_extension.rs::composite_operands__reject_invalid_forms_in_order_and_recover; glyph_requests.rs::glyphs32__classify_errors_in_order_without_state_change | unit |  |
 
-## G8: XFIXES Regions and DAMAGE 1.1
+## XFIXES Regions and DAMAGE 1.1
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -204,7 +204,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-143 | AC-85 | probe_depths.rs::probe_depths__are_advertised_and_follow_lifecycle | unit |  |
 | TC-144 | AC-86 | probe_depths.rs::probe_depth_pixels__round_trip_with_depth_and_masks | unit |  |
 
-## G9: XKEYBOARD 1.0 Read Subset / GTK3 Probe
+## XKEYBOARD 1.0 Read Subset / GTK3 Probe
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -252,7 +252,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-293 | AC-186 | same_depth_copy.rs::same_depth_copy__accepts_a_shared_depth_32_source (`integration`: real SysV segment); same_depth_copy.rs::same_depth_copy__admits_equal_depths_and_keeps_other_refusals; same_depth_copy.rs::same_depth_copy__applies_gc_function_and_plane_mask; same_depth_copy.rs::same_depth_copy__reports_holes_exposures_and_damage; same_depth_copy.rs::same_depth_copy__respects_the_gc_region_clip; same_depth_copy.rs::same_depth_copy__translates_clips_and_keeps_depth_bits (`unit`) | unit | the MIT-SHM depth-32 source needs a real segment and is ignored by the unit gate; the other five carriers stay in the unit set |
 | TC-305 | AC-194 | no implementation at the tested head | gap | no implementation at the tested head |
 
-## G10: Generic Events and Present Software Copies
+## Generic Events and Present Software Copies
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -280,7 +280,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-183 | AC-110 | present_extension.rs::damage__tracks_the_present_write_not_feedback | unit |  |
 | TC-184 | AC-111 | present_extension.rs::surface_identity__frames_follow_present_and_retire | unit |  |
 
-## G11: RANDR 1.6 Static Read Subset
+## RANDR 1.6 Static Read Subset
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -302,7 +302,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-201 | AC-121 | randr_extension.rs::invalid_inputs__fail_without_stopping_reads | unit |  |
 | TC-202 | AC-122 | randr_extension.rs::selection__stays_silent_on_the_static_screen | unit |  |
 
-## G12: Core Packed Upload and MIT-SHM 1.2
+## Core Packed Upload and MIT-SHM 1.2
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -331,7 +331,7 @@ per-case report lines and the comments are where the design number stays.
 | TC-259 | AC-136 | crates/acceptance/tests/window_picture_poly_mode.rs::window_picture_poly_mode__imprecise_matches_precise | unit |  |
 | TC-260 | AC-135 | crates/acceptance/tests/clear_operator.rs::composite_and_trapezoids_clear__zero_destination_region | unit |  |
 
-## G13: Representative Application Compatibility
+## Representative Application Compatibility
 
 | TC | AC | carrier | kind | note |
 | --- | --- | --- | --- | --- |
@@ -410,17 +410,17 @@ per-case report lines and the comments are where the design number stays.
 | TC-227 | AC-137 | example/uat/cairo-render-and-core-fallback.sh | uat |  |
 | TC-255 | AC-154 | example/uat/gtk3-keys-under-xkb.sh | uat | journey trace compared up to the probe stop; the close phase is observed as retirement, not compared in the same trace |
 | TC-264 | AC-160 | example/uat/xdpyinfo-core-display.sh | uat |  |
-| TC-282 | AC-175 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-283 | AC-176 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-284 | AC-177 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-285 | AC-178 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-286 | AC-179 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-287 | AC-180 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-288 | AC-181 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-289 | AC-182 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-290 | AC-183 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-291 | AC-184 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
-| TC-292 | AC-185 | none in repository (SCN-14 evidence must be recorded separately) | uat |  |
+| TC-282 | AC-175 | none in repository (xclock UAT evidence must be recorded separately) | uat |  |
+| TC-283 | AC-176 | none in repository (xcalc UAT evidence must be recorded separately) | uat |  |
+| TC-284 | AC-177 | none in repository (xlogo UAT evidence must be recorded separately) | uat |  |
+| TC-285 | AC-178 | none in repository (Mousepad UAT evidence must be recorded separately) | uat |  |
+| TC-286 | AC-179 | none in repository (GTK4 Widget Factory UAT evidence must be recorded separately) | uat |  |
+| TC-287 | AC-180 | none in repository (Qt 5 animatedtiles UAT evidence must be recorded separately) | uat |  |
+| TC-288 | AC-181 | none in repository (Qt 6 animation UAT evidence must be recorded separately) | uat |  |
+| TC-289 | AC-182 | none in repository (Qt 6 application UAT evidence must be recorded separately) | uat |  |
+| TC-290 | AC-183 | none in repository (Electron Quick Start UAT evidence must be recorded separately) | uat |  |
+| TC-291 | AC-184 | none in repository (xeyes UAT evidence must be recorded separately) | uat |  |
+| TC-292 | AC-185 | none in repository (authenticated session recovery UAT evidence must be recorded separately) | uat |  |
 | TC-304 | AC-193 | no implementation at the tested head | gap | no implementation at the tested head |
 
 ## Coverage execution set and denominator

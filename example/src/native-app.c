@@ -1,5 +1,5 @@
 /*
- * native-app: a real Wayland client used as the native side of the G4 UAT.
+ * native-app: a real Wayland client used as the native side of the real-compositor UAT.
  *
  * It creates an xdg-shell toplevel with a wl_shm buffer, reports keyboard
  * focus and key events as JSON lines, and repaints on every key so a delayed

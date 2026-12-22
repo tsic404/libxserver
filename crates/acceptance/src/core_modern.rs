@@ -1,4 +1,4 @@
-//! X01 `core_modern` request family (X01, AC-X01, TC-X01).
+//! `core_modern` request family acceptance carriers.
 //!
 //! Every request is assembled from fixed X11 field offsets and every reply or
 //! error is read back independently, so the tests do not use the library's
@@ -265,7 +265,7 @@ fn expect_error(
     Ok(())
 }
 
-/// Every X01 incremental opcode stays outside the core-only surface.
+/// Every `core_modern` incremental opcode stays outside the core-only surface.
 pub fn incremental_requests__are_rejected_on_the_core_only_surface() -> Result<(), String> {
     let order = Order::Le;
     let mut server = core_only_server();
@@ -941,7 +941,7 @@ pub fn change_property__append_is_a_profile_addition() -> Result<(), String> {
     Ok(())
 }
 
-/// The X01 request family and its replies also work for a big-endian client.
+/// The `core_modern` request family and its replies also work for a big-endian client.
 pub fn incremental_requests__follow_big_endian_clients() -> Result<(), String> {
     let order = Order::Be;
     let mut server = server(false);
@@ -1141,7 +1141,7 @@ pub fn incremental_requests__follow_big_endian_clients() -> Result<(), String> {
         41,
         "big-endian WarpPointer",
     )?;
-    // The remaining X01 error branches in the same byte order.
+    // The remaining `core_modern` error branches in the same byte order.
     expect_error(
         &mut client,
         &mut server,

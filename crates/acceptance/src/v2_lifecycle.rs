@@ -1,4 +1,4 @@
-//! `TC-V2-LIFECYCLE` carriers on the public ABI major 2 stream.
+//! ABI major 2 lifecycle and back-pressure carriers (C-V2-LIFECYCLE).
 //!
 //! Each carrier drives `xsv_create_v2`, `xsv_adopt_client_v2`,
 //! `xsv_dispatch`, `xsv_poll_fd`, `xsv_next_event_v2`,

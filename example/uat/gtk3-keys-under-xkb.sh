@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# TC-161, TC-255 (G9 UAT): a real GTK3 X11 client on the libxserver headless
+# TC-161, TC-255: a real GTK3 X11 client on the libxserver headless
 # host with only `xkb` selected.
 #
 # Maps the probe, activates the seat, gives the probe X focus, injects keycode
@@ -18,7 +18,7 @@ REFERENCE_CORE="$REPO/docs/probes/real-extension-requests/sessions/gtk3-all-exte
 build_probes
 
 setup_work gtk3-keys-under-xkb
-say "TC-161: nested session under weston $WORK"
+say "GTK3 keys under XKB: nested session under weston $WORK"
 start_parent
 start_compositor --extensions=xkb
 start_wire
@@ -36,7 +36,7 @@ initial_gtk_frame=$(capture 1)
 "$EXDIR/ppm-check" "$initial_gtk_frame" 80 60 e6331a 24 ||
     fail "the GTK probe rectangle is not in the presented frame"
 
-say "TC-161: activate the seat and give the probe X focus"
+say "GTK3 keys under XKB: activate the seat and give the probe X focus"
 start_driver
 driver_send "motion 100 100"
 sleep 0.3
@@ -49,7 +49,7 @@ wait_for_line "$WORK/gtk.jsonl" '"event":"refocus"'
 sleep 0.3
 grep -q '"event":"key"' "$WORK/gtk.jsonl" && fail "keys arrived before injection"
 
-say "TC-161: inject keycode 38 and Shift+38"
+say "GTK3 keys under XKB: inject keycode 38 and Shift+38"
 driver_send "key 30 press"
 sleep 0.2
 driver_send "key 30 release"
@@ -78,10 +78,10 @@ release_A=$(grep -c '"state":"release".*"name":"A"' "$WORK/gtk.jsonl" || true)
 grep -q '"name":"Shift_L".*"shift":true' "$WORK/gtk.jsonl" ||
     fail "the shifted press did not carry the Shift modifier"
 
-say "TC-255: compare the decoded core forms with the frozen GTK3 reference"
+say "GTK3 keys under XKB: compare the decoded core forms with the frozen GTK3 reference"
 wire_check gtk-core --reference "$REFERENCE" "$REFERENCE_CORE"
 
-say "TC-161: deactivate the seat and retire the surface"
+say "GTK3 keys under XKB: deactivate the seat and retire the surface"
 driver_send "motion 700 150"
 wait_for_line "$WORK/trace.jsonl" '"event":"seat","active":false'
 wait_for_line "$WORK/native.jsonl" '"event":"focus","in":true'
@@ -100,7 +100,7 @@ grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||
     fail "the instance still had outstanding leases at teardown"
 end_session
 
-say "TC-161: restart core-only, XKEYBOARD must be absent"
+say "GTK3 keys under XKB: restart core-only, XKEYBOARD must be absent"
 setup_work gtk3-keys-under-xkb-core
 start_parent
 start_compositor --extensions=core
@@ -120,4 +120,4 @@ stop_probe
 stop_compositor
 end_session
 
-say "TC-161/TC-255 PASS"
+say "GTK3 keys under XKB PASS"
