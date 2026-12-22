@@ -747,7 +747,7 @@ second_pointer_id=$(wait_grant pointer "$before_trace")
 before_client=$(line_count "$WORK/client.jsonl")
 client_cmd "select2 $switch_pointer_id $second_pointer_id $switch_keyboard_id $switch_touch_id"
 wait_after "$WORK/client.jsonl" \
-    '"event":"selected","pointer":'"$switch_pointer_id"'.*"pointer2":'"$second_pointer_id" \
+    '"event":"selected","pointer":'"$switch_pointer_id"'.*"second_pointer":'"$second_pointer_id" \
     "$before_client"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
@@ -795,7 +795,7 @@ second_pointer_regrant_id=$(wait_grant pointer "$before_trace")
 before_client=$(line_count "$WORK/client.jsonl")
 client_cmd "select2 $switch_pointer_id $second_pointer_regrant_id $switch_keyboard_id $switch_touch_id"
 wait_after "$WORK/client.jsonl" \
-    '"event":"selected","pointer":'"$switch_pointer_id"'.*"pointer2":'"$second_pointer_regrant_id" \
+    '"event":"selected","pointer":'"$switch_pointer_id"'.*"second_pointer":'"$second_pointer_regrant_id" \
     "$before_client"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")

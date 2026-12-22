@@ -33,10 +33,10 @@ wait_for_line "$WORK/pair.jsonl" '"event":"argb_mapped".*"view":2'
 wait_for_line "$WORK/trace.jsonl" '"event":"upsert".*"abi":2.*"x":120,"y":120'
 wait_for_line "$WORK/trace.jsonl" '"event":"upsert".*"abi":2.*"x":600,"y":320'
 sleep 0.4
-frame1=$(capture 1)
-$FRAME_CHECK window --ppm "$frame1" --geometry 120,120,256,192 --view 1 \
+both_windows_frame=$(capture 1)
+$FRAME_CHECK window --ppm "$both_windows_frame" --geometry 120,120,256,192 --view 1 \
     --background 0066ff
-$FRAME_CHECK window --ppm "$frame1" --geometry 600,320,256,192 --view 2 \
+$FRAME_CHECK window --ppm "$both_windows_frame" --geometry 600,320,256,192 --view 2 \
     --background 0066ff
 
 say "TC-V2-LIFECYCLE: the client exits normally; both full footprints return to blue"
@@ -52,11 +52,11 @@ done
 [ "${destroyed:-0}" -ge 2 ] || fail "the client's two surfaces did not retire"
 sleep 0.3
 kill -0 "$compositor_pid" 2>/dev/null || fail "the host restarted or died"
-frame2=$(capture 2)
+retired_pair_frame=$(capture 2)
 # Full retired footprints include the host chrome ring: 12 px sides and
 # bottom, 28 px title strip above each client interior.
-$FRAME_CHECK background --ppm "$frame2" --rect 108,92,280,232 --color 0066ff
-$FRAME_CHECK background --ppm "$frame2" --rect 588,292,280,232 --color 0066ff
+$FRAME_CHECK background --ppm "$retired_pair_frame" --rect 108,92,280,232 --color 0066ff
+$FRAME_CHECK background --ppm "$retired_pair_frame" --rect 588,292,280,232 --color 0066ff
 
 say "TC-V2-LIFECYCLE: replacement window from the same launch path"
 frames_before=$(grep -c '"event":"frame_v2"' "$WORK/trace.jsonl" || true)
@@ -67,12 +67,12 @@ wait_for_line "$WORK/replacement.jsonl" '"event":"argb_paint"'
 sleep 0.5
 [ "$(grep -c '"event":"frame_v2"' "$WORK/trace.jsonl" || true)" -gt "${frames_before:-0}" ] ||
     fail "the replacement window delivered no public FRAME"
-frame3=$(capture 3)
-$FRAME_CHECK window --ppm "$frame3" --geometry 120,120,256,192 --view 2 \
+replacement_window_frame=$(capture 3)
+$FRAME_CHECK window --ppm "$replacement_window_frame" --geometry 120,120,256,192 --view 2 \
     --background 0066ff
 # The other window's former footprint must remain background: no reappearance
 # of its old content while the replacement is mapped.
-$FRAME_CHECK background --ppm "$frame3" --rect 588,292,280,232 --color 0066ff
+$FRAME_CHECK background --ppm "$replacement_window_frame" --rect 588,292,280,232 --color 0066ff
 
 say "TC-V2-LIFECYCLE: per-window Surface/FRAME/DESTROY trace"
 [ "$(grep -c '"event":"ready"' "$WORK/trace.jsonl" || true)" -eq 1 ] ||

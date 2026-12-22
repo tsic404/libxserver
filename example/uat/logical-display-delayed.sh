@@ -56,7 +56,7 @@ check_center_color() {
 }
 
 setup_work logical-display-delayed
-say "X06 delayed display: nested ABI v2 host under weston $WORK"
+say "delayed display: nested ABI v2 host under weston $WORK"
 [ -x "$EXDIR/xsv-compositor" ] || fail "build example/xsv-compositor first"
 [ -x "$EXDIR/input-driver" ] || fail "build example/input-driver first"
 [ -x "$EXDIR/ppm-check" ] || fail "build example/ppm-check first"
@@ -111,7 +111,7 @@ wait_for_line "$WORK/client.jsonl" '"event":"mapped"'
 wait_for_line "$WORK/client.jsonl" '"event":"painted"'
 wait_for_line "$WORK/trace.jsonl" '"event":"frame_attach"'
 
-say "X06 delayed display: fullscreen on A, then remove A while the frame is held"
+say "delayed display: fullscreen on A, then remove A while the frame is held"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 client_cmd fullscreen
@@ -139,7 +139,7 @@ wait_after "$WORK/client.jsonl" \
     '"event":"configure_notify","x":0,"y":0,"width":424,"height":600' \
     "$before_client"
 
-say "X06 delayed display: B's fresh frame is still delivered"
+say "delayed display: B's fresh frame is still delivered"
 wait_after "$WORK/trace.jsonl" \
     '"event":"frame_attach".*"width":424,"height":600.*"output_id":41' \
     "$before_trace" 250
@@ -167,4 +167,4 @@ python3 "$EXDIR/uat/check-logical-delayed.py" \
     --client-log "$WORK/client.jsonl" \
     --frame "$frame_b"
 
-say "X06 delayed display PASS (evidence: $WORK)"
+say "delayed display PASS (evidence: $WORK)"

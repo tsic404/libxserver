@@ -261,9 +261,9 @@ def check_multi(events, surfaces, client_log, replacement_log):
         if not matches:
             sys.exit(f"multi-window exit: no UPSERT for XID {window['xid']}")
         initial[window["view"]] = matches[0]
-    surface1 = initial[1]["surface"]
-    surface2 = initial[2]["surface"]
-    if surface1 == surface2:
+    first_surface = initial[1]["surface"]
+    second_surface = initial[2]["surface"]
+    if first_surface == second_surface:
         sys.exit("multi-window exit: both windows share one Surface ID")
     for window in pair_windows:
         state = surfaces[initial[window["view"]]["surface"]]
@@ -278,21 +278,21 @@ def check_multi(events, surfaces, client_log, replacement_log):
         if max(state["frame_lines"]) > state["destroy"]:
             sys.exit(f"multi-window exit: surface {state['surface']} delivered a "
                      "FRAME after DESTROY")
-    last_destroy = max(surfaces[surface1]["destroy"], surfaces[surface2]["destroy"])
+    last_destroy = max(surfaces[first_surface]["destroy"], surfaces[second_surface]["destroy"])
     replacement_upserts = [event for event in upserts
                            if event["_line"] > last_destroy]
     if not replacement_upserts:
         sys.exit("multi-window exit: no replacement UPSERT after both DESTROY records")
     replacement_event = replacement_upserts[0]
     replacement_surface = replacement_event["surface"]
-    if replacement_surface in (surface1, surface2):
+    if replacement_surface in (first_surface, second_surface):
         sys.exit("multi-window exit: replacement reused a retired Surface ID")
     replacement_state = surfaces[replacement_surface]
     if replacement_state["xid"] != replacement["xid"]:
         sys.exit("multi-window exit: replacement XID does not match UPSERT")
     if replacement_state["first_upsert"] <= last_destroy:
         sys.exit("multi-window exit: replacement UPSERT precedes a retired window DESTROY")
-    first_geometry = surfaces[surface1]["geometry"]
+    first_geometry = surfaces[first_surface]["geometry"]
     if replacement_state["geometry"] != first_geometry:
         sys.exit(f"multi-window exit: replacement geometry "
                  f"{replacement_state['geometry']} != first closed window "
@@ -301,7 +301,7 @@ def check_multi(events, surfaces, client_log, replacement_log):
         sys.exit("multi-window exit: replacement geometry does not match its client log")
     require_geometry(surfaces, replacement_surface, first_geometry, "replacement")
     print(
-        f"multi-window exit: surfaces {surface1} and {surface2} retired before "
+        f"multi-window exit: surfaces {first_surface} and {second_surface} retired before "
         f"replacement surface {replacement_surface} at geometry {first_geometry}"
     )
 

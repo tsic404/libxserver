@@ -58,13 +58,13 @@ static void policy__profile_gating_requires_v2_and_randr_logical(void) {
     CHECK(host_display_policy_enabled(true, 0x80u),
           "v2 randr_logical alone was disabled");
     CHECK(!host_display_policy_enabled(true, 0x02u),
-          "v2 xwm_icccm_ewmh alone enabled the X06 policy");
+          "v2 xwm_icccm_ewmh alone enabled the logical display policy");
     CHECK(!host_display_policy_enabled(true, 0x03u),
-          "v2 core+xwm without randr_logical enabled the X06 policy");
+          "v2 core+xwm without randr_logical enabled the logical display policy");
     CHECK(!host_display_policy_enabled(false, 0x82u),
-          "ABI v1 with the bit set enabled the X06 policy");
+          "ABI v1 with the bit set enabled the logical display policy");
     CHECK(!host_display_policy_enabled(true, 0u),
-          "v2 with an empty profile mask enabled the X06 policy");
+          "v2 with an empty profile mask enabled the logical display policy");
     report("policy__profile_gating_requires_v2_and_randr_logical");
 }
 

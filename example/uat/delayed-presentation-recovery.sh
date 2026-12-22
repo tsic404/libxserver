@@ -26,10 +26,10 @@ old_surface=$(sed -n 's/.*"event":"upsert","surface":\([0-9]*\).*/\1/p' \
 [ -n "$old_surface" ] || fail "no X surface identity was reported"
 
 sleep 0.2
-frame1=$(capture 1)
-"$EXDIR/ppm-check" "$frame1" 120 160 000000 24 ||
+delayed_presentation_frame=$(capture 1)
+"$EXDIR/ppm-check" "$delayed_presentation_frame" 120 160 000000 24 ||
     fail "a delayed frame was presented before its reader finished"
-"$EXDIR/ppm-check" "$frame1" 700 150 1f7a1f 24 ||
+"$EXDIR/ppm-check" "$delayed_presentation_frame" 700 150 1f7a1f 24 ||
     fail "native content is missing while X presentation is delayed"
 
 wait "$x11_pid" 2>/dev/null || true
@@ -60,10 +60,10 @@ done
     fail "reconnect reused the retired surface identity"
 wait_for_line "$WORK/trace.jsonl" "\"event\":\"frame_attach\",\"surface\":$new_surface"
 sleep 0.2
-frame2=$(capture 2)
-"$EXDIR/ppm-check" "$frame2" 650 350 22cc55 24 ||
+reconnected_frame=$(capture 2)
+"$EXDIR/ppm-check" "$reconnected_frame" 650 350 22cc55 24 ||
     fail "the reconnected X client is not presented"
-"$EXDIR/ppm-check" "$frame2" 120 160 000000 24 ||
+"$EXDIR/ppm-check" "$reconnected_frame" 120 160 000000 24 ||
     fail "the retired X surface returned after reconnect"
 
 if sed -n '/"event":"destroy","surface":"'"$old_surface"'"/,$p' "$WORK/trace.jsonl" |

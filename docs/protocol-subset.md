@@ -393,7 +393,7 @@ profile or incomplete request set. `xi2_modern` is optional; selecting it
 admits the complete X05
 host input profile, including the XInput 2.3 request set, Generic Events,
 the XKEYBOARD 1.0 subset with `LatchLockState`, and the two X05 host entry
-points `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2`. A selection
+points `xsv_submit_host_input_v2` and `xsv_set_host_keymap_v2`. A selection
 missing any required symbol, request or event source is refused with
 `XSV_V2_INVALID` and no instance.
 `XIGetSelectedEvents` (minor 60) remains outside the frozen X05 request set
@@ -405,13 +405,18 @@ The two press calls reject them with `xsv_status` value `XSV_INVALID`, while
 require a v2 instance with `xi2_modern` selected and return `XSV_INVALID`
 otherwise.
 
-- `xsv_submit_x05_input_v2` accepts the 48-byte `xsv_host_input_v2` record
+- `xsv_submit_host_input_v2` accepts the 48-byte `xsv_host_input_v2` record
   (kinds 1–12) and returns `xsv_status`; `press_id` may be null for ordinary
   injection or non-null to track a press from an authorized slave when
-  pairing is enabled. `xsv_set_x05_keymap_v2` accepts the 20,984-byte
+  pairing is enabled. `xsv_set_host_keymap_v2` accepts the 20,984-byte
   `xsv_host_input_keymap_v2` snapshot and returns `xsv_status`. Both reject null
   required pointers before dereferencing and leave state and outputs
   unchanged on failure.
+
+  The earlier `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2` exported
+  names are not aliased. Hosts built against them fail symbol resolution on
+  this library, report `xi2_modern` as unsupported, and must be rebuilt against
+  these declarations.
 
 - `xsv_inject_tracked_press_v2` accepts `ButtonPress` (2) and `KeyPress` (4)
   only and returns `xsv_status`: `XSV_OK` (0) with a nonzero process-wide

@@ -24,18 +24,18 @@ wait_for_line "$WORK/trace.jsonl" '"event":"upsert"'
 wait_for_line "$WORK/native.jsonl" '"event":"configure"'
 
 sleep 0.3
-frame1=$(capture 1)
-"$EXDIR/ppm-check" "$frame1" 120 160 0055cc 24 ||
+initial_scene_frame=$(capture 1)
+"$EXDIR/ppm-check" "$initial_scene_frame" 120 160 0055cc 24 ||
     fail "X11 window is not visible in the first presented frame"
-"$EXDIR/ppm-check" "$frame1" 700 150 1f7a1f 24 ||
+"$EXDIR/ppm-check" "$initial_scene_frame" 700 150 1f7a1f 24 ||
     fail "native window is not visible in the first presented frame"
 
 wait_for_line "$WORK/x11.jsonl" '"event":"popup_mapped"'
 sleep 0.4
-frame2=$(capture 2)
-"$EXDIR/ppm-check" "$frame2" 280 280 e61919 24 ||
+popup_scene_frame=$(capture 2)
+"$EXDIR/ppm-check" "$popup_scene_frame" 280 280 e61919 24 ||
     fail "override-redirect popup is not stacked above the X window"
-"$EXDIR/ppm-check" "$frame2" 120 160 0055cc 24 ||
+"$EXDIR/ppm-check" "$popup_scene_frame" 120 160 0055cc 24 ||
     fail "X11 window disappeared under the popup"
 
 say "TC-34: popup click, grab, and release outside the popup"
@@ -91,10 +91,10 @@ driver_send "key 30 release"
 wait_for_line "$WORK/native.jsonl" '"event":"key","keycode":30'
 
 sleep 0.3
-frame3=$(capture 3)
-"$EXDIR/ppm-check" "$frame3" 700 150 1f7a1f 24 ||
+retired_x11_frame=$(capture 3)
+"$EXDIR/ppm-check" "$retired_x11_frame" 700 150 1f7a1f 24 ||
     fail "native window lost after the X session ended"
-"$EXDIR/ppm-check" "$frame3" 120 160 000000 24 ||
+"$EXDIR/ppm-check" "$retired_x11_frame" 120 160 000000 24 ||
     fail "the retired X11 surface is still presented"
 
 grep -q '"event":"upsert".*"stacking":1' "$WORK/trace.jsonl" ||

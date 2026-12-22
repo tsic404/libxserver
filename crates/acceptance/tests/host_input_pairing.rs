@@ -131,6 +131,11 @@ fn modern_xi2_advertises_scroll_touch_and_handles_selection_and_passive_grab() -
 }
 
 #[test]
+fn authorized_slaves_report_role_names_with_same_id() -> Result<(), String> {
+    acceptance::host_input_pairing::authorized_slaves_report_role_names_with_same_id()
+}
+
+#[test]
 fn authorized_keyboard_slave_press_releases_slave_and_master_views() -> Result<(), String> {
     acceptance::host_input_pairing::authorized_keyboard_slave_press_releases_slave_and_master_views(
     )

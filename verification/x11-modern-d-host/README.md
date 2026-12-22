@@ -33,7 +33,7 @@ Two builds share `common.c` and use only the installed package:
   `format=2`, stride, byte length, `fd_count=0`, a non-empty non-null damage
   array and bounds inside the frame size. The live token is
   returned through `xsv_buffer_done_v2` and must report `XSV_V2_OK`. The
-  `OBSERVED x04-v2-*` lines record the configured profile mask, the Setup
+  `OBSERVED v2-*` lines record the configured profile mask, the Setup
   visual, the map decision and the first frame for the D record. A candidate
   that cannot create the ARGB instance fails rather than skipping.
 

@@ -726,11 +726,11 @@ typedef struct xsv_host_input_keymap_v2 {
     xsv_host_input_key_v2 keys[248];
 } xsv_host_input_keymap_v2;
 
-xsv_status xsv_submit_x05_input_v2(
+xsv_status xsv_submit_host_input_v2(
     xsv_instance *instance,
     const xsv_host_input_v2 *input,
     uint64_t *press_id);
-xsv_status xsv_set_x05_keymap_v2(
+xsv_status xsv_set_host_keymap_v2(
     xsv_instance *instance,
     const xsv_host_input_keymap_v2 *keymap);
 

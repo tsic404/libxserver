@@ -37,8 +37,8 @@ grep -q "RANDR" "$WORK/wire.log" || fail "no RANDR traffic was recorded"
 say "TC-205: close the probe and confirm surface retirement"
 stop_probe
 sleep 0.3
-frame2=$(capture 2)
-"$EXDIR/ppm-check" "$frame2" 10 10 000000 8 ||
+retired_gtk_frame=$(capture 2)
+"$EXDIR/ppm-check" "$retired_gtk_frame" 10 10 000000 8 ||
     fail "the retired GTK surface is still presented"
 stop_compositor
 grep -q '"event":"xsv_destroy","status":"OK"' "$WORK/trace.jsonl" ||

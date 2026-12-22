@@ -12877,7 +12877,7 @@ mod tests {
     /// `N=1, W=2`: the batch crosses the tight `P <= W - 1` bound, and each
     /// dequeue checks the exact Q/P/S transition.
     #[test]
-    fn window_request_entry__tight_n1_w2_counts() {
+    fn window_request_entry__single_slot_queue_spills_second_request_to_policy_backlog() {
         use std::io::Write;
         let mut server = batch_entry_server(1, 2);
         let (_xwm, _xwm_peer) = xwm_client(&mut server);
@@ -12933,7 +12933,7 @@ mod tests {
     /// `N=2, W=3`: an existing FRAME plus the first policy event fill Q and the
     /// second policy event occupies P before the first dequeue.
     #[test]
-    fn window_request_entry__tight_n2_policy_counts() {
+    fn window_request_entry__existing_frame_policy_events_fill_queue_and_backlog() {
         use std::io::Write;
         let mut server = batch_entry_server(2, 3);
         let (_xwm, _xwm_peer) = xwm_client(&mut server);

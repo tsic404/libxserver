@@ -12,7 +12,7 @@ client_cmd() {
 }
 
 setup_work logical-display-isolation
-say "X06 isolation: v2 host with xwm_icccm_ewmh under weston $WORK"
+say "isolation: v2 host with xwm_icccm_ewmh under weston $WORK"
 [ -x "$EXDIR/xsv-compositor" ] || fail "build example/xsv-compositor first"
 [ -x "$EXDIR/input-driver" ] || fail "build example/input-driver first"
 pkg-config --exists x11 && pkg-config --exists xrandr &&
@@ -58,7 +58,7 @@ wait_for_line "$WORK/trace.jsonl" '"event":"frame_attach"'
 sleep 0.3
 frame_before=$(capture 1)
 
-say "X06 isolation: fullscreen request must not invoke the X06 policy"
+say "isolation: fullscreen request must not invoke the logical display policy"
 before_client=$(tail -n 1 "$WORK/client.jsonl" >/dev/null 2>&1; wc -l <"$WORK/client.jsonl" | tr -d ' ')
 client_cmd fullscreen
 wait_after_line() {
@@ -102,4 +102,4 @@ python3 "$EXDIR/uat/check-logical-isolation.py" \
     --before-frame "$frame_before" \
     --after-frame "$frame_after"
 
-say "X06 isolation PASS (evidence: $WORK)"
+say "isolation PASS (evidence: $WORK)"

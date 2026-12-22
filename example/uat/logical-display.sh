@@ -63,7 +63,7 @@ check_center_color() {
 }
 
 setup_work logical-display
-say "X06 logical display: nested ABI v2 host under weston $WORK"
+say "logical display: nested ABI v2 host under weston $WORK"
 [ -x "$EXDIR/xsv-compositor" ] || fail "build example/xsv-compositor first"
 [ -x "$EXDIR/input-driver" ] || fail "build example/input-driver first"
 [ -x "$EXDIR/ppm-check" ] || fail "build example/ppm-check first"
@@ -116,7 +116,7 @@ wait_for_line "$WORK/client.jsonl" '"event":"connected"'
 wait_for_line "$WORK/client.jsonl" '"event":"mapped"'
 wait_for_line "$WORK/client.jsonl" '"event":"painted"'
 
-say "X06 logical display: query both outputs and move the window across them"
+say "logical display: query both outputs and move the window across them"
 client_cmd query
 wait_for_line "$WORK/client.jsonl" '"event":"query","seq":1'
 control_cmd status
@@ -139,7 +139,7 @@ wait_for_line "$WORK/client.jsonl" \
 client_cmd query
 wait_for_line "$WORK/client.jsonl" '"event":"query","seq":3'
 
-say "X06 logical display: reject keeps the committed layout"
+say "logical display: reject keeps the committed layout"
 topology_before=$(count_matches "$WORK/trace.jsonl" '"event":"topology_changed"')
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
@@ -161,7 +161,7 @@ topology_after_reject=$(count_matches "$WORK/trace.jsonl" \
 [ "$topology_after_reject" = "$topology_before" ] ||
     fail "a rejected primary change committed a topology"
 
-say "X06 logical display: accept switches primary, host restores A"
+say "logical display: accept switches primary, host restores A"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 client_cmd "request-primary b"
@@ -187,7 +187,7 @@ wait_after "$WORK/trace.jsonl" \
 client_cmd query
 wait_for_line "$WORK/client.jsonl" '"event":"query","seq":6'
 
-say "X06 logical display: fullscreen on A"
+say "logical display: fullscreen on A"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 client_cmd fullscreen
@@ -223,7 +223,7 @@ wait_after "$WORK/trace.jsonl" \
 wait_after "$WORK/client.jsonl" '"event":"input","kind":"button"' \
     "$before_client"
 
-say "X06 logical display: primary-only change keeps the fullscreen window on A"
+say "logical display: primary-only change keeps the fullscreen window on A"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 client_cmd "request-primary b"
@@ -244,7 +244,7 @@ fi
 client_cmd query
 wait_for_line "$WORK/client.jsonl" '"event":"query","seq":7'
 
-say "X06 logical display: removing A migrates fullscreen to B"
+say "logical display: removing A migrates fullscreen to B"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 control_cmd remove-a
@@ -278,11 +278,11 @@ sleep 0.4
 frame_b=$(capture 2)
 check_center_color "$frame_b" 212 300
 
-say "X06 logical display: B is the only output and both extensions agree"
+say "logical display: B is the only output and both extensions agree"
 client_cmd query
 wait_for_line "$WORK/client.jsonl" '"event":"query","seq":8'
 
-say "X06 logical display: removing B preserves root and mapping, stops input and presentation"
+say "logical display: removing B preserves root and mapping, stops input and presentation"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 control_cmd remove-b
@@ -320,7 +320,7 @@ frame_none=$(capture 3)
 "$EXDIR/ppm-check" "$frame_none" 200 300 000000 4 ||
     fail "a stale client frame remained presented with no active output"
 
-say "X06 logical display: restoring A re-fullscreens the same window"
+say "logical display: restoring A re-fullscreens the same window"
 before_trace=$(line_count "$WORK/trace.jsonl")
 before_client=$(line_count "$WORK/client.jsonl")
 control_cmd restore-a
@@ -375,4 +375,4 @@ python3 "$EXDIR/uat/check-logical-display.py" \
     --frame-none "$frame_none" \
     --frame-restored "$frame_restored"
 
-say "X06 logical display PASS (evidence: $WORK)"
+say "logical display PASS (evidence: $WORK)"

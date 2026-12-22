@@ -1499,9 +1499,9 @@ pub extern "C" fn xsv_finish_tracked_press_v2(
 const HOST_INPUT_V2_BYTES: usize = 48;
 const HOST_INPUT_KEYMAP_V2_BYTES: usize = 20_984;
 
-/// Submit one X05 host input record (C-X05-ABI, C-X05-ADMIT).
+/// Submit one host input record (C-X05-ABI, C-X05-ADMIT).
 #[no_mangle]
-pub extern "C" fn xsv_submit_x05_input_v2(
+pub extern "C" fn xsv_submit_host_input_v2(
     instance: *mut XsvInstance,
     input: *const XsvHostInputV2,
     press_id: *mut u64,
@@ -1547,9 +1547,9 @@ pub extern "C" fn xsv_submit_x05_input_v2(
     }
 }
 
-/// Replace the host X05 keymap snapshot (C-X05-XKB).
+/// Replace the host input keymap snapshot (C-X05-XKB).
 #[no_mangle]
-pub extern "C" fn xsv_set_x05_keymap_v2(
+pub extern "C" fn xsv_set_host_keymap_v2(
     instance: *mut XsvInstance,
     keymap: *const XsvHostInputKeymapV2,
 ) -> u32 {

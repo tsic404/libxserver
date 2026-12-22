@@ -1205,28 +1205,28 @@ pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), Stri
         let press = a.next_event();
         ensure!(
             press[0] == 4 && order.u32(&press[12..16]) == parent,
-            "x05={enable_xi2_modern} passive GrabButton did not route to owner"
+            "enable_xi2_modern={enable_xi2_modern} passive GrabButton did not route to owner"
         );
         ensure!(
             !b.has_pending(),
-            "x05={enable_xi2_modern} passive GrabButton leaked to child"
+            "enable_xi2_modern={enable_xi2_modern} passive GrabButton leaked to child"
         );
         let outcome = server
             .finish_tracked_press(press_id, 20, 1)
             .map_err(|status| format!("{enable_xi2_modern} finish failed: {status:?}"))?;
         ensure!(
             outcome.outcome == 1 && outcome.release_count == 1,
-            "x05={enable_xi2_modern} passive button result {outcome:?}"
+            "enable_xi2_modern={enable_xi2_modern} passive button result {outcome:?}"
         );
         pump(&mut server);
         let release = a.next_event();
         ensure!(
             release[0] == 5,
-            "x05={enable_xi2_modern} passive button release missing"
+            "enable_xi2_modern={enable_xi2_modern} passive button release missing"
         );
         ensure!(
             !b.has_pending(),
-            "x05={enable_xi2_modern} passive button release leaked"
+            "enable_xi2_modern={enable_xi2_modern} passive button release leaked"
         );
         // A non-matching key follows ordinary focus routing to the child.
         set_focus(&mut a, &mut server, order, child);
@@ -1238,24 +1238,24 @@ pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), Stri
         let press = b.next_event();
         ensure!(
             press[0] == 2 && press[1] == 39,
-            "x05={enable_xi2_modern} non-matching key did not use normal routing"
+            "enable_xi2_modern={enable_xi2_modern} non-matching key did not use normal routing"
         );
         ensure!(
             !a.has_pending(),
-            "x05={enable_xi2_modern} non-matching key reached grab owner"
+            "enable_xi2_modern={enable_xi2_modern} non-matching key reached grab owner"
         );
         let outcome = server
             .finish_tracked_press(mismatch, 40, 1)
             .map_err(|status| format!("{enable_xi2_modern} mismatch finish failed: {status:?}"))?;
         ensure!(
             outcome.outcome == 1 && outcome.release_count == 1,
-            "x05={enable_xi2_modern} mismatch result {outcome:?}"
+            "enable_xi2_modern={enable_xi2_modern} mismatch result {outcome:?}"
         );
         pump(&mut server);
         let release = b.next_event();
         ensure!(
             release[0] == 3 && release[1] == 39,
-            "x05={enable_xi2_modern} mismatch release missing"
+            "enable_xi2_modern={enable_xi2_modern} mismatch release missing"
         );
         // The matching key activates the passive GrabKey on the parent.
         let matched = server
@@ -1265,24 +1265,24 @@ pub fn passive_grabs_match_children_and_route_to_grab_owner() -> Result<(), Stri
         let press = a.next_event();
         ensure!(
             press[0] == 2 && press[1] == 38 && order.u32(&press[12..16]) == parent,
-            "x05={enable_xi2_modern} passive GrabKey did not route to owner"
+            "enable_xi2_modern={enable_xi2_modern} passive GrabKey did not route to owner"
         );
         ensure!(
             !b.has_pending(),
-            "x05={enable_xi2_modern} passive GrabKey leaked to child"
+            "enable_xi2_modern={enable_xi2_modern} passive GrabKey leaked to child"
         );
         let outcome = server
             .finish_tracked_press(matched, 60, 1)
             .map_err(|status| format!("{enable_xi2_modern} key finish failed: {status:?}"))?;
         ensure!(
             outcome.outcome == 1 && outcome.release_count == 1,
-            "x05={enable_xi2_modern} passive key result {outcome:?}"
+            "enable_xi2_modern={enable_xi2_modern} passive key result {outcome:?}"
         );
         pump(&mut server);
         let release = a.next_event();
         ensure!(
             release[0] == 3 && release[1] == 38,
-            "x05={enable_xi2_modern} passive key release missing"
+            "enable_xi2_modern={enable_xi2_modern} passive key release missing"
         );
     }
     Ok(())
@@ -2723,6 +2723,93 @@ pub fn modern_xi2_advertises_scroll_touch_and_handles_selection_and_passive_grab
     Ok(())
 }
 
+/// TC-X05: each granted slave reports its wire type, classes, and role name
+/// with the same decimal device ID.
+pub fn authorized_slaves_report_role_names_with_same_id() -> Result<(), String> {
+    use crate::xi2_wire as xi2;
+    let order = Order::Le;
+    let mut server = pairing_server(true);
+    let mut client = Client::connect(&mut server, order);
+    let (major, _, _) =
+        session::extension_identity(&mut client, &mut server, order, b"XInputExtension")
+            .ok_or("XInputExtension missing")?;
+    let reply = client.roundtrip(&mut server, &xi2::query_version(order, major, 2, 3));
+    ensure!(
+        reply[0] == 1 && order.u16(&reply[8..10]) == 2 && order.u16(&reply[10..12]) == 3,
+        "modern XI2 version did not negotiate 2.3"
+    );
+    activate(&mut server, 10, 10);
+    for (device, capabilities) in [(4u32, 1u32 | 8 | 16), (5, 2), (6, 4)] {
+        server
+            .submit_host_input(
+                10,
+                device,
+                20 + u64::from(device),
+                0,
+                0,
+                capabilities,
+                0,
+                0,
+                None,
+            )
+            .map_err(|status| format!("grant slave {device} failed: {status:?}"))?;
+    }
+    let reply = client.roundtrip(
+        &mut server,
+        &xi2::query_device(order, major, xi2::ALL_DEVICES),
+    );
+    let parsed = xi2::parse_query_device(order, &reply)?;
+    // XI2 use values: 3 = SlavePointer, 4 = SlaveKeyboard. Pointer and
+    // direct-touch slaves share SlavePointer, so the class set separates them.
+    for (device, device_use, attachment, expected_name, expected_classes) in [
+        (
+            4u16,
+            3u16,
+            xi2::MASTER_POINTER,
+            "host pointer 4",
+            &[1u16, 2, 2, 2, 2, 3, 3][..],
+        ),
+        (5, 4, xi2::MASTER_KEYBOARD, "host keyboard 5", &[0u16][..]),
+        (6, 3, xi2::MASTER_POINTER, "host touch 6", &[2u16, 2, 8][..]),
+    ] {
+        let info = parsed
+            .infos
+            .iter()
+            .find(|info| info.deviceid == device)
+            .ok_or_else(|| format!("granted slave {device} missing from XIQueryDevice"))?;
+        ensure!(
+            info.device_use == device_use,
+            "slave {device} wire use {}, want {device_use}",
+            info.device_use
+        );
+        ensure!(
+            info.attachment == attachment,
+            "slave {device} attachment {}, want {attachment}",
+            info.attachment
+        );
+        ensure!(
+            info.name == expected_name,
+            "slave {device} name {:?}, want {expected_name:?}",
+            info.name
+        );
+        let mut actual_classes: Vec<u16> = info.classes.iter().map(|(kind, _)| *kind).collect();
+        actual_classes.sort_unstable();
+        ensure!(
+            actual_classes.as_slice() == expected_classes,
+            "slave {device} classes {:?}, want {expected_classes:?}",
+            info.classes
+        );
+    }
+    ensure!(
+        parsed
+            .infos
+            .iter()
+            .all(|info| !info.name.starts_with("X05 ")),
+        "slave names still carry the old X05 prefix"
+    );
+    Ok(())
+}
+
 /// TC-X05-PAIR (extension records): one connection selecting the authorized
 /// slave, master XI2 and core receives both cooked XI2 views and no core copy.
 pub fn authorized_keyboard_slave_press_releases_slave_and_master_views() -> Result<(), String> {
@@ -2765,7 +2852,7 @@ pub fn authorized_keyboard_slave_press_releases_slave_and_master_views() -> Resu
         .find(|info| info.deviceid == 4)
         .ok_or("authorized slave missing from XIQueryDevice")?;
     ensure!(
-        slave.name == "X05 keyboard 4",
+        slave.name == "host keyboard 4",
         "unexpected slave name {:?}",
         slave.name
     );
@@ -9261,11 +9348,11 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
         .map_err(|status| format!("frozen tracked press failed: {status:?}"))?;
     server
         .submit_host_input(1, 4, 31, 12, 12, 0, 0, 0, None)
-        .map_err(|status| format!("frozen X05 motion failed: {status:?}"))?;
+        .map_err(|status| format!("frozen host input motion failed: {status:?}"))?;
     pump(&mut server);
     ensure!(
         !a.has_pending(),
-        "sync grab did not freeze tracked and X05 records"
+        "sync grab did not freeze tracked and host input records"
     );
     let no_active = vec![Output {
         output_id: 1,
@@ -9316,7 +9403,7 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
             Err(xserver_core::Status::Busy) => {}
             other => {
                 return Err(format!(
-                    "X05 kind {kind} was accepted without an active output: {other:?}"
+                    "host input kind {kind} was accepted without an active output: {other:?}"
                 ))
             }
         }
@@ -9355,7 +9442,7 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
     );
     server
         .submit_host_input(1, 4, 60, 20, 20, 0, 0, 0, None)
-        .map_err(|status| format!("new X05 motion after restore failed: {status:?}"))?;
+        .map_err(|status| format!("new host input motion after restore failed: {status:?}"))?;
     pump(&mut server);
     let motion = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
@@ -9363,7 +9450,7 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
             && motion.deviceid == 4
             && motion.sourceid == 4
             && motion.time == 60,
-        "new X05 motion after restore: {motion:?}"
+        "new host input motion after restore: {motion:?}"
     );
     let fresh = server
         .inject_tracked_press(2, 20, 20, 0, 1, 61)
@@ -9399,21 +9486,21 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
     pump(&mut server);
     ensure!(
         !a.has_pending(),
-        "selecting the held X05 press views returned an error"
+        "selecting the held host input press views returned an error"
     );
     let held = server
         .submit_host_input(2, 4, 80, 20, 20, 1, 0, 0, Some(1))
-        .map_err(|status| format!("held X05 press failed: {status:?}"))?
-        .ok_or("held X05 press did not return a credential")?;
+        .map_err(|status| format!("held host input press failed: {status:?}"))?
+        .ok_or("held host input press did not return a credential")?;
     pump(&mut server);
     ensure!(
         a.has_pending(),
-        "held X05 press was not delivered on its slave view"
+        "held host input press was not delivered on its slave view"
     );
     let packet = a.packet();
     ensure!(
         packet[0] == 35,
-        "held X05 press delivered a non-generic event: {packet:?}"
+        "held host input press delivered a non-generic event: {packet:?}"
     );
     let press = xi2::parse_record(order, &packet)?;
     ensure!(
@@ -9421,16 +9508,19 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
             && press.deviceid == 4
             && press.sourceid == 4
             && press.detail == 1,
-        "held X05 press was not delivered on its slave view: {press:?}"
+        "held host input press was not delivered on its slave view: {press:?}"
     );
     // Only the slave view is selected, so the unselected master view falls
     // back to the core copy, as in the frozen extension subcase.
     let core_press = a.next_event();
     ensure!(
         core_press[0] == 4 && core_press[1] == 1,
-        "held X05 press core copy missing: {core_press:?}"
+        "held host input press core copy missing: {core_press:?}"
     );
-    ensure!(!a.has_pending(), "held X05 press produced extra events");
+    ensure!(
+        !a.has_pending(),
+        "held host input press produced extra events"
+    );
     let no_active_again = vec![Output {
         output_id: 1,
         generation: 5,
@@ -9453,12 +9543,12 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
     pump(&mut server);
     ensure!(
         a.has_pending(),
-        "held X05 press was not settled when outputs became inactive"
+        "held host input press was not settled when outputs became inactive"
     );
     let packet = a.packet();
     ensure!(
         packet[0] == 35,
-        "held X05 release delivered a non-generic event: {packet:?}"
+        "held host input release delivered a non-generic event: {packet:?}"
     );
     let released = xi2::parse_record(order, &packet)?;
     ensure!(
@@ -9466,16 +9556,16 @@ pub fn topology_barrier_stops_input_and_retires_dropped_presses() -> Result<(), 
             && released.deviceid == 4
             && released.sourceid == 4
             && released.detail == 1,
-        "held X05 press was not settled on no-active: {released:?}"
+        "held host input press was not settled on no-active: {released:?}"
     );
     let core_release = a.next_event();
     ensure!(
         core_release[0] == 5 && core_release[1] == 1,
-        "held X05 release core copy missing: {core_release:?}"
+        "held host input release core copy missing: {core_release:?}"
     );
     ensure!(
         !a.has_pending(),
-        "held X05 settlement produced extra events"
+        "held host input settlement produced extra events"
     );
     match server.finish_tracked_press(held, 90, 1) {
         Err(xserver_core::Status::NotFound) => {}
@@ -9776,7 +9866,7 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
 
     server
         .submit_host_input(2, 4, 20, 15, 15, 1, 0, 0, None)
-        .map_err(|status| format!("ordinary X05 button press failed: {status:?}"))?;
+        .map_err(|status| format!("ordinary host input button press failed: {status:?}"))?;
     pump(&mut server);
     let press = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
@@ -9785,20 +9875,20 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
             && press.sourceid == 4
             && press.detail == 1
             && press.time == 20,
-        "ordinary X05 button press: {press:?}"
+        "ordinary host input button press: {press:?}"
     );
     let core_press = a.next_event();
     ensure!(
         core_press[0] == 4 && core_press[1] == 1,
-        "ordinary X05 button press core copy missing: {core_press:?}"
+        "ordinary host input button press core copy missing: {core_press:?}"
     );
     ensure!(
         !a.has_pending(),
-        "ordinary X05 button press produced extra events"
+        "ordinary host input button press produced extra events"
     );
     server
         .submit_host_input(3, 4, 21, 16, 16, 1, 0, 0, None)
-        .map_err(|status| format!("queued X05 button release failed: {status:?}"))?;
+        .map_err(|status| format!("queued host input button release failed: {status:?}"))?;
     ensure!(
         server.submit_topology_v2(2, [640, 480, 160, 120], active_outputs(2)) == 0,
         "button mapping commit failed"
@@ -9806,7 +9896,7 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
     pump(&mut server);
     ensure!(
         a.has_pending(),
-        "mapping change dropped the pending X05 button release"
+        "mapping change dropped the pending host input button release"
     );
     let release = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
@@ -9817,7 +9907,7 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
             && release.event == window
             && release.root_xy() == (15, 15)
             && release.event_xy() == (15, 15),
-        "mapping-settled X05 button release used the dropped coordinates: {release:?}"
+        "mapping-settled host input button release used the dropped coordinates: {release:?}"
     );
     let core_release = a.next_event();
     let core_root = (
@@ -9849,12 +9939,12 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
             && press.deviceid == 4
             && press.sourceid == 4
             && press.detail == 1,
-        "same X05 button was suppressed after mapping change: {press:?}"
+        "same host input button was suppressed after mapping change: {press:?}"
     );
     let core_press = a.next_event();
     ensure!(
         core_press[0] == 4 && core_press[1] == 1,
-        "same X05 button press core copy missing: {core_press:?}"
+        "same host input button press core copy missing: {core_press:?}"
     );
     server
         .submit_host_input(3, 4, 23, 18, 18, 1, 0, 0, None)
@@ -9865,21 +9955,21 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
         release.evtype == xi2::EVTYPE_BUTTON_RELEASE
             && release.deviceid == 4
             && release.detail == 1,
-        "same X05 button release after mapping change: {release:?}"
+        "same host input button release after mapping change: {release:?}"
     );
     let core_release = a.next_event();
     ensure!(
         core_release[0] == 5 && core_release[1] == 1,
-        "same X05 button release core copy missing: {core_release:?}"
+        "same host input button release core copy missing: {core_release:?}"
     );
     ensure!(
         !a.has_pending(),
-        "same X05 button roundtrip produced extra events"
+        "same host input button roundtrip produced extra events"
     );
 
     server
         .submit_host_input(4, 5, 30, 0, 0, 38, 0, 0, None)
-        .map_err(|status| format!("ordinary X05 key press failed: {status:?}"))?;
+        .map_err(|status| format!("ordinary host input key press failed: {status:?}"))?;
     pump(&mut server);
     let press = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
@@ -9888,20 +9978,20 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
             && press.sourceid == 5
             && press.detail == 38
             && press.time == 30,
-        "ordinary X05 key press: {press:?}"
+        "ordinary host input key press: {press:?}"
     );
     let core_press = a.next_event();
     ensure!(
         core_press[0] == 2 && core_press[1] == 38,
-        "ordinary X05 key press core copy missing: {core_press:?}"
+        "ordinary host input key press core copy missing: {core_press:?}"
     );
     ensure!(
         !a.has_pending(),
-        "ordinary X05 key press produced extra events"
+        "ordinary host input key press produced extra events"
     );
     server
         .submit_host_input(5, 5, 31, 0, 0, 38, 0, 0, None)
-        .map_err(|status| format!("queued X05 key release failed: {status:?}"))?;
+        .map_err(|status| format!("queued host input key release failed: {status:?}"))?;
     ensure!(
         server.submit_topology_v2(3, [640, 480, 160, 120], active_outputs(3)) == 0,
         "key mapping commit failed"
@@ -9909,7 +9999,7 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
     pump(&mut server);
     ensure!(
         a.has_pending(),
-        "mapping change dropped the pending X05 key release"
+        "mapping change dropped the pending host input key release"
     );
     let release = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
@@ -9917,7 +10007,7 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
             && release.deviceid == 5
             && release.sourceid == 5
             && release.detail == 38,
-        "mapping change dropped the pending X05 key release: {release:?}"
+        "mapping change dropped the pending host input key release: {release:?}"
     );
     let core_release = a.next_event();
     ensure!(
@@ -9935,12 +10025,12 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
     let press = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
         press.evtype == xi2::EVTYPE_KEY_PRESS && press.deviceid == 5 && press.detail == 38,
-        "same X05 key was suppressed after mapping change: {press:?}"
+        "same host input key was suppressed after mapping change: {press:?}"
     );
     let core_press = a.next_event();
     ensure!(
         core_press[0] == 2 && core_press[1] == 38,
-        "same X05 key press core copy missing: {core_press:?}"
+        "same host input key press core copy missing: {core_press:?}"
     );
     server
         .submit_host_input(5, 5, 33, 0, 0, 38, 0, 0, None)
@@ -9949,16 +10039,16 @@ pub fn active_mapping_change_settles_pending_releases_and_keeps_controls_usable(
     let release = xi2::parse_record(order, &a.generic_event())?;
     ensure!(
         release.evtype == xi2::EVTYPE_KEY_RELEASE && release.deviceid == 5 && release.detail == 38,
-        "same X05 key release after mapping change: {release:?}"
+        "same host input key release after mapping change: {release:?}"
     );
     let core_release = a.next_event();
     ensure!(
         core_release[0] == 3 && core_release[1] == 38,
-        "same X05 key release core copy missing: {core_release:?}"
+        "same host input key release core copy missing: {core_release:?}"
     );
     ensure!(
         !a.has_pending(),
-        "same X05 key roundtrip produced extra events"
+        "same host input key roundtrip produced extra events"
     );
     Ok(())
 }

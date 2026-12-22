@@ -221,7 +221,7 @@ static void select_devices(int pointer_id, int second_pointer_id,
     XISelectEvents(display, root_window, changed_masks, 2);
     XSync(display, False);
     log_event("\"event\":\"selected\",\"pointer\":%d,\"keyboard\":%d,"
-              "\"touch\":%d,\"pointer2\":%d,\"result_a\":%d,\"result_b\":%d",
+              "\"touch\":%d,\"second_pointer\":%d,\"result_a\":%d,\"result_b\":%d",
               pointer_id, keyboard_id, touch_id, second_pointer_id, result_a,
               result_b);
 }

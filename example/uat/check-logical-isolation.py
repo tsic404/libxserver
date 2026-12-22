@@ -105,7 +105,7 @@ def main():
     print("PASS ready: abi=2 profiles=3 xwm_icccm_ewmh, XWM role")
 
     require(not events(trace, "topology_changed"),
-            "a non-X06 profile committed a logical topology")
+            "a profile without randr_logical committed a logical topology")
     requests = events(trace, "window_request",
                       lambda record: record.get("request_kind") == 3)
     require(len(requests) == 1,
@@ -122,10 +122,10 @@ def main():
             "fullscreen window request was not accepted through the ordinary "
             "policy path")
     require(not events(trace, "fullscreen_policy"),
-            "the X06 fullscreen policy ran without randr_logical")
+            "the logical display fullscreen policy ran without randr_logical")
     require(not events(trace, "fullscreen_place"),
-            "the X06 fullscreen placement ran without randr_logical")
-    print("PASS isolation: the window request was accepted without any X06 "
+            "the logical display fullscreen placement ran without randr_logical")
+    print("PASS isolation: the window request was accepted without any logical display "
           "policy or placement trace")
 
     upserts = events(trace, "upsert")

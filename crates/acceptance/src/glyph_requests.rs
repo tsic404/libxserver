@@ -87,13 +87,13 @@ fn render_argb_server() -> Server {
     for descriptor in descriptors {
         registry
             .register(descriptor)
-            .expect("complete X04 descriptor");
+            .expect("complete render_argb descriptor");
     }
     let mut config = xserver_core::ServerConfig::new(crate::session::COOKIE);
     config.registry = registry;
     config.profiles = xserver_core::PROFILE_RENDER_ARGB;
     config.abi_major = 2;
-    Server::new(config).expect("X04 render_argb starts")
+    Server::new(config).expect("render_argb starts")
 }
 
 struct Rig {
@@ -4508,7 +4508,7 @@ pub fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> R
         );
         ensure!(
             !rig.client.has_pending(),
-            "{order:?} the X04 glyph upload was refused"
+            "{order:?} the render_argb glyph upload was refused"
         );
         rig.draw_with(
             &mut render_argb,
@@ -4527,19 +4527,19 @@ pub fn render_argb_dispatch__rejects_minor_25_and_full_render_still_draws() -> R
         );
         ensure!(
             rig.client.has_pending(),
-            "{order:?} the X04 minor 25 draw was not refused"
+            "{order:?} the render_argb minor 25 draw was not refused"
         );
         let error = rig.take_error();
         ensure!(
             error.code == ERROR_BAD_REQUEST && error.minor == 25,
-            "{order:?} the X04 minor 25 draw answered code {} minor {}",
+            "{order:?} the render_argb minor 25 draw answered code {} minor {}",
             error.code,
             error.minor
         );
         let painted = rig.rgb(&mut render_argb, window, 0, 0);
         ensure!(
             painted == (0, 0, 0),
-            "{order:?} the rejected X04 minor 25 draw painted {painted:?}"
+            "{order:?} the rejected render_argb minor 25 draw painted {painted:?}"
         );
         rig.recovered(&mut render_argb)?;
 

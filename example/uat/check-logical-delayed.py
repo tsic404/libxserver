@@ -92,16 +92,16 @@ def main():
                    for _, record in topologies]
     require(generations == [2, 3],
             f"committed generations {generations}, want [2, 3]")
-    gen2_index = topologies[0][0]
-    gen3_index = topologies[1][0]
-    record_gen2 = topologies[0][1]
-    record_gen3 = topologies[1][1]
-    require(record_gen3.get("root") == [424, 600, 0, 0] and
-            record_gen3.get("target_output_id") == 41,
-            f"generation 3 is root {record_gen3.get('root')} target "
-            f"{record_gen3.get('target_output_id')}, want 424x600 and 41")
-    require(record_gen2.get("root") == [1024, 600, 0, 0] and
-            record_gen2.get("target_output_id") == 40,
+    initial_topology_index = topologies[0][0]
+    migrated_topology_index = topologies[1][0]
+    initial_topology = topologies[0][1]
+    migrated_topology = topologies[1][1]
+    require(migrated_topology.get("root") == [424, 600, 0, 0] and
+            migrated_topology.get("target_output_id") == 41,
+            f"generation 3 is root {migrated_topology.get('root')} target "
+            f"{migrated_topology.get('target_output_id')}, want 424x600 and 41")
+    require(initial_topology.get("root") == [1024, 600, 0, 0] and
+            initial_topology.get("target_output_id") == 40,
             "generation 2 is not the dual-output layout with A primary")
     print("PASS topology: generations 2 (A/B) then 3 (B only) committed")
 
@@ -116,7 +116,7 @@ def main():
             request_place.get("width") == 600 and
             request_place.get("height") == 600,
             "fullscreen on A was not placed at 600x600 on output 40")
-    require(gen2_index < request_place_index < gen3_index,
+    require(initial_topology_index < request_place_index < migrated_topology_index,
             "fullscreen placement on A is not between generations 2 and 3")
     place_b = events(
         trace, "fullscreen_place",
@@ -129,7 +129,7 @@ def main():
             place_b_record.get("height") == 600 and
             place_b_record.get("x") == 0 and place_b_record.get("y") == 0,
             "fullscreen migration to B is not 0,0 424x600")
-    require(place_b_index > gen3_index,
+    require(place_b_index > migrated_topology_index,
             "fullscreen placement on B predates generation 3")
     print("PASS placement: fullscreen on A, then on B after A was removed")
 
@@ -137,7 +137,7 @@ def main():
         trace, "frame_held",
         lambda record: record.get("width") == 600
         and record.get("height") == 600)
-        if index < gen3_index]
+        if index < migrated_topology_index]
     require(held_a,
             "no 600x600 frame was held for the fullscreen window on A")
     held_tokens = {record.get("token") for _, record in held_a}
@@ -146,7 +146,7 @@ def main():
         trace, "frame_done",
         lambda record: record.get("outcome") == "DROPPED"
         and record.get("reason") == "mapping_changed"
-        and record.get("token") in held_tokens) if index > gen3_index]
+        and record.get("token") in held_tokens) if index > migrated_topology_index]
     require(len(drops) == 1,
             f"found {len(drops)} held-token drops with reason "
             "mapping_changed after generation 3, want 1")
@@ -172,7 +172,7 @@ def main():
     attachments_old_size = [(index, record) for index, record in events(
         trace, "frame_attach",
         lambda record: record.get("width") == 600
-        and record.get("height") == 600) if index > gen3_index]
+        and record.get("height") == 600) if index > migrated_topology_index]
     require(not attachments_old_size,
             "a 600x600 frame attached after generation 3 removed output A")
     print(f"PASS stale frame: held token {stale_token} returned once as "
@@ -182,7 +182,7 @@ def main():
         trace, "frame_attach",
         lambda record: record.get("width") == 424
         and record.get("height") == 600
-        and record.get("output_id") == 41) if index > gen3_index]
+        and record.get("output_id") == 41) if index > migrated_topology_index]
     require(attach_b,
             "no fresh 424x600 frame attached for output B after generation 3")
     attach_b_index, attach_b_record = attach_b[0]
@@ -195,7 +195,7 @@ def main():
         trace, "frame_held",
         lambda record: record.get("token") == fresh_token
         and record.get("width") == 424 and record.get("height") == 600)
-        if index > gen3_index]
+        if index > migrated_topology_index]
     require(held_b,
             f"fresh B token {fresh_token} was not delayed through frame_held")
     print(f"PASS fresh frame: B's new frame token {fresh_token} held, then "

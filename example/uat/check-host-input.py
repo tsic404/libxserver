@@ -231,10 +231,10 @@ def check_client_devices(checker, client):
     if device_logs:
         names = {device["id"]: device["name"] for device in device_logs[0]["devices"]}
         checker.check(
-            names.get(4) == "X05 pointer 4"
-            and names.get(5) == "X05 keyboard 5"
-            and names.get(6) == "X05 touch 6",
-            "slave names do not match X05 pointer/keyboard/touch <ID>",
+            names.get(4) == "host pointer 4"
+            and names.get(5) == "host keyboard 5"
+            and names.get(6) == "host touch 6",
+            "slave names do not match host pointer/keyboard/touch <ID>",
         )
     key_logs = events(client, "keys")
     checker.check(
