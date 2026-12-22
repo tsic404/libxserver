@@ -482,7 +482,7 @@ fn modern_extension_does_not_advertise_selected_events_request() {
     let descriptor = crate::registry::xinput_modern_extension();
     assert!(
         !descriptor.request_minors.contains(&60),
-        "minor 60 is outside the frozen X05 request set"
+        "minor 60 is outside the frozen xi2_modern request set"
     );
 }
 

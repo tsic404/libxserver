@@ -577,7 +577,7 @@ pub fn list_properties__reports_committed_atoms() -> Result<(), String> {
     let root = client.root;
     let atom = client.roundtrip(
         &mut server,
-        &core_wire::intern_atom(order, false, b"X01-TEST"),
+        &core_wire::intern_atom(order, false, b"CORE-TEST"),
     );
     let atom = core_wire::parse_intern_atom_reply(order, &atom);
     client.send_and_pump(
@@ -616,7 +616,7 @@ pub fn change_property_append__extends_matching_and_replaces_other() -> Result<(
     let root = client.root;
     let property = client.roundtrip(
         &mut server,
-        &core_wire::intern_atom(order, false, b"X01-APPEND"),
+        &core_wire::intern_atom(order, false, b"CORE-APPEND"),
     );
     let property = core_wire::parse_intern_atom_reply(order, &property);
     let string = 31;
@@ -916,7 +916,7 @@ pub fn change_property__append_is_a_profile_addition() -> Result<(), String> {
     let root = client.root;
     let property = client.roundtrip(
         &mut server,
-        &core_wire::intern_atom(order, false, b"X01-PROP"),
+        &core_wire::intern_atom(order, false, b"CORE-PROP"),
     );
     let property = core_wire::parse_intern_atom_reply(order, &property);
     // `core_modern` admits Append, so only Prepend answers here.

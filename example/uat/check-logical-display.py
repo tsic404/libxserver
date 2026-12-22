@@ -200,12 +200,12 @@ def main():
     print("PASS host_xwm: role=XWM owns the host connection used to place "
           "fullscreen windows")
 
-    dual_a = [(40, 7, 2, 0, 0, 600, 600), (41, 3, 2, 600, 0, 424, 600)]
-    dual_b = [(40, 3, 2, 0, 0, 600, 600), (41, 7, 2, 600, 0, 424, 600)]
-    dual_a_gen4 = [(40, 7, 4, 0, 0, 600, 600), (41, 3, 4, 600, 0, 424, 600)]
-    dual_b_gen4 = [(40, 3, 4, 0, 0, 600, 600), (41, 7, 4, 600, 0, 424, 600)]
-    only_b_gen6 = [(41, 3, 6, 0, 0, 424, 600)]
-    only_a_gen8 = [(40, 7, 8, 0, 0, 600, 600)]
+    initial_primary_a_outputs = [(40, 7, 2, 0, 0, 600, 600), (41, 3, 2, 600, 0, 424, 600)]
+    switched_primary_b_outputs = [(40, 3, 2, 0, 0, 600, 600), (41, 7, 2, 600, 0, 424, 600)]
+    restored_primary_a_outputs = [(40, 7, 4, 0, 0, 600, 600), (41, 3, 4, 600, 0, 424, 600)]
+    primary_b_while_fullscreen_outputs = [(40, 3, 4, 0, 0, 600, 600), (41, 7, 4, 600, 0, 424, 600)]
+    output_b_only = [(41, 3, 6, 0, 0, 424, 600)]
+    restored_output_a_only = [(40, 7, 8, 0, 0, 600, 600)]
 
     def require_submit(reason, expected, generation, root, outputs, label):
         submit_index, submit = single_event(
@@ -233,7 +233,7 @@ def main():
                 f"{label} result predates its submit")
         return submit_index
 
-    require_submit("initial", 1, 2, [1024, 600, 0, 0], dual_a,
+    require_submit("initial", 1, 2, [1024, 600, 0, 0], initial_primary_a_outputs,
                    "initial topology")
 
     topologies = events(trace, "topology_changed")
@@ -251,13 +251,13 @@ def main():
         require_time(record, f"topology generation {generation}")
 
     expected_topology = {
-        2: ([1024, 600, 0, 0], dual_a, True, 40, [0, 0, 600, 600]),
-        3: ([1024, 600, 0, 0], dual_b, True, 41, [600, 0, 424, 600]),
-        4: ([1024, 600, 0, 0], dual_a_gen4, True, 40, [0, 0, 600, 600]),
-        5: ([1024, 600, 0, 0], dual_b_gen4, True, 41, [600, 0, 424, 600]),
-        6: ([424, 600, 0, 0], only_b_gen6, True, 41, [0, 0, 424, 600]),
+        2: ([1024, 600, 0, 0], initial_primary_a_outputs, True, 40, [0, 0, 600, 600]),
+        3: ([1024, 600, 0, 0], switched_primary_b_outputs, True, 41, [600, 0, 424, 600]),
+        4: ([1024, 600, 0, 0], restored_primary_a_outputs, True, 40, [0, 0, 600, 600]),
+        5: ([1024, 600, 0, 0], primary_b_while_fullscreen_outputs, True, 41, [600, 0, 424, 600]),
+        6: ([424, 600, 0, 0], output_b_only, True, 41, [0, 0, 424, 600]),
         7: ([424, 600, 0, 0], [], False, 0, [0, 0, 0, 0]),
-        8: ([600, 600, 0, 0], only_a_gen8, True, 40, [0, 0, 600, 600]),
+        8: ([600, 600, 0, 0], restored_output_a_only, True, 40, [0, 0, 600, 600]),
     }
     for generation, (root, outputs, active, target_id, target) in \
             expected_topology.items():
@@ -282,16 +282,16 @@ def main():
           "no active output and A restored")
 
     submit_initial = require_submit("initial", 1, 2, [1024, 600, 0, 0],
-                                    dual_a, "initial topology")
+                                    initial_primary_a_outputs, "initial topology")
     require(submit_initial < topology_index[2],
             "initial submit was traced after TOPOLOGY_CHANGED generation 2")
-    require_submit("primary-a", 3, 4, [1024, 600, 0, 0], dual_a_gen4,
+    require_submit("primary-a", 3, 4, [1024, 600, 0, 0], restored_primary_a_outputs,
                    "host primary-a")
-    require_submit("remove-a", 5, 6, [424, 600, 0, 0], only_b_gen6,
+    require_submit("remove-a", 5, 6, [424, 600, 0, 0], output_b_only,
                    "host remove-a")
     require_submit("remove-b", 6, 7, [424, 600, 0, 0], [],
                    "host remove-b")
-    require_submit("restore-a", 7, 8, [600, 600, 0, 0], only_a_gen8,
+    require_submit("restore-a", 7, 8, [600, 600, 0, 0], restored_output_a_only,
                    "host restore-a")
     for command in ("status", "reject-next", "primary-a", "remove-a",
                     "remove-b", "restore-a"):
@@ -313,9 +313,9 @@ def main():
     require(len(decisions) == 3,
             f"host recorded {len(decisions)} display config decisions, want 3")
     request_specs = (
-        (2, dual_b, "rejected primary switch"),
-        (2, dual_b, "accepted primary switch"),
-        (4, dual_b_gen4, "primary-only switch while fullscreen"),
+        (2, switched_primary_b_outputs, "rejected primary switch"),
+        (2, switched_primary_b_outputs, "accepted primary switch"),
+        (4, primary_b_while_fullscreen_outputs, "primary-only switch while fullscreen"),
     )
     for index, (_, request) in enumerate(requests):
         expected, candidate, label = request_specs[index]
@@ -709,13 +709,13 @@ def main():
           "through a primary-only switch to B, migrated to B after A was "
           "removed, and re-placed on A when restored")
 
-    generator7 = require_time(topology[7], "topology generation 7")
-    generator8 = require_time(topology[8], "topology generation 8")
-    require(generator7 <= require_time(query[9], "query seq 9") < generator8,
+    no_output_topology_time = require_time(topology[7], "topology generation 7")
+    restored_topology_time = require_time(topology[8], "topology generation 8")
+    require(no_output_topology_time <= require_time(query[9], "query seq 9") < restored_topology_time,
             "query seq 9 did not run between removing B and restoring A")
     for _, record in events(client, "input"):
-        require(not (generator7 <= require_time(record, "client input")
-                     < generator8),
+        require(not (no_output_topology_time <= require_time(record, "client input")
+                     < restored_topology_time),
                 "client received input while no output was active")
 
     between_remove = trace[topology_index[7] + 1:topology_index[8]]

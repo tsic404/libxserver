@@ -296,14 +296,14 @@ static xsv_status submit_host_input_raw(xsv_instance *instance, uint32_t kind,
     input.root_y = y;
     input.detail = detail;
     input.delta = delta;
-    return xsv_submit_x05_input_v2(instance, &input, press_id);
+    return xsv_submit_host_input_v2(instance, &input, press_id);
 }
 
 static void submit_host_input(xsv_instance *instance, uint32_t kind, uint32_t device,
                        uint64_t time_ms, uint32_t detail, int32_t x, int32_t y)
 {
     CHECK(submit_host_input_raw(instance, kind, device, time_ms, detail, x, y, 0, NULL) == XSV_OK,
-          "X05 record kind %u failed", kind);
+          "host input record kind %u failed", kind);
 }
 
 static uint64_t submit_tracked_host_input(xsv_instance *instance, uint32_t kind,
@@ -313,8 +313,8 @@ static uint64_t submit_tracked_host_input(xsv_instance *instance, uint32_t kind,
     uint64_t press_id = 0;
     xsv_status status = submit_host_input_raw(instance, kind, device, time_ms, detail, x, y, 0,
                                        &press_id);
-    CHECK(status == XSV_OK, "tracked X05 kind %u failed: %d", kind, (int)status);
-    CHECK(press_id != 0, "tracked X05 kind %u returned zero credential", kind);
+    CHECK(status == XSV_OK, "tracked host input kind %u failed: %d", kind, (int)status);
+    CHECK(press_id != 0, "tracked host input kind %u returned zero credential", kind);
     return press_id;
 }
 
@@ -339,7 +339,7 @@ static void install_two_group_keymap(xsv_instance *instance)
     shift->groups[0].symbols[0] = 0xFFE1;
     shift->groups[1].type = 0;
     shift->groups[1].symbols[0] = 0xFFE1;
-    CHECK(xsv_set_x05_keymap_v2(instance, &keymap) == XSV_OK,
+    CHECK(xsv_set_host_keymap_v2(instance, &keymap) == XSV_OK,
           "two-group keymap was refused");
 }
 
@@ -551,8 +551,8 @@ static void scenario_admission_and_plain(void)
     fill_config(&config, 1u | 2u | 0x40u);
     xsv_instance *instance = NULL;
     CHECK(xsv_create_input_pairing_v2(&config, &instance) == XSV_V2_OK,
-          "x05 pairing selection was refused");
-    CHECK(instance != NULL, "x05 pairing create returned no instance");
+          "host input pairing selection was refused");
+    CHECK(instance != NULL, "host input pairing create returned no instance");
     stop_instance(instance);
 
     fill_config(&config, 2u);
@@ -610,8 +610,8 @@ static void scenario_host_input_abi_and_errors(void)
     xsv_instance *instance = NULL;
     fill_config(&config, 1u | 2u | 0x40u);
     CHECK(xsv_create_input_pairing_v2(&config, &instance) == XSV_V2_OK,
-          "X05 pairing create failed");
-    CHECK(instance != NULL, "X05 pairing create returned no instance");
+          "host input pairing create failed");
+    CHECK(instance != NULL, "host input pairing create returned no instance");
 
     xsv_host_input_keymap_v2 keymap;
     memset(&keymap, 0, sizeof(keymap));
@@ -620,10 +620,10 @@ static void scenario_host_input_abi_and_errors(void)
     keymap.num_groups = 1;
     keymap.revision = 1;
     keymap.group_names[0][0] = 'A';
-    CHECK(xsv_set_x05_keymap_v2(instance, &keymap) == XSV_OK,
-          "valid X05 keymap was refused");
-    CHECK(xsv_set_x05_keymap_v2(instance, &keymap) == XSV_INVALID,
-          "repeated X05 keymap revision was accepted");
+    CHECK(xsv_set_host_keymap_v2(instance, &keymap) == XSV_OK,
+          "valid host keymap was refused");
+    CHECK(xsv_set_host_keymap_v2(instance, &keymap) == XSV_INVALID,
+          "repeated host keymap revision was accepted");
 
     activate(instance);
     xsv_host_input_v2 input;
@@ -634,8 +634,8 @@ static void scenario_host_input_abi_and_errors(void)
     input.device_id = 4;
     input.time_ms = 10;
     input.detail = 2;
-    CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_OK,
-          "X05 keyboard grant was refused");
+    CHECK(xsv_submit_host_input_v2(instance, &input, NULL) == XSV_OK,
+          "host keyboard grant was refused");
 
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
@@ -645,9 +645,9 @@ static void scenario_host_input_abi_and_errors(void)
     input.time_ms = 20;
     input.detail = 50;
     uint64_t press_id = 0;
-    CHECK(xsv_submit_x05_input_v2(instance, &input, &press_id) == XSV_OK,
-          "X05 tracked key press was refused");
-    CHECK(press_id != 0, "X05 tracked key press returned no credential");
+    CHECK(xsv_submit_host_input_v2(instance, &input, &press_id) == XSV_OK,
+          "host tracked key press was refused");
+    CHECK(press_id != 0, "host tracked key press returned no credential");
     pump_dispatch(instance);
     xsv_press_finish_v2 finish;
     memset(&finish, 0, sizeof(finish));
@@ -661,30 +661,30 @@ static void scenario_host_input_abi_and_errors(void)
     result.size = sizeof(result);
     result.abi_version = 2;
     CHECK(xsv_finish_tracked_press_v2(instance, &finish, &result) == XSV_OK,
-          "X05 tracked key finish failed");
+          "host tracked key finish failed");
     CHECK(result.outcome == XSV_PRESS_OUTCOME_CANCELLED && result.release_count == 0,
-          "X05 tracked key cancel returned %u/%u", result.outcome,
+          "host tracked key cancel returned %u/%u", result.outcome,
           result.release_count);
 
     uint64_t output = 77;
     input.size = 47;
-    CHECK(xsv_submit_x05_input_v2(instance, &input, &output) == XSV_INVALID,
-          "short X05 record was accepted");
-    CHECK(output == 77, "short X05 record changed press_id");
+    CHECK(xsv_submit_host_input_v2(instance, &input, &output) == XSV_INVALID,
+          "short host input record was accepted");
+    CHECK(output == 77, "short host input record changed press_id");
     input.size = sizeof(input);
     input.reserved = 1;
-    CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_INVALID,
-          "reserved X05 field was accepted");
+    CHECK(xsv_submit_host_input_v2(instance, &input, NULL) == XSV_INVALID,
+          "reserved host input field was accepted");
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
     input.kind = XSV_HOST_INPUT_KIND_REVOKE_DEVICE;
     input.device_id = 4;
     input.time_ms = 40;
-    CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_OK,
-          "X05 keyboard revoke was refused");
-    CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_NOT_FOUND,
-          "repeated X05 revoke was not NOT_FOUND");
+    CHECK(xsv_submit_host_input_v2(instance, &input, NULL) == XSV_OK,
+          "host keyboard revoke was refused");
+    CHECK(xsv_submit_host_input_v2(instance, &input, NULL) == XSV_NOT_FOUND,
+          "repeated host revoke was not NOT_FOUND");
     stop_instance(instance);
 
     xsv_config_v2 plain;
@@ -692,16 +692,16 @@ static void scenario_host_input_abi_and_errors(void)
     instance = NULL;
     CHECK(xsv_create_v2(&plain, &instance) == XSV_V2_OK,
           "plain v2 create failed");
-    CHECK(xsv_set_x05_keymap_v2(instance, &keymap) == XSV_INVALID,
-          "plain v2 accepted an X05 keymap");
+    CHECK(xsv_set_host_keymap_v2(instance, &keymap) == XSV_INVALID,
+          "plain v2 accepted a host keymap");
     memset(&input, 0, sizeof(input));
     input.size = sizeof(input);
     input.abi_version = 2;
     input.kind = XSV_HOST_INPUT_KIND_MOTION;
     input.device_id = 2;
     input.time_ms = 1;
-    CHECK(xsv_submit_x05_input_v2(instance, &input, NULL) == XSV_INVALID,
-          "plain v2 accepted an X05 record");
+    CHECK(xsv_submit_host_input_v2(instance, &input, NULL) == XSV_INVALID,
+          "plain v2 accepted a host input record");
     CHECK(xsv_stop(instance) == XSV_OK, "plain stop failed");
     CHECK(xsv_destroy(instance) == XSV_OK, "plain destroy failed");
 }

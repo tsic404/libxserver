@@ -401,16 +401,17 @@ static uint32_t expect_host_view(xcb_connection_t *connection,
 {
     const uint8_t *bytes = (const uint8_t *)event;
     CHECK((event->response_type & 0x7f) == 35,
-          "X05 event response type %u", (unsigned)(event->response_type & 0x7f));
-    CHECK(get16(connection, bytes, 8) == evtype, "X05 event type %u != %u",
+          "host input event response type %u",
+          (unsigned)(event->response_type & 0x7f));
+    CHECK(get16(connection, bytes, 8) == evtype, "host input event type %u != %u",
           get16(connection, bytes, 8), evtype);
     CHECK(get16(connection, bytes, 10) == device &&
               get16(connection, bytes, 56) == source,
-          "X05 device %u source %u", get16(connection, bytes, 10),
+          "host input device %u source %u", get16(connection, bytes, 10),
           get16(connection, bytes, 56));
     CHECK(get32(connection, bytes, 12) == time &&
               get32(connection, bytes, 16) == detail,
-          "X05 detail/time mismatch");
+          "host input detail/time mismatch");
     uint32_t buttons = get32(connection, bytes, 84);
     free(event);
     return buttons;
@@ -553,18 +554,19 @@ static void expect_host_key(xcb_connection_t *connection,
 {
     const uint8_t *bytes = (const uint8_t *)event;
     CHECK((event->response_type & 0x7f) == 35,
-          "X05 key response type %u", (unsigned)(event->response_type & 0x7f));
-    CHECK(get16(connection, bytes, 8) == evtype, "X05 key type %u != %u",
+          "host input key response type %u",
+          (unsigned)(event->response_type & 0x7f));
+    CHECK(get16(connection, bytes, 8) == evtype, "host input key type %u != %u",
           get16(connection, bytes, 8), evtype);
     CHECK(get16(connection, bytes, 10) == device &&
               get16(connection, bytes, 56) == 5,
-          "X05 key device %u source %u", get16(connection, bytes, 10),
+          "host input key device %u source %u", get16(connection, bytes, 10),
           get16(connection, bytes, 56));
     CHECK(get32(connection, bytes, 12) == time &&
               get32(connection, bytes, 16) == 50,
-          "X05 key detail/time mismatch");
+          "host input key detail/time mismatch");
     CHECK(get32(connection, bytes, 76) == mods,
-          "X05 key effective mods %u != %u",
+          "host input key effective mods %u != %u",
           get32(connection, bytes, 76), mods);
     free(event);
 }
@@ -591,17 +593,18 @@ static void expect_host_flags(xcb_connection_t *connection,
 {
     const uint8_t *bytes = (const uint8_t *)event;
     CHECK((event->response_type & 0x7f) == 35,
-          "X05 event response type %u", (unsigned)(event->response_type & 0x7f));
-    CHECK(get16(connection, bytes, 8) == evtype, "X05 event type %u != %u",
+          "host input event response type %u",
+          (unsigned)(event->response_type & 0x7f));
+    CHECK(get16(connection, bytes, 8) == evtype, "host input event type %u != %u",
           get16(connection, bytes, 8), evtype);
     CHECK(get16(connection, bytes, 10) == device &&
               get16(connection, bytes, 56) == source,
-          "X05 device %u source %u", get16(connection, bytes, 10),
+          "host input device %u source %u", get16(connection, bytes, 10),
           get16(connection, bytes, 56));
     CHECK(get32(connection, bytes, 12) == time &&
               get32(connection, bytes, 16) == detail,
-          "X05 detail/time mismatch");
-    CHECK(get32(connection, bytes, 60) == flags, "X05 flags %u != %u",
+          "host input detail/time mismatch");
+    CHECK(get32(connection, bytes, 60) == flags, "host input flags %u != %u",
           get32(connection, bytes, 60), flags);
     free(event);
 }
@@ -614,19 +617,20 @@ static void expect_host_key_detail(xcb_connection_t *connection,
 {
     const uint8_t *bytes = (const uint8_t *)event;
     CHECK((event->response_type & 0x7f) == 35,
-          "X05 key response type %u", (unsigned)(event->response_type & 0x7f));
-    CHECK(get16(connection, bytes, 8) == evtype, "X05 key type %u != %u",
+          "host input key response type %u",
+          (unsigned)(event->response_type & 0x7f));
+    CHECK(get16(connection, bytes, 8) == evtype, "host input key type %u != %u",
           get16(connection, bytes, 8), evtype);
     CHECK(get16(connection, bytes, 10) == device &&
               get16(connection, bytes, 56) == source,
-          "X05 key device %u source %u", get16(connection, bytes, 10),
+          "host input key device %u source %u", get16(connection, bytes, 10),
           get16(connection, bytes, 56));
     CHECK(get32(connection, bytes, 12) == time &&
               get32(connection, bytes, 16) == detail,
-          "X05 key detail/time mismatch");
+          "host input key detail/time mismatch");
     CHECK(get32(connection, bytes, 24) == target,
-          "X05 key target %u != %u", get32(connection, bytes, 24), target);
-    CHECK(bytes[83] == group, "X05 key group %u != %u", (unsigned)bytes[83],
+          "host input key target %u != %u", get32(connection, bytes, 24), target);
+    CHECK(bytes[83] == group, "host input key group %u != %u", (unsigned)bytes[83],
           (unsigned)group);
     free(event);
 }
@@ -1069,32 +1073,32 @@ int main(int argc, char **argv)
         /* Tracked old-entry press and paired release follow the same rule. */
         event = next_event(connection);
         CHECK(expect_host_view(connection, event, 4, 30, 2, 2, 1) == 0,
-              "tracked X05 press carried the pressed button bit");
+              "tracked host input press carried the pressed button bit");
         event = next_event(connection);
         expect_button(event, XCB_BUTTON_PRESS, window, 30);
         CHECK(((xcb_button_press_event_t *)event)->state == 0,
-              "tracked X05 core press carried the pressed button bit");
+              "tracked host input core press carried the pressed button bit");
         free(event);
         expect_no_event(connection);
         CHECK((query_core_mask(connection, window) & (1u << 8)) != 0,
-              "tracked X05 press did not commit the core button");
+              "tracked host input press did not commit the core button");
         CHECK(query_host_buttons(connection, window, 2) == (1u << 1),
-              "tracked X05 press did not commit the XI2 button");
+              "tracked host input press did not commit the XI2 button");
         signal_byte('T');
 
         event = next_event(connection);
         CHECK(expect_host_view(connection, event, 5, 40, 2, 2, 1) == (1u << 1),
-              "tracked X05 release lost the released button bit");
+              "tracked host input release lost the released button bit");
         event = next_event(connection);
         expect_button(event, XCB_BUTTON_RELEASE, window, 40);
         CHECK(((xcb_button_release_event_t *)event)->state == (1u << 8),
-              "tracked X05 core release lost the released button bit");
+              "tracked host input core release lost the released button bit");
         free(event);
         expect_no_event(connection);
         CHECK((query_core_mask(connection, window) & (1u << 8)) == 0,
-              "tracked X05 release kept the core button committed");
+              "tracked host input release kept the core button committed");
         CHECK(query_host_buttons(connection, window, 2) == 0,
-              "tracked X05 release kept the XI2 button committed");
+              "tracked host input release kept the XI2 button committed");
         signal_byte('D');
     } else if (strcmp(mode, "host_input_cooked") == 0) {
         negotiate_xi2_2_3(connection);

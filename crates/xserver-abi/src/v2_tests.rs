@@ -3205,7 +3205,7 @@ fn host_input_keymap_atom_limit_preserves_map_revision_atoms_and_notifications()
 
     let first = named_host_input_keymap(1, &[b"Test"]);
     // SAFETY: live pairing instance and stack record; the seat is inactive.
-    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &first) }, 0);
+    assert_eq!(unsafe { xsv_set_host_keymap_v2(instance, &first) }, 0);
     let notifications = read_until_barrier_reply(instance, &mut stream, order);
     assert_eq!(
         notifications.len(),
@@ -3241,7 +3241,7 @@ fn host_input_keymap_atom_limit_preserves_map_revision_atoms_and_notifications()
     let two_new = named_host_input_keymap(2, &[b"Third", b"Fourth"]);
     // SAFETY: live pairing instance and stack record.
     assert_eq!(
-        unsafe { xsv_set_x05_keymap_v2(instance, &two_new) },
+        unsafe { xsv_set_host_keymap_v2(instance, &two_new) },
         2,
         "two new group names should report XSV_LIMIT"
     );
@@ -3290,7 +3290,7 @@ fn host_input_keymap_atom_limit_preserves_map_revision_atoms_and_notifications()
     let retry = named_host_input_keymap(2, &[b"Third"]);
     // SAFETY: live pairing instance and stack record.
     assert_eq!(
-        unsafe { xsv_set_x05_keymap_v2(instance, &retry) },
+        unsafe { xsv_set_host_keymap_v2(instance, &retry) },
         0,
         "single new group name did not fit the remaining atom"
     );
@@ -3337,20 +3337,20 @@ fn host_input_records_match_layout_and_validate_without_creating_state() {
     let mut id = 77u64;
     // SAFETY: null combinations are rejected before dereferencing.
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(std::ptr::null_mut(), &motion, &mut id) },
+        unsafe { xsv_submit_host_input_v2(std::ptr::null_mut(), &motion, &mut id) },
         3
     );
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, std::ptr::null(), &mut id) },
+        unsafe { xsv_submit_host_input_v2(instance, std::ptr::null(), &mut id) },
         3
     );
     // SAFETY: valid instance and stack record; the seat is inactive.
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, &motion, std::ptr::null_mut()) },
+        unsafe { xsv_submit_host_input_v2(instance, &motion, std::ptr::null_mut()) },
         4
     );
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, &revoke, std::ptr::null_mut()) },
+        unsafe { xsv_submit_host_input_v2(instance, &revoke, std::ptr::null_mut()) },
         6
     );
     assert_eq!(id, 77);
@@ -3382,35 +3382,44 @@ fn host_input_records_match_layout_and_validate_without_creating_state() {
     for (index, bad) in bad_records.iter().enumerate() {
         // SAFETY: live instance and stack records.
         assert_eq!(
-            unsafe { xsv_submit_x05_input_v2(instance, bad, std::ptr::null_mut()) },
+            unsafe { xsv_submit_host_input_v2(instance, bad, std::ptr::null_mut()) },
             3,
-            "bad X05 record {index} was not XSV_INVALID"
+            "bad host input record {index} was not XSV_INVALID"
         );
     }
     let master_press = host_input_record(2, 2, 1, 0);
     // SAFETY: a non-null credential on a fixed master is a parameter error.
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, &master_press, &mut id) },
+        unsafe { xsv_submit_host_input_v2(instance, &master_press, &mut id) },
         3
     );
     assert_eq!(id, 77);
 
     let mut keymap = empty_host_input_keymap(1);
+    // SAFETY: null required pointers must fail before any dereference.
+    assert_eq!(
+        unsafe { xsv_set_host_keymap_v2(std::ptr::null_mut(), &keymap) },
+        3
+    );
+    assert_eq!(
+        unsafe { xsv_set_host_keymap_v2(instance, std::ptr::null()) },
+        3
+    );
     // SAFETY: a non-active seat may preset the map.
-    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &keymap) }, 0);
-    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &keymap) }, 3);
+    assert_eq!(unsafe { xsv_set_host_keymap_v2(instance, &keymap) }, 0);
+    assert_eq!(unsafe { xsv_set_host_keymap_v2(instance, &keymap) }, 3);
     let mut bad = keymap;
     bad.revision = 2;
     bad.reserved = 1;
-    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &bad) }, 3);
+    assert_eq!(unsafe { xsv_set_host_keymap_v2(instance, &bad) }, 3);
     bad.reserved = 0;
     bad.keys[0].reserved[0] = 1;
-    assert_eq!(unsafe { xsv_set_x05_keymap_v2(instance, &bad) }, 3);
+    assert_eq!(unsafe { xsv_set_host_keymap_v2(instance, &bad) }, 3);
 
-    // A valid record reaches state validation only on an X05 instance.
+    // A valid record reaches state validation only on a host-input instance.
     let keymap = empty_host_input_keymap(3);
     // SAFETY: live instances and stack record.
-    assert_eq!(unsafe { xsv_set_x05_keymap_v2(plain, &keymap) }, 3);
+    assert_eq!(unsafe { xsv_set_host_keymap_v2(plain, &keymap) }, 3);
     // SAFETY: activate the seat, then exercise the record path.
     let activate = pairing_input(6, 10, 10, 0, 0, 20);
     assert_eq!(unsafe { xsv_inject_input(instance, &activate) }, 0);
@@ -3418,17 +3427,17 @@ fn host_input_records_match_layout_and_validate_without_creating_state() {
     let mut grant = host_input_record(10, 4, 1, 0);
     grant.time_ms = 21;
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, &grant, std::ptr::null_mut()) },
+        unsafe { xsv_submit_host_input_v2(instance, &grant, std::ptr::null_mut()) },
         0
     );
     let mut move_pointer = host_input_record(1, 4, 0, 0);
     move_pointer.time_ms = 22;
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, &move_pointer, std::ptr::null_mut()) },
+        unsafe { xsv_submit_host_input_v2(instance, &move_pointer, std::ptr::null_mut()) },
         0
     );
     assert_eq!(
-        unsafe { xsv_submit_x05_input_v2(instance, &revoke, std::ptr::null_mut()) },
+        unsafe { xsv_submit_host_input_v2(instance, &revoke, std::ptr::null_mut()) },
         0
     );
     teardown(instance);

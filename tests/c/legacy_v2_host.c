@@ -186,10 +186,10 @@ static void check_extensions(const char *library_path, int expect_present)
     }
     const char *new_symbols[] = {
         "xsv_create_input_pairing_v2",
-        "xsv_submit_x05_input_v2",
+        "xsv_submit_host_input_v2",
         "xsv_inject_tracked_press_v2",
         "xsv_finish_tracked_press_v2",
-        "xsv_set_x05_keymap_v2",
+        "xsv_set_host_keymap_v2",
     };
     for (size_t i = 0; i < sizeof(new_symbols) / sizeof(new_symbols[0]); i++) {
         dlerror();
@@ -202,6 +202,17 @@ static void check_extensions(const char *library_path, int expect_present)
             CHECK(symbol == NULL && error != NULL,
                   "library unexpectedly exposes %s", new_symbols[i]);
         }
+    }
+    const char *retired_symbols[] = {
+        "xsv_submit_x05_input_v2",
+        "xsv_set_x05_keymap_v2",
+    };
+    for (size_t i = 0; i < sizeof(retired_symbols) / sizeof(retired_symbols[0]); i++) {
+        dlerror();
+        void *symbol = dlsym(handle, retired_symbols[i]);
+        const char *error = dlerror();
+        CHECK(symbol == NULL && error != NULL,
+              "library still exposes retired symbol %s", retired_symbols[i]);
     }
     dlclose(handle);
 }

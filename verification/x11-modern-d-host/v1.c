@@ -132,7 +132,7 @@ static void check_frame(xconn *client, uint32_t window)
         x_fail("xsv_frame_done(DROPPED) failed while the surface is mapped");
     }
     g_frame_count--;
-    printf("PASS x04-v1-frame: format=%u %ux%u pixel=%02x%02x%02x token=returned\n",
+    printf("PASS v1-bgrx-frame: format=%u %ux%u pixel=%02x%02x%02x token=returned\n",
            last->format, last->width, last->height, red, green, blue);
 }
 
@@ -234,14 +234,14 @@ int main(int argc, char **argv)
     if (xsv_abi_version() != 1) {
         x_fail("xsv_abi_version() != 1");
     }
-    printf("PASS x01-v1-abi-version: 1\n");
+    printf("PASS v1-abi-version: 1\n");
 
     xconn client;
     open_v1(&client);
-    printf("PASS x01-v1-setup: root=0x%x %ux%u\n", client.root, client.width,
+    printf("PASS v1-setup: root=0x%x %ux%u\n", client.root, client.width,
            client.height);
     uint32_t focus = x_get_input_focus(&client);
-    printf("PASS x01-v1-core-roundtrip: GetInputFocus focus=0x%x\n", focus);
+    printf("PASS v1-core-roundtrip: GetInputFocus focus=0x%x\n", focus);
 
     if (rollback) {
         run_rollback_checks(&client);
@@ -253,7 +253,7 @@ int main(int argc, char **argv)
         capture_events();
         release_frames(XSV_PRESENTED);
         check_frame(&client, window);
-        printf("PASS x04-v1: depth-24 BGRX FRAME read and token returned\n");
+        printf("PASS v1-depth24-frame: depth-24 BGRX FRAME read and token returned\n");
         run_candidate_checks(&client);
     }
 

@@ -30,10 +30,10 @@ start_native 20000
 start_gtk_probe 20000
 
 sleep 0.4
-frame1=$(capture 1)
-"$EXDIR/ppm-check" "$frame1" 10 10 1a80cc 24 ||
+initial_gtk_frame=$(capture 1)
+"$EXDIR/ppm-check" "$initial_gtk_frame" 10 10 1a80cc 24 ||
     fail "the GTK probe background is not in the presented frame"
-"$EXDIR/ppm-check" "$frame1" 80 60 e6331a 24 ||
+"$EXDIR/ppm-check" "$initial_gtk_frame" 80 60 e6331a 24 ||
     fail "the GTK probe rectangle is not in the presented frame"
 
 say "TC-161: activate the seat and give the probe X focus"
@@ -88,10 +88,10 @@ wait_for_line "$WORK/native.jsonl" '"event":"focus","in":true'
 stop_driver
 stop_probe
 sleep 0.3
-frame2=$(capture 2)
-"$EXDIR/ppm-check" "$frame2" 10 10 000000 8 ||
+retired_gtk_frame=$(capture 2)
+"$EXDIR/ppm-check" "$retired_gtk_frame" 10 10 000000 8 ||
     fail "the retired GTK surface is still presented"
-"$EXDIR/ppm-check" "$frame2" 700 150 1f7a1f 24 ||
+"$EXDIR/ppm-check" "$retired_gtk_frame" 700 150 1f7a1f 24 ||
     fail "the native surface was lost after the GTK close"
 grep -q '"event":"frame_done".*"status":"STALE"' "$WORK/trace.jsonl" ||
     fail "a delivered frame was not returned STALE after retirement (C-18)"
@@ -112,8 +112,8 @@ fi
     fail "the core-only profile advertises extensions"
 start_gtk_probe 15000
 sleep 0.4
-frame3=$(capture 1)
-"$EXDIR/ppm-check" "$frame3" 10 10 1a80cc 24 ||
+core_only_frame=$(capture 1)
+"$EXDIR/ppm-check" "$core_only_frame" 10 10 1a80cc 24 ||
     fail "GTK3 did not draw on the core-only profile"
 wire_check errors --reference "$REFERENCE" "$REFERENCE_CORE"
 stop_probe

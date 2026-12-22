@@ -971,10 +971,10 @@ pub fn rejected_gc_forms__cannot_create_or_change_a_gc() -> Result<(), String> {
         let mut client = Client::connect(&mut server, order);
         let window = client.xid(0x460);
         create_window(&mut client, &mut server, window, 20, 20)?;
-        let pixmap24 = client.xid(0x461);
-        create_pixmap(&mut client, &mut server, 24, pixmap24, 4, 4)?;
-        let pixmap1 = client.xid(0x462);
-        create_pixmap(&mut client, &mut server, 1, pixmap1, 4, 4)?;
+        let depth24_pixmap = client.xid(0x461);
+        create_pixmap(&mut client, &mut server, 24, depth24_pixmap, 4, 4)?;
+        let depth1_pixmap = client.xid(0x462);
+        create_pixmap(&mut client, &mut server, 1, depth1_pixmap, 4, 4)?;
         let big = client.xid(0x463);
         create_pixmap(&mut client, &mut server, 24, big, 4, 4)?;
 
@@ -995,7 +995,7 @@ pub fn rejected_gc_forms__cannot_create_or_change_a_gc() -> Result<(), String> {
             (
                 "wrong-depth tile",
                 GC_TILE | GC_FILL_STYLE,
-                vec![1, pixmap1],
+                vec![1, depth1_pixmap],
                 ERROR_BAD_MATCH,
             ),
             (
@@ -1007,7 +1007,7 @@ pub fn rejected_gc_forms__cannot_create_or_change_a_gc() -> Result<(), String> {
             (
                 "tile without Tiled",
                 GC_TILE,
-                vec![pixmap24],
+                vec![depth24_pixmap],
                 ERROR_IMPLEMENTATION,
             ),
             (
@@ -1040,13 +1040,13 @@ pub fn rejected_gc_forms__cannot_create_or_change_a_gc() -> Result<(), String> {
             (
                 "defined stipple",
                 1 << 11,
-                vec![pixmap24],
+                vec![depth24_pixmap],
                 ERROR_IMPLEMENTATION,
             ),
             (
                 "defined clip mask",
                 1 << 19,
-                vec![pixmap24],
+                vec![depth24_pixmap],
                 ERROR_IMPLEMENTATION,
             ),
         ] {

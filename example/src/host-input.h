@@ -28,8 +28,8 @@ struct host_input_api {
 static inline bool host_input_resolve(struct host_input_api *api) {
     memset(api, 0, sizeof(*api));
     dlerror();
-    void *submit = dlsym(RTLD_DEFAULT, "xsv_submit_x05_input_v2");
-    void *set_keymap = dlsym(RTLD_DEFAULT, "xsv_set_x05_keymap_v2");
+    void *submit = dlsym(RTLD_DEFAULT, "xsv_submit_host_input_v2");
+    void *set_keymap = dlsym(RTLD_DEFAULT, "xsv_set_host_keymap_v2");
     if (submit == NULL || set_keymap == NULL) {
         return false;
     }
@@ -213,7 +213,7 @@ static inline void host_input_fill(xsv_host_input_v2 *input, uint32_t kind,
     input->delta = delta;
 }
 
-_Static_assert(sizeof(xsv_host_input_v2) == 48, "X05 input size");
-_Static_assert(sizeof(xsv_host_input_keymap_v2) == 20984, "X05 keymap size");
+_Static_assert(sizeof(xsv_host_input_v2) == 48, "host input size");
+_Static_assert(sizeof(xsv_host_input_keymap_v2) == 20984, "host keymap size");
 
 #endif /* XSV_HOST_INPUT_H */

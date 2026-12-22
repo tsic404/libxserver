@@ -489,13 +489,13 @@ impl Server {
                     };
                     let name = match kind {
                         crate::host_input::HostInputDeviceKind::Pointer { .. } => {
-                            format!("X05 pointer {deviceid}")
+                            format!("host pointer {deviceid}")
                         }
                         crate::host_input::HostInputDeviceKind::Keyboard => {
-                            format!("X05 keyboard {deviceid}")
+                            format!("host keyboard {deviceid}")
                         }
                         crate::host_input::HostInputDeviceKind::Touch => {
-                            format!("X05 touch {deviceid}")
+                            format!("host touch {deviceid}")
                         }
                     };
                     XiDeviceInfo {

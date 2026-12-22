@@ -47,8 +47,8 @@ start_x11_log view1 --no-popup --argb-view 1 --main 240,140,320,240 \
 wait_for_line "$WORK/view1.jsonl" '"event":"argb_mapped".*"view":1'
 wait_for_line "$WORK/trace.jsonl" '"event":"upsert".*"abi":2.*"width":320,"height":240'
 sleep 0.4
-frame1=$(capture 1)
-$FRAME_CHECK window --ppm "$frame1" --geometry 240,140,320,240 --view 1 \
+first_view_frame=$(capture 1)
+$FRAME_CHECK window --ppm "$first_view_frame" --geometry 240,140,320,240 --view 1 \
     --background 0000ff
 
 say "TC-X04: cover the X11 window with a second mapped native window"
@@ -58,8 +58,8 @@ cover_pid=$native_pid
 wait_for_line "$WORK/cover.jsonl" '"event":"invalid_move_request"'
 wait_for_line "$WORK/trace.jsonl" '"event":"native_move_rejected".*"reason":"serial"'
 sleep 0.4
-frame2=$(capture 2)
-$FRAME_CHECK background --ppm "$frame2" --rect 240,140,320,240 --color d08020
+covered_frame=$(capture 2)
+$FRAME_CHECK background --ppm "$covered_frame" --rect 240,140,320,240 --color d08020
 
 say "TC-X04: move the cover aside (client-requested host move)"
 start_driver
@@ -74,8 +74,8 @@ sleep 0.4
 wait_for_line "$WORK/trace.jsonl" '"event":"native_move_end"'
 wait_for_line "$WORK/cover.jsonl" '"event":"stale_move_request"'
 sleep 0.2
-frame3=$(capture 3)
-$FRAME_CHECK window --ppm "$frame3" --geometry 240,140,320,240 --view 1 \
+uncovered_frame=$(capture 3)
+$FRAME_CHECK window --ppm "$uncovered_frame" --geometry 240,140,320,240 --view 1 \
     --background 0000ff
 
 say "TC-X04: resize the X11 window from the host frame edge"
@@ -89,8 +89,8 @@ driver_send "button 1 release"
 sleep 0.5
 wait_for_line "$WORK/view1.jsonl" '"event":"repaint".*"width":360'
 wait_for_line "$WORK/trace.jsonl" '"event":"upsert".*"abi":2.*"width":360,"height":280'
-frame4=$(capture 4)
-$FRAME_CHECK window --ppm "$frame4" --geometry 240,140,360,280 --view 1 \
+resized_frame=$(capture 4)
+$FRAME_CHECK window --ppm "$resized_frame" --geometry 240,140,360,280 --view 1 \
     --background 0000ff
 
 say "TC-X04: cancel an in-flight move; its release stays with the native press"
@@ -124,9 +124,9 @@ echo "$tail_release" | grep -q '"seat_buttons":0' ||
 say "TC-X04: cancel another move; its release stays off X chrome"
 driver_send "motion 700 300"
 sleep 0.3
-start_native_window cover2 60000 --width=600 --height=400 --color=909090 \
+start_native_window cancel_cover 60000 --width=600 --height=400 --color=909090 \
     --move-on-press
-cover2_pid=$native_pid
+cancel_cover_pid=$native_pid
 count=0
 while [ "$(grep -c '"event":"native_map"' "$WORK/trace.jsonl" || true)" -lt 3 ]; do
     [ "$count" -lt 30 ] || fail "the second native cover did not map"
@@ -144,8 +144,8 @@ while [ "$(grep -c '"event":"native_move_begin"' "$WORK/trace.jsonl" || true)" -
 done
 driver_send "motion 750 300"
 sleep 0.2
-kill -TERM "$cover2_pid" 2>/dev/null || true
-wait "$cover2_pid" 2>/dev/null || true
+kill -TERM "$cancel_cover_pid" 2>/dev/null || true
+wait "$cancel_cover_pid" 2>/dev/null || true
 count=0
 while [ "$(grep -c '"event":"native_move_cancel"' "$WORK/trace.jsonl" || true)" -lt 2 ]; do
     [ "$count" -lt 30 ] || fail "the second move was not cancelled"
@@ -194,10 +194,10 @@ kill -TERM "$x11_pid" 2>/dev/null || true
 wait "$x11_pid" 2>/dev/null || true
 wait_for_line "$WORK/trace.jsonl" '"event":"destroy".*"abi":2'
 sleep 0.3
-frame5=$(capture 5)
+closed_window_frame=$(capture 5)
 # The retired footprint includes the host chrome ring: 12 px sides and bottom,
 # 28 px title strip above the client interior.
-$FRAME_CHECK background --ppm "$frame5" --rect 228,112,384,320 --color 0000ff
+$FRAME_CHECK background --ppm "$closed_window_frame" --rect 228,112,384,320 --color 0000ff
 
 say "TC-X04: open the replacement view at the closed window's final geometry"
 frames_before=$(grep -c '"event":"frame_v2"' "$WORK/trace.jsonl" || true)
@@ -208,8 +208,8 @@ wait_for_line "$WORK/view2.jsonl" '"event":"argb_paint"'
 sleep 0.5
 [ "$(grep -c '"event":"frame_v2"' "$WORK/trace.jsonl" || true)" -gt "${frames_before:-0}" ] ||
     fail "the replacement window delivered no public FRAME"
-frame6=$(capture 6)
-$FRAME_CHECK window --ppm "$frame6" --geometry 240,140,360,280 --view 2 \
+replacement_view_frame=$(capture 6)
+$FRAME_CHECK window --ppm "$replacement_view_frame" --geometry 240,140,360,280 --view 2 \
     --background 0000ff
 
 say "TC-X04: public v2 Surface/FRAME trace tied to the client windows"

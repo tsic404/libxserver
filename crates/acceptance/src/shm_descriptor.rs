@@ -213,7 +213,7 @@ fn send_and_pump(server: &mut Server, client: &mut UnixStream, bytes: &[u8], fd:
 /// One memfd of `len` bytes filled with `bytes`.
 fn memfd(bytes: &[u8]) -> File {
     // SAFETY: a static name and no borrowed memory.
-    let fd = unsafe { memfd_create(c"x04-shm".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+    let fd = unsafe { memfd_create(c"xserver-shm".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
     assert!(fd >= 0, "memfd_create");
     // SAFETY: `fd` is a fresh descriptor owned by the returned File.
     let mut file = unsafe { File::from_raw_fd(fd) };
@@ -456,7 +456,7 @@ pub fn attach_fd__unsealable_backing_is_rejected() -> Result<(), String> {
     let (mut client, major, base) = session(&mut server, Order::Le);
     // SAFETY: a static name and no borrowed memory; no MFD_ALLOW_SEALING, so
     // `F_ADD_SEALS` can never succeed on this file.
-    let fd = unsafe { memfd_create(c"x04-unsealable".as_ptr(), MFD_CLOEXEC) };
+    let fd = unsafe { memfd_create(c"xserver-unsealable".as_ptr(), MFD_CLOEXEC) };
     ensure!(fd >= 0, "memfd_create without sealing");
     // SAFETY: `fd` is a fresh descriptor owned by the returned File.
     let mut file = unsafe { File::from_raw_fd(fd) };

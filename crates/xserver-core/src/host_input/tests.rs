@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
 fn test_server() -> Server {
-    let mut config = ServerConfig::new(b"x05 unit".to_vec());
+    let mut config = ServerConfig::new(b"host input unit".to_vec());
     config.profiles = crate::profile::PROFILE_XI2_MODERN;
     config.abi_major = 2;
     config
@@ -23,7 +23,7 @@ fn test_server() -> Server {
         .registry
         .register(crate::registry::xkb_extension())
         .expect("XKEYBOARD descriptor");
-    let mut server = Server::new(config).expect("X05 server starts");
+    let mut server = Server::new(config).expect("host input server starts");
     server.host.seat.active = true;
     server.host.seat.set_host_time(10);
     server
@@ -2039,7 +2039,7 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
     assert_eq!(
         server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 102, 10, 10, 0, 0, 0, None),
         Err(Status::Limit),
-        "X05 entry ignored the frozen scroll remainder"
+        "host input entry ignored the frozen scroll remainder"
     );
 
     server.xi2_passive_grabs.clear();
@@ -2070,7 +2070,7 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
     assert_eq!(
         server.submit_host_input(HOST_INPUT_KIND_MOTION, 4, 203, 10, 10, 0, 0, 0, None),
         Ok(None),
-        "X05 input did not retry after the frozen remainder settled"
+        "host input did not retry after the frozen remainder settled"
     );
     assert_eq!(server.dispatch(4096), Status::Ok);
     assert_eq!(
@@ -2109,6 +2109,6 @@ fn frozen_scroll_remainder_holds_shared_queue_slot_until_settled() {
     assert_eq!(
         server.submit_host_input(HOST_INPUT_KIND_MOTION, 5, 105, 10, 10, 0, 0, 0, None),
         Ok(None),
-        "X05 input did not retry after revoking the frozen source"
+        "host input did not retry after revoking the frozen source"
     );
 }

@@ -272,7 +272,7 @@ static void accept_argb_map_request(const xsv_event_v2 *event)
     uint32_t width = request->width;
     uint32_t height = request->height;
     if (request_kind != XSV_REQUEST_MAP) {
-        x_fail("X04 window request kind %u, want map (%u)", request_kind,
+        x_fail("window request kind %u, want map (%u)", request_kind,
                XSV_REQUEST_MAP);
     }
     xsv_window_result_v2 result;
@@ -293,7 +293,7 @@ static void accept_argb_map_request(const xsv_event_v2 *event)
         x_fail("xsv_resolve_window_v2(map xid=0x%x) returned %d", xid,
                (int)status);
     }
-    printf("OBSERVED x04-v2-window-request: kind=map xid=0x%x %ux%u decision=accept\n",
+    printf("OBSERVED v2-window-request: kind=map xid=0x%x %ux%u decision=accept\n",
            xid, width, height);
 }
 
@@ -304,11 +304,11 @@ static void record_argb_upsert(const xsv_event_v2 *event)
         return;
     }
     if (event->object_id == 0) {
-        x_fail("X04 UPSERT for top-level 0x%x reports surface 0", event->xid);
+        x_fail("surface UPSERT for top-level 0x%x reports surface 0", event->xid);
     }
     if (upsert->width != g_argb.window_width ||
         upsert->height != g_argb.window_height) {
-        x_fail("X04 UPSERT %ux%u does not match the created window %ux%u",
+        x_fail("surface UPSERT %ux%u does not match the created window %ux%u",
                upsert->width, upsert->height, g_argb.window_width,
                g_argb.window_height);
     }
@@ -316,7 +316,7 @@ static void record_argb_upsert(const xsv_event_v2 *event)
     g_argb.upsert_instance_generation = event->instance_generation;
     g_argb.upsert_object_id = event->object_id;
     g_argb.upsert_object_generation = event->object_generation;
-    printf("OBSERVED x04-v2-upsert: xid=0x%x surface=%llu generation=%llu %ux%u\n",
+    printf("OBSERVED v2-upsert: xid=0x%x surface=%llu generation=%llu %ux%u\n",
            event->xid, (unsigned long long)event->object_id,
            (unsigned long long)event->object_generation, upsert->width,
            upsert->height);
@@ -327,75 +327,75 @@ static void check_argb_frame(const xsv_event_v2 *event)
     const xsv_frame_descriptor_v2 *frame = &event->payload.frame;
     if (event->flags != 0 || event->request_id != 0 ||
         event->status != XSV_V2_OK || event->fd_count != 0) {
-        x_fail("X04 FRAME header flags=%u request_id=%llu status=%u fd_count=%u",
+        x_fail("ARGB FRAME header flags=%u request_id=%llu status=%u fd_count=%u",
                event->flags, (unsigned long long)event->request_id,
                event->status, event->fd_count);
     }
     if (event->xid != g_argb.window) {
-        x_fail("X04 FRAME xid 0x%x, want top-level 0x%x", event->xid,
+        x_fail("ARGB FRAME xid 0x%x, want top-level 0x%x", event->xid,
                g_argb.window);
     }
     if (event->instance_generation != g_argb.upsert_instance_generation) {
-        x_fail("X04 FRAME instance generation %llu does not match the UPSERT %llu",
+        x_fail("ARGB FRAME instance generation %llu does not match the UPSERT %llu",
                (unsigned long long)event->instance_generation,
                (unsigned long long)g_argb.upsert_instance_generation);
     }
     if (event->object_id != g_argb.upsert_object_id ||
         event->object_generation != g_argb.upsert_object_generation) {
-        x_fail("X04 FRAME surface %llu/%llu does not match the UPSERT %llu/%llu",
+        x_fail("ARGB FRAME surface %llu/%llu does not match the UPSERT %llu/%llu",
                (unsigned long long)event->object_id,
                (unsigned long long)event->object_generation,
                (unsigned long long)g_argb.upsert_object_id,
                (unsigned long long)g_argb.upsert_object_generation);
     }
     if (frame->size != sizeof(*frame)) {
-        x_fail("X04 FRAME descriptor size %u, want %zu", frame->size,
+        x_fail("ARGB FRAME descriptor size %u, want %zu", frame->size,
                sizeof(*frame));
     }
     if (frame->abi_version != XSV_ABI_VERSION_V2) {
-        x_fail("X04 FRAME descriptor abi_version %u, want %u",
+        x_fail("ARGB FRAME descriptor abi_version %u, want %u",
                frame->abi_version, XSV_ABI_VERSION_V2);
     }
     if (frame->reserved != 0) {
-        x_fail("X04 FRAME descriptor reserved %u, want 0", frame->reserved);
+        x_fail("ARGB FRAME descriptor reserved %u, want 0", frame->reserved);
     }
     if (frame->format != XSV_FORMAT_V2_ARGB8888) {
-        x_fail("X04 FRAME format %u, want ARGB8888 (%u)", frame->format,
+        x_fail("ARGB FRAME format %u, want ARGB8888 (%u)", frame->format,
                XSV_FORMAT_V2_ARGB8888);
     }
     if (frame->width != g_argb.window_width ||
         frame->height != g_argb.window_height) {
-        x_fail("X04 FRAME %ux%u does not match the created window %ux%u",
+        x_fail("ARGB FRAME %ux%u does not match the created window %ux%u",
                frame->width, frame->height, g_argb.window_width,
                g_argb.window_height);
     }
     if (frame->stride_bytes != frame->width * 4u) {
-        x_fail("X04 FRAME stride %u, want %u", frame->stride_bytes,
+        x_fail("ARGB FRAME stride %u, want %u", frame->stride_bytes,
                frame->width * 4u);
     }
     if (frame->byte_len != (uint64_t)frame->stride_bytes * frame->height) {
-        x_fail("X04 FRAME byte_len %llu, want %llu",
+        x_fail("ARGB FRAME byte_len %llu, want %llu",
                (unsigned long long)frame->byte_len,
                (unsigned long long)((uint64_t)frame->stride_bytes *
                                     frame->height));
     }
     if (frame->pixels == NULL) {
-        x_fail("X04 FRAME pixels pointer is null");
+        x_fail("ARGB FRAME pixels pointer is null");
     }
     if (frame->token == 0) {
-        x_fail("X04 FRAME token is zero");
+        x_fail("ARGB FRAME token is zero");
     }
     if (frame->damage_count == 0) {
-        x_fail("X04 first FRAME carries no damage");
+        x_fail("first ARGB FRAME carries no damage");
     }
     if (frame->damage == NULL) {
-        x_fail("X04 FRAME damage pointer is null with damage_count %u",
+        x_fail("ARGB FRAME damage pointer is null with damage_count %u",
                frame->damage_count);
     }
     size_t expected_payload =
         sizeof(*frame) + (size_t)frame->damage_count * sizeof(xsv_damage_rect_v2);
     if ((size_t)event->payload_size != expected_payload) {
-        x_fail("X04 FRAME payload_size %u, want %zu", event->payload_size,
+        x_fail("ARGB FRAME payload_size %u, want %zu", event->payload_size,
                expected_payload);
     }
     for (uint32_t index = 0; index < frame->damage_count; index++) {
@@ -403,7 +403,7 @@ static void check_argb_frame(const xsv_event_v2 *event)
         if (rect->width == 0 || rect->height == 0 ||
             (uint64_t)rect->x + rect->width > frame->width ||
             (uint64_t)rect->y + rect->height > frame->height) {
-            x_fail("X04 FRAME damage[%u] %u,%u %ux%u exceeds %ux%u", index,
+            x_fail("ARGB FRAME damage[%u] %u,%u %ux%u exceeds %ux%u", index,
                    rect->x, rect->y, rect->width, rect->height, frame->width,
                    frame->height);
         }
@@ -423,7 +423,7 @@ static void check_argb_frame(const xsv_event_v2 *event)
                (unsigned long long)token, (int)token_status);
     }
     g_argb.saw_frame = 1;
-    printf("PASS x04-v2-frame: format=%u %ux%u stride=%u byte_len=%llu "
+    printf("PASS v2-argb-frame: format=%u %ux%u stride=%u byte_len=%llu "
            "fd_count=%u damage=%u token=XSV_V2_OK\n",
            format, width, height, stride, (unsigned long long)byte_len,
            fd_count, damage_count);
@@ -443,7 +443,7 @@ static void handle_argb_event(const xsv_event_v2 *event)
             break;
         }
         if (!g_argb.saw_upsert) {
-            x_fail("X04 FRAME arrived before the depth-32 surface's SURFACE_UPSERT");
+            x_fail("ARGB FRAME arrived before the depth-32 surface's SURFACE_UPSERT");
         }
         check_argb_frame(event);
         break;
@@ -482,7 +482,7 @@ static void run_argb_frame_check(const uint8_t cookie[32])
         x_fail("xsv_create_v2(render_argb, GPU profiles off) returned %d",
                (int)status);
     }
-    printf("OBSERVED x04-v2-profiles: enabled_profiles=0x%llx render_argb=on "
+    printf("OBSERVED v2-argb-profiles: enabled_profiles=0x%llx render_argb=on "
            "dri3_dmabuf=off present_timeline=off\n",
            (unsigned long long)PROFILES_WITH_ARGB);
 
@@ -490,7 +490,7 @@ static void run_argb_frame_check(const uint8_t cookie[32])
     x_set_pump(pump_argb_events);
     xconn app;
     adopt_and_setup(XSV_CLIENT_APPLICATION, &app, cookie, 0);
-    printf("PASS x04-v2-app-setup: cookie-authenticated application endpoint\n");
+    printf("PASS v2-argb-app-setup: cookie-authenticated application endpoint\n");
 
     const xvisual *visual = &app.depth32_visual;
     if (!visual->present) {
@@ -502,12 +502,12 @@ static void run_argb_frame_check(const uint8_t cookie[32])
         visual->blue_mask != 0x000000ffu ||
         visual->alpha_mask != 0xff000000u) {
         x_fail("depth-32 Setup visual id=0x%x class=%u bits=%u entries=%u "
-               "R=0x%08x G=0x%08x B=0x%08x A=0x%08x is not the X04 ARGB visual",
+               "R=0x%08x G=0x%08x B=0x%08x A=0x%08x is not the ARGB visual",
                visual->id, visual->visual_class, visual->bits_per_rgb,
                visual->entries, visual->red_mask, visual->green_mask,
                visual->blue_mask, visual->alpha_mask);
     }
-    printf("OBSERVED x04-v2-argb-visual: depth=32 id=0x%x class=%u "
+    printf("OBSERVED v2-argb-visual: depth=32 id=0x%x class=%u "
            "bits_per_rgb=%u entries=%u R=0x%08x G=0x%08x B=0x%08x A=0x%08x\n",
            visual->id, visual->visual_class, visual->bits_per_rgb,
            visual->entries, visual->red_mask, visual->green_mask,
@@ -533,11 +533,11 @@ static void run_argb_frame_check(const uint8_t cookie[32])
         }
     }
     if (!g_argb.saw_frame) {
-        x_fail("no X04 v2 FRAME arrived for the mapped depth-32 ARGB top-level");
+        x_fail("no ARGB v2 FRAME arrived for the mapped depth-32 ARGB top-level");
     }
     close(app.fd);
     if (xsv_stop(g_instance) != XSV_OK || xsv_destroy(g_instance) != XSV_OK) {
-        x_fail("teardown failed after the X04 v2 frame");
+        x_fail("teardown failed after the ARGB v2 frame");
     }
 }
 
@@ -589,7 +589,7 @@ int main(int argc, char **argv)
         x_fail("abi majors are %u/%u, want 1/2", xsv_abi_version(),
                xsv_abi_version_v2());
     }
-    printf("PASS x01-v2-abi-version: v1=1 v2=2\n");
+    printf("PASS v2-abi-version: v1=1 v2=2\n");
 
     xconn xwm;
     xconn app;
@@ -598,13 +598,13 @@ int main(int argc, char **argv)
     uint32_t cm_s0;
     uint32_t atom_type;
     open_xwm_pair(cookie, &xwm, &app, protected_atoms, &wm_s0, &cm_s0, &atom_type);
-    printf("PASS x01-v2-create: enabled_profiles=0x%llx, fresh 32-byte cookie\n",
+    printf("PASS v2-create: enabled_profiles=0x%llx, fresh 32-byte cookie\n",
            (unsigned long long)PROFILES_CORE_XWM);
-    printf("PASS x02-v2-xwm-setup: empty-auth XWM Setup accepted\n");
-    printf("PASS x01-v2-app-setup: cookie-authenticated application endpoint\n");
+    printf("PASS v2-xwm-setup: empty-auth XWM Setup accepted\n");
+    printf("PASS v2-app-setup: cookie-authenticated application endpoint\n");
 
     uint32_t focus = x_get_input_focus(&app);
-    printf("PASS x01-v2-core-roundtrip: GetInputFocus focus=0x%x\n", focus);
+    printf("PASS v2-core-roundtrip: GetInputFocus focus=0x%x\n", focus);
 
     int big_requests = list_contains(&app, "BIG-REQUESTS");
     uint8_t big_major = 0;
@@ -632,12 +632,12 @@ int main(int argc, char **argv)
     if (!(core_modern && selections && properties && redirect)) {
         x_fail("discovered set is not {core_modern, xwm_icccm_ewmh}");
     }
-    printf("PASS x02-v2-profile-discovery: {core_modern, xwm_icccm_ewmh}\n");
+    printf("PASS v2-profile-discovery: {core_modern, xwm_icccm_ewmh}\n");
 
     close(xwm.fd);
     idle_pump(200);
     require_xwm_cleanup(&app, wm_s0, cm_s0, protected_atoms);
-    printf("PASS x02-v2-orderly-stop: selections released, 7 properties deleted, redirect released\n");
+    printf("PASS v2-orderly-stop: selections released, 7 properties deleted, redirect released\n");
 
     close(app.fd);
     if (xsv_stop(g_instance) != XSV_OK || xsv_destroy(g_instance) != XSV_OK) {
@@ -651,7 +651,7 @@ int main(int argc, char **argv)
     if (memcmp(cookie, second_cookie, sizeof(cookie)) == 0) {
         x_fail("two instances reused the same cookie");
     }
-    printf("PASS x01-v2-fresh-cookie: two instances used distinct cookies\n");
+    printf("PASS v2-fresh-cookie: two instances used distinct cookies\n");
     run_argb_frame_check(second_cookie);
     printf("PASS v2-host\n");
     return 0;

@@ -55,7 +55,7 @@ that only links `-lxserver`.
   native surfaces with `DEACTIVATE`. Compositor-global shortcuts are handled
   before any routing and their keys are never injected into X11.
 - With `xi2_modern` (ABI v2 profile bit 6) the host resolves
-  `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2` from the loaded
+  `xsv_submit_host_input_v2` and `xsv_set_host_keymap_v2` from the loaded
   library, installs a two-group keymap (revision 1, group 0 `a/A` with Shift
   at keycode 50, group 1 `q` at keycode 38) and drives X05 kinds 1–12 from the
   real wlroots seat: pointer motion/button, keyboard keys, smooth scroll
@@ -64,7 +64,10 @@ that only links `-lxserver`.
   and refuses it when the linked library lacks the X05 symbols
   (`modern input unsupported`, trace `host_input_capability` `UNSUPPORTED`,
   non-zero exit)
-  instead of publishing a fake X05-ready host. Without `xi2_modern` the v1
+  instead of publishing a fake host-input-ready profile. Hosts that still
+  resolve the retired `xsv_submit_x05_input_v2` and `xsv_set_x05_keymap_v2`
+  names see the same `UNSUPPORTED` result and must be rebuilt against the
+  current header. Without `xi2_modern` the v1
   path and the other ABI v2 profiles are unchanged.
 - Writes a JSON-lines trace (`--trace`) of surface/stacking/seat/routing
   transitions and, on `SIGUSR1`, captures the rendered output frame to
@@ -183,7 +186,7 @@ protocol).
 | `uat/clients/shape-inspect.c` | second X11 connection for the xeyes UAT: reads the Bounding region of a shaped window |
 | `uat/clients/present-probe.c` | real Xlib/XFIXES/DAMAGE/Present client, built on demand: presents pixmap damage, reuses the pixmap and issues NotifyMSC |
 | `uat/clients/logical-display-client.c` | real Xlib/Xrandr/Xinerama client for `SCN-X06`, built on demand: one connection and one window, paired RANDR/Xinerama queries, window moves, primary-output requests, fullscreen and input-driven repaints |
-| `uat/clients/host-input-client.c` | real Xlib/XInput2 2.3 client for `SCN-X05`, built on demand: opens windows A and B, selects one or two granted X05 pointer slaves plus keyboard/touch, logs XI2 events, XKB state, keyboard mapping and core key symbols, and accepts `select`/`select2`/`devices`/`query-keys`/`query-state`/`quit` commands |
+| `uat/clients/host-input-client.c` | real Xlib/XInput2 2.3 client for `SCN-X05`, built on demand: opens windows A and B, selects one or two granted host pointer slaves plus keyboard/touch, logs XI2 events, XKB state, keyboard mapping and core key symbols, and accepts `select`/`select2`/`devices`/`query-keys`/`query-state`/`quit` commands |
 
 `x11-app --shape-demo` is a separate mode used by the headless G6 UAT carrier
 (`tests/acceptance/shape-demo/run.sh`): two overlapping windows select motion, and
