@@ -6,6 +6,7 @@
 //! those (one coalesced notification per surface plus its frame credit).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub const EVENT_HEADER_BYTES: usize = 24;
@@ -74,6 +75,9 @@ pub struct Limits {
     /// Concurrent descriptor-backed MIT-SHM segments (
     /// `xsv_config_v2` `max_fds`).
     pub max_fds: usize,
+    /// Unique live GPU allocation bytes (`xsv_config_v2`
+    /// `max_buffer_bytes`).  Zero leaves the GPU tier unavailable.
+    pub max_buffer_bytes: u64,
 }
 
 impl Default for Limits {
@@ -90,6 +94,7 @@ impl Default for Limits {
             max_output_bytes: 256 * 1024,
             max_pending_events: 256,
             max_fds: 64,
+            max_buffer_bytes: 0,
         }
     }
 }
@@ -116,6 +121,17 @@ pub struct SurfaceRect {
     pub height: u32,
 }
 
+/// Identifies one in-flight snapshot readback for a specific surface
+/// generation and size so a late result cannot overwrite a newer generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameBaseJob {
+    pub job: u64,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub base_buffer_id: u64,
+}
+
 #[derive(Debug)]
 pub struct Surface {
     pub id: SurfaceId,
@@ -128,6 +144,10 @@ pub struct Surface {
     pub mapped: bool,
     /// Pending surface-local damage not yet captured in a queued frame.
     pub damage: Vec<Damage>,
+    /// Software-drawn damage accumulated since the last authoritative GPU
+    /// snapshot, so GPU composes and software FRAME rebuilds preserve mixed
+    /// content without relying on a mock CPU shadow (C-X03-COMMIT).
+    pub software_damage: Vec<Damage>,
     /// Last composed frame for this surface, with the geometry it was
     /// composed at.  Every later change is listed in `damage`, so a refresh
     /// only recomposes the damaged rects.  `HIDE` drops it, and the next map
@@ -150,6 +170,29 @@ pub struct Surface {
     /// `FRAME_FORMAT_BGRX8888`; a depth-32 ARGB surface reports
     /// `FRAME_FORMAT_ARGB8888` with premultiplied alpha in the fourth byte.
     pub format: u32,
+    /// Storage kind of the last delivered snapshot (FRAME vs BUFFER); a switch
+    /// forces full-surface damage (C-X03-COMMIT).
+    pub last_kind: Option<LeaseKind>,
+    /// Dimensions of the last delivered snapshot; a resize forces full-surface
+    /// damage (C-X03-COMMIT).
+    pub last_size: Option<(u32, u32)>,
+    /// The last delivered BUFFER snapshot of this surface.  It is the
+    /// authoritative full-Surface content for the next GPU compose when no
+    /// candidate is still queued (C-X03-COMMIT).
+    pub last_buffer_snapshot: Option<std::rc::Rc<crate::gpu::GpuSnapshot>>,
+    /// Completed asynchronous readback of `last_buffer_snapshot` used to
+    /// rebuild mixed software/GPU frame content without blocking dispatch.
+    pub pending_frame_base: Option<Vec<u8>>,
+    /// In-flight readback job producing `pending_frame_base`.
+    pub frame_base_job: Option<FrameBaseJob>,
+    /// The current GPU base could not be read back safely, so a software
+    /// frame rebuilds from the X backing until a new snapshot arrives
+    /// (C-X03-FALLBACK).
+    pub frame_base_failed: bool,
+    /// A Present base-import failure is being recovered by one bounded CPU
+    /// readback; software frame publication and duplicate base readbacks
+    /// must wait for it (C-X03-FALLBACK).
+    pub present_base_fallback: bool,
 }
 
 impl Surface {
@@ -169,6 +212,12 @@ pub struct FrameCache {
     pub width: u32,
     pub height: u32,
     pub pixels: Arc<Vec<u8>>,
+    /// Provenance of the authoritative GPU base this cache was composed
+    /// from, so a same-sized cache from another Surface generation or base
+    /// buffer is never reused (C-X03-FALLBACK).
+    pub surface: SurfaceId,
+    pub window_generation: u64,
+    pub base_buffer_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,6 +289,8 @@ pub struct LeaseRecord {
     /// One delivered snapshot.  Held by the library until every reader has
     /// returned the token, so the host pointer stays valid.
     pub pixels: Arc<Vec<u8>>,
+    /// Immutable GPU snapshot for a `Buffer` lease.
+    pub snapshot: Option<Rc<crate::gpu::GpuSnapshot>>,
     /// Surface-local damage of this snapshot, kept with the lease so the host
     /// can read it until the token returns (C-X04-FRAME).
     pub damage: Vec<Damage>,
@@ -343,12 +394,20 @@ impl HostState {
                 transient,
                 mapped: false,
                 damage: Vec::new(),
+                software_damage: Vec::new(),
                 frame: None,
                 queued_frames: 0,
                 frame_sequence: 0,
                 announced: false,
                 window_generation,
                 format,
+                last_kind: None,
+                last_size: None,
+                last_buffer_snapshot: None,
+                pending_frame_base: None,
+                frame_base_job: None,
+                frame_base_failed: false,
+                present_base_fallback: false,
             },
         );
         Some(id)
@@ -421,6 +480,15 @@ impl HostState {
         self.events.push_back(HostEvent::Upsert { surface, upsert });
         if let Some(surface) = self.surfaces.get_mut(&surface) {
             surface.damage.clear();
+            surface.software_damage.clear();
+            surface.pending_frame_base = None;
+            surface.frame_base_job = None;
+            surface.frame_base_failed = false;
+            surface.present_base_fallback = false;
+            // An UPSERT changes the surface's identity, geometry or stacking,
+            // so a prior GPU snapshot is no longer an authoritative base for
+            // the new surface (C-X03-COMMIT).
+            surface.last_buffer_snapshot = None;
         }
     }
 
@@ -429,12 +497,21 @@ impl HostState {
         self.events.push_back(HostEvent::Hide { surface });
         if let Some(surface) = self.surfaces.get_mut(&surface) {
             surface.damage.clear();
+            surface.software_damage.clear();
+            surface.pending_frame_base = None;
+            surface.frame_base_job = None;
+            surface.frame_base_failed = false;
+            surface.present_base_fallback = false;
             // A later map repaints the whole surface, so the composed frame
             // does not need to survive while the window is hidden.  Replacing
             // the value drops the allocation; `clear()` would keep the whole
             // frame resident until the next map.
             surface.frame = None;
             surface.mapped = false;
+            // A remap's first snapshot is full-surface damage (C-X03-COMMIT).
+            surface.last_kind = None;
+            surface.last_size = None;
+            surface.last_buffer_snapshot = None;
         }
     }
 
@@ -660,6 +737,7 @@ impl HostState {
                     surface: *surface,
                     kind: LeaseKind::Frame,
                     pixels: Arc::clone(pixels),
+                    snapshot: None,
                     damage: Vec::new(),
                     retired: false,
                 },
@@ -687,8 +765,46 @@ impl HostState {
         Ok((kind, retired, surface))
     }
 
+    /// Return one delivered lease together with its retained GPU snapshot.
+    pub fn finish_lease_with_snapshot(
+        &mut self,
+        token: u64,
+    ) -> Result<
+        (
+            LeaseKind,
+            bool,
+            SurfaceId,
+            Option<Rc<crate::gpu::GpuSnapshot>>,
+        ),
+        (),
+    > {
+        let Some(lease) = self.leases.get(&token) else {
+            return Err(());
+        };
+        let kind = lease.kind;
+        let surface = lease.surface;
+        let retired = lease.retired;
+        if kind == LeaseKind::Frame {
+            return self
+                .finish_lease(token)
+                .map(|(kind, retired, surface)| (kind, retired, surface, None));
+        }
+        let lease = self.leases.remove(&token).expect("lease exists");
+        Ok((kind, retired, surface, lease.snapshot))
+    }
+
     /// Keep `finish_frame` for the ABI major 1 entry point.
     pub fn finish_frame(&mut self, token: u64) -> Result<(bool, SurfaceId), ()> {
+        // Refuse a non-Frame token before removing it: a rejected return must
+        // leave the lease (and its fd) with the caller.
+        if self
+            .leases
+            .get(&token)
+            .map(|lease| lease.kind != LeaseKind::Frame)
+            .unwrap_or(true)
+        {
+            return Err(());
+        }
         match self.finish_lease(token)? {
             (kind, retired, surface) if kind == LeaseKind::Frame => Ok((retired, surface)),
             _ => Err(()),
@@ -708,6 +824,11 @@ impl HostState {
         self.v2_queued_frames = self.v2_queued_frames.saturating_sub(1);
         if let Some(record) = self.surfaces.get_mut(&surface) {
             record.queued_frames = record.queued_frames.saturating_sub(1);
+            record.last_kind = Some(LeaseKind::Frame);
+            record.last_size = Some((record.rect.width, record.rect.height));
+            // Keep `last_buffer_snapshot` while the surface stays mapped at
+            // this size so subsequent software/GPU updates can still build on
+            // the prior authoritative GPU content (C-X03-COMMIT).
         }
         self.leases.insert(
             token,
@@ -715,6 +836,7 @@ impl HostState {
                 surface,
                 kind: LeaseKind::Frame,
                 pixels,
+                snapshot: None,
                 damage,
                 retired: false,
             },
@@ -724,6 +846,258 @@ impl HostState {
     /// Release the frame pool charge of one queued frame.
     pub fn release_queued_frame(&mut self, bytes: usize) {
         self.frame_bytes_used = self.frame_bytes_used.saturating_sub(bytes);
+    }
+
+    /// Charge or refund the frame pool when an undelivered candidate switches
+    /// storage kind (FRAME↔BUFFER); the candidate slot itself is unchanged.
+    pub fn charge_frame_pool(&mut self, bytes: usize) -> bool {
+        if !self.frame_pool_fits(bytes) {
+            return false;
+        }
+        self.frame_bytes_used += bytes;
+        true
+    }
+
+    pub fn refund_frame_pool(&mut self, surface: SurfaceId, bytes: usize) {
+        self.frame_bytes_used = self.frame_bytes_used.saturating_sub(bytes);
+        self.drop_idle_cache(surface);
+    }
+
+    /// Retire every delivered lease of one storage kind on a Surface.
+    pub fn retire_leases_of_kind(&mut self, surface: SurfaceId, kind: LeaseKind) {
+        for lease in self.leases.values_mut() {
+            if lease.surface == surface && lease.kind == kind {
+                lease.retired = true;
+            }
+        }
+    }
+
+    /// Whether one more v2 GPU buffer can be queued for this surface.
+    pub fn can_accept_v2_buffer(&self, surface: SurfaceId) -> bool {
+        let Some(record) = self.surfaces.get(&surface) else {
+            return false;
+        };
+        if record.queued_frames >= self.limits.frame_credit {
+            return false;
+        }
+        self.v2_queued_frames + self.leases.len() < self.limits.max_leases
+    }
+
+    /// Reserve one queued slot for a v2 GPU BUFFER snapshot (C-X03-COMMIT).
+    /// GPU storage is accounted in `GpuBroker`, not the software frame pool.
+    pub fn reserve_v2_buffer(
+        &mut self,
+        surface: SurfaceId,
+        queue_room: bool,
+    ) -> Option<(u64, u64)> {
+        if !queue_room {
+            return None;
+        }
+        let record = self.surfaces.get(&surface)?;
+        if record.queued_frames >= self.limits.frame_credit {
+            return None;
+        }
+        if self.v2_queued_frames + self.leases.len() >= self.limits.max_leases {
+            return None;
+        }
+        let token = self.next_token;
+        self.next_token += 1;
+        self.v2_queued_frames += 1;
+        let record = self.surfaces.get_mut(&surface)?;
+        record.queued_frames += 1;
+        record.frame_sequence += 1;
+        Some((token, record.frame_sequence))
+    }
+
+    /// Release one undelivered v2 GPU BUFFER reservation.
+    pub fn release_v2_buffer(&mut self, surface: SurfaceId) {
+        self.v2_queued_frames = self.v2_queued_frames.saturating_sub(1);
+        if let Some(record) = self.surfaces.get_mut(&surface) {
+            record.queued_frames = record.queued_frames.saturating_sub(1);
+        }
+    }
+
+    /// Allocate the fresh identity of a replacing v2 candidate.  The queue
+    /// slot and credit stay with the replaced candidate; only the token and
+    /// unified Surface frame sequence advance (C-X03-COMMIT).
+    pub fn next_v2_candidate_identity(&mut self, surface: SurfaceId) -> Option<(u64, u64)> {
+        let record = self.surfaces.get_mut(&surface)?;
+        let token = self.next_token;
+        self.next_token += 1;
+        record.frame_sequence += 1;
+        Some((token, record.frame_sequence))
+    }
+
+    /// Whether replacing an undelivered candidate can move its storage from
+    /// `old_kind` to `new_kind` without exceeding the frame pool.
+    pub fn can_replace_v2_candidate(
+        &self,
+        surface: SurfaceId,
+        old_kind: LeaseKind,
+        new_kind: LeaseKind,
+    ) -> bool {
+        self.can_replace_v2_candidate_with_bytes(surface, old_kind, 0, new_kind)
+    }
+
+    pub fn can_replace_v2_candidate_with_bytes(
+        &self,
+        surface: SurfaceId,
+        old_kind: LeaseKind,
+        old_frame_bytes: usize,
+        new_kind: LeaseKind,
+    ) -> bool {
+        let Some(record) = self.surfaces.get(&surface) else {
+            return false;
+        };
+        if new_kind != LeaseKind::Frame {
+            return true;
+        }
+        let new_bytes = record.format_bytes();
+        if old_kind == LeaseKind::Frame {
+            if new_bytes > old_frame_bytes {
+                return self.frame_pool_fits(new_bytes - old_frame_bytes);
+            }
+            return true;
+        }
+        self.frame_pool_fits(new_bytes)
+    }
+
+    /// Move the existing queue slot's storage charge when a candidate is
+    /// replaced across `FRAME`/`BUFFER`; the caller must have checked
+    /// [`Self::can_replace_v2_candidate`].
+    pub fn switch_v2_candidate_storage(
+        &mut self,
+        surface: SurfaceId,
+        old_kind: LeaseKind,
+        old_frame_bytes: usize,
+        new_kind: LeaseKind,
+    ) -> bool {
+        let Some(record) = self.surfaces.get(&surface) else {
+            return false;
+        };
+        let new_bytes = record.format_bytes();
+        if old_kind == LeaseKind::Frame && new_kind == LeaseKind::Frame {
+            if new_bytes > old_frame_bytes && !self.frame_pool_fits(new_bytes - old_frame_bytes) {
+                return false;
+            }
+            self.frame_bytes_used = self
+                .frame_bytes_used
+                .saturating_sub(old_frame_bytes)
+                .saturating_add(new_bytes);
+            return true;
+        }
+        if old_kind == new_kind {
+            return true;
+        }
+        if new_kind == LeaseKind::Frame {
+            if old_kind == LeaseKind::Frame {
+                if new_bytes > old_frame_bytes && !self.frame_pool_fits(new_bytes - old_frame_bytes)
+                {
+                    return false;
+                }
+                self.frame_bytes_used = self
+                    .frame_bytes_used
+                    .saturating_sub(old_frame_bytes)
+                    .saturating_add(new_bytes);
+            } else {
+                if !self.frame_pool_fits(new_bytes) {
+                    return false;
+                }
+                self.frame_bytes_used += new_bytes;
+            }
+        } else {
+            self.frame_bytes_used = self.frame_bytes_used.saturating_sub(old_frame_bytes);
+            self.drop_idle_cache(surface);
+        }
+        true
+    }
+
+    /// Deliver one queued v2 GPU BUFFER snapshot as a live lease.
+    pub fn deliver_v2_buffer(
+        &mut self,
+        surface: SurfaceId,
+        token: u64,
+        snapshot: Rc<crate::gpu::GpuSnapshot>,
+        damage: Vec<Damage>,
+    ) {
+        self.v2_queued_frames = self.v2_queued_frames.saturating_sub(1);
+        if let Some(record) = self.surfaces.get_mut(&surface) {
+            record.queued_frames = record.queued_frames.saturating_sub(1);
+            record.last_kind = Some(LeaseKind::Buffer);
+            record.last_size = Some((snapshot.width(), snapshot.height()));
+            record.last_buffer_snapshot = Some(Rc::clone(&snapshot));
+            record.frame_base_failed = false;
+        }
+        self.leases.insert(
+            token,
+            LeaseRecord {
+                surface,
+                kind: LeaseKind::Buffer,
+                pixels: Arc::new(Vec::new()),
+                snapshot: Some(snapshot),
+                damage,
+                retired: false,
+            },
+        );
+    }
+
+    /// Remove one delivered BUFFER lease and return `(retired, surface, snapshot)`.
+    pub fn finish_buffer_lease(
+        &mut self,
+        token: u64,
+    ) -> Option<(bool, SurfaceId, Option<Rc<crate::gpu::GpuSnapshot>>)> {
+        if self
+            .leases
+            .get(&token)
+            .map(|lease| lease.kind != LeaseKind::Buffer)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let lease = self.leases.remove(&token)?;
+        Some((lease.retired, lease.surface, lease.snapshot))
+    }
+
+    /// Reserve software frame storage and credit for an on-demand CPU fallback
+    /// readback (C-X03-FALLBACK).
+    pub fn reserve_fallback_frame(&mut self, surface: SurfaceId, bytes: usize) -> bool {
+        let Some(record) = self.surfaces.get(&surface) else {
+            return false;
+        };
+        if record.queued_frames >= self.limits.frame_credit {
+            return false;
+        }
+        if self.v2_queued_frames + self.leases.len() >= self.limits.max_leases {
+            return false;
+        }
+        if !self.frame_pool_fits(bytes) {
+            return false;
+        }
+        self.v2_queued_frames += 1;
+        self.frame_bytes_used += bytes;
+        if let Some(record) = self.surfaces.get_mut(&surface) {
+            record.queued_frames += 1;
+        }
+        true
+    }
+
+    /// Release a reserved fallback frame whose job failed or was cancelled.
+    pub fn release_fallback_frame(&mut self, surface: SurfaceId, bytes: usize) {
+        self.v2_queued_frames = self.v2_queued_frames.saturating_sub(1);
+        self.frame_bytes_used = self.frame_bytes_used.saturating_sub(bytes);
+        if let Some(record) = self.surfaces.get_mut(&surface) {
+            record.queued_frames = record.queued_frames.saturating_sub(1);
+        }
+    }
+
+    /// Allocate token and unified `frame_sequence` for a completed fallback
+    /// frame whose credit and bytes were already reserved.
+    pub fn commit_reserved_fallback_frame(&mut self, surface: SurfaceId) -> Option<(u64, u64)> {
+        let token = self.next_token;
+        self.next_token += 1;
+        let record = self.surfaces.get_mut(&surface)?;
+        record.frame_sequence += 1;
+        Some((token, record.frame_sequence))
     }
 
     /// Derived bound on queued host events (C-25).  Each surface holds one
@@ -913,10 +1287,14 @@ mod tests {
         // regenerable, an uncharged resident copy is not allowed.
         let (second, _, bytes) = host.reserve_v2_frame(id, true).expect("second frame");
         if let Some(record) = host.surfaces.get_mut(&id) {
+            let window_generation = record.window_generation;
             record.frame = Some(FrameCache {
                 width: 10,
                 height: 10,
                 pixels: Arc::new(vec![0; 400]),
+                surface: id,
+                window_generation,
+                base_buffer_id: None,
             });
         }
         host.release_v2_frame(id, bytes);
@@ -951,6 +1329,9 @@ mod tests {
             width: 10,
             height: 10,
             pixels: Arc::new(vec![0xBBu8; 400]),
+            surface: id,
+            window_generation: 1,
+            base_buffer_id: None,
         });
         host.release_v2_frame(id, second);
         assert_eq!(host.frame_pool_used(), 400, "only the lease is charged");
@@ -1020,6 +1401,9 @@ mod tests {
             width: 8,
             height: 4,
             pixels: std::sync::Arc::new(composed.clone()),
+            surface,
+            window_generation: 1,
+            base_buffer_id: None,
         });
         host.push_frame(
             surface,

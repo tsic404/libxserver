@@ -22,6 +22,8 @@ pub enum ExtensionKind {
     Damage,
     GenericEvent,
     Present,
+    Dri3,
+    Sync,
     Xkb,
     Randr,
     Xinerama,
@@ -65,7 +67,26 @@ impl ExtensionKind {
             }
             Self::Damage => minors.iter().all(|minor| *minor <= 4),
             Self::GenericEvent => minors.iter().all(|minor| *minor == 0),
-            Self::Present => minors.iter().all(|minor| *minor <= 4),
+            Self::Present => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 1, 2, 3, 4] || declared == [0, 1, 2, 3, 4, 5]
+            }
+            // DRI3 1.2 advertises minors 0-8; the 1.4 tier also admits the
+            // always-refused SetDRMDeviceInUse (9) plus Import/FreeSyncobj.
+            Self::Dri3 => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == (0..=8).collect::<Vec<u8>>()
+                    || declared == (0..=11).collect::<Vec<u8>>()
+            }
+            // SYNC 3.1 counter/fence subset; alarm and priority requests stay
+            // outside the admitted set.
+            Self::Sync => {
+                let mut declared = minors.to_vec();
+                declared.sort_unstable();
+                declared == [0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19]
+            }
             // The selection is all-or-nothing: a gap in the admitted requests
             // refuses the profile (C-85, C-86, C-186, C-114, C-115).  Minor 5
             // joins it only when XTEST is selected too.
@@ -276,6 +297,53 @@ pub fn generic_event_extension() -> ExtensionDescriptor {
 /// minors 1-4 are the whole declared set; no ordinary events or errors exist.
 pub fn present_extension() -> ExtensionDescriptor {
     ExtensionDescriptor::new("Present", &[0, 1, 2, 3, 4], ExtensionKind::Present)
+}
+
+/// Present 1.2 (`dri3_dmabuf`, no timeline): same request set with the 1.2
+/// version cap (C-X03-WIRE).
+pub fn present_extension_v12() -> ExtensionDescriptor {
+    let mut descriptor = present_extension();
+    descriptor.minor_version = 2;
+    descriptor
+}
+
+/// Present 1.4 (`present_timeline`): adds `PixmapSynced` (minor 5).
+pub fn present_extension_v14() -> ExtensionDescriptor {
+    let mut descriptor = present_extension();
+    descriptor.minor_version = 4;
+    descriptor.request_minors.push(5);
+    descriptor
+}
+
+/// DRI3 1.2 (without timeline) or 1.4 (with timeline).  The 1.4 tier includes
+/// minor 9 so the handler can answer `BadWindow`/`BadAccess` at a negotiated
+/// 1.3 instead of treating it as an unlisted request (C-X03-WIRE).
+pub fn dri3_extension(timeline: bool) -> ExtensionDescriptor {
+    let minors: Vec<u8> = if timeline {
+        (0..=11).collect()
+    } else {
+        (0..=8).collect()
+    };
+    let mut descriptor = ExtensionDescriptor::new("DRI3", &minors, ExtensionKind::Dri3);
+    descriptor.major_version = 1;
+    descriptor.minor_version = if timeline { 4 } else { 2 };
+    descriptor
+}
+
+/// The SYNC 3.1 counter/fence subset (C-X03-WIRE).  `CounterNotify` and
+/// `AlarmNotify` reserve relative events 0-1; `Counter` and `Alarm` reserve
+/// relative errors 0-1.
+pub fn sync_extension() -> ExtensionDescriptor {
+    let mut descriptor = ExtensionDescriptor::new(
+        "SYNC",
+        &[0, 1, 2, 3, 4, 5, 6, 7, 14, 15, 16, 17, 18, 19],
+        ExtensionKind::Sync,
+    );
+    descriptor.major_version = 3;
+    descriptor.minor_version = 1;
+    descriptor.event_range = 2;
+    descriptor.error_range = 2;
+    descriptor
 }
 
 /// The XKEYBOARD 1.0 read subset (C-86).  One ordinary event code carries the

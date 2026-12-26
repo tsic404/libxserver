@@ -6,6 +6,7 @@
 
 pub mod byteorder;
 pub mod cursor;
+pub mod dri3;
 pub mod error;
 pub mod frame;
 pub mod glyph;
@@ -14,6 +15,7 @@ pub mod render_gradient;
 pub mod reply_stream;
 pub mod semantics;
 pub mod shm_fd;
+pub mod sync;
 pub mod writer;
 pub mod xi2;
 

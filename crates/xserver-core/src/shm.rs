@@ -1217,6 +1217,7 @@ impl Server {
                     request.height,
                     request.depth,
                 )),
+                gpu: None,
             },
         );
         self.consume_grant(id, request.pid);

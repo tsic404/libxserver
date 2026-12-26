@@ -993,7 +993,7 @@ impl Server {
 
     /// The clock display deadlines and commit timestamps read.  A test harness can
     /// pin it so boundary assertions do not depend on real-time scheduling.
-    fn display_now_ns(&self) -> u64 {
+    pub(crate) fn display_now_ns(&self) -> u64 {
         self.test_clock_ns.unwrap_or_else(monotonic_now_ns)
     }
 
@@ -1002,6 +1002,8 @@ impl Server {
     #[doc(hidden)]
     pub fn set_test_monotonic_clock_ns(&mut self, now_ns: u64) {
         self.test_clock_ns = Some(now_ns);
+        self.gpu.set_test_clock_ns(now_ns);
+        self.gpu.sync_readback_gate();
         self.refresh_poll_timer();
     }
 

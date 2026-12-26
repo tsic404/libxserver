@@ -45,6 +45,7 @@ fn pixmap(owner: ClientId, identity: u64, pixels: Vec<u32>) -> Pixmap {
         bitmap: None,
         bytes: 16,
         shared: None,
+        gpu: None,
     }
 }
 

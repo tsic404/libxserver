@@ -12,9 +12,7 @@ pub const PROFILE_CORE_MODERN: u64 = 1 << 0;
 /// ABI major 2 profile bit 1: `xwm_icccm_ewmh`.  It depends on
 /// `core_modern` and the host XWM role endpoint.
 pub const PROFILE_XWM_ICCCM_EWMH: u64 = 1 << 1;
-/// ABI major 2 profile bits 2-8, named for the admission table so a host can
-/// select them once their handlers exist.  Bits 4 and 5 still lack their
-/// handlers and are refused by the admission table.
+/// ABI major 2 profile bits 2-8.  Bits 4 and 5 are the GPU tiers.
 pub const PROFILE_RENDER_ARGB: u64 = 1 << 2;
 pub const PROFILE_PRESENT_SOFTWARE: u64 = 1 << 3;
 pub const PROFILE_DRI3_DMABUF: u64 = 1 << 4;
@@ -39,6 +37,8 @@ pub const PROFILE_SUPPORTED: u64 = PROFILE_CORE_MODERN
     | PROFILE_XWM_ICCCM_EWMH
     | PROFILE_RENDER_ARGB
     | PROFILE_PRESENT_SOFTWARE
+    | PROFILE_DRI3_DMABUF
+    | PROFILE_PRESENT_TIMELINE
     | PROFILE_RANDR_LOGICAL
     | PROFILE_SHM_FD
     | PROFILE_XI2_MODERN;
@@ -51,6 +51,14 @@ pub fn admit_profiles(enabled: u64) -> Result<u64, ProfileError> {
     }
     if enabled & PROFILE_XWM_ICCCM_EWMH != 0 && enabled & PROFILE_CORE_MODERN == 0 {
         return Err(ProfileError::Unavailable("xwm_icccm_ewmh"));
+    }
+    // C-X03-ADMIT: `dri3_dmabuf` depends on `present_software`, and
+    // `present_timeline` requires both preceding bits.
+    if enabled & PROFILE_DRI3_DMABUF != 0 && enabled & PROFILE_PRESENT_SOFTWARE == 0 {
+        return Err(ProfileError::Unavailable("dri3_dmabuf"));
+    }
+    if enabled & PROFILE_PRESENT_TIMELINE != 0 && enabled & PROFILE_DRI3_DMABUF == 0 {
+        return Err(ProfileError::Unavailable("present_timeline"));
     }
     if enabled & !PROFILE_SUPPORTED != 0 {
         return Err(ProfileError::Unavailable("profile handlers"));
@@ -83,7 +91,15 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
         let damage = crate::registry::damage_extension();
         let xfixes = crate::registry::xfixes_extension();
         let generic = crate::registry::generic_event_extension();
-        let present = crate::registry::present_extension();
+        // The negotiated Present cap follows the highest selected GPU tier
+        // (C-X03-WIRE); a software-only selection keeps 1.0.
+        let present = if profiles & PROFILE_PRESENT_TIMELINE != 0 {
+            crate::registry::present_extension_v14()
+        } else if profiles & PROFILE_DRI3_DMABUF != 0 {
+            crate::registry::present_extension_v12()
+        } else {
+            crate::registry::present_extension()
+        };
         if !request_sets_complete(&xfixes, &damage)
             || !present_request_sets_complete(&generic, &present)
             || ![
@@ -100,6 +116,16 @@ pub fn profile_extensions(profiles: u64) -> Result<Vec<ExtensionDescriptor>, Pro
         for descriptor in [damage, xfixes, generic, present] {
             push_unique(&mut selected, descriptor);
         }
+    }
+    if profiles & PROFILE_DRI3_DMABUF != 0 {
+        let timeline = profiles & PROFILE_PRESENT_TIMELINE != 0;
+        let dri3 = crate::registry::dri3_extension(timeline);
+        let sync = crate::registry::sync_extension();
+        if !dri3.is_complete() || !sync.is_complete() {
+            return Err(ProfileError::Unavailable("dri3_dmabuf"));
+        }
+        push_unique(&mut selected, dri3);
+        push_unique(&mut selected, sync);
     }
     if profiles & PROFILE_RANDR_LOGICAL != 0 {
         for descriptor in [
@@ -372,7 +398,7 @@ pub fn present_request_sets_complete(
         && generic.event_range == 0
         && generic.error_range == 0
         && present.name == "Present"
-        && present_minors == [0, 1, 2, 3, 4]
+        && (present_minors == [0, 1, 2, 3, 4] || present_minors == [0, 1, 2, 3, 4, 5])
         && present.event_range == 0
         && present.error_range == 0
 }
@@ -432,14 +458,65 @@ mod tests {
         assert!(admit_profiles(PROFILE_PRESENT_SOFTWARE).is_ok());
         assert!(admit_profiles(PROFILE_RANDR_LOGICAL).is_ok());
         assert!(admit_profiles(PROFILE_SHM_FD).is_ok());
+        assert!(admit_profiles(PROFILE_PRESENT_SOFTWARE | PROFILE_DRI3_DMABUF).is_ok());
+        assert!(admit_profiles(
+            PROFILE_PRESENT_SOFTWARE | PROFILE_DRI3_DMABUF | PROFILE_PRESENT_TIMELINE
+        )
+        .is_ok());
         assert_eq!(
             admit_profiles(PROFILE_DRI3_DMABUF),
-            Err(ProfileError::Unavailable("profile handlers"))
+            Err(ProfileError::Unavailable("dri3_dmabuf"))
         );
         assert_eq!(
             admit_profiles(PROFILE_PRESENT_TIMELINE),
-            Err(ProfileError::Unavailable("profile handlers"))
+            Err(ProfileError::Unavailable("present_timeline"))
         );
+        assert_eq!(
+            admit_profiles(PROFILE_PRESENT_SOFTWARE | PROFILE_PRESENT_TIMELINE),
+            Err(ProfileError::Unavailable("present_timeline"))
+        );
+    }
+
+    #[test]
+    fn gpu_profiles__select_the_frozen_extension_tiers() {
+        let dmabuf = profile_extensions(PROFILE_PRESENT_SOFTWARE | PROFILE_DRI3_DMABUF)
+            .expect("dmabuf descriptors must be complete");
+        let dri3 = dmabuf
+            .iter()
+            .find(|descriptor| descriptor.name == "DRI3")
+            .expect("DRI3 is selected");
+        let present = dmabuf
+            .iter()
+            .find(|descriptor| descriptor.name == "Present")
+            .expect("Present is selected");
+        let sync = dmabuf
+            .iter()
+            .find(|descriptor| descriptor.name == "SYNC")
+            .expect("SYNC is selected");
+        assert_eq!((dri3.major_version, dri3.minor_version), (1, 2));
+        assert_eq!(dri3.request_minors, (0..=8).collect::<Vec<u8>>());
+        assert_eq!((present.major_version, present.minor_version), (1, 2));
+        assert_eq!(present.request_minors, vec![0, 1, 2, 3, 4]);
+        assert_eq!((sync.major_version, sync.minor_version), (3, 1));
+        assert_eq!(sync.event_range, 2);
+        assert_eq!(sync.error_range, 2);
+
+        let timeline = profile_extensions(
+            PROFILE_PRESENT_SOFTWARE | PROFILE_DRI3_DMABUF | PROFILE_PRESENT_TIMELINE,
+        )
+        .expect("timeline descriptors must be complete");
+        let dri3 = timeline
+            .iter()
+            .find(|descriptor| descriptor.name == "DRI3")
+            .expect("DRI3 is selected");
+        let present = timeline
+            .iter()
+            .find(|descriptor| descriptor.name == "Present")
+            .expect("Present is selected");
+        assert_eq!((dri3.major_version, dri3.minor_version), (1, 4));
+        assert_eq!(dri3.request_minors, (0..=11).collect::<Vec<u8>>());
+        assert_eq!((present.major_version, present.minor_version), (1, 4));
+        assert_eq!(present.request_minors, vec![0, 1, 2, 3, 4, 5]);
     }
 
     #[test]

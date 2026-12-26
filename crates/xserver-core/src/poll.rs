@@ -6,11 +6,13 @@
 //! it.  Any syscall failure on that descriptor is reported as `FATAL` with
 //! lease-preserving teardown.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::time::Duration;
 
 const EPOLL_CTL_ADD: i32 = 1;
+const EPOLL_CTL_DEL: i32 = 2;
 const EPOLL_CTL_MOD: i32 = 3;
 const EPOLLIN: u32 = 0x001;
 const EPOLLOUT: u32 = 0x004;
@@ -60,6 +62,7 @@ pub struct PollSet {
     wake: RawFd,
     timer: RawFd,
     armed: bool,
+    fence_fds: BTreeSet<RawFd>,
 }
 
 impl PollSet {
@@ -93,6 +96,7 @@ impl PollSet {
             wake,
             timer,
             armed: false,
+            fence_fds: BTreeSet::new(),
         };
         let mut event = EpollEvent {
             events: EPOLLIN,
@@ -227,6 +231,44 @@ impl PollSet {
         } else {
             Ok(())
         }
+    }
+
+    /// Synchronize the set of external readiness descriptors (SYNC fences,
+    /// Present wait fences, and pending release fences) monitored for `EPOLLIN`.
+    pub fn set_fence_fds(&mut self, wanted: &[RawFd]) {
+        let target: BTreeSet<RawFd> = wanted.iter().copied().filter(|fd| *fd >= 0).collect();
+        let remove: Vec<RawFd> = self.fence_fds.difference(&target).copied().collect();
+        for fd in remove {
+            // SAFETY: removing a descriptor from epoll is safe even if it was
+            // closed already (kernel returns EBADF/ENOENT which we ignore).
+            unsafe {
+                epoll_ctl(self.epoll, EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+            }
+            self.fence_fds.remove(&fd);
+        }
+        let add: Vec<RawFd> = target.difference(&self.fence_fds).copied().collect();
+        for fd in add {
+            let mut event = EpollEvent {
+                events: EPOLLIN,
+                data: 3,
+            };
+            // SAFETY: `event` is a live C-layout record; `fd` is owned by the
+            // server's fence/release tables while registered.
+            let status = unsafe { epoll_ctl(self.epoll, EPOLL_CTL_ADD, fd, &mut event) };
+            if status == 0 {
+                self.fence_fds.insert(fd);
+            }
+        }
+    }
+
+    /// External descriptors currently registered for readiness wakeups.
+    pub(crate) fn fence_fds(&self) -> Vec<RawFd> {
+        self.fence_fds.iter().copied().collect()
+    }
+
+    /// Whether the wake counter is currently signalled.
+    pub(crate) fn armed(&self) -> bool {
+        self.armed
     }
 }
 
