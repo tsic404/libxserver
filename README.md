@@ -357,7 +357,9 @@ metadata. The release version comes from `crates/xserver-abi/Cargo.toml`, and
 installing from the repository, in-place upgrade from the 0.1.0 compatibility
 base and rollback are described in [`docs/packaging.md`](docs/packaging.md);
 the ABI v2 D host fixture lives in
-[`verification/x11-modern-d-host/`](verification/x11-modern-d-host/).
+[`verification/x11-modern-d-host/`](verification/x11-modern-d-host/); the
+standalone bare DRM/KMS host for X03 physical output evidence lives in
+[`verification/x11-modern-gpu-host/`](verification/x11-modern-gpu-host/).
 
 ## Regenerating the codecs
 

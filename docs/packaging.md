@@ -296,6 +296,20 @@ against a stub that still exports a v2 symbol; `./v2
 --negative-live-exit-check` with a present zero-item `_NET_CLIENT_LIST`) are
 documented in the fixture's `README.md`.
 
+`verification/x11-modern-gpu-host/` is the standalone bare DRM/KMS GPU host
+for the X03 library-side D/U evidence. It links the same installed
+`/usr/lib/libxserver.so` and public header, opens and passes the authorized
+render node to `xsv_create_gpu_v2`, consumes `BUFFER` snapshots after waiting
+on their acquire sync_file, imports them through `drmModeAddFB2` and atomic
+page flip, and records C-X03-EVIDENCE output authority separately from
+logical Complete. Build with `make`, run `./gpu-host --self-test-negatives`
+without a GPU, then run the KMS scenarios with device permission. Its JSON
+lines record the installed package/library/header identity (version, digests,
+ELF build ID and absent `DT_SONAME`), render/output generations, flips,
+vblanks and reader settlement; see
+[`verification/x11-modern-gpu-host/README.md`](../verification/x11-modern-gpu-host/README.md)
+for the D/U procedure and missing-evidence rules.
+
 ## Evidence boundary
 
 This document defines how the package is built, signed, published, installed,
