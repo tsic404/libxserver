@@ -258,6 +258,143 @@ fn rect(order: ByteOrder, bytes: &[u8]) -> (i16, i16, u16, u16) {
     )
 }
 
+/// `PixmapSynced` (minor 5) request, added with Present 1.4.  The fixed
+/// prefix is 88 bytes (22 units); every trailing `Notify` entry is two
+/// units.  Only the server's 1.4 profile admits the request, while its
+/// timeline operands are validated against the instance's live sync objects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixmapSyncedRequest {
+    pub window: u32,
+    pub pixmap: u32,
+    pub serial: u32,
+    pub valid: u32,
+    pub update: u32,
+    pub x_off: i16,
+    pub y_off: i16,
+    pub target_crtc: u32,
+    pub acquire_syncobj: u32,
+    pub release_syncobj: u32,
+    pub acquire_point: u64,
+    pub release_point: u64,
+    pub options: u32,
+    pub target_msc: u64,
+    pub divisor: u64,
+    pub remainder: u64,
+    pub notifies: Vec<Notify>,
+}
+
+pub fn decode_pixmap_synced_request(
+    order: ByteOrder,
+    frame: &[u8],
+) -> WireResult<PixmapSyncedRequest> {
+    let mut cursor = crate::Cursor::new(frame, order);
+    let header = cursor.request_header(5, true)?;
+    cursor.require_frame_matches_header(header.units)?;
+    if frame.len() < 88 {
+        return Err(crate::WireError::bad_length(
+            "PixmapSynced prefix",
+            frame.len() as u32,
+        ));
+    }
+    let window = cursor.read_u32()?;
+    let pixmap = cursor.read_u32()?;
+    let serial = cursor.read_u32()?;
+    let valid = cursor.read_u32()?;
+    let update = cursor.read_u32()?;
+    let x_off = cursor.read_i16()?;
+    let y_off = cursor.read_i16()?;
+    let target_crtc = cursor.read_u32()?;
+    let acquire_syncobj = cursor.read_u32()?;
+    let release_syncobj = cursor.read_u32()?;
+    let acquire_point = cursor.read_u64()?;
+    let release_point = cursor.read_u64()?;
+    let options = cursor.read_u32()?;
+    cursor.skip(4)?;
+    let target_msc = cursor.read_u64()?;
+    let divisor = cursor.read_u64()?;
+    let remainder = cursor.read_u64()?;
+    if !cursor.remaining().is_multiple_of(8) {
+        return Err(crate::WireError::bad_length(
+            "PixmapSynced notifies",
+            cursor.remaining() as u32,
+        ));
+    }
+    let count = cursor.remaining() / 8;
+    let mut notifies = Vec::with_capacity(count);
+    for _ in 0..count {
+        let window = cursor.read_u32()?;
+        let serial = cursor.read_u32()?;
+        notifies.push(Notify { window, serial });
+    }
+    cursor.expect_end()?;
+    Ok(PixmapSyncedRequest {
+        window,
+        pixmap,
+        serial,
+        valid,
+        update,
+        x_off,
+        y_off,
+        target_crtc,
+        acquire_syncobj,
+        release_syncobj,
+        acquire_point,
+        release_point,
+        options,
+        target_msc,
+        divisor,
+        remainder,
+        notifies,
+    })
+}
+
+#[cfg(test)]
+mod synced_tests {
+    use super::*;
+
+    #[test]
+    fn pixmap_synced_aligns_points_and_appends_notifies() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let mut frame = vec![0u8; 96];
+            frame[1] = 5;
+            frame[2..4].copy_from_slice(&order.put_u16(24));
+            frame[4..8].copy_from_slice(&order.put_u32(100));
+            frame[8..12].copy_from_slice(&order.put_u32(200));
+            frame[12..16].copy_from_slice(&order.put_u32(7));
+            frame[16..20].copy_from_slice(&order.put_u32(1));
+            frame[20..24].copy_from_slice(&order.put_u32(2));
+            frame[24..26].copy_from_slice(&order.put_u16(3));
+            frame[26..28].copy_from_slice(&order.put_u16(4));
+            frame[28..32].copy_from_slice(&order.put_u32(0));
+            frame[32..36].copy_from_slice(&order.put_u32(30));
+            frame[36..40].copy_from_slice(&order.put_u32(31));
+            frame[40..48].copy_from_slice(&order.put_u64(5));
+            frame[48..56].copy_from_slice(&order.put_u64(9));
+            frame[56..60].copy_from_slice(&order.put_u32(2));
+            frame[64..72].copy_from_slice(&order.put_u64(1000));
+            frame[72..80].copy_from_slice(&order.put_u64(0));
+            frame[80..88].copy_from_slice(&order.put_u64(0));
+            frame[88..92].copy_from_slice(&order.put_u32(55));
+            frame[92..96].copy_from_slice(&order.put_u32(66));
+            let decoded = decode_pixmap_synced_request(order, &frame).expect("decode");
+            assert_eq!(decoded.window, 100);
+            assert_eq!(decoded.pixmap, 200);
+            assert_eq!(decoded.acquire_syncobj, 30);
+            assert_eq!(decoded.release_syncobj, 31);
+            assert_eq!(decoded.acquire_point, 5);
+            assert_eq!(decoded.release_point, 9);
+            assert_eq!(decoded.target_msc, 1000);
+            assert_eq!(
+                decoded.notifies,
+                vec![Notify {
+                    window: 55,
+                    serial: 66
+                }]
+            );
+        }
+    }
+}
+
 fn event(order: ByteOrder, total: usize, major: u8, sequence: u16, subtype: u16) -> Vec<u8> {
     let mut bytes = vec![0u8; total];
     bytes[0] = GENERIC_EVENT_TYPE;

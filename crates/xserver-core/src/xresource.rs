@@ -195,7 +195,16 @@ impl Server {
                 .filter(|resource| resource.owner == owner)
                 .count(),
         );
-        push_resource_row(&mut rows, atoms, b"DRI3_SYNCOBJ", 0);
+        push_resource_row(
+            &mut rows,
+            atoms,
+            b"DRI3_SYNCOBJ",
+            self.sync
+                .syncobjs
+                .values()
+                .filter(|resource| resource.owner == owner)
+                .count(),
+        );
         push_resource_row(
             &mut rows,
             atoms,
@@ -267,8 +276,26 @@ impl Server {
                 .get(&owner)
                 .map_or(0, |client| client.shm.attachments.len()),
         );
-        push_resource_row(&mut rows, atoms, b"SYNC_COUNTER", 0);
-        push_resource_row(&mut rows, atoms, b"SYNC_FENCE", 0);
+        push_resource_row(
+            &mut rows,
+            atoms,
+            b"SYNC_COUNTER",
+            self.sync
+                .counters
+                .values()
+                .filter(|resource| resource.owner == owner)
+                .count(),
+        );
+        push_resource_row(
+            &mut rows,
+            atoms,
+            b"SYNC_FENCE",
+            self.sync
+                .fences
+                .values()
+                .filter(|resource| resource.owner == owner)
+                .count(),
+        );
         push_resource_row(
             &mut rows,
             atoms,

@@ -1111,6 +1111,78 @@ present returns `XSV_INVALID` without creating an instance.
   minor stays outside the set and answers `BadRequest`.
 
 
+### GPU buffers and presentation sync (`dri3_dmabuf` + `present_timeline`)
+
+An ABI major 2 instance selects the GPU tiers with `enabled_profiles` bits 4
+(`dri3_dmabuf`) and 5 (`present_timeline`). Only `xsv_create_gpu_v2` accepts
+them; `xsv_create_v2` answers `XSV_V2_INVALID` with no instance. The new
+`xsv_gpu_config_v2` carries the borrowed `render_node_fd`, `reserved=0` and a
+nonzero `device_generation`; the library validates the DRM render node,
+duplicates it CLOEXEC and fixes `render_device_id` from its `st_rdev`.
+Missing or illegal authorization, an unsupported format, sync mode or device
+capability is `XSV_V2_INVALID`; a resource shortage is `XSV_V2_LIMIT`.
+
+- Formats are RGB/full-range: depth/bpp `(24,32)` maps to
+  `DRM_FORMAT_XRGB8888` and `(32,32)` to `DRM_FORMAT_ARGB8888` (requires
+  `render_argb`), with 1-4 planes and never `DRM_FORMAT_MOD_INVALID` beside
+  explicit modifiers. `sync_modes` accepts `implicit=1`, `sync_file=2`,
+  `timeline=4`; bit 4 requires `sync_file`, and bit 5 also requires
+  `timeline`. Capabilities are frozen at creation.
+- Wire tiers: `present_software` advertises no DRI3 and Present 1.0
+  (capabilities `0`); `dri3_dmabuf` advertises DRI3 1.2 (minors 0-8) and
+  Present 1.2 (minors 0-4) with `Fence=2`; `present_timeline` advertises DRI3
+  1.4 (minors 0-8, 10-11) and Present 1.4 (minors 0-5), with capabilities
+  `Fence=2` plus `Syncobj=16` once that connection negotiated Present 1.4.
+  `QueryCapabilities` accepts only a live Window; Async, UST and AsyncMayTear
+  stay zero. `Suboptimal` is `BadValue` before Present 1.2; other option bits
+  are always `BadValue`. Minor 9 (`SetDRMDeviceInUse`) is `BadRequest` unless
+  the timeline tier is active and DRI3 has been negotiated to at least 1.3.
+  In that tier a missing Window is `BadWindow` and a live Window always
+  answers `BadAccess` without changing the authorized device.
+- `DRI3.Open` returns a CLOEXEC dup of the authorized render node (`provider`
+  must be 0). `GetSupportedModifiers` returns the sorted, deduplicated
+  modifiers of the frozen formats for the Window's depth/bpp. Shared X fences
+  and syncobj fds are converted into real dependencies; illegal fence or
+  syncobj fds are `BadValue`, valid foreign-device syncobjs `BadMatch`.
+- `XSV_EVENT_V2_BUFFER=8` carries `xsv_buffer_descriptor_v2` with the appended
+  `damage_count`, `color_model`, `color_range`, `sync_mode`, `token`,
+  `render_device_id`, `device_generation`, `present_id`, `present_serial`,
+  `reserved2` and borrowed `damage` pointer. The inline requirement is
+  `H + sizeof(xsv_buffer_descriptor_v2)` and `payload_size` is
+  `B + damage_count * sizeof(xsv_damage_rect_v2)`; damage is canonicalized
+  (non-overlapping bands, or the bounding box past 256 rectangles) and is
+  borrowed until the next ABI call. Plane fds share one slot per unique
+  kernel object, followed by the optional acquire sync_file.
+- Only an admitted `PresentPixmap`/`PixmapSynced` whose due tick, wait fence
+  and source acquire are ready generates a host frame; DRI3 import/export
+  does not. Every visible GPU Present materializes an immutable full-Surface
+  GPU snapshot; FRAME and BUFFER share one strictly increasing
+  `frame_sequence` per Surface generation, and queued candidates on the same
+  Surface are replaced and damage-merged. HIDE and DESTROY retire undelivered
+  candidates and read tickets; delivered storage stays valid for its
+  generation.
+- `max_buffer_bytes` charges every live unique GPU allocation by its kernel
+  `SEEK_END` length, deduplicated by `(st_dev, st_ino)`, and stays charged
+  until every reader and release fence settles. Excess or a missing positive
+  length is `BadValue`/`BadAlloc` with no partial frame. A source that cannot
+  be imported natively may take one verified GPU copy or CPU readback; a CPU
+  fallback delivers a full-damage `FRAME=9`, and an unreadable source is
+  `BadMatch` while keeping the previous content.
+- `xsv_buffer_fallback_v2(token, &frame_sequence)` requests one full-damage
+  CPU FRAME for a delivered BUFFER without settling the original read ticket.
+  It returns `AGAIN` while a bounded readback is pending, then `OK` when the
+  FRAME is queued; `LIMIT`, `STALE`, `NOT_FOUND` and `INVALID` cover the
+  rejection and terminal states, including the 30-second deadline.
+- `Await`/`AwaitFence` never block dispatch: a parked connection holds at most
+  one active waiter, 64 frames and 1 MiB of staged values, the instance caps
+  waiters at 256, and an unfinished wait ends with `BadImplementation` after
+  30 seconds.
+- The library proves only protocol completion and reader settlement. A
+  GPU-stream `CompleteNotify` is `Copy` with logical monotonic UST/MSC and no
+  physical fields; the host maps each source key to its own output generation,
+  commit sequence and accepted flip/vblank evidence. Without a GPU profile,
+  ABI v2 keeps the software `FRAME=9` path.
+
 ### Logical display (`randr_logical`)
 
 An ABI major 2 instance selects `randr_logical` with `enabled_profiles` bit 7
@@ -1224,8 +1296,8 @@ bytewise-sorted union of the selected profile rows plus `X-Resource`.
 profile names are deduplicated; `Composite`, `DOUBLE-BUFFER`,
 `MIT-SCREEN-SAVER`, `DPMS`, `XVideo`, `XVideo-MotionCompensation`, `DRI2`
 and `XFree86-VidModeExtension` are never advertised, and an unassigned major
-returns `BadRequest`. Profiles whose handlers are unavailable (currently the
-DRI3/Present timeline bits) are refused with `XSV_V2_INVALID`.
+returns `BadRequest`. The GPU profile bits 4/5 are accepted only by
+`xsv_create_gpu_v2`; `xsv_create_v2` refuses them with `XSV_V2_INVALID`.
 
 Before any client is accepted, an XRes-selected instance atomically interns
 the complete type-name set `COLORMAP`, `CURSOR`, `DAMAGE`, `DRI3_SYNCOBJ`,

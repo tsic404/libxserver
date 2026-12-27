@@ -595,6 +595,7 @@ impl Server {
             self.retained_bytes_used = self
                 .retained_bytes_used
                 .saturating_sub(retired.pixmap.bytes);
+            self.wake_base_fallbacks();
         }
     }
 

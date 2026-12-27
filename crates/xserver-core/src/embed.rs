@@ -6,6 +6,7 @@
 //! instance was created in embedded mode.
 
 use std::collections::BTreeSet;
+use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
 use xserver_wire::generated::core::{
     decode_get_input_focus_request, decode_get_keyboard_mapping_request,
@@ -22,7 +23,9 @@ use xserver_wire::generated::core::{
 
 use xserver_wire::ByteOrder;
 
-use crate::host::{coalesce_damage, Damage, HostEvent, Status, SurfaceId, SurfaceRect, Upsert};
+use crate::host::{
+    coalesce_damage, Damage, HostEvent, LeaseKind, Status, SurfaceId, SurfaceRect, Upsert,
+};
 use crate::input::{
     crossing_event, focus_event, key_button_motion_event, FocusTarget, InputRecord, KeyboardGrab,
     PointerGrab, RevertTo, BUTTON_PRESS_MASK, BUTTON_RELEASE_MASK, ENTER_WINDOW_MASK,
@@ -143,6 +146,7 @@ impl Server {
                 record.format = format;
                 record.window_generation = window_generation;
             }
+            self.clear_frame_base(surface);
             self.host.push_upsert(
                 surface,
                 Upsert {
@@ -156,6 +160,12 @@ impl Server {
             if let Some(record) = self.host.surfaces.get_mut(&surface) {
                 record.mapped = true;
                 record.damage = vec![Damage {
+                    x: 0,
+                    y: 0,
+                    width: rect.width,
+                    height: rect.height,
+                }];
+                record.software_damage = vec![Damage {
                     x: 0,
                     y: 0,
                     width: rect.width,
@@ -189,7 +199,15 @@ impl Server {
             // Release the undelivered frames before queueing the HIDE: it must
             // not lose its slot to a frame it is about to discard (C-X04-FRAME).
             self.drop_v2_frames(surface);
+            self.host.retire_leases_of_kind(surface, LeaseKind::Buffer);
+            if self.abi_major == 2 {
+                // HIDE retires the delivered read tickets while keeping their
+                // storage readable for the old generation (C-X03-COMMIT).
+                self.host.retire_leases_of_kind(surface, LeaseKind::Frame);
+            }
+            self.stale_fallbacks_for_surface(surface);
             self.wm_surface_hidden(xid, surface.0);
+            self.clear_frame_base(surface);
             self.host.push_hide(surface);
         } else {
             self.damage_ancestor_surface(xid);
@@ -224,6 +242,8 @@ impl Server {
         }
         if let Some(surface) = surface {
             self.drop_v2_frames(surface);
+            self.stale_fallbacks_for_surface(surface);
+            self.clear_frame_base(surface);
             self.host.push_destroy(surface);
             return;
         }
@@ -351,10 +371,63 @@ impl Server {
             .collect();
         coalesce_damage(&mut damage, width, height);
         if let Some(record) = self.host.surfaces.get_mut(&surface) {
-            record.damage.extend(damage);
+            record.damage.extend(damage.iter().copied());
             coalesce_damage(&mut record.damage, width, height);
+            record.software_damage.extend(damage);
+            coalesce_damage(&mut record.software_damage, width, height);
+            record.frame_base_failed = false;
         }
         self.refresh_surface(surface);
+    }
+
+    /// Record software-drawn damage in surface coordinates without queueing
+    /// a frame (used when a Present has no visible write, C-X03-COMMIT).
+    pub(crate) fn mark_software_damage(&mut self, xid: u32, region: &crate::region::Region) {
+        if !self.host.embedded {
+            return;
+        }
+        let Some((surface, surface_xid)) = self.surface_for_window(xid) else {
+            return;
+        };
+        if !self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| record.mapped)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let (Some(surface_origin), Some(window_origin)) = (
+            self.window_root_origin(surface_xid),
+            self.window_root_origin(xid),
+        ) else {
+            return;
+        };
+        let Some((width, height)) = self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| (record.rect.width, record.rect.height))
+        else {
+            return;
+        };
+        let mut damage: Vec<Damage> = region
+            .rects()
+            .iter()
+            .map(|rect| Damage {
+                x: window_origin.0 - surface_origin.0 + rect.x,
+                y: window_origin.1 - surface_origin.1 + rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+            .collect();
+        coalesce_damage(&mut damage, width, height);
+        if let Some(record) = self.host.surfaces.get_mut(&surface) {
+            record.software_damage.extend(damage);
+            coalesce_damage(&mut record.software_damage, width, height);
+            record.frame_base_failed = false;
+        }
     }
 
     pub(crate) fn damage_ancestor_surface(&mut self, xid: u32) {
@@ -372,6 +445,12 @@ impl Server {
                 width,
                 height,
             }];
+            record.software_damage = vec![Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }];
         }
         self.refresh_surface(surface);
     }
@@ -384,6 +463,12 @@ impl Server {
         let (width, height) = (record.rect.width, record.rect.height);
         if record.mapped {
             record.damage = vec![Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }];
+            record.software_damage = vec![Damage {
                 x: 0,
                 y: 0,
                 width,
@@ -442,6 +527,7 @@ impl Server {
             changed.push((*xid, surface, rect, stacking, override_redirect));
         }
         for (xid, surface, rect, stacking, override_redirect) in changed {
+            self.clear_frame_base(surface);
             self.host.push_upsert(
                 surface,
                 Upsert {
@@ -466,6 +552,12 @@ impl Server {
             // surface is repainted in full (C-16).
             if let Some(record) = self.host.surfaces.get_mut(&surface) {
                 record.damage = vec![Damage {
+                    x: 0,
+                    y: 0,
+                    width: rect.width,
+                    height: rect.height,
+                }];
+                record.software_damage = vec![Damage {
                     x: 0,
                     y: 0,
                     width: rect.width,
@@ -496,7 +588,7 @@ impl Server {
     }
 
     /// Nearest root-child ancestor (or the window itself) that owns a surface.
-    fn surface_for_window(&self, xid: u32) -> Option<(SurfaceId, u32)> {
+    pub(crate) fn surface_for_window(&self, xid: u32) -> Option<(SurfaceId, u32)> {
         let mut current = xid;
         loop {
             if current == self.root {
@@ -511,18 +603,45 @@ impl Server {
     }
 
     /// Capture accumulated damage as one CPU frame when credit allows (C-17).
+    pub(crate) fn frame_base_snapshot(
+        &self,
+        surface: SurfaceId,
+    ) -> Option<std::rc::Rc<crate::gpu::GpuSnapshot>> {
+        let queued = self
+            .wm
+            .events
+            .iter()
+            .find_map(|queued| match &queued.event {
+                V2Event::Buffer(event) if event.surface == surface.0 => {
+                    Some(std::rc::Rc::clone(&event.snapshot))
+                }
+                _ => None,
+            });
+        queued.or_else(|| {
+            self.host
+                .surfaces
+                .get(&surface)
+                .and_then(|record| record.last_buffer_snapshot.clone())
+        })
+    }
+
     pub(crate) fn refresh_surface(&mut self, surface: SurfaceId) {
         if self
             .host
             .surfaces
             .get(&surface)
-            .map(|record| record.damage.is_empty())
-            .unwrap_or(true)
+            .is_none_or(|record| record.damage.is_empty() || record.present_base_fallback)
         {
             return;
         }
+        let replacing = self.abi_major == 2
+            && self.wm.events.iter().any(|queued| match &queued.event {
+                V2Event::Frame(frame) => frame.surface == surface.0,
+                V2Event::Buffer(event) => event.surface == surface.0,
+                _ => false,
+            });
         let acceptable = if self.abi_major == 2 {
-            self.host.can_accept_v2_frame(surface)
+            replacing || self.host.can_accept_v2_frame(surface)
         } else {
             self.host.can_accept_frame(surface)
         };
@@ -542,13 +661,102 @@ impl Server {
         if width == 0 || height == 0 {
             return;
         }
-        let damage = self
+        let expected = width as usize * height as usize * 4;
+        let current_base_id = self.frame_base_snapshot(surface).map(|s| s.buffer_id());
+        // Mixed-content frames need the authoritative GPU base when no CPU
+        // cache exists.  The readback is bounded work: until it completes the
+        // owner thread keeps serving other connections (C-X03-FALLBACK).
+        let has_cache = self.host.surfaces.get(&surface).is_some_and(|record| {
+            record.frame.as_ref().is_some_and(|cache| {
+                cache.width == width
+                    && cache.height == height
+                    && cache.pixels.len() == expected
+                    && cache.surface == surface
+                    && cache.window_generation == record.window_generation
+                    && cache.base_buffer_id == current_base_id
+            })
+        });
+        if !has_cache {
+            let base_eligible = self.host.surfaces.get(&surface).is_some_and(|record| {
+                !record.frame_base_failed
+                    && record.pending_frame_base.is_none()
+                    && !record.present_base_fallback
+            });
+            let snapshot = base_eligible
+                .then(|| self.frame_base_snapshot(surface))
+                .flatten()
+                .filter(|snapshot| snapshot.width() == width && snapshot.height() == height);
+            if let Some(snapshot) = snapshot {
+                if !snapshot.acquire_ready() {
+                    return;
+                }
+                let pending = self
+                    .host
+                    .surfaces
+                    .get(&surface)
+                    .map(|record| (record.frame_base_job, record.window_generation));
+                if let Some((None, generation)) = pending {
+                    let job = self
+                        .gpu
+                        .initiate_snapshot_readback(&snapshot, self.display_now_ns());
+                    if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                        record.frame_base_job = Some(crate::host::FrameBaseJob {
+                            job,
+                            generation,
+                            width,
+                            height,
+                            base_buffer_id: snapshot.buffer_id(),
+                        });
+                    }
+                    self.refresh_poll_timer();
+                }
+                return;
+            }
+            // The authoritative GPU base could not be read back: keep it and
+            // the pending software damage instead of composing from stale CPU
+            // backing until a new base or new damage drives recovery.
+            if self
+                .host
+                .surfaces
+                .get(&surface)
+                .is_some_and(|record| record.frame_base_failed)
+                && self.frame_base_snapshot(surface).is_some()
+            {
+                return;
+            }
+        }
+        let changed = self
             .host
             .surfaces
             .get_mut(&surface)
-            .map(|record| std::mem::take(&mut record.damage))
+            .map(|record| {
+                let changed = std::mem::take(&mut record.damage);
+                record.software_damage.extend(changed.iter().copied());
+                coalesce_damage(&mut record.software_damage, width, height);
+                changed
+            })
             .unwrap_or_default();
-        let expected = width as usize * height as usize * 4;
+        // A FRAME after a delivered BUFFER, or after a resize, diverges from
+        // the surface the host is showing (C-X03-COMMIT).
+        let needs_full = self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| {
+                record.last_kind == Some(LeaseKind::Buffer)
+                    || record.last_size.is_some_and(|last| last != (width, height))
+            })
+            .unwrap_or(false);
+        let damage = if needs_full {
+            vec![Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }]
+        } else {
+            changed.clone()
+        };
         // Damage lists every change since the last composed frame, so only
         // those pixels need recomposition.  Rebuilding the whole surface on
         // each request makes incremental uploads quadratic: GTK4 without SHM
@@ -563,8 +771,32 @@ impl Server {
             .get_mut(&surface)
             .and_then(|record| record.frame.take())
             .filter(|cache| {
-                cache.width == width && cache.height == height && cache.pixels.len() == expected
+                let window_generation = self
+                    .host
+                    .surfaces
+                    .get(&surface)
+                    .map(|record| record.window_generation)
+                    .unwrap_or_default();
+                cache.width == width
+                    && cache.height == height
+                    && cache.pixels.len() == expected
+                    && cache.surface == surface
+                    && cache.window_generation == window_generation
+                    && cache.base_buffer_id == current_base_id
             });
+        let had_cache = cached.is_some();
+        let pending_base = self
+            .host
+            .surfaces
+            .get(&surface)
+            .and_then(|record| record.pending_frame_base.clone());
+        let software_damage = self
+            .host
+            .surfaces
+            .get(&surface)
+            .map(|record| record.software_damage.clone())
+            .unwrap_or_default();
+        let used_gpu_base = had_cache || pending_base.is_some();
         let mut pixels = match cached {
             // The cache shares its buffer with the queued or delivered frame;
             // recomposing in place would rewrite pixels the host still reads.
@@ -572,6 +804,7 @@ impl Server {
                 Ok(pixels) => pixels,
                 Err(shared) => shared.as_ref().clone(),
             },
+            None if pending_base.is_some() => pending_base.unwrap_or_else(|| vec![0; expected]),
             None => {
                 let mut composed = Vec::with_capacity(expected);
                 for y in 0..height as i32 {
@@ -583,7 +816,14 @@ impl Server {
                 composed
             }
         };
-        for rect in &damage {
+        let paint_rects: Vec<Damage> = if had_cache {
+            changed
+        } else if used_gpu_base {
+            software_damage
+        } else {
+            Vec::new()
+        };
+        for rect in &paint_rects {
             let x0 = rect.x.max(0).min(width as i32);
             let y0 = rect.y.max(0).min(height as i32);
             let x1 = rect
@@ -612,10 +852,16 @@ impl Server {
         // every later reader of it (frame storage).
         let frame = Arc::new(pixels);
         if let Some(record) = self.host.surfaces.get_mut(&surface) {
+            record.pending_frame_base = None;
+            let (window_generation, base_buffer_id) = (record.window_generation, current_base_id);
+            let base_buffer_id = if used_gpu_base { base_buffer_id } else { None };
             record.frame = Some(crate::host::FrameCache {
                 width,
                 height,
                 pixels: Arc::clone(&frame),
+                surface,
+                window_generation,
+                base_buffer_id,
             });
         }
         if self.abi_major == 2 {
@@ -626,36 +872,121 @@ impl Server {
     }
 
     /// Queue one software snapshot of `surface` on the v2 stream
-    /// (C-X04-FRAME).  An undelivered frame for the same surface is replaced
-    /// in place, so its bytes are charged once and its sequence is kept.
+    /// (C-X04-FRAME).  Replacing an undelivered candidate keeps its queue slot
+    /// and credit but allocates a fresh token and unified frame sequence.
     fn queue_v2_frame(&mut self, surface: SurfaceId, pixels: Arc<Vec<u8>>, damage: Vec<Damage>) {
         let retained = damage.clone();
-        if let Some(index) = self.wm.events.iter().position(
-            |queued| matches!(&queued.event, V2Event::Frame(frame) if frame.surface == surface.0),
-        ) {
-            // A resize between capture and coalescing must replace the whole
-            // descriptor: patching pixels alone would leave the old width,
-            // stride and byte_len describing the new buffer (C-X04-FRAME).
-            let resize = self
-                .host
-                .surfaces
-                .get(&surface)
-                .map(|record| (record.rect.width, record.rect.height, record.format));
-            if let V2Event::Frame(frame) = &mut self.wm.events[index].event {
-                if let Some((width, height, format)) = resize {
-                    frame.width = width;
-                    frame.height = height;
-                    frame.stride = width * 4;
-                    frame.byte_len = pixels.len() as u64;
-                    frame.format = format;
-                }
-                frame.pixels = pixels;
-                frame.damage.extend(damage);
-                crate::host::coalesce_damage(&mut frame.damage, frame.width, frame.height);
+        let existing = self
+            .wm
+            .events
+            .iter()
+            .position(|queued| match &queued.event {
+                V2Event::Frame(frame) => frame.surface == surface.0,
+                V2Event::Buffer(event) => event.surface == surface.0,
+                _ => false,
+            });
+        if let Some(index) = existing {
+            let (old_kind, old_frame_bytes, old_damage, old_size) =
+                match &self.wm.events[index].event {
+                    V2Event::Frame(frame) => (
+                        LeaseKind::Frame,
+                        frame.pixel_bytes(),
+                        frame.damage.clone(),
+                        Some((frame.width, frame.height)),
+                    ),
+                    V2Event::Buffer(event) => (
+                        LeaseKind::Buffer,
+                        0,
+                        event.damage.clone(),
+                        Some((event.snapshot.width(), event.snapshot.height())),
+                    ),
+                    _ => unreachable!(),
+                };
+            if !self.host.can_replace_v2_candidate_with_bytes(
+                surface,
+                old_kind,
+                old_frame_bytes,
+                LeaseKind::Frame,
+            ) {
+                self.restore_damage(surface, retained);
+                return;
             }
+            let Some((token, frame_sequence)) = self.host.next_v2_candidate_identity(surface)
+            else {
+                self.restore_damage(surface, retained);
+                return;
+            };
+            let Some((xid, window_generation, width, height, format)) =
+                self.host.surfaces.get(&surface).map(|record| {
+                    (
+                        record.xid,
+                        record.window_generation,
+                        record.rect.width,
+                        record.rect.height,
+                        record.format,
+                    )
+                })
+            else {
+                self.restore_damage(surface, retained);
+                return;
+            };
+            let mut merged = if old_kind == LeaseKind::Buffer
+                || old_size.is_some_and(|size| size != (width, height))
+            {
+                vec![Damage {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }]
+            } else {
+                let mut merged = old_damage;
+                merged.extend(damage.clone());
+                merged
+            };
+            coalesce_damage(&mut merged, width, height);
+            let Some(queued) = self.wm.events.remove(index) else {
+                self.restore_damage(surface, retained);
+                return;
+            };
+            if let V2Event::Buffer(event) = &queued.event {
+                self.retain_unsettled_snapshot(&event.snapshot);
+            }
+            if !self.host.switch_v2_candidate_storage(
+                surface,
+                old_kind,
+                old_frame_bytes,
+                LeaseKind::Frame,
+            ) {
+                self.wm.events.insert(index, queued);
+                self.restore_damage(surface, retained);
+                return;
+            }
+            self.wm.events.insert(
+                index,
+                crate::wm::QueuedV2Event {
+                    event: V2Event::Frame(crate::wm::SoftwareFrame {
+                        instance_generation: self.wm.instance_generation,
+                        surface: surface.0,
+                        xid,
+                        window_generation,
+                        frame_sequence,
+                        format,
+                        width,
+                        height,
+                        stride: width * 4,
+                        byte_len: pixels.len() as u64,
+                        token,
+                        pixels,
+                        damage: merged,
+                    }),
+                    ..queued
+                },
+            );
             if let Some(record) = self.host.surfaces.get_mut(&surface) {
                 record.damage.clear();
             }
+            self.stale_fallbacks_for_surface(surface);
             return;
         }
         let Some((xid, window_generation, width, height, format)) =
@@ -721,6 +1052,7 @@ impl Server {
             self.restore_damage(surface, retained);
             return;
         }
+        self.stale_fallbacks_for_surface(surface);
     }
 
     /// Put retained damage back on a surface whose snapshot could not be
@@ -730,23 +1062,62 @@ impl Server {
             return;
         };
         let (width, height) = (record.rect.width, record.rect.height);
-        record.damage.extend(damage);
+        record.damage.extend(damage.iter().copied());
         crate::host::coalesce_damage(&mut record.damage, width, height);
+        record.software_damage.extend(damage);
+        crate::host::coalesce_damage(&mut record.software_damage, width, height);
     }
 
     /// Discard the undelivered software frames of one surface and release
     /// their frame-pool charge (`SURFACE_HIDE`/`SURFACE_DESTROY` semantics).
     pub(crate) fn drop_v2_frames(&mut self, surface: SurfaceId) {
         let mut dropped: Vec<usize> = Vec::new();
+        let mut dropped_buffers = Vec::new();
         self.wm.events.retain(|queued| match &queued.event {
             V2Event::Frame(frame) if frame.surface == surface.0 => {
                 dropped.push(frame.pixel_bytes());
+                false
+            }
+            V2Event::Buffer(event) if event.surface == surface.0 => {
+                dropped_buffers.push(std::rc::Rc::clone(&event.snapshot));
                 false
             }
             _ => true,
         });
         for bytes in dropped {
             self.host.release_v2_frame(surface, bytes);
+        }
+        for snapshot in dropped_buffers {
+            self.retain_unsettled_snapshot(&snapshot);
+            self.host.release_v2_buffer(surface);
+        }
+    }
+
+    /// Keep an undelivered or replaced snapshot charged until its acquire
+    /// fence actually signals (C-X03-BUDGET).
+    pub(crate) fn retain_unsettled_snapshot(
+        &mut self,
+        snapshot: &std::rc::Rc<crate::gpu::GpuSnapshot>,
+    ) {
+        let now = self.display_now_ns();
+        self.gpu
+            .retain_unsettled_snapshot(std::rc::Rc::clone(snapshot), now);
+    }
+
+    /// Retain every undelivered Buffer snapshot before the event queue is
+    /// cleared by stop/fatal.
+    pub(crate) fn retain_all_queued_buffer_snapshots(&mut self) {
+        let snapshots: Vec<std::rc::Rc<crate::gpu::GpuSnapshot>> = self
+            .wm
+            .events
+            .iter()
+            .filter_map(|queued| match &queued.event {
+                V2Event::Buffer(event) => Some(std::rc::Rc::clone(&event.snapshot)),
+                _ => None,
+            })
+            .collect();
+        for snapshot in snapshots {
+            self.retain_unsettled_snapshot(&snapshot);
         }
     }
 
@@ -789,8 +1160,15 @@ impl Server {
             }
             poll.drain();
         }
+        // Parked SYNC waits, on-demand readbacks and settled release fences
+        // advance before due Present work (C-X03-WIRE, C-X03-FALLBACK).
+        self.flush_due_sync();
+        self.advance_fallbacks();
+        self.advance_deferred_source_ends();
+        self.gpu.reap_pending_releases();
         // Due Present work is runnable without any host frame input (C-107).
         self.flush_due_present();
+        self.resume_gpu_presents();
         let mut used = 0u32;
         // An expired display decision settles before any other request
         // (C-X06-WRITE); it consumes one unit of the same budget.
@@ -827,6 +1205,8 @@ impl Server {
         // Readiness is renewed while work can still advance: committed events,
         // a batch remainder or a released connection (C-V2-LIFECYCLE).
         if self.has_runnable_work()
+            || self.gpu.fallback_poll_ready(self.display_now_ns())
+            || !self.deferred_source_ends.is_empty()
             || self.abi_major == 2 && (!self.wm.events.is_empty() || self.event_work_pending())
         {
             if let Some(poll) = self.poll.as_mut() {
@@ -842,25 +1222,48 @@ impl Server {
     pub(crate) fn refresh_poll_timer(&mut self) {
         let present = self.present_next_delay();
         let display = self.display_next_delay();
-        let next = match (present, display) {
-            (Some(present), Some(display)) => Some(present.min(display)),
-            (Some(present), None) => Some(present),
-            (None, Some(display)) => Some(display),
-            (None, None) => None,
-        };
+        let sync = self.sync_next_delay();
+        let fallback = self.gpu.next_fallback_delay(self.display_now_ns());
+        let mut next = present;
+        for candidate in [display, sync, fallback] {
+            next = match (next, candidate) {
+                (Some(current), Some(candidate)) => Some(current.min(candidate)),
+                (Some(current), None) => Some(current),
+                (None, Some(candidate)) => Some(candidate),
+                (None, None) => None,
+            };
+        }
         self.last_poll_timer_delay_ns =
             next.map(|delay| delay.as_nanos().min(u64::MAX as u128) as u64);
         // A pinned test clock does not advance the kernel timerfd: keep a
-        // positive display delay off the real timer while recording the
+        // positive clock-derived delay off the real timer while recording the
         // production scheduling value above.  A zero delay still arms so the
         // readiness descriptor wakes at the deadline.
-        let arm = match (self.test_clock_ns, present, display) {
-            (Some(_), present, Some(display)) if !display.is_zero() => {
-                present.filter(|present| *present < display)
+        let arm = match self.test_clock_ns {
+            Some(_) => {
+                let mut arm = present;
+                for candidate in [display, sync, fallback].into_iter().flatten() {
+                    if candidate.is_zero() {
+                        arm = Some(match arm {
+                            Some(current) => current.min(candidate),
+                            None => candidate,
+                        });
+                    }
+                }
+                arm
             }
-            _ => next,
+            None => next,
         };
+        // DRI3 shared X fences are shared memory, not pollable sync_files;
+        // their value is refreshed on dispatch and before Present commit.
+        let mut fence_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
+        fence_fds.extend(self.gpu.pending_release_fds());
+        fence_fds.extend(self.gpu.pending_acquire_fds());
+        fence_fds.extend(self.gpu.pending_readback_fds());
+        fence_fds.extend(self.pending_frame_base_fds());
+        fence_fds.extend(self.pending_source_end_fds());
         if let Some(poll) = self.poll.as_mut() {
+            poll.set_fence_fds(&fence_fds);
             let _ = poll.set_timer(arm);
         }
     }
@@ -870,6 +1273,20 @@ impl Server {
     #[doc(hidden)]
     pub fn poll_timer_delay_ns(&self) -> Option<u64> {
         self.last_poll_timer_delay_ns
+    }
+
+    /// External descriptors the poll set currently watches for readiness.
+    #[doc(hidden)]
+    pub fn poll_fence_fds(&self) -> Vec<i32> {
+        self.poll
+            .as_ref()
+            .map_or_else(Vec::new, |poll| poll.fence_fds())
+    }
+
+    /// Whether the readiness descriptor is armed for a wakeup.
+    #[doc(hidden)]
+    pub fn poll_armed(&self) -> bool {
+        self.poll.as_ref().is_some_and(|poll| poll.armed())
     }
 
     fn dispatch_one_step(&mut self) -> bool {
@@ -936,7 +1353,7 @@ impl Server {
     fn client_available_for_work(&self, id: ClientId) -> bool {
         self.clients
             .get(&id)
-            .map(|client| !client.paused && !client.pending_cleanup)
+            .map(|client| !client.paused && !client.gpu_pause && !client.pending_cleanup)
             .unwrap_or(false)
     }
 
@@ -985,9 +1402,21 @@ impl Server {
         // queue withdraws read interest instead of waking dispatch for work it
         // will refuse (C-14, C-25).
         let input_blocked = self.abi_major != 2 && self.host.events_full();
+        // A connection parked on Await/AwaitFence keeps reading only while its
+        // bounded parked buffer still has room (C-X03-WIRE).
+        let parked_blocked: BTreeSet<ClientId> = self
+            .clients
+            .keys()
+            .copied()
+            .filter(|id| self.sync_paused(*id) && self.sync_read_allowance(*id) == 0)
+            .collect();
         let mut updates = Vec::new();
-        for client in self.clients.values_mut() {
-            let readable = !input_blocked && !client.paused && !client.pending_cleanup;
+        for (id, client) in self.clients.iter_mut() {
+            let readable = !input_blocked
+                && !client.paused
+                && !client.gpu_pause
+                && !client.pending_cleanup
+                && !parked_blocked.contains(id);
             let writable = client.output_pos < client.output.len();
             if writable != client.wants_write || readable != client.wants_read {
                 client.wants_write = writable;
@@ -1049,7 +1478,7 @@ impl Server {
         }
         self.clients
             .iter()
-            .filter(|(_, client)| !client.paused && !client.pending_cleanup)
+            .filter(|(_, client)| !client.paused && !client.gpu_pause && !client.pending_cleanup)
             .any(|(id, _)| self.client_complete_frame(*id))
     }
 
@@ -1225,6 +1654,20 @@ impl Server {
     pub(crate) fn wake(&mut self) {
         if let Some(poll) = self.poll.as_mut() {
             let _ = poll.arm();
+        }
+    }
+
+    /// Re-arm the readiness descriptor and wake the host when a queued
+    /// authoritative-base fallback may now have capacity or a release point
+    /// to observe (C-X03-BUDGET).
+    pub(crate) fn wake_base_fallbacks(&mut self) {
+        if self
+            .present_work
+            .iter()
+            .any(|work| work.base_fallback.is_some())
+        {
+            self.refresh_poll_timer();
+            self.wake();
         }
     }
 
@@ -3159,6 +3602,7 @@ impl Server {
                     // was exhausted (C-17).
                     if !self.host.stopped && !self.host.fatal {
                         self.refresh_surface(surface);
+                        self.wake_base_fallbacks();
                     }
                     Status::Ok
                 }
@@ -3167,30 +3611,475 @@ impl Server {
         }
     }
 
-    /// Return one delivered v2 lease.  Every lease this instance can create is
-    /// a software `FRAME`, which unlocks no device work and therefore accepts
-    /// only `release_sync_fd == -1`; a known token with any other descriptor
-    /// returns `V2_INVALID` and keeps the lease and the caller's fd
-    /// (C-X04-FRAME, lease completion matrix).
+    /// Return one delivered v2 lease (C-X04-FRAME, C-X03-ABI).  `FRAME`
+    /// accepts only `release_sync_fd == -1`; `BUFFER` accepts `-1` or a valid
+    /// release fence descriptor whose charge and storage stay until it is
+    /// ready.  A known token with an unusable descriptor returns `V2_INVALID`
+    /// and keeps the lease and the caller's fd.
     pub fn finish_lease_v2(&mut self, token: u64, release_sync_fd: i32) -> u32 {
-        if !self.host.leases.contains_key(&token) {
+        let Some(lease) = self.host.leases.get(&token) else {
             return crate::wm::V2_NOT_FOUND;
+        };
+        if lease.kind == LeaseKind::Frame {
+            if release_sync_fd != -1 {
+                return crate::wm::V2_INVALID;
+            }
+            let (_, retired, _) = self.host.finish_lease(token).expect("lease exists");
+            // A freed snapshot delivers the accumulated damage without new
+            // drawing (frame storage).  A retired ticket releases the same
+            // bytes, so the replacement Surface's deferred first frame is
+            // retried here too.
+            if !self.host.stopped && !self.host.fatal {
+                self.resume_gpu_presents();
+                self.retry_pending_frames();
+                self.wake_base_fallbacks();
+            }
+            return if retired {
+                crate::wm::V2_STALE
+            } else {
+                crate::wm::V2_OK
+            };
         }
-        if release_sync_fd != -1 {
-            return crate::wm::V2_INVALID;
+        let pending_fd = if release_sync_fd == -1 {
+            None
+        } else {
+            // Production accepts only a real kernel sync_file; pipes, memfds,
+            // shared fences and anonymous inodes are rejected before the
+            // caller's descriptor or lease is touched (C-X03-ABI, C-X03-WIRE).
+            if !crate::gpu::is_valid_release_fence_fd(release_sync_fd) {
+                return crate::wm::V2_INVALID;
+            }
+            // SAFETY: the descriptor was validated live above; ownership
+            // transfers to the library on a settled return.
+            Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(release_sync_fd) })
+        };
+        let Some((retired, surface, snapshot)) = self.host.finish_buffer_lease(token) else {
+            return crate::wm::V2_NOT_FOUND;
+        };
+        self.cancel_fallback_reservation(token);
+        if let Some(fd) = pending_fd {
+            self.gpu
+                .pending_releases
+                .push(crate::gpu::PendingRelease { fd, snapshot });
+        } else if let Some(snapshot) = snapshot {
+            let now = self.display_now_ns();
+            self.gpu.retain_unsettled_snapshot(snapshot, now);
         }
-        let (_, retired, _) = self.host.finish_lease(token).expect("lease exists");
-        // A freed snapshot delivers the accumulated damage without new
-        // drawing (frame storage).  A retired ticket releases the same
-        // bytes, so the replacement Surface's deferred first frame is retried
-        // here too.
+        self.refresh_poll_timer();
+        if self.gpu.fallback_poll_ready(self.display_now_ns())
+            || self
+                .present_work
+                .iter()
+                .any(|work| work.base_fallback.is_some())
+        {
+            self.wake();
+        }
+        let _ = surface;
+        self.resume_gpu_presents();
         if !self.host.stopped && !self.host.fatal {
             self.retry_pending_frames();
         }
         if retired {
+            crate::wm::V2_STALE
+        } else {
+            crate::wm::V2_OK
+        }
+    }
+
+    /// On-demand full-damage CPU `FRAME` for one delivered `BUFFER` token
+    /// (C-X03-FALLBACK).  The original read ticket stays open; the returned
+    /// sequence is written only once the `FRAME` is actually queued.
+    pub fn buffer_fallback_v2(&mut self, token: u64, sequence_out: &mut u64) -> u32 {
+        let Some(lease) = self.host.leases.get(&token) else {
+            return crate::wm::V2_NOT_FOUND;
+        };
+        if lease.kind == LeaseKind::Frame {
+            return crate::wm::V2_INVALID;
+        }
+        if self.gpu.fallback_used.contains(&token) {
+            return crate::wm::V2_NOT_FOUND;
+        }
+        let surface = lease.surface;
+        let retired = lease.retired;
+        let snapshot = match lease.snapshot.as_ref() {
+            Some(snapshot) => std::rc::Rc::clone(snapshot),
+            None => return crate::wm::V2_NOT_FOUND,
+        };
+        if let Some(job) = self.gpu.fallback_jobs.get(&token) {
+            match &job.state {
+                crate::gpu::FallbackState::Reading => {
+                    let now = self.display_now_ns();
+                    if now.saturating_sub(job.registered_ns) >= crate::sync::WAIT_DEADLINE_NS {
+                        if let Some(job) = self.gpu.fallback_jobs.get_mut(&token) {
+                            job.state = crate::gpu::FallbackState::Invalid;
+                        }
+                        self.gpu.cancel_fallback_worker(token);
+                        self.reconcile_fallback_reservations();
+                        return crate::wm::V2_INVALID;
+                    }
+                    // The readback advances on poll readiness in
+                    // `advance_fallbacks`; this ABI entry never blocks on the
+                    // device (C-X03-FALLBACK).
+                    return crate::wm::V2_AGAIN;
+                }
+                crate::gpu::FallbackState::Invalid => return crate::wm::V2_INVALID,
+                crate::gpu::FallbackState::Pending => {
+                    let now = self.display_now_ns();
+                    if now.saturating_sub(job.registered_ns) >= crate::sync::WAIT_DEADLINE_NS {
+                        if let Some(job) = self.gpu.fallback_jobs.get_mut(&token) {
+                            job.state = crate::gpu::FallbackState::Invalid;
+                        }
+                        self.gpu.cancel_fallback_worker(token);
+                        self.reconcile_fallback_reservations();
+                        return crate::wm::V2_INVALID;
+                    }
+                    return crate::wm::V2_AGAIN;
+                }
+                crate::gpu::FallbackState::Stale => return crate::wm::V2_STALE,
+                crate::gpu::FallbackState::Ready(_) => {}
+            }
+        }
+        let superseded = retired
+            || match self.host.surfaces.get(&surface) {
+                None => true,
+                Some(record) => {
+                    !record.mapped
+                        || !record.announced
+                        || record.frame_sequence > snapshot.frame_sequence
+                }
+            };
+        if superseded {
+            self.mark_fallback_stale(token);
             return crate::wm::V2_STALE;
         }
+        if !self.gpu.fallback_jobs.contains_key(&token) {
+            let Some(record) = self.host.surfaces.get(&surface) else {
+                return crate::wm::V2_STALE;
+            };
+            let bytes = (record.rect.width as usize)
+                .checked_mul(record.rect.height as usize)
+                .and_then(|count| count.checked_mul(4));
+            let Some(bytes) = bytes else {
+                return crate::wm::V2_LIMIT;
+            };
+            if !self.host.reserve_fallback_frame(surface, bytes) {
+                return crate::wm::V2_LIMIT;
+            }
+            let now = self.display_now_ns();
+            self.gpu.fallback_jobs.insert(
+                token,
+                crate::gpu::FallbackJob {
+                    surface,
+                    snapshot: Some(snapshot),
+                    reserved_bytes: bytes,
+                    registered_ns: now,
+                    state: crate::gpu::FallbackState::Reading,
+                    released: false,
+                    completion: None,
+                    signal: None,
+                    cancel: None,
+                    hold: Default::default(),
+                    pbo: None,
+                    queued: None,
+                },
+            );
+            if self.gpu.fallback_poll_ready(now) {
+                self.wake();
+            }
+            self.refresh_poll_timer();
+            return crate::wm::V2_AGAIN;
+        }
+        if self.wm.events.len() >= self.host.limits.max_pending_events {
+            return crate::wm::V2_AGAIN;
+        }
+        let Some(pixels) = self
+            .gpu
+            .fallback_jobs
+            .get(&token)
+            .and_then(|job| match &job.state {
+                crate::gpu::FallbackState::Ready(pixels) => Some(pixels.clone()),
+                _ => None,
+            })
+        else {
+            return crate::wm::V2_AGAIN;
+        };
+        let Some((xid, window_generation, width, height, format)) =
+            self.host.surfaces.get(&surface).map(|record| {
+                (
+                    record.xid,
+                    record.window_generation,
+                    record.rect.width,
+                    record.rect.height,
+                    record.format,
+                )
+            })
+        else {
+            self.mark_fallback_stale(token);
+            return crate::wm::V2_STALE;
+        };
+        if pixels.len() != width as usize * height as usize * 4 {
+            self.mark_fallback_stale(token);
+            return crate::wm::V2_STALE;
+        }
+        // The FRAME must not overtake committed lifecycle notifications
+        // already waiting behind the host queue (C-X03-FALLBACK).
+        if !self.wm.backlog.is_empty() || !self.wm.policy_backlog.is_empty() {
+            return crate::wm::V2_AGAIN;
+        }
+        let Some((frame_token, frame_sequence)) = self.host.commit_reserved_fallback_frame(surface)
+        else {
+            self.mark_fallback_stale(token);
+            return crate::wm::V2_STALE;
+        };
+        let frame = Arc::new(pixels);
+        let event = V2Event::Frame(crate::wm::SoftwareFrame {
+            instance_generation: self.wm.instance_generation,
+            surface: surface.0,
+            xid,
+            window_generation,
+            frame_sequence,
+            format,
+            width,
+            height,
+            stride: width * 4,
+            byte_len: frame.len() as u64,
+            token: frame_token,
+            pixels: frame,
+            damage: vec![Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }],
+        });
+        if !self.push_v2_event(event) {
+            // The queue room check above makes this unreachable; keep the
+            // reserved slot for a later retry if the queue shrank anyway.
+            return crate::wm::V2_AGAIN;
+        }
+        self.gpu.fallback_jobs.remove(&token);
+        self.gpu.fallback_used.insert(token);
+        self.wake();
+        self.refresh_poll_timer();
+        *sequence_out = frame_sequence;
         crate::wm::V2_OK
+    }
+
+    /// Mark any unresolved fallback of a surface stale and return its reserved
+    /// software frame slot (C-X03-FALLBACK).
+    pub(crate) fn stale_fallbacks_for_surface(&mut self, surface: SurfaceId) {
+        self.gpu.stale_fallbacks_for_surface(surface);
+        self.reconcile_fallback_reservations();
+    }
+
+    fn mark_fallback_stale(&mut self, token: u64) {
+        let mut release = None;
+        if let Some(job) = self.gpu.fallback_jobs.get_mut(&token) {
+            if !matches!(job.state, crate::gpu::FallbackState::Invalid) {
+                job.state = crate::gpu::FallbackState::Stale;
+            }
+            if !job.released {
+                job.released = true;
+                release = Some((job.surface, job.reserved_bytes));
+            }
+        }
+        if let Some((surface, bytes)) = release {
+            self.host.release_fallback_frame(surface, bytes);
+        }
+    }
+
+    fn reconcile_fallback_reservations(&mut self) {
+        let mut pending = Vec::new();
+        for job in self.gpu.fallback_jobs.values_mut() {
+            if !job.released
+                && matches!(
+                    job.state,
+                    crate::gpu::FallbackState::Invalid | crate::gpu::FallbackState::Stale
+                )
+            {
+                job.released = true;
+                pending.push((job.surface, job.reserved_bytes));
+            }
+        }
+        for (surface, bytes) in pending {
+            self.host.release_fallback_frame(surface, bytes);
+        }
+    }
+
+    fn cancel_fallback_reservation(&mut self, token: u64) {
+        let Some(job) = self.gpu.take_fallback(token) else {
+            return;
+        };
+        if !job.released {
+            self.host
+                .release_fallback_frame(job.surface, job.reserved_bytes);
+        }
+        if let Some(snapshot) = job.snapshot {
+            if snapshot.acquire_ready() {
+                return;
+            }
+            self.gpu
+                .cancelled_readbacks
+                .push(crate::gpu::CancelledReadback { snapshot });
+        }
+    }
+
+    fn cancel_all_fallbacks(&mut self) {
+        let jobs: Vec<crate::gpu::FallbackJob> = std::mem::take(&mut self.gpu.fallback_jobs)
+            .into_values()
+            .collect();
+        for job in jobs {
+            if !job.released {
+                self.host
+                    .release_fallback_frame(job.surface, job.reserved_bytes);
+            }
+            if let Some(snapshot) = job.snapshot {
+                if snapshot.acquire_ready() {
+                    continue;
+                }
+                self.gpu
+                    .cancelled_readbacks
+                    .push(crate::gpu::CancelledReadback { snapshot });
+            }
+        }
+        self.gpu.cancel_pending_work();
+    }
+
+    /// Advance registered fallback readbacks and reap settled release fences.
+    pub(crate) fn advance_fallbacks(&mut self) {
+        let now = self.display_now_ns();
+        self.gpu.advance_source_readbacks(now);
+        self.release_settled_software_refunds();
+        let pending_bases: Vec<(SurfaceId, crate::host::FrameBaseJob)> = self
+            .host
+            .surfaces
+            .iter()
+            .filter_map(|(id, record)| record.frame_base_job.map(|entry| (*id, entry)))
+            .collect();
+        for (surface, entry) in pending_bases {
+            let state = self.gpu.poll_source_readback(entry.job);
+            match state {
+                crate::gpu::SourceReadbackState::Initiated
+                | crate::gpu::SourceReadbackState::SubmittedUnproven => {}
+                crate::gpu::SourceReadbackState::Ready(pixels) => {
+                    self.gpu.cancel_source_readback(entry.job);
+                    let current_base = self
+                        .frame_base_snapshot(surface)
+                        .map(|snapshot| snapshot.buffer_id());
+                    let matches_entry = current_base == Some(entry.base_buffer_id);
+                    let bytes = pixels.map(|pixels| {
+                        let mut bytes = Vec::with_capacity(pixels.len() * 4);
+                        for pixel in pixels {
+                            bytes.extend_from_slice(&pixel.to_le_bytes());
+                        }
+                        bytes
+                    });
+                    let mut applied = false;
+                    if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                        if record.mapped
+                            && record.frame_base_job == Some(entry)
+                            && record.window_generation == entry.generation
+                            && record.rect.width == entry.width
+                            && record.rect.height == entry.height
+                            && matches_entry
+                        {
+                            record.frame_base_job = None;
+                            if bytes.is_some() {
+                                record.pending_frame_base = bytes;
+                                record.frame_base_failed = false;
+                                applied = true;
+                            } else {
+                                // Failure preserves the authoritative snapshot
+                                // and pending damage for a later recovery.
+                                record.frame_base_failed = true;
+                            }
+                        }
+                    }
+                    if applied {
+                        self.refresh_surface(surface);
+                    }
+                }
+                crate::gpu::SourceReadbackState::TimedOut => {
+                    self.gpu.cancel_source_readback(entry.job);
+                    if let Some(record) = self.host.surfaces.get_mut(&surface) {
+                        if record.mapped
+                            && record.frame_base_job == Some(entry)
+                            && record.window_generation == entry.generation
+                            && record.rect.width == entry.width
+                            && record.rect.height == entry.height
+                        {
+                            record.frame_base_job = None;
+                            record.frame_base_failed = true;
+                        }
+                    }
+                }
+            }
+        }
+        let awaiting_base: Vec<SurfaceId> = self
+            .host
+            .surfaces
+            .iter()
+            .filter(|(id, record)| {
+                record.mapped
+                    && !record.damage.is_empty()
+                    && record.frame.is_none()
+                    && record.frame_base_job.is_none()
+                    && record.pending_frame_base.is_none()
+                    && !record.frame_base_failed
+                    && !record.present_base_fallback
+                    && self
+                        .frame_base_snapshot(**id)
+                        .is_some_and(|snapshot| snapshot.acquire_ready())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for surface in awaiting_base {
+            self.refresh_surface(surface);
+        }
+        self.gpu.advance_fallbacks(now);
+        self.reconcile_fallback_reservations();
+    }
+
+    pub(crate) fn clear_frame_base(&mut self, surface: SurfaceId) {
+        let entry = self.host.surfaces.get_mut(&surface).and_then(|record| {
+            record.pending_frame_base = None;
+            record.frame_base_failed = false;
+            record.present_base_fallback = false;
+            record.frame_base_job.take()
+        });
+        if let Some(entry) = entry {
+            self.gpu.cancel_source_readback(entry.job);
+        }
+    }
+
+    /// Acquire descriptors whose readiness unblocks a mixed-content frame.
+    pub(crate) fn pending_frame_base_fds(&self) -> Vec<std::os::fd::RawFd> {
+        let mut fds: Vec<std::os::fd::RawFd> = self
+            .host
+            .surfaces
+            .iter()
+            .filter(|(_, record)| {
+                record.mapped
+                    && !record.damage.is_empty()
+                    && record.frame.is_none()
+                    && record.frame_base_job.is_none()
+                    && record.pending_frame_base.is_none()
+                    && !record.frame_base_failed
+                    && !record.present_base_fallback
+            })
+            .filter_map(|(id, _)| self.frame_base_snapshot(*id))
+            .filter(|snapshot| !snapshot.acquire_ready())
+            .filter_map(|snapshot| snapshot.acquire_fd_raw())
+            .collect();
+        fds.extend(
+            self.present_work
+                .iter()
+                .filter_map(|work| work.base_fallback.as_ref())
+                .filter(|fallback| fallback.base_bytes.is_none() && fallback.base_job.is_none())
+                .filter(|fallback| !fallback.snapshot.acquire_ready())
+                .filter_map(|fallback| fallback.snapshot.acquire_fd_raw()),
+        );
+        fds
     }
 
     /// Deliver retained damage for every surface the pool or credit bound
@@ -3218,8 +4107,12 @@ impl Server {
             return Status::Ok;
         }
         self.close_all_clients();
+        self.retain_all_queued_buffer_snapshots();
         self.wm.events.clear();
         self.clear_pending_lifecycle();
+        self.present_cancel_all();
+        self.gpu.stale_all_fallbacks();
+        self.cancel_all_fallbacks();
         self.host.retire_all();
         self.host.seat = Default::default();
         self.clear_presses();
@@ -3233,8 +4126,12 @@ impl Server {
             return;
         }
         self.close_all_clients();
+        self.retain_all_queued_buffer_snapshots();
         self.wm.events.clear();
         self.clear_pending_lifecycle();
+        self.present_cancel_all();
+        self.gpu.stale_all_fallbacks();
+        self.cancel_all_fallbacks();
         self.host.retire_all();
         self.host.seat = Default::default();
         self.clear_presses();
@@ -3278,6 +4175,47 @@ impl Server {
 
     pub fn leases_outstanding(&self) -> usize {
         self.host.outstanding_leases()
+            + self.gpu.pending_releases.len()
+            + self.gpu.cancelled_readbacks_pending()
+            + self.gpu.base_readers_outstanding()
+            + self.gpu.cancelled_pbo_readbacks_pending()
+            + self.gpu.retired_worker_readbacks_pending()
+            + self.gpu.source_readback_readers_pending()
+            + self.deferred_source_ends.len()
+    }
+
+    /// Test harness hook: `(software_bytes, frame_pool_bytes,
+    /// v2_queued_frames, leases)` so tests can assert budgets stay unchanged.
+    pub fn test_software_budget(&self) -> (usize, usize, usize, usize) {
+        (
+            self.retained_bytes_used,
+            self.host.frame_pool_used(),
+            self.host.v2_queued_frames,
+            self.host.leases.len(),
+        )
+    }
+
+    /// Test harness hook: identity of the queued undelivered v2 BUFFER for a
+    /// window's Surface as `(token, frame_sequence, present_serial)`.
+    pub fn test_queued_v2_buffer_identity(&self, window: u32) -> Option<(u64, u64, u32)> {
+        let (surface, _) = self.surface_for_window(window)?;
+        self.wm
+            .events
+            .iter()
+            .find_map(|queued| match &queued.event {
+                crate::wm::V2Event::Buffer(event) if event.surface == surface.0 => {
+                    Some((event.token, event.frame_sequence, event.present_serial))
+                }
+                _ => None,
+            })
+    }
+
+    /// Reap settled release fences and internal readers before a destroy
+    /// attempt (C-19); no fence is synthesised as ready (C-X03-BUDGET).
+    pub fn reap_for_destroy(&mut self) {
+        self.gpu.reap_pending_releases();
+        self.advance_fallbacks();
+        self.advance_deferred_source_ends();
     }
 }
 
@@ -3286,7 +4224,7 @@ impl Server {
 /// `Alpha` contributes zero colour (C-X04-FRAME).  Core drawing can write
 /// arbitrary bits into a depth-32 drawable, so the snapshot is normalised
 /// instead of trusting them; already-premultiplied samples are unchanged.
-fn premultiply_export(pixels: &mut [u8]) {
+pub(crate) fn premultiply_export(pixels: &mut [u8]) {
     for pixel in pixels.chunks_exact_mut(4) {
         let alpha = pixel[3];
         if alpha == 0 {

@@ -5,7 +5,7 @@
 //! selected event's fields are written on success.  Invalid pointers are a
 //! caller contract violation (C-24): nothing here unwinds across the boundary.
 
-use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use xserver_core::display::{Output, OUTPUT_LIMIT};
@@ -39,6 +39,7 @@ const _: () = assert!(
     std::mem::size_of::<xserver_core::host::Damage>() == std::mem::size_of::<XsvDamageRectV2>()
 );
 const BUFFER_DESCRIPTOR_V2_BYTES: usize = std::mem::size_of::<XsvBufferDescriptorV2>();
+const GPU_CONFIG_V2_BYTES: usize = std::mem::size_of::<XsvGpuConfigV2>();
 const OUTPUT_V2_BYTES: usize = std::mem::size_of::<XsvOutputV2>();
 const TOPOLOGY_V2_BYTES: usize = std::mem::size_of::<XsvTopologyV2>();
 const DISPLAY_CONFIG_REQUEST_V2_BYTES: usize = std::mem::size_of::<XsvDisplayConfigRequestV2>();
@@ -349,7 +350,34 @@ pub struct XsvBufferDescriptorV2 {
     pub stride_bytes: [u32; 4],
     pub acquire_sync_fd_index: u32,
     pub reserved: u32,
+    pub damage_count: u32,
+    pub color_model: u32,
+    pub color_range: u32,
+    pub sync_mode: u32,
+    pub token: u64,
+    pub render_device_id: u64,
+    pub device_generation: u64,
+    pub present_id: u64,
+    pub present_serial: u32,
+    pub reserved2: u32,
+    pub damage: *const XsvDamageRectV2,
 }
+
+const _: () = assert!(std::mem::size_of::<XsvBufferDescriptorV2>() == 184);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XsvGpuConfigV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub render_node_fd: i32,
+    pub reserved: u32,
+    pub device_generation: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<XsvGpuConfigV2>() == 24);
+const _: () = assert!(std::mem::offset_of!(XsvGpuConfigV2, render_node_fd) == 8);
+const _: () = assert!(std::mem::offset_of!(XsvGpuConfigV2, device_generation) == 16);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -516,7 +544,7 @@ pub union XsvEventPayloadV2 {
     pub buffer: XsvBufferDescriptorV2,
     pub display_config_request: XsvDisplayConfigRequestV2,
     pub topology: XsvTopologyV2,
-    pub reserved: [u64; 18],
+    pub reserved: [u64; 23],
 }
 
 #[repr(C)]
@@ -590,6 +618,9 @@ pub struct XsvInstance {
     /// Event-owned output array for the last delivered tag 3/4, valid until
     /// the next ABI call on this instance (C-X06-ABI).
     event_outputs: Vec<XsvOutputV2>,
+    /// Event-owned damage array for the last delivered `BUFFER`, valid until
+    /// the next ABI call on this instance (C-X03-ABI).
+    event_damage: Vec<XsvDamageRectV2>,
 }
 
 /// Whether the caller may use `instance` at all.  `owner` and `v2` are written
@@ -678,6 +709,7 @@ fn read_config(config: *const XsvConfig) -> Result<(Vec<u8>, u32, u32, Limits, u
         max_output_bytes: raw.max_output_bytes as usize,
         max_pending_events: 256,
         max_fds: 64,
+        max_buffer_bytes: 0,
     };
     Ok((
         cookie,
@@ -821,6 +853,7 @@ pub extern "C" fn xsv_create(config: *const XsvConfig, out: *mut *mut XsvInstanc
         input_pairing: false,
         _formats: Vec::new(),
         event_outputs: Vec::new(),
+        event_damage: Vec::new(),
     });
     // SAFETY: `out` is writable per the caller contract.
     unsafe { *out = Box::into_raw(instance) };
@@ -934,6 +967,252 @@ pub fn test_poll_timer_delay_ns(instance: *const XsvInstance) -> Option<u64> {
     // SAFETY: the caller owns the instance on this thread.
     let inst = unsafe { &*instance };
     inst.server.poll_timer_delay_ns()
+}
+
+/// Test harness hook: external descriptors currently registered for
+/// readiness wakeups on this instance.
+#[doc(hidden)]
+pub fn test_poll_fence_fds(instance: *const XsvInstance) -> Vec<i32> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.poll_fence_fds()
+}
+
+/// Test harness hook: whether the readiness descriptor is currently armed.
+#[doc(hidden)]
+pub fn test_poll_armed(instance: *const XsvInstance) -> bool {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return false;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.poll_armed()
+}
+
+/// Test harness hook: set one mock timeline syncobj point on this instance.
+#[doc(hidden)]
+pub fn set_test_syncobj_point(instance: *mut XsvInstance, syncobj: u32, point: u64) -> bool {
+    if instance.is_null() || !usable_by_caller(instance) {
+        return false;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &mut *instance };
+    inst.server.set_test_syncobj_point(syncobj, point)
+}
+
+/// Test harness hook: read one mock timeline syncobj point on this instance.
+#[doc(hidden)]
+pub fn test_syncobj_point(instance: *const XsvInstance, syncobj: u32) -> Option<u64> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return None;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_syncobj_point(syncobj)
+}
+
+/// Test harness hook: read `(bytes_used, bytes_reserved, gpu_copies,
+/// source_copies, cpu_readbacks)` from the instance's GPU broker.
+#[doc(hidden)]
+pub fn test_gpu_metrics(instance: *const XsvInstance) -> (u64, u64, u64, u64, u64) {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return (0, 0, 0, 0, 0);
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_gpu_metrics()
+}
+
+/// Test harness hook: read `(software_bytes, frame_pool_bytes,
+/// v2_queued_frames, leases)` from the instance's software budget.
+#[doc(hidden)]
+pub fn test_software_budget(instance: *const XsvInstance) -> (usize, usize, usize, usize) {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return (0, 0, 0, 0);
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_software_budget()
+}
+
+/// Test harness hook: backend GPU operations recorded at the operation
+/// boundary (C-X03-FALLBACK verification).
+#[doc(hidden)]
+pub fn test_gpu_ops(instance: *const XsvInstance) -> Vec<xserver_core::gpu::GpuOp> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_gpu_ops()
+}
+
+/// Test harness hook: readbacks that are initiated but not yet complete.
+#[doc(hidden)]
+pub fn test_pending_readbacks(instance: *const XsvInstance) -> usize {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return 0;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_pending_readbacks()
+}
+
+/// Test harness hook: active bounded readback workers.
+#[doc(hidden)]
+pub fn test_active_readbacks(instance: *const XsvInstance) -> usize {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return 0;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_active_readbacks()
+}
+
+/// Test harness hook: live billed GPU allocations as `(key, kernel length)`.
+#[doc(hidden)]
+pub fn test_allocations(instance: *const XsvInstance) -> Vec<((u64, u64), u64)> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_allocations()
+}
+
+/// Test harness hook: completion fence descriptors of unsettled base readers.
+#[doc(hidden)]
+pub fn test_base_reader_fences(instance: *const XsvInstance) -> Vec<i32> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_base_reader_fences()
+}
+
+/// Test harness hook: source readbacks waiting for a bounded readback slot.
+#[doc(hidden)]
+pub fn test_source_readbacks_queued(instance: *const XsvInstance) -> usize {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return 0;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_source_readbacks_queued()
+}
+
+/// Test harness hook: live source readbacks, cancelled PBOs awaiting a
+/// native fence, unproven PBOs, and unsettled retired workers.
+#[doc(hidden)]
+pub fn test_readback_holds(instance: *const XsvInstance) -> (usize, usize, usize, usize) {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return (0, 0, 0, 0);
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_readback_holds()
+}
+
+/// Test harness hook: software reservations whose refund still waits for a
+/// pending hold, as `(reservation id, bytes)`.
+#[doc(hidden)]
+pub fn test_pending_software_refunds(instance: *const XsvInstance) -> Vec<(u64, usize)> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_pending_software_refunds()
+}
+
+/// Test harness hook: identity of the queued undelivered v2 BUFFER for a
+/// window's Surface as `(token, frame_sequence, present_serial)`.
+#[doc(hidden)]
+pub fn test_queued_v2_buffer_identity(
+    instance: *const XsvInstance,
+    window: u32,
+) -> Option<(u64, u64, u32)> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return None;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_queued_v2_buffer_identity(window)
+}
+
+/// Test harness hook: scratch allocations that actually participated in a
+/// compose/export as `(key, kernel length)`.
+#[doc(hidden)]
+pub fn test_scratch_usage(instance: *const XsvInstance) -> Vec<((u64, u64), u64)> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_scratch_usage()
+}
+
+/// Test harness hook: number of kernel or scratch allocation entry calls.
+#[doc(hidden)]
+pub fn test_allocation_attempts(instance: *const XsvInstance) -> u64 {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return 0;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_allocation_attempts()
+}
+
+/// Test harness hook: per-call allocation entry `(attempt, used, reserved)`.
+#[doc(hidden)]
+pub fn test_allocation_trace(instance: *const XsvInstance) -> Vec<(u64, u64, u64)> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return Vec::new();
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_allocation_trace()
+}
+
+/// Test harness hook: verified XRGB8888 snapshot target bound for a size.
+#[doc(hidden)]
+pub fn test_snapshot_bound_bytes(
+    instance: *const XsvInstance,
+    width: u32,
+    height: u32,
+) -> Option<u64> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return None;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_snapshot_bound_bytes(width, height)
+}
+
+/// Test harness hook: frozen per-device allocation bound basis and domain.
+#[doc(hidden)]
+pub fn test_gpu_bound_report(instance: *const XsvInstance) -> Option<String> {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return None;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_bound_report()
+}
+
+/// Test harness hook: number of backend readbacks actually submitted.
+#[doc(hidden)]
+pub fn test_readback_submissions(instance: *const XsvInstance) -> u64 {
+    if instance.is_null() || !usable_by_caller(instance as *mut XsvInstance) {
+        return 0;
+    }
+    // SAFETY: the caller owns the instance on this thread.
+    let inst = unsafe { &*instance };
+    inst.server.test_readback_submissions()
 }
 
 /// Process at most `budget` work items without waiting on peer I/O.
@@ -1111,6 +1390,7 @@ pub extern "C" fn xsv_destroy(instance: *mut XsvInstance) -> u32 {
     if !server.is_stopped() && !server.is_failed() {
         return status(Status::Invalid);
     }
+    server.reap_for_destroy();
     if server.leases_outstanding() != 0 {
         return status(Status::Busy);
     }
@@ -1150,7 +1430,7 @@ pub extern "C" fn xsv_create_v2(
     config: *const XsvCreateConfigV2,
     out: *mut *mut XsvInstance,
 ) -> u32 {
-    create_v2_instance(config, out, false)
+    create_v2_instance(config, out, false, None)
 }
 
 /// Create an ABI major 2 instance that also exports `input_pairing_v2`.
@@ -1159,13 +1439,32 @@ pub extern "C" fn xsv_create_input_pairing_v2(
     config: *const XsvCreateConfigV2,
     out: *mut *mut XsvInstance,
 ) -> u32 {
-    create_v2_instance(config, out, true)
+    create_v2_instance(config, out, true, None)
+}
+
+/// Create one ABI major 2 instance behind an explicit host render-node
+/// authorization (C-X03-ADMIT).  Only this symbol admits profile bits 4/5.
+#[no_mangle]
+pub extern "C" fn xsv_create_gpu_v2(
+    config: *const XsvCreateConfigV2,
+    gpu: *const XsvGpuConfigV2,
+    out: *mut *mut XsvInstance,
+) -> u32 {
+    if gpu.is_null() {
+        if !out.is_null() {
+            // SAFETY: `out` is writable per the caller contract.
+            unsafe { *out = std::ptr::null_mut() };
+        }
+        return V2_INVALID;
+    }
+    create_v2_instance(config, out, false, Some(gpu))
 }
 
 fn create_v2_instance(
     config: *const XsvCreateConfigV2,
     out: *mut *mut XsvInstance,
     input_pairing: bool,
+    gpu_config: Option<*const XsvGpuConfigV2>,
 ) -> u32 {
     if out.is_null() {
         return V2_INVALID;
@@ -1189,6 +1488,18 @@ fn create_v2_instance(
         return V2_INVALID;
     }
     let enabled_profiles = read_u64(raw, 80);
+    if gpu_config.is_none() {
+        // C-X03-ADMIT: GPU profiles are only reachable through
+        // `xsv_create_gpu_v2`.
+        if enabled_profiles
+            & (xserver_core::PROFILE_DRI3_DMABUF | xserver_core::PROFILE_PRESENT_TIMELINE)
+            != 0
+        {
+            return V2_INVALID;
+        }
+    } else if enabled_profiles & xserver_core::PROFILE_DRI3_DMABUF == 0 {
+        return V2_INVALID;
+    }
     if flags == 1 {
         if size < CONFIG_V2_EXTENSION_TAIL_BYTES as u32 || enabled_profiles == 0 {
             return V2_INVALID;
@@ -1305,6 +1616,46 @@ fn create_v2_instance(
             formats.push(format);
         }
     }
+    let gpu_broker = match gpu_config {
+        Some(gpu) => {
+            let raw_gpu = gpu.cast::<u8>();
+            let gpu_size = read_u32(raw_gpu, 0);
+            let gpu_abi = read_u32(raw_gpu, 4);
+            if gpu_size < GPU_CONFIG_V2_BYTES as u32 || gpu_abi != ABI_VERSION_V2 {
+                return V2_INVALID;
+            }
+            let render_node_fd = read_i32(raw_gpu, 8);
+            let reserved = read_u32(raw_gpu, 12);
+            let device_generation = read_u64(raw_gpu, 16);
+            if reserved != 0 || device_generation == 0 || render_node_fd < 0 {
+                return V2_INVALID;
+            }
+            let gpu_formats = formats
+                .iter()
+                .map(|format| xserver_core::gpu::GpuFormat {
+                    fourcc: format.fourcc,
+                    plane_count: format.plane_count,
+                    modifier: format.modifier,
+                    color_model: format.color_model,
+                    color_range: format.color_range,
+                    sync_modes: format.sync_modes,
+                })
+                .collect();
+            let gpu = xserver_core::gpu::GpuConfig {
+                render_node_fd,
+                device_generation,
+                formats: gpu_formats,
+                timeline: profiles & xserver_core::PROFILE_PRESENT_TIMELINE != 0,
+                render_argb: profiles & xserver_core::PROFILE_RENDER_ARGB != 0,
+            };
+            match xserver_core::gpu::GpuBroker::new(gpu, max_buffer_bytes) {
+                Ok(broker) => Some(broker),
+                Err(xserver_core::gpu::GpuCreateError::Invalid) => return V2_INVALID,
+                Err(xserver_core::gpu::GpuCreateError::Limit) => return V2_LIMIT,
+            }
+        }
+        None => None,
+    };
     // SAFETY: `cookie_len` was checked against the readable buffer bound.
     let cookie = unsafe { std::slice::from_raw_parts(cookie_ptr, cookie_len as usize) }.to_vec();
     let mut server_config = ServerConfig::new(cookie);
@@ -1383,7 +1734,9 @@ fn create_v2_instance(
         max_output_bytes: max_output_bytes as usize,
         max_pending_events: max_pending_events as usize,
         max_fds: max_fds as usize,
+        max_buffer_bytes,
     };
+    server_config.gpu = gpu_broker;
     let Ok(mut server) = Server::new(server_config) else {
         return V2_INVALID;
     };
@@ -1403,6 +1756,7 @@ fn create_v2_instance(
         input_pairing,
         _formats: formats,
         event_outputs: Vec::new(),
+        event_damage: Vec::new(),
     });
     // SAFETY: `out` is writable per the caller contract.
     unsafe { *out = Box::into_raw(instance) };
@@ -1694,6 +2048,7 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
         V2Event::SurfaceUpsert { .. } => EVENT_V2_SURFACE_UPSERT,
         V2Event::SurfaceHide { .. } => EVENT_V2_SURFACE_HIDE,
         V2Event::SurfaceDestroy { .. } => EVENT_V2_SURFACE_DESTROY,
+        V2Event::Buffer(_) => EVENT_V2_BUFFER,
         V2Event::Frame(_) => EVENT_V2_FRAME,
     };
     let Some(payload_bytes) = v2_payload_bytes(tag) else {
@@ -1701,6 +2056,7 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
     };
     let damage_count = match &peeked.event {
         V2Event::Frame(frame) => frame.damage.len(),
+        V2Event::Buffer(event) => event.damage.len(),
         _ => 0,
     };
     // The damage array and the pixels live outside the caller's record, so the
@@ -1709,7 +2065,16 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
     if capacity < required {
         return V2_LIMIT;
     }
+    let mut buffer_fds: Option<Vec<OwnedFd>> = match &peeked.event {
+        V2Event::Buffer(event) => match event.snapshot.copy_fds() {
+            Some(fds) if fds.len() <= 5 => Some(fds),
+            Some(_) => return V2_LIMIT,
+            None => return V2_LIMIT,
+        },
+        _ => None,
+    };
     let Some(queued) = inst.server.pop_v2_event() else {
+        drop(buffer_fds);
         return xserver_core::wm::V2_AGAIN;
     };
     let event_outputs: Option<&[Output]> = match &queued.event {
@@ -1753,6 +2118,7 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
         reserved: 0,
     };
     let mut frame_descriptor: Option<XsvFrameDescriptorV2> = None;
+    let mut buffer_descriptor: Option<XsvBufferDescriptorV2> = None;
     match &queued.event {
         V2Event::WindowRequest(request) => {
             header.instance_generation = request.instance_generation;
@@ -1846,6 +2212,67 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
                 token: frame.token,
                 pixels: pixels.as_ptr(),
                 damage: damage.as_ptr().cast::<XsvDamageRectV2>(),
+            });
+        }
+        V2Event::Buffer(event) => {
+            header.instance_generation = event.instance_generation;
+            header.request_id = 0;
+            header.object_id = event.surface;
+            header.object_generation = event.window_generation;
+            header.frame_sequence = event.frame_sequence;
+            header.xid = event.xid;
+            header.status = V2_OK;
+            header.payload_size =
+                (BUFFER_DESCRIPTOR_V2_BYTES + damage_count * DAMAGE_RECT_V2_BYTES) as u32;
+            let fds = buffer_fds.as_ref().expect("buffer fds duplicated");
+            debug_assert_eq!(fds.len(), event.snapshot.fd_count() as usize);
+            header.fd_count = fds.len() as u32;
+            for (index, fd) in fds.iter().enumerate() {
+                header.fds[index] = fd.as_raw_fd();
+            }
+            inst.event_damage.clear();
+            inst.event_damage
+                .extend(event.damage.iter().map(|rect| XsvDamageRectV2 {
+                    x: rect.x as u32,
+                    y: rect.y as u32,
+                    width: rect.width,
+                    height: rect.height,
+                }));
+            let damage_ptr = if damage_count == 0 {
+                std::ptr::null()
+            } else {
+                inst.event_damage.as_ptr()
+            };
+            let snapshot = &event.snapshot;
+            buffer_descriptor = Some(XsvBufferDescriptorV2 {
+                size: BUFFER_DESCRIPTOR_V2_BYTES as u32,
+                abi_version: ABI_VERSION_V2,
+                fourcc: snapshot.fourcc(),
+                width: snapshot.width(),
+                height: snapshot.height(),
+                plane_count: snapshot.plane_count(),
+                flags: 0,
+                fd_count: header.fd_count,
+                modifier: snapshot.modifier(),
+                buffer_id: snapshot.buffer_id(),
+                buffer_generation: snapshot.buffer_generation(),
+                acquire_sync_value: snapshot.acquire_sync_value(),
+                plane_fd_index: snapshot.plane_fd_index(),
+                offset_bytes: snapshot.offset_bytes(),
+                stride_bytes: snapshot.stride_bytes(),
+                acquire_sync_fd_index: snapshot.acquire_sync_fd_index(),
+                reserved: 0,
+                damage_count: damage_count as u32,
+                color_model: snapshot.color_model(),
+                color_range: snapshot.color_range(),
+                sync_mode: snapshot.sync_mode(),
+                token: event.token,
+                render_device_id: snapshot.render_device_id(),
+                device_generation: snapshot.device_generation(),
+                present_id: event.present_id,
+                present_serial: event.present_serial,
+                reserved2: 0,
+                damage: damage_ptr,
             });
         }
     }
@@ -1973,6 +2400,18 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
                     .cast::<XsvFrameDescriptorV2>()
                     .write_unaligned(frame_descriptor.expect("frame descriptor"));
             }
+            V2Event::Buffer(_) => {
+                payload
+                    .cast::<XsvBufferDescriptorV2>()
+                    .write_unaligned(buffer_descriptor.expect("buffer descriptor"));
+            }
+        }
+    }
+    if let Some(fds) = buffer_fds.take() {
+        // Ownership of the duplicated descriptors moves to the caller; the
+        // raw numbers are now embedded in the event header.
+        for fd in fds {
+            let _ = fd.into_raw_fd();
         }
     }
     V2_OK
@@ -2000,6 +2439,31 @@ pub extern "C" fn xsv_buffer_done_v2(
     // SAFETY: the caller owns the instance, so the exclusive borrow is sound.
     let inst = unsafe { &mut *instance };
     inst.server.finish_lease_v2(token, release_sync_fd)
+}
+
+/// Request one on-demand full-damage CPU `FRAME` for a delivered `BUFFER`
+/// snapshot (C-X03-FALLBACK).  The original `BUFFER` token stays unsettled.
+#[no_mangle]
+pub extern "C" fn xsv_buffer_fallback_v2(
+    instance: *mut XsvInstance,
+    token: u64,
+    frame_sequence_out: *mut u64,
+) -> u32 {
+    if instance.is_null() || frame_sequence_out.is_null() {
+        return V2_INVALID;
+    }
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    // SAFETY: the caller owns the instance, so the exclusive borrow is sound.
+    let inst = unsafe { &mut *instance };
+    let mut sequence = 0u64;
+    let code = inst.server.buffer_fallback_v2(token, &mut sequence);
+    if code == V2_OK {
+        // SAFETY: `frame_sequence_out` is writable per the caller contract.
+        unsafe { *frame_sequence_out = sequence };
+    }
+    code
 }
 
 /// Commit the host decision for one pending window request.

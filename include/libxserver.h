@@ -460,6 +460,18 @@ typedef struct xsv_buffer_descriptor_v2 {
     uint32_t stride_bytes[4];
     uint32_t acquire_sync_fd_index;
     uint32_t reserved;
+    /* C-X03-ABI appended fields, in declaration order. */
+    uint32_t damage_count;
+    uint32_t color_model;
+    uint32_t color_range;
+    uint32_t sync_mode;
+    uint64_t token;
+    uint64_t render_device_id;
+    uint64_t device_generation;
+    uint64_t present_id;
+    uint32_t present_serial;
+    uint32_t reserved2;
+    const xsv_damage_rect_v2 *damage;
 } xsv_buffer_descriptor_v2;
 
 /*
@@ -546,7 +558,7 @@ typedef union xsv_event_payload_v2 {
     xsv_buffer_descriptor_v2 buffer;
     xsv_display_config_request_v2 display_config_request;
     xsv_topology_v2 topology;
-    uint64_t reserved[18];
+    uint64_t reserved[23];
 } xsv_event_payload_v2;
 
 typedef struct xsv_event_v2 {
@@ -594,6 +606,21 @@ uint32_t xsv_abi_version_v2(void);
  * validation failures return XSV_V2_INVALID; insufficient Atom capacity for
  * the selected type Atoms returns XSV_V2_LIMIT, with no instance delivered. */
 xsv_status_v2 xsv_create_v2(const xsv_config_v2 *config, xsv_instance **out_instance);
+/* X03 GPU profile creation (C-X03-ADMIT).  `gpu->render_node_fd` is borrowed
+ * for the call and never consumed; the instance validates the authorized
+ * render node and keeps its own CLOEXEC duplicate. */
+typedef struct xsv_gpu_config_v2 {
+    uint32_t size;             /* >= sizeof(xsv_gpu_config_v2) */
+    uint32_t abi_version;      /* 2 */
+    int32_t render_node_fd;    /* authorized DRM render-node descriptor */
+    uint32_t reserved;         /* must be zero */
+    uint64_t device_generation; /* nonzero host authorization generation */
+} xsv_gpu_config_v2;
+
+xsv_status_v2 xsv_create_gpu_v2(
+    const xsv_config_v2 *config,
+    const xsv_gpu_config_v2 *gpu,
+    xsv_instance **out_instance);
 xsv_status_v2 xsv_adopt_client_v2(xsv_instance *instance, int fd, uint32_t role);
 xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
 xsv_status_v2 xsv_resolve_window_v2(
@@ -623,6 +650,13 @@ xsv_status_v2 xsv_buffer_done_v2(
     uint64_t token,
     uint32_t outcome,
     int release_sync_fd);
+
+/* On-demand full-damage CPU FRAME for a delivered BUFFER token
+ * (C-X03-FALLBACK).  The original BUFFER token is not settled. */
+xsv_status_v2 xsv_buffer_fallback_v2(
+    xsv_instance *instance,
+    uint64_t token,
+    uint64_t *frame_sequence_out);
 
 /*
  * Optional ABI v2 extension `input_pairing_v2` (C-XINPUT-PAIR):
