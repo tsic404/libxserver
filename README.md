@@ -359,7 +359,10 @@ base and rollback are described in [`docs/packaging.md`](docs/packaging.md);
 the ABI v2 D host fixture lives in
 [`verification/x11-modern-d-host/`](verification/x11-modern-d-host/); the
 standalone bare DRM/KMS host for X03 physical output evidence lives in
-[`verification/x11-modern-gpu-host/`](verification/x11-modern-gpu-host/).
+[`verification/x11-modern-gpu-host/`](verification/x11-modern-gpu-host/); the
+standalone host driving two real X11 applications through local `PRIMARY` and
+`CLIPBOARD` copy/paste for X07 U evidence lives in
+[`verification/x11-modern-x07-host/`](verification/x11-modern-x07-host/).
 
 ## Regenerating the codecs
 
