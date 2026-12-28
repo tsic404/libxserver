@@ -2368,17 +2368,24 @@ impl Server {
                         &composed,
                     );
                 }
-                let (xid, window_generation) = self
+                let (xid, window_generation, window_owner_ref) = self
                     .host
                     .surfaces
                     .get(&surface)
-                    .map(|record| (record.xid, record.window_generation))
-                    .unwrap_or((surface_xid, 0));
+                    .map(|record| {
+                        (
+                            record.xid,
+                            record.window_generation,
+                            record.window_owner_ref,
+                        )
+                    })
+                    .unwrap_or((surface_xid, 0, 0));
                 let event = V2Event::Buffer(BufferEvent {
                     instance_generation: self.wm.instance_generation,
                     surface: surface.0,
                     xid,
                     window_generation,
+                    window_owner_ref,
                     frame_sequence,
                     token,
                     snapshot,
@@ -3098,6 +3105,7 @@ impl Server {
         let Some((
             xid,
             window_generation,
+            window_owner_ref,
             width,
             height,
             format,
@@ -3109,6 +3117,7 @@ impl Server {
             (
                 record.xid,
                 record.window_generation,
+                record.window_owner_ref,
                 record.rect.width,
                 record.rect.height,
                 record.format,
@@ -3291,6 +3300,7 @@ impl Server {
                 surface: surface.0,
                 xid,
                 window_generation,
+                window_owner_ref,
                 frame_sequence,
                 format,
                 width,
@@ -3317,6 +3327,7 @@ impl Server {
                 surface: surface.0,
                 xid,
                 window_generation,
+                window_owner_ref,
                 frame_sequence,
                 format,
                 width,

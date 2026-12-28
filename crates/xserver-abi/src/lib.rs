@@ -31,6 +31,8 @@ const WINDOW_RESULT_V2_BYTES: usize = 72;
 /// `offsetof(xsv_event_v2, payload)`: the fixed prefix, `H` in ABI v2 event
 /// capacity.
 const EVENT_V2_PAYLOAD_OFFSET: usize = 112;
+const CLIENT_REF_V2_BYTES: usize = 24;
+const EVENT_ORIGIN_V2_BYTES: usize = 32;
 const FRAME_DESCRIPTOR_V2_BYTES: usize = std::mem::size_of::<XsvFrameDescriptorV2>();
 const DAMAGE_RECT_V2_BYTES: usize = std::mem::size_of::<XsvDamageRectV2>();
 /// The core damage rectangle and the ABI record are the same four 32-bit
@@ -574,6 +576,28 @@ pub struct XsvEventV2Header {
 pub struct XsvEventV2 {
     pub header: XsvEventV2Header,
     pub payload: XsvEventPayloadV2,
+}
+
+const _: () = assert!(std::mem::size_of::<XsvClientRefV2>() == CLIENT_REF_V2_BYTES);
+const _: () = assert!(std::mem::size_of::<XsvEventOriginV2>() == EVENT_ORIGIN_V2_BYTES);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvClientRefV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub instance_generation: u64,
+    pub connection_ref: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct XsvEventOriginV2 {
+    pub size: u32,
+    pub abi_version: u32,
+    pub window_generation: u64,
+    pub window_owner_ref: u64,
+    pub request_client_ref: u64,
 }
 
 #[repr(C)]
@@ -1991,6 +2015,104 @@ pub extern "C" fn xsv_adopt_client_v2(instance: *mut XsvInstance, fd: RawFd, rol
     }
 }
 
+/// Adopt one already-connected application stream and issue its connection
+/// reference in the same call (C-V2-CLIENT-REF).  Every failure leaves the
+/// descriptor, the client registry and `out` untouched.
+#[no_mangle]
+pub extern "C" fn xsv_adopt_application_ref_v2(
+    instance: *mut XsvInstance,
+    fd: RawFd,
+    out: *mut XsvClientRefV2,
+) -> u32 {
+    if instance.is_null() || out.is_null() {
+        return V2_INVALID;
+    }
+    if !(out as usize).is_multiple_of(std::mem::align_of::<XsvClientRefV2>()) {
+        return V2_INVALID;
+    }
+    // SAFETY: only the caller-visible prefix of `out` is read.
+    if (read_u32(out.cast::<u8>(), 0) as usize) < CLIENT_REF_V2_BYTES
+        || read_u32(out.cast::<u8>(), 4) != ABI_VERSION_V2
+    {
+        return V2_INVALID;
+    }
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    if check_fd(fd).is_err() {
+        return V2_INVALID;
+    }
+    // SAFETY: owner thread, v2 instance and writable prefix were verified.
+    let inst = unsafe { &mut *instance };
+    if inst.server.is_stopped() || inst.server.is_failed() {
+        return V2_STALE;
+    }
+    let admission = inst.server.role_admission(ROLE_APPLICATION);
+    if admission != V2_OK {
+        return admission;
+    }
+    prepare_fd(fd);
+    // SAFETY: `fd` was validated and ownership transfers to this call.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    match inst.server.adopt_application_ref_stream(stream) {
+        Ok(connection_ref) => {
+            let instance_generation = inst.server.instance_generation();
+            // SAFETY: the record prefix was validated writable; only the two
+            // defined fields are written and the caller's prefix is preserved.
+            unsafe {
+                out.cast::<u8>()
+                    .add(8)
+                    .cast::<u64>()
+                    .write_unaligned(instance_generation);
+                out.cast::<u8>()
+                    .add(16)
+                    .cast::<u64>()
+                    .write_unaligned(connection_ref);
+            }
+            V2_OK
+        }
+        Err((stream, error)) => {
+            let _ = stream.into_raw_fd();
+            match error {
+                xserver_core::ServerError::TooManyClients => V2_LIMIT,
+                _ => V2_INVALID,
+            }
+        }
+    }
+}
+
+/// Report the liveness of one issued connection reference (C-V2-CLIENT-REF).
+/// Read-only: no dispatch, no event consumption and no pointer retention.
+#[no_mangle]
+pub extern "C" fn xsv_client_ref_state_v2(
+    instance: *mut XsvInstance,
+    reference: *const XsvClientRefV2,
+) -> u32 {
+    if instance.is_null() || reference.is_null() {
+        return V2_INVALID;
+    }
+    if !(reference as usize).is_multiple_of(std::mem::align_of::<XsvClientRefV2>()) {
+        return V2_INVALID;
+    }
+    let raw = reference.cast::<u8>();
+    // SAFETY: only the caller-visible prefix and the two key fields are read.
+    if (read_u32(raw, 0) as usize) < CLIENT_REF_V2_BYTES || read_u32(raw, 4) != ABI_VERSION_V2 {
+        return V2_INVALID;
+    }
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    let instance_generation = read_u64(raw, 8);
+    let connection_ref = read_u64(raw, 16);
+    if connection_ref == 0 {
+        return V2_INVALID;
+    }
+    // SAFETY: owner thread and v2 instance were verified.
+    let inst = unsafe { &*instance };
+    inst.server
+        .connection_ref_state(instance_generation, connection_ref)
+}
+
 /// Bytes the inline payload of `tag` occupies, or `None` for an unknown tag.
 /// The ABI v2 event capacity rule keys the required capacity on this value.
 fn v2_payload_bytes(tag: u32) -> Option<usize> {
@@ -2030,6 +2152,17 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
     if !usable_by_caller(instance) {
         return V2_INVALID;
     }
+    deliver_next_event(instance, event, capacity, None)
+}
+
+/// Dequeue one v2 event and, when `origin` is given, fill the connection
+/// attribution captured when the event was determined (C-V2-EVENT-ORIGIN).
+fn deliver_next_event(
+    instance: *mut XsvInstance,
+    event: *mut XsvEventV2,
+    capacity: usize,
+    origin: Option<*mut XsvEventOriginV2>,
+) -> u32 {
     // SAFETY: the caller owns the instance, so the exclusive borrow is sound.
     let inst = unsafe { &mut *instance };
     if inst.server.is_stopped() || inst.server.is_failed() {
@@ -2165,12 +2298,14 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
             surface,
             xid,
             window_generation,
+            ..
         }
         | V2Event::SurfaceDestroy {
             instance_generation,
             surface,
             xid,
             window_generation,
+            ..
         } => {
             header.instance_generation = *instance_generation;
             header.request_id = *surface;
@@ -2407,6 +2542,26 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
             }
         }
     }
+    if let Some(origin) = origin {
+        let source = queued.event.origin();
+        let origin = origin.cast::<u8>();
+        // SAFETY: the origin prefix was validated writable; only the three
+        // defined fields are written and the caller's prefix is preserved.
+        unsafe {
+            origin
+                .add(8)
+                .cast::<u64>()
+                .write_unaligned(source.window_generation);
+            origin
+                .add(16)
+                .cast::<u64>()
+                .write_unaligned(source.window_owner_ref);
+            origin
+                .add(24)
+                .cast::<u64>()
+                .write_unaligned(source.request_client_ref);
+        }
+    }
     if let Some(fds) = buffer_fds.take() {
         // Ownership of the duplicated descriptors moves to the caller; the
         // raw numbers are now embedded in the event header.
@@ -2415,6 +2570,51 @@ pub extern "C" fn xsv_next_event_v2(instance: *mut XsvInstance, event: *mut XsvE
         }
     }
     V2_OK
+}
+
+/// Dequeue one v2 event together with its connection attribution record.
+/// Both output records are validated before the queue head is inspected, and
+/// neither is written on failure (C-V2-EVENT-ORIGIN).
+#[no_mangle]
+pub extern "C" fn xsv_next_event_origin_v2(
+    instance: *mut XsvInstance,
+    event: *mut XsvEventV2,
+    origin: *mut XsvEventOriginV2,
+) -> u32 {
+    if instance.is_null() || event.is_null() || origin.is_null() {
+        return V2_INVALID;
+    }
+    if !(event as usize).is_multiple_of(std::mem::align_of::<XsvEventV2>()) {
+        return V2_INVALID;
+    }
+    // SAFETY: the event record prefix is readable per the caller contract.
+    let event_capacity = read_u32(event.cast::<u8>(), 0) as usize;
+    if event_capacity < EVENT_V2_PAYLOAD_OFFSET || read_u32(event.cast::<u8>(), 4) != ABI_VERSION_V2
+    {
+        return V2_INVALID;
+    }
+    if !(origin as usize).is_multiple_of(std::mem::align_of::<XsvEventOriginV2>()) {
+        return V2_INVALID;
+    }
+    // SAFETY: the origin record prefix is readable per the caller contract.
+    let origin_capacity = read_u32(origin.cast::<u8>(), 0) as usize;
+    if origin_capacity < EVENT_ORIGIN_V2_BYTES || read_u32(origin.cast::<u8>(), 4) != ABI_VERSION_V2
+    {
+        return V2_INVALID;
+    }
+    let Some(event_end) = (event as usize).checked_add(event_capacity) else {
+        return V2_INVALID;
+    };
+    let Some(origin_end) = (origin as usize).checked_add(origin_capacity) else {
+        return V2_INVALID;
+    };
+    if (event as usize) < origin_end && (origin as usize) < event_end {
+        return V2_INVALID;
+    }
+    if !usable_by_caller(instance) {
+        return V2_INVALID;
+    }
+    deliver_next_event(instance, event, event_capacity, Some(origin))
 }
 
 /// Return one delivered ABI major 2 lease.  `FRAME` accepts only `-1`, since a

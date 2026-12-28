@@ -76,6 +76,7 @@ impl Server {
             depth,
             existing,
             window_generation,
+            window_owner_ref,
         )) = self.windows.get(&xid).map(|window| {
             (
                 window.parent,
@@ -88,6 +89,7 @@ impl Server {
                 window.depth,
                 window.surface,
                 window.identity,
+                window.creator_ref,
             )
         })
         else {
@@ -119,6 +121,7 @@ impl Server {
                         None,
                         format,
                         window_generation,
+                        window_owner_ref,
                     ) else {
                         return;
                     };
@@ -145,6 +148,7 @@ impl Server {
                 record.is_override_redirect = override_redirect;
                 record.format = format;
                 record.window_generation = window_generation;
+                record.window_owner_ref = window_owner_ref;
             }
             self.clear_frame_base(surface);
             self.host.push_upsert(
@@ -916,11 +920,12 @@ impl Server {
                 self.restore_damage(surface, retained);
                 return;
             };
-            let Some((xid, window_generation, width, height, format)) =
+            let Some((xid, window_generation, window_owner_ref, width, height, format)) =
                 self.host.surfaces.get(&surface).map(|record| {
                     (
                         record.xid,
                         record.window_generation,
+                        record.window_owner_ref,
                         record.rect.width,
                         record.rect.height,
                         record.format,
@@ -970,6 +975,7 @@ impl Server {
                         surface: surface.0,
                         xid,
                         window_generation,
+                        window_owner_ref,
                         frame_sequence,
                         format,
                         width,
@@ -989,11 +995,12 @@ impl Server {
             self.stale_fallbacks_for_surface(surface);
             return;
         }
-        let Some((xid, window_generation, width, height, format)) =
+        let Some((xid, window_generation, window_owner_ref, width, height, format)) =
             self.host.surfaces.get(&surface).map(|record| {
                 (
                     record.xid,
                     record.window_generation,
+                    record.window_owner_ref,
                     record.rect.width,
                     record.rect.height,
                     record.format,
@@ -1033,6 +1040,7 @@ impl Server {
             surface: surface.0,
             xid,
             window_generation,
+            window_owner_ref,
             frame_sequence,
             format,
             width,
@@ -3803,11 +3811,12 @@ impl Server {
         else {
             return crate::wm::V2_AGAIN;
         };
-        let Some((xid, window_generation, width, height, format)) =
+        let Some((xid, window_generation, window_owner_ref, width, height, format)) =
             self.host.surfaces.get(&surface).map(|record| {
                 (
                     record.xid,
                     record.window_generation,
+                    record.window_owner_ref,
                     record.rect.width,
                     record.rect.height,
                     record.format,
@@ -3837,6 +3846,7 @@ impl Server {
             surface: surface.0,
             xid,
             window_generation,
+            window_owner_ref,
             frame_sequence,
             format,
             width,

@@ -143,6 +143,7 @@ fn add_test_window(
         id,
         Window {
             identity: u64::from(id),
+            creator_ref: 0,
             parent,
             owner: Some(owner),
             x,

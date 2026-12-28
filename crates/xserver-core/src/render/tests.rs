@@ -353,6 +353,7 @@ fn cursor_name__records_the_atom_without_changing_the_image() {
 fn client_window(owner: ClientId, id: u32, parent: u32) -> crate::server::Window {
     crate::server::Window {
         identity: u64::from(id),
+        creator_ref: 0,
         parent,
         owner: Some(owner),
         x: 0,

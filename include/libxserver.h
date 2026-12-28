@@ -582,6 +582,25 @@ typedef struct xsv_event_v2 {
     xsv_event_payload_v2 payload;
 } xsv_event_v2;
 
+/* Opaque connection reference issued by xsv_adopt_application_ref_v2; valid
+ * only for the issuing instance and generation (C-V2-CLIENT-REF). */
+typedef struct xsv_client_ref_v2 {
+    uint32_t size;        /* >= sizeof(xsv_client_ref_v2) */
+    uint32_t abi_version; /* 2 */
+    uint64_t instance_generation;
+    uint64_t connection_ref; /* nonzero opaque reference */
+} xsv_client_ref_v2;
+
+/* Connection attribution for one delivered v2 event, fixed when the event was
+ * determined (C-V2-EVENT-ORIGIN). */
+typedef struct xsv_event_origin_v2 {
+    uint32_t size;        /* >= sizeof(xsv_event_origin_v2) */
+    uint32_t abi_version; /* 2 */
+    uint64_t window_generation;
+    uint64_t window_owner_ref;
+    uint64_t request_client_ref;
+} xsv_event_origin_v2;
+
 typedef struct xsv_window_result_v2 {
     uint32_t size;
     uint32_t abi_version; /* 2 */
@@ -622,7 +641,18 @@ xsv_status_v2 xsv_create_gpu_v2(
     const xsv_gpu_config_v2 *gpu,
     xsv_instance **out_instance);
 xsv_status_v2 xsv_adopt_client_v2(xsv_instance *instance, int fd, uint32_t role);
+xsv_status_v2 xsv_adopt_application_ref_v2(
+    xsv_instance *instance,
+    int fd,
+    xsv_client_ref_v2 *out);
+xsv_status_v2 xsv_client_ref_state_v2(
+    xsv_instance *instance,
+    const xsv_client_ref_v2 *ref);
 xsv_status_v2 xsv_next_event_v2(xsv_instance *instance, xsv_event_v2 *event);
+xsv_status_v2 xsv_next_event_origin_v2(
+    xsv_instance *instance,
+    xsv_event_v2 *event,
+    xsv_event_origin_v2 *origin);
 xsv_status_v2 xsv_resolve_window_v2(
     xsv_instance *instance,
     const xsv_window_result_v2 *result);

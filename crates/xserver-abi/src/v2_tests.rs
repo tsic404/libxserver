@@ -6,6 +6,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
+use xserver_core::wm::V2_AGAIN;
 use xserver_wire::ByteOrder;
 
 const COOKIE: &[u8] = b"v2-cookie";
@@ -2366,6 +2367,1415 @@ fn next_with_capacity(instance: *mut XsvInstance, capacity: usize) -> (u32, XsvE
     event.header.abi_version = 2;
     let code = xsv_next_event_v2(instance, &mut event);
     (code, event)
+}
+
+fn client_ref_record() -> XsvClientRefV2 {
+    XsvClientRefV2 {
+        size: CLIENT_REF_V2_BYTES as u32,
+        abi_version: 2,
+        instance_generation: 0,
+        connection_ref: 0,
+    }
+}
+
+fn origin_record() -> XsvEventOriginV2 {
+    XsvEventOriginV2 {
+        size: EVENT_ORIGIN_V2_BYTES as u32,
+        abi_version: 2,
+        window_generation: 0,
+        window_owner_ref: 0,
+        request_client_ref: 0,
+    }
+}
+
+fn setup_base(order: ByteOrder, reply: &SetupReply) -> u32 {
+    assert_eq!(reply.status, 1, "setup failed");
+    order.u32([
+        reply.bytes[12],
+        reply.bytes[13],
+        reply.bytes[14],
+        reply.bytes[15],
+    ])
+}
+
+fn adopt_application_ref(instance: *mut XsvInstance) -> Result<(UnixStream, XsvClientRefV2), u32> {
+    let (server_end, client_end) = UnixStream::pair().expect("pair");
+    let fd = server_end.into_raw_fd();
+    let mut reference = client_ref_record();
+    let code = xsv_adopt_application_ref_v2(instance, fd, &mut reference);
+    if code == V2_OK {
+        assert_eq!(reference.size, CLIENT_REF_V2_BYTES as u32);
+        assert_eq!(reference.abi_version, 2);
+        assert_ne!(reference.connection_ref, 0);
+        Ok((client_end, reference))
+    } else {
+        assert!(
+            unsafe { fcntl(fd, F_GETFD) } >= 0,
+            "failed ref adopt closed the caller's fd"
+        );
+        drop(unsafe { UnixStream::from_raw_fd(fd) });
+        Err(code)
+    }
+}
+
+fn adopt_ref_and_setup(
+    instance: *mut XsvInstance,
+    order: ByteOrder,
+    cookie: &[u8],
+    empty: bool,
+) -> Result<(UnixStream, XsvClientRefV2, u32), String> {
+    let (mut stream, reference) =
+        adopt_application_ref(instance).map_err(|code| format!("ref adopt failed {code}"))?;
+    let (name, data): (&[u8], &[u8]) = if empty {
+        (b"", b"")
+    } else {
+        (b"MIT-MAGIC-COOKIE-1", cookie)
+    };
+    stream
+        .write_all(&setup_request(order, name, data))
+        .map_err(|error| error.to_string())?;
+    pump(instance);
+    let reply = read_setup(&mut stream, order)?;
+    let base = setup_base(order, &reply);
+    Ok((stream, reference, base))
+}
+
+fn next_origin_with_capacities(
+    instance: *mut XsvInstance,
+    event_capacity: usize,
+    origin_capacity: usize,
+) -> (u32, XsvEventV2, XsvEventOriginV2) {
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = event_capacity as u32;
+    event.header.abi_version = 2;
+    let mut origin = origin_record();
+    origin.size = origin_capacity as u32;
+    let code = xsv_next_event_origin_v2(instance, &mut event, &mut origin);
+    if code == V2_OK {
+        settle_frame(instance, &event);
+    }
+    (code, event, origin)
+}
+
+fn next_origin(instance: *mut XsvInstance) -> Option<(XsvEventV2, XsvEventOriginV2)> {
+    let (code, event, origin) = next_origin_with_capacities(
+        instance,
+        std::mem::size_of::<XsvEventV2>(),
+        std::mem::size_of::<XsvEventOriginV2>(),
+    );
+    if code == V2_OK {
+        Some((event, origin))
+    } else {
+        assert_eq!(
+            code, V2_AGAIN,
+            "unexpected next_event_origin_v2 status {code}"
+        );
+        None
+    }
+}
+
+fn drain_origin_events(instance: *mut XsvInstance) -> Vec<(XsvEventV2, XsvEventOriginV2)> {
+    let mut events = Vec::new();
+    while let Some(event) = next_origin(instance) {
+        events.push(event);
+    }
+    events
+}
+
+#[test]
+fn application_refs__issue_track_setup_state_and_value_generation() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.max_clients = 2;
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_RENDER_ARGB;
+    let inst = create(&config);
+
+    let (mut stream_a, reference_a) = adopt_application_ref(inst).expect("adopt A");
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &reference_a),
+        V2_AGAIN,
+        "an adopted connection is AGAIN until Setup completes"
+    );
+    let (mut stream_b, reference_b) = adopt_application_ref(inst).expect("adopt B");
+    assert_ne!(
+        reference_b.connection_ref, reference_a.connection_ref,
+        "two connections get distinct refs"
+    );
+    assert_eq!(xsv_client_ref_state_v2(inst, &reference_b), V2_AGAIN);
+
+    let (server_end, _client_end) = UnixStream::pair().expect("pair");
+    let overflow_fd = server_end.into_raw_fd();
+    let mut overflow_ref = client_ref_record();
+    overflow_ref.instance_generation = 77;
+    overflow_ref.connection_ref = 88;
+    assert_eq!(
+        xsv_adopt_application_ref_v2(inst, overflow_fd, &mut overflow_ref),
+        V2_LIMIT,
+        "the client limit rejects adoption"
+    );
+    assert_eq!(overflow_ref.instance_generation, 77, "out record preserved");
+    assert_eq!(overflow_ref.connection_ref, 88, "out record preserved");
+    assert!(unsafe { fcntl(overflow_fd, F_GETFD) } >= 0);
+    drop(unsafe { UnixStream::from_raw_fd(overflow_fd) });
+
+    stream_a
+        .write_all(&setup_request(order, b"MIT-MAGIC-COOKIE-1", cookie))
+        .expect("write setup A");
+    pump(inst);
+    let setup_a = read_setup(&mut stream_a, order).expect("setup A reply");
+    let base_a = setup_base(order, &setup_a);
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &reference_a),
+        V2_OK,
+        "a successful Setup makes the connection current"
+    );
+
+    stream_b
+        .write_all(&setup_request(
+            order,
+            b"MIT-MAGIC-COOKIE-1",
+            b"wrong-cookie",
+        ))
+        .expect("write bad setup B");
+    pump(inst);
+    let setup_b = read_setup(&mut stream_b, order).expect("setup B reply");
+    assert_ne!(setup_b.status, 1, "bad cookie fails Setup");
+    assert!(closes_after_failure(&mut stream_b));
+    pump(inst);
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &reference_b),
+        V2_STALE,
+        "a failed Setup makes the ref STALE"
+    );
+    assert!(
+        next_origin(inst).is_none(),
+        "a failed Setup queues no window or frame"
+    );
+    drop(stream_b);
+    pump(inst);
+
+    let (mut stream_b2, reference_b2) = adopt_application_ref(inst).expect("reconnect B");
+    assert_ne!(reference_b2.connection_ref, reference_b.connection_ref);
+    assert_eq!(xsv_client_ref_state_v2(inst, &reference_b2), V2_AGAIN);
+    stream_b2
+        .write_all(&setup_request(order, b"MIT-MAGIC-COOKIE-1", cookie))
+        .expect("write setup B2");
+    pump(inst);
+    let setup_b2 = read_setup(&mut stream_b2, order).expect("setup B2 reply");
+    let _base_b2 = setup_base(order, &setup_b2);
+    assert_eq!(xsv_client_ref_state_v2(inst, &reference_b2), V2_OK);
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &reference_b),
+        V2_STALE,
+        "the failed Setup ref stays STALE after reconnect"
+    );
+
+    let window = base_a | 2;
+    send(
+        &mut stream_a,
+        &create_window_request(order, window, 0x25, 0, 0, 16, 16, 0),
+    );
+    send(&mut stream_a, &map_request(order, window));
+    pump(inst);
+
+    let events = drain_origin_events(inst);
+    let upsert = events
+        .iter()
+        .find(|(event, _)| event.header.tag == 5)
+        .expect("map queues SURFACE_UPSERT");
+    let frame = events
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_V2_FRAME)
+        .expect("map queues FRAME");
+    assert_eq!(
+        upsert.0.header.instance_generation,
+        reference_a.instance_generation
+    );
+    assert_eq!(
+        frame.0.header.instance_generation,
+        reference_a.instance_generation
+    );
+    assert_eq!(upsert.1.window_owner_ref, reference_a.connection_ref);
+    assert_eq!(upsert.1.request_client_ref, 0);
+    assert_eq!(frame.1.window_owner_ref, reference_a.connection_ref);
+    assert_eq!(frame.1.request_client_ref, 0);
+    assert_eq!(
+        upsert.0.header.object_generation,
+        upsert.1.window_generation
+    );
+    assert_eq!(frame.0.header.object_generation, upsert.1.window_generation);
+    assert_ne!(upsert.1.window_generation, 0);
+
+    let mut wrong_generation = reference_a;
+    wrong_generation.instance_generation = reference_a.instance_generation.wrapping_add(1);
+    assert_eq!(xsv_client_ref_state_v2(inst, &wrong_generation), V2_STALE);
+    let mut zero_generation = reference_a;
+    zero_generation.instance_generation = 0;
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &zero_generation),
+        V2_STALE,
+        "generation 0 is matched by value and is not an absence sentinel"
+    );
+    let mut zero_ref = reference_a;
+    zero_ref.connection_ref = 0;
+    assert_eq!(xsv_client_ref_state_v2(inst, &zero_ref), V2_INVALID);
+    assert_eq!(xsv_client_ref_state_v2(inst, &reference_a), V2_OK);
+
+    let other = create(&base_config(cookie));
+    assert_eq!(
+        xsv_client_ref_state_v2(other, &reference_a),
+        V2_STALE,
+        "a ref is only current on its issuing instance"
+    );
+    teardown(other);
+
+    assert_eq!(xsv_stop(inst), 0);
+    assert_eq!(xsv_client_ref_state_v2(inst, &reference_a), V2_STALE);
+    assert_eq!(xsv_client_ref_state_v2(inst, &reference_b2), V2_STALE);
+    let (server_end, _client_end) = UnixStream::pair().expect("pair");
+    let stopped_fd = server_end.into_raw_fd();
+    let mut stopped_ref = client_ref_record();
+    stopped_ref.instance_generation = 11;
+    stopped_ref.connection_ref = 22;
+    assert_eq!(
+        xsv_adopt_application_ref_v2(inst, stopped_fd, &mut stopped_ref),
+        V2_STALE
+    );
+    assert_eq!(stopped_ref.instance_generation, 11);
+    assert_eq!(stopped_ref.connection_ref, 22);
+    assert!(unsafe { fcntl(stopped_fd, F_GETFD) } >= 0);
+    drop(unsafe { UnixStream::from_raw_fd(stopped_fd) });
+    assert_eq!(xsv_destroy(inst), 0);
+}
+
+#[test]
+fn non_window_origins__display_and_topology_events_are_zero() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles =
+        xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_RANDR_LOGICAL;
+    let inst = create(&config);
+    let (mut app, _reference, _base) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("setup");
+    let randr_major = query_extension_reply(inst, &mut app, order, b"RANDR")[9];
+    assert_ne!(randr_major, 0);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, 0x25));
+    body.extend_from_slice(&u16_bytes(order, 350));
+    body.extend_from_slice(&u16_bytes(order, 260));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    body.extend_from_slice(&u32_bytes(order, 0));
+    send(&mut app, &wire_request(order, randr_major, 7, &body));
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("display config request");
+    assert_eq!(event.header.tag, 3);
+    assert_eq!(origin.window_generation, 0);
+    assert_eq!(origin.window_owner_ref, 0);
+    assert_eq!(origin.request_client_ref, 0);
+    let request = unsafe { event.payload.display_config_request };
+    let resolution = XsvDisplayConfigV2 {
+        size: std::mem::size_of::<XsvDisplayConfigV2>() as u32,
+        abi_version: 2,
+        decision: 0,
+        output_count: 0,
+        request_id: request.request_id,
+        expected_topology_generation: request.expected_topology_generation,
+        new_topology_generation: 0,
+        outputs: std::ptr::null(),
+    };
+    assert_eq!(xsv_resolve_display_config_v2(inst, &resolution), 0);
+    pump(inst);
+
+    let topology = XsvTopologyV2 {
+        size: std::mem::size_of::<XsvTopologyV2>() as u32,
+        abi_version: 2,
+        output_count: 0,
+        reserved: 0,
+        topology_generation: 2,
+        root_width: 320,
+        root_height: 240,
+        root_width_mm: 80,
+        root_height_mm: 60,
+        outputs: std::ptr::null(),
+    };
+    assert_eq!(xsv_submit_topology_v2(inst, 1, &topology), 0);
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("topology changed");
+    assert_eq!(event.header.tag, 4);
+    assert_eq!(origin.window_generation, 0);
+    assert_eq!(origin.window_owner_ref, 0);
+    assert_eq!(origin.request_client_ref, 0);
+    teardown(inst);
+}
+
+#[test]
+fn window_policy_origins__follow_creator_and_wire_initiator() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN
+        | xserver_core::PROFILE_XWM_ICCCM_EWMH
+        | xserver_core::PROFILE_RENDER_ARGB;
+    let inst = create(&config);
+    let (mut xwm, _xwm_base) =
+        adopt_and_setup(inst, ROLE_XWM, order, cookie, true).expect("xwm setup");
+    let (mut app_a, ref_a, base_a) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("A setup");
+    let (mut app_b, ref_b, base_b) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("B setup");
+    let (mut legacy, legacy_base) =
+        open_app(inst, ROLE_APPLICATION, order, cookie, false).expect("legacy setup");
+
+    let wid = base_b | 2;
+    send(
+        &mut app_b,
+        &create_window_request(order, wid, 0x25, 0, 0, 40, 40, 0),
+    );
+    send(&mut app_b, &map_request(order, wid));
+    pump(inst);
+    let (map_event, map_origin) = next_origin(inst).expect("map request");
+    assert_eq!(map_event.header.tag, 1);
+    let request = unsafe { map_event.payload.window_request };
+    assert_eq!(map_origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(map_origin.request_client_ref, ref_b.connection_ref);
+    assert_eq!(map_origin.window_generation, request.window_generation);
+    assert_eq!(
+        map_event.header.object_generation,
+        request.window_generation
+    );
+    let window_generation = request.window_generation;
+    assert_eq!(
+        resolve(
+            inst,
+            1,
+            request.instance_generation,
+            request.request_id,
+            request.window_generation,
+            wid,
+            (0, 0, 40, 40),
+            0,
+            0,
+            0,
+        ),
+        0
+    );
+    let mapped = drain_origin_events(inst);
+    assert!(mapped.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == ref_b.connection_ref
+            && origin.window_generation == window_generation
+    }));
+
+    let mask: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
+    let mut body = Vec::new();
+    body.extend_from_slice(&u32_bytes(order, wid));
+    body.extend_from_slice(&u16_bytes(order, mask));
+    body.extend_from_slice(&u16_bytes(order, 0));
+    body.extend_from_slice(&u32_bytes(order, 7));
+    body.extend_from_slice(&u32_bytes(order, 8));
+    body.extend_from_slice(&u32_bytes(order, 44));
+    body.extend_from_slice(&u32_bytes(order, 42));
+    send(&mut app_a, &wire_request(order, 12, 0, &body));
+    pump(inst);
+    let (configure_event, configure_origin) = next_origin(inst).expect("configure request");
+    assert_eq!(configure_event.header.tag, 1);
+    let configure = unsafe { configure_event.payload.window_request };
+    assert_eq!(configure.request_kind, 2);
+    assert_eq!(configure_origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(configure_origin.request_client_ref, ref_a.connection_ref);
+    assert_eq!(configure_origin.window_generation, window_generation);
+    assert_eq!(configure_event.header.object_generation, window_generation);
+    assert_eq!(
+        resolve(
+            inst,
+            0,
+            configure.instance_generation,
+            configure.request_id,
+            configure.window_generation,
+            wid,
+            (0, 0, 0, 0),
+            0,
+            0,
+            0,
+        ),
+        0
+    );
+
+    let close_atom = intern(inst, &mut xwm, order, b"_NET_CLOSE_WINDOW");
+    let mask = (1 << 20) | (1 << 19);
+    let close_event = client_message(order, wid, close_atom, [0, 2, 0, 0, 0]);
+    send(
+        &mut app_a,
+        &send_event_request(order, 0x25, mask, &close_event),
+    );
+    pump(inst);
+    let (close_delivery, close_origin) = next_origin(inst).expect("close request");
+    assert_eq!(close_delivery.header.tag, 2);
+    let close = unsafe { close_delivery.payload.window_close_request };
+    assert_eq!(close.protocol, 1);
+    assert_eq!(close.xid, wid);
+    assert_eq!(close.window_generation, window_generation);
+    assert_eq!(close_origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(close_origin.request_client_ref, ref_a.connection_ref);
+    assert_eq!(close_origin.window_generation, window_generation);
+    assert_eq!(close_delivery.header.object_generation, window_generation);
+
+    send(
+        &mut xwm,
+        &send_event_request(order, 0x25, mask, &close_event),
+    );
+    pump(inst);
+    let (_, xwm_close_origin) = next_origin(inst).expect("xwm close request");
+    assert_eq!(xwm_close_origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(xwm_close_origin.request_client_ref, 0);
+
+    send(
+        &mut legacy,
+        &send_event_request(order, 0x25, mask, &close_event),
+    );
+    pump(inst);
+    let (_, legacy_close_origin) = next_origin(inst).expect("legacy close request");
+    assert_eq!(legacy_close_origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(legacy_close_origin.request_client_ref, 0);
+
+    let protocols = intern(inst, &mut xwm, order, b"WM_PROTOCOLS");
+    let delete_window = intern(inst, &mut xwm, order, b"WM_DELETE_WINDOW");
+    let delete = client_message(order, wid, protocols, [delete_window, 0, 0, 0, 0]);
+    send(&mut xwm, &send_event_request(order, wid, 0, &delete));
+    pump(inst);
+    let delivered = read_event(&mut app_b, order).expect("WM_DELETE delivered");
+    assert_eq!(delivered[0] & 0x7f, 33);
+    assert_eq!(delivered[1], 32);
+    assert!(
+        drain_origin_events(inst).is_empty(),
+        "XWM's following WM_DELETE_WINDOW is not a close request"
+    );
+    send(&mut app_b, &get_window_attributes_request(order, wid));
+    pump(inst);
+    let attrs = read_reply(&mut app_b, order).expect("window attributes");
+    assert_eq!(
+        map_state(order, &attrs),
+        2,
+        "an ignored close leaves the window mapped"
+    );
+
+    send(&mut app_a, &send_event_request(order, wid, 0, &close_event));
+    pump(inst);
+    let delivered = read_event(&mut app_b, order).expect("non-root ClientMessage");
+    assert_eq!(delivered[0] & 0x7f, 33);
+    assert!(
+        drain_origin_events(inst).is_empty(),
+        "a non-root SendEvent destination does not become a close request"
+    );
+
+    let mut bad_format = close_event;
+    bad_format[1] = 8;
+    send(
+        &mut app_a,
+        &send_event_request(order, 0x25, mask, &bad_format),
+    );
+    pump(inst);
+    assert!(
+        drain_origin_events(inst).is_empty(),
+        "a non-32-bit ClientMessage does not become a close request"
+    );
+
+    let unknown = client_message(order, 0xdead_beef, close_atom, [0, 2, 0, 0, 0]);
+    send(&mut app_a, &send_event_request(order, 0x25, mask, &unknown));
+    pump(inst);
+    assert!(
+        drain_origin_events(inst).is_empty(),
+        "an unknown close target does not become a close request"
+    );
+
+    let override_wid = base_b | 3;
+    send(
+        &mut app_b,
+        &create_window_request(order, override_wid, 0x25, 0, 0, 10, 10, 0),
+    );
+    let mut attrs_body = Vec::new();
+    attrs_body.extend_from_slice(&u32_bytes(order, override_wid));
+    attrs_body.extend_from_slice(&u32_bytes(order, 1 << 9));
+    attrs_body.extend_from_slice(&u32_bytes(order, 1));
+    send(&mut app_b, &wire_request(order, 2, 0, &attrs_body));
+    send(&mut app_b, &map_request(order, override_wid));
+    pump(inst);
+    let override_events = drain_origin_events(inst);
+    let override_upsert = override_events
+        .iter()
+        .find(|(event, origin)| {
+            event.header.tag == 5 && origin.window_owner_ref == ref_b.connection_ref
+        })
+        .expect("override-redirect window maps directly");
+    let override_generation = override_upsert.1.window_generation;
+    assert_eq!(
+        override_upsert.0.header.object_generation,
+        override_generation
+    );
+
+    let override_close = client_message(order, override_wid, close_atom, [0, 2, 0, 0, 0]);
+    send(
+        &mut app_a,
+        &send_event_request(order, 0x25, mask, &override_close),
+    );
+    pump(inst);
+    assert!(
+        drain_origin_events(inst).is_empty(),
+        "an override-redirect target does not become a close request"
+    );
+
+    send(
+        &mut app_a,
+        &send_event_request(order, 0x25, mask, &close_event),
+    );
+    pump(inst);
+    let (restored, restored_origin) = next_origin(inst).expect("valid close restored");
+    assert_eq!(restored.header.tag, 2);
+    assert_eq!(restored_origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(restored_origin.request_client_ref, ref_a.connection_ref);
+    assert!(next_origin(inst).is_none());
+    let _ = legacy_base;
+    teardown(inst);
+}
+
+#[test]
+fn surface_lifecycle_origins__keep_creator_across_operations() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN
+        | xserver_core::PROFILE_XWM_ICCCM_EWMH
+        | xserver_core::PROFILE_RENDER_ARGB;
+    let inst = create(&config);
+    let (mut xwm, xwm_base) =
+        adopt_and_setup(inst, ROLE_XWM, order, cookie, true).expect("xwm setup");
+    let (mut app_a, ref_a, base_a) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("A setup");
+    let (mut app_b, ref_b, base_b) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("B setup");
+    let (mut legacy, legacy_base) =
+        open_app(inst, ROLE_APPLICATION, order, cookie, false).expect("legacy setup");
+
+    let wid_a = base_a | 2;
+    let wid_b = base_b | 2;
+    send(
+        &mut app_b,
+        &create_window_request(order, wid_b, 0x25, 0, 0, 30, 30, 0),
+    );
+    send(&mut app_b, &map_request(order, wid_b));
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("B map request");
+    let request_b = unsafe { event.payload.window_request };
+    assert_eq!(origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(origin.request_client_ref, ref_b.connection_ref);
+    let gen_b = request_b.window_generation;
+    assert_eq!(
+        resolve(
+            inst,
+            1,
+            request_b.instance_generation,
+            request_b.request_id,
+            request_b.window_generation,
+            wid_b,
+            (0, 0, 30, 30),
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    let b_first = drain_origin_events(inst);
+    assert!(b_first.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == ref_b.connection_ref
+            && origin.window_generation == gen_b
+    }));
+    let b_frame_1 = b_first
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_V2_FRAME)
+        .map(|(event, origin)| (*event, *origin));
+    if let Some((event, origin)) = b_frame_1 {
+        assert_eq!(origin.window_owner_ref, ref_b.connection_ref);
+        assert_eq!(origin.request_client_ref, 0);
+        assert_eq!(origin.window_generation, gen_b);
+        assert_eq!(event.header.object_generation, gen_b);
+    }
+
+    send(
+        &mut app_a,
+        &create_window_request(order, wid_a, 0x25, 0, 0, 30, 30, 0),
+    );
+    send(&mut app_a, &map_request(order, wid_a));
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("A map request");
+    let request_a = unsafe { event.payload.window_request };
+    assert_eq!(origin.window_owner_ref, ref_a.connection_ref);
+    assert_eq!(origin.request_client_ref, ref_a.connection_ref);
+    let gen_a = request_a.window_generation;
+    assert_eq!(
+        resolve(
+            inst,
+            1,
+            request_a.instance_generation,
+            request_a.request_id,
+            request_a.window_generation,
+            wid_a,
+            (0, 0, 30, 30),
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    let a_first = drain_origin_events(inst);
+    assert!(a_first.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == ref_a.connection_ref
+            && origin.window_generation == gen_a
+    }));
+    let a_frame_1 = a_first
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_V2_FRAME)
+        .map(|(event, origin)| (*event, *origin));
+
+    send(
+        &mut app_b,
+        &wire_request(order, 10, 0, &u32_bytes(order, wid_a)),
+    );
+    pump(inst);
+    let hide_a = next_origin(inst).expect("hide A");
+    assert_eq!(hide_a.0.header.tag, 6);
+    assert_eq!(hide_a.1.window_owner_ref, ref_a.connection_ref);
+    assert_eq!(hide_a.1.request_client_ref, 0);
+    assert_eq!(hide_a.1.window_generation, gen_a);
+
+    send(
+        &mut app_a,
+        &wire_request(order, 10, 0, &u32_bytes(order, wid_b)),
+    );
+    pump(inst);
+    let hide_b = next_origin(inst).expect("hide B");
+    assert_eq!(hide_b.0.header.tag, 6);
+    assert_eq!(hide_b.1.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(hide_b.1.window_generation, gen_b);
+    assert!(next_origin(inst).is_none());
+
+    send(&mut app_a, &map_request(order, wid_b));
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("remap B");
+    assert_eq!(event.header.tag, 1);
+    let request = unsafe { event.payload.window_request };
+    assert_eq!(origin.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(origin.request_client_ref, ref_a.connection_ref);
+    assert_eq!(origin.window_generation, gen_b);
+    assert_eq!(request.window_generation, gen_b);
+    assert_eq!(
+        resolve(
+            inst,
+            1,
+            request.instance_generation,
+            request.request_id,
+            request.window_generation,
+            wid_b,
+            (0, 0, 30, 30),
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    let b_second = drain_origin_events(inst);
+    assert!(b_second.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == ref_b.connection_ref
+            && origin.window_generation == gen_b
+    }));
+    let b_frame_2 = b_second
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_V2_FRAME)
+        .map(|(event, origin)| (*event, *origin));
+
+    send(&mut app_b, &map_request(order, wid_a));
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("remap A");
+    let request = unsafe { event.payload.window_request };
+    assert_eq!(origin.window_owner_ref, ref_a.connection_ref);
+    assert_eq!(origin.request_client_ref, ref_b.connection_ref);
+    assert_eq!(origin.window_generation, gen_a);
+    assert_eq!(
+        resolve(
+            inst,
+            1,
+            request.instance_generation,
+            request.request_id,
+            request.window_generation,
+            wid_a,
+            (0, 0, 30, 30),
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    let a_second = drain_origin_events(inst);
+    assert!(a_second.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == ref_a.connection_ref
+            && origin.window_generation == gen_a
+    }));
+    let a_frame_2 = a_second
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_V2_FRAME)
+        .map(|(event, origin)| (*event, *origin));
+
+    if let (Some((first, _)), Some((second, _))) = (b_frame_1, b_frame_2) {
+        assert!(
+            second.header.frame_sequence > first.header.frame_sequence,
+            "a remapped window keeps its frame sequence sequence"
+        );
+    }
+    if let (Some((first, _)), Some((second, _))) = (a_frame_1, a_frame_2) {
+        assert!(second.header.frame_sequence > first.header.frame_sequence);
+    }
+
+    send(&mut app_a, &destroy_request(order, wid_b));
+    pump(inst);
+    let destroy_b = next_origin(inst).expect("destroy B");
+    assert_eq!(destroy_b.0.header.tag, 7);
+    assert_eq!(destroy_b.1.window_owner_ref, ref_b.connection_ref);
+    assert_eq!(destroy_b.1.request_client_ref, 0);
+    assert_eq!(destroy_b.1.window_generation, gen_b);
+
+    send(&mut app_b, &destroy_request(order, wid_a));
+    pump(inst);
+    let destroy_a = next_origin(inst).expect("destroy A");
+    assert_eq!(destroy_a.0.header.tag, 7);
+    assert_eq!(destroy_a.1.window_owner_ref, ref_a.connection_ref);
+    assert_eq!(destroy_a.1.window_generation, gen_a);
+    assert!(next_origin(inst).is_none());
+
+    let legacy_wid = legacy_base | 2;
+    send(
+        &mut legacy,
+        &create_window_request(order, legacy_wid, 0x25, 0, 0, 20, 20, 0),
+    );
+    send(&mut legacy, &map_request(order, legacy_wid));
+    pump(inst);
+    let (event, origin) = next_origin(inst).expect("legacy map request");
+    let request = unsafe { event.payload.window_request };
+    assert_eq!(origin.window_owner_ref, 0);
+    assert_eq!(origin.request_client_ref, 0);
+    let gen_legacy = request.window_generation;
+    assert_eq!(
+        resolve(
+            inst,
+            1,
+            request.instance_generation,
+            request.request_id,
+            request.window_generation,
+            legacy_wid,
+            (0, 0, 20, 20),
+            0,
+            0,
+            0
+        ),
+        0
+    );
+    let legacy_events = drain_origin_events(inst);
+    assert!(legacy_events.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == 0
+            && origin.request_client_ref == 0
+            && origin.window_generation == gen_legacy
+    }));
+    assert!(legacy_events.iter().any(|(event, origin)| {
+        event.header.tag == EVENT_V2_FRAME
+            && origin.window_owner_ref == 0
+            && origin.request_client_ref == 0
+            && origin.window_generation == gen_legacy
+    }));
+
+    let xwm_wid = xwm_base | 2;
+    send(
+        &mut xwm,
+        &create_window_request(order, xwm_wid, 0x25, 0, 0, 12, 12, 0),
+    );
+    let mut attrs_body = Vec::new();
+    attrs_body.extend_from_slice(&u32_bytes(order, xwm_wid));
+    attrs_body.extend_from_slice(&u32_bytes(order, 1 << 9));
+    attrs_body.extend_from_slice(&u32_bytes(order, 1));
+    send(&mut xwm, &wire_request(order, 2, 0, &attrs_body));
+    send(&mut xwm, &map_request(order, xwm_wid));
+    pump(inst);
+    let xwm_events = drain_origin_events(inst);
+    assert!(xwm_events.iter().any(|(event, origin)| {
+        event.header.tag == 5 && origin.window_owner_ref == 0 && origin.request_client_ref == 0
+    }));
+    teardown(inst);
+}
+
+#[test]
+fn surface_origins__direct_map_without_xwm_uses_connection_ref() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_RENDER_ARGB;
+    let inst = create(&config);
+    let (mut app, reference, base) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("setup");
+    let window = base | 2;
+    send(
+        &mut app,
+        &create_window_request(order, window, 0x25, 0, 0, 18, 18, 0),
+    );
+    send(&mut app, &map_request(order, window));
+    pump(inst);
+    let events = drain_origin_events(inst);
+    assert!(events.iter().any(|(event, origin)| {
+        event.header.tag == 5
+            && origin.window_owner_ref == reference.connection_ref
+            && origin.request_client_ref == 0
+    }));
+    assert!(events.iter().any(|(event, origin)| {
+        event.header.tag == EVENT_V2_FRAME
+            && origin.window_owner_ref == reference.connection_ref
+            && origin.request_client_ref == 0
+    }));
+    teardown(inst);
+}
+
+#[test]
+fn disconnect_reuse__keeps_historical_attribution_and_issues_new_refs() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.max_clients = 2;
+    config.max_pending_events = 1;
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN;
+    let inst = create(&config);
+    let (mut stream_a, ref_a, base_a) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("A setup");
+    let (_stream_b, ref_b, _base_b) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("B setup");
+    let old_wid = base_a | 2;
+    send(
+        &mut stream_a,
+        &create_window_request(order, old_wid, 0x25, 0, 0, 24, 24, 0),
+    );
+    send(&mut stream_a, &map_request(order, old_wid));
+    pump(inst);
+
+    drop(stream_a);
+    pump(inst);
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &ref_a),
+        V2_STALE,
+        "EOF immediately stales the connection ref"
+    );
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &ref_b),
+        V2_OK,
+        "another connection is unaffected"
+    );
+
+    let (historical, historical_origin) = next_origin(inst).expect("queued historical event");
+    assert_eq!(historical.header.tag, 5);
+    assert_eq!(historical_origin.window_owner_ref, ref_a.connection_ref);
+    assert_eq!(historical_origin.request_client_ref, 0);
+    let old_generation = historical_origin.window_generation;
+    assert_ne!(old_generation, 0);
+    pump(inst);
+    let (cleanup, cleanup_origin) = next_origin(inst).expect("deferred destroy");
+    assert_eq!(cleanup.header.tag, 7);
+    assert_eq!(cleanup_origin.window_owner_ref, ref_a.connection_ref);
+    assert_eq!(cleanup_origin.window_generation, old_generation);
+    assert!(next_origin(inst).is_none());
+
+    let (mut stream_d, ref_d) = adopt_application_ref(inst).expect("successor adopt");
+    assert_ne!(ref_d.connection_ref, ref_a.connection_ref);
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &ref_d),
+        V2_AGAIN,
+        "a reused client slot still requires Setup"
+    );
+    assert_eq!(xsv_client_ref_state_v2(inst, &ref_a), V2_STALE);
+    stream_d
+        .write_all(&setup_request(order, b"MIT-MAGIC-COOKIE-1", cookie))
+        .expect("write setup D");
+    pump(inst);
+    let setup_d = read_setup(&mut stream_d, order).expect("setup D reply");
+    let base_d = setup_base(order, &setup_d);
+    assert_eq!(base_d, base_a, "the freed client slot and base are reused");
+    assert_eq!(xsv_client_ref_state_v2(inst, &ref_d), V2_OK);
+
+    send(
+        &mut stream_d,
+        &create_window_request(order, old_wid, 0x25, 0, 0, 24, 24, 0),
+    );
+    send(&mut stream_d, &map_request(order, old_wid));
+    pump(inst);
+    let (reused, reused_origin) = next_origin(inst).expect("successor surface");
+    assert_eq!(reused.header.tag, 5);
+    assert_ne!(
+        reused.header.object_generation, old_generation,
+        "reusing the XID creates a new window generation"
+    );
+    assert_eq!(reused_origin.window_owner_ref, ref_d.connection_ref);
+    assert_eq!(reused_origin.request_client_ref, 0);
+    assert_eq!(
+        reused_origin.window_generation,
+        reused.header.object_generation
+    );
+    assert_eq!(xsv_client_ref_state_v2(inst, &ref_a), V2_STALE);
+    assert_eq!(xsv_client_ref_state_v2(inst, &ref_d), V2_OK);
+
+    let other = create(&base_config(cookie));
+    assert_eq!(
+        xsv_client_ref_state_v2(other, &ref_d),
+        V2_STALE,
+        "a fresh instance does not recognise an older ref"
+    );
+    teardown(other);
+
+    assert_eq!(xsv_stop(inst), 0);
+    assert_eq!(xsv_client_ref_state_v2(inst, &ref_d), V2_STALE);
+    assert_eq!(xsv_destroy(inst), 0);
+}
+
+#[test]
+fn origin_entries__validate_records_before_queue_and_preserve_failures() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+
+    let mut v1_config = XsvConfig {
+        v1: XsvConfigV1 {
+            size: CONFIG_V1_BYTES as u32,
+            abi_version: CONFIG_VERSION,
+            root_width: 320,
+            root_height: 240,
+            max_clients: 2,
+            max_request_units: MIN_REQUEST_UNITS,
+            max_pixmap_bytes: 320 * 240 * 4,
+            max_surfaces: 8,
+            frame_credit: 1,
+            max_leases: 8,
+            max_queued_input: 8,
+            max_output_bytes: 4096,
+            cookie: cookie.as_ptr(),
+            cookie_len: cookie.len() as u32,
+            reserved: 0,
+        },
+        enabled_extensions: 0,
+    };
+    let mut v1 = std::ptr::null_mut();
+    assert_eq!(xsv_create(&mut v1_config, &mut v1), 0);
+    let (server_end, _client_end) = UnixStream::pair().expect("pair");
+    let fd = server_end.into_raw_fd();
+    let mut reference = client_ref_record();
+    reference.instance_generation = 5;
+    reference.connection_ref = 6;
+    assert_eq!(
+        xsv_adopt_application_ref_v2(v1, fd, &mut reference),
+        V2_INVALID
+    );
+    assert_eq!(xsv_client_ref_state_v2(v1, &reference), V2_INVALID);
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = std::mem::size_of::<XsvEventV2>() as u32;
+    event.header.abi_version = 2;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(v1, &mut event, &mut origin),
+        V2_INVALID
+    );
+    assert_eq!(reference.connection_ref, 6);
+    assert_eq!(origin.window_owner_ref, 0);
+    assert!(unsafe { fcntl(fd, F_GETFD) } >= 0);
+    drop(unsafe { UnixStream::from_raw_fd(fd) });
+    teardown(v1);
+
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN;
+    let inst = create(&config);
+
+    let (server_end, _client_end) = UnixStream::pair().expect("pair");
+    let fd = server_end.into_raw_fd();
+    let mut bad_ref = client_ref_record();
+    bad_ref.instance_generation = 99;
+    bad_ref.connection_ref = 100;
+    bad_ref.abi_version = 1;
+    assert_eq!(
+        xsv_adopt_application_ref_v2(inst, fd, &mut bad_ref),
+        V2_INVALID
+    );
+    assert_eq!(bad_ref.size, CLIENT_REF_V2_BYTES as u32);
+    assert_eq!(bad_ref.abi_version, 1);
+    assert_eq!(bad_ref.connection_ref, 100);
+    assert_eq!(xsv_client_ref_state_v2(inst, &bad_ref), V2_INVALID);
+    bad_ref.abi_version = 2;
+    bad_ref.size = (CLIENT_REF_V2_BYTES - 1) as u32;
+    assert_eq!(xsv_client_ref_state_v2(inst, &bad_ref), V2_INVALID);
+    assert_eq!(
+        xsv_adopt_application_ref_v2(inst, fd, &mut bad_ref),
+        V2_INVALID
+    );
+    assert_eq!(bad_ref.size, (CLIENT_REF_V2_BYTES - 1) as u32);
+    assert_eq!(bad_ref.connection_ref, 100);
+    assert!(unsafe { fcntl(fd, F_GETFD) } >= 0);
+
+    let mut bad_event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    bad_event.header.size = std::mem::size_of::<XsvEventV2>() as u32;
+    bad_event.header.abi_version = 1;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut bad_event, &mut origin),
+        V2_INVALID
+    );
+    bad_event.header.abi_version = 2;
+    bad_event.header.size = (EVENT_H - 1) as u32;
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut bad_event, &mut origin),
+        V2_INVALID
+    );
+    bad_event.header.size = (EVENT_H + 72) as u32;
+    let mut bad_origin = origin_record();
+    bad_origin.abi_version = 1;
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut bad_event, &mut bad_origin),
+        V2_INVALID
+    );
+    bad_origin.abi_version = 2;
+    bad_origin.size = (EVENT_ORIGIN_V2_BYTES - 1) as u32;
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut bad_event, &mut bad_origin),
+        V2_INVALID
+    );
+    assert_eq!(bad_event.header.size, (EVENT_H + 72) as u32);
+    assert_eq!(bad_origin.size, (EVENT_ORIGIN_V2_BYTES - 1) as u32);
+
+    assert_eq!(
+        xsv_adopt_application_ref_v2(std::ptr::null_mut(), fd, &mut bad_ref),
+        V2_INVALID
+    );
+    assert_eq!(
+        xsv_adopt_application_ref_v2(inst, fd, std::ptr::null_mut()),
+        V2_INVALID
+    );
+    assert_eq!(
+        xsv_client_ref_state_v2(std::ptr::null_mut(), &bad_ref),
+        V2_INVALID
+    );
+    assert_eq!(xsv_client_ref_state_v2(inst, std::ptr::null()), V2_INVALID);
+    assert_eq!(
+        xsv_next_event_origin_v2(std::ptr::null_mut(), &mut bad_event, &mut origin),
+        V2_INVALID
+    );
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, std::ptr::null_mut(), &mut origin),
+        V2_INVALID
+    );
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut bad_event, std::ptr::null_mut()),
+        V2_INVALID
+    );
+
+    let instance_addr = inst as usize;
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let instance = instance_addr as *mut XsvInstance;
+                let mut thread_ref = client_ref_record();
+                thread_ref.instance_generation = 7;
+                thread_ref.connection_ref = 8;
+                assert_eq!(
+                    xsv_adopt_application_ref_v2(instance, fd, &mut thread_ref),
+                    V2_INVALID
+                );
+                assert_eq!(thread_ref.connection_ref, 8);
+                assert_eq!(xsv_client_ref_state_v2(instance, &thread_ref), V2_INVALID);
+                let mut thread_event: XsvEventV2 = unsafe { std::mem::zeroed() };
+                thread_event.header.size = std::mem::size_of::<XsvEventV2>() as u32;
+                thread_event.header.abi_version = 2;
+                let mut thread_origin = origin_record();
+                assert_eq!(
+                    xsv_next_event_origin_v2(instance, &mut thread_event, &mut thread_origin),
+                    V2_INVALID
+                );
+                assert_eq!(thread_origin.window_owner_ref, 0);
+                assert!(unsafe { fcntl(fd, F_GETFD) } >= 0);
+            })
+            .join()
+            .expect("wrong-thread probe");
+    });
+    assert!(unsafe { fcntl(fd, F_GETFD) } >= 0);
+    drop(unsafe { UnixStream::from_raw_fd(fd) });
+
+    let mut reference_with_zero = client_ref_record();
+    reference_with_zero.instance_generation = 7;
+    reference_with_zero.connection_ref = 0;
+    assert_eq!(
+        xsv_client_ref_state_v2(inst, &reference_with_zero),
+        V2_INVALID
+    );
+
+    let (mut app, app_ref, base) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("app setup");
+    let windows = [base | 2, base | 3, base | 4, base | 5];
+    for window in windows {
+        send(
+            &mut app,
+            &create_window_request(order, window, 0x25, 0, 0, 14, 14, 0),
+        );
+        send(&mut app, &map_request(order, window));
+    }
+    pump(inst);
+    let required = EVENT_H + std::mem::size_of::<XsvSurfaceUpsertV2>();
+
+    let mut short_event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    short_event.header.size = (required - 1) as u32;
+    short_event.header.abi_version = 2;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut short_event, &mut origin),
+        V2_LIMIT
+    );
+    assert_eq!(short_event.header.size, (required - 1) as u32);
+    assert_eq!(short_event.header.tag, 0);
+    assert_eq!(origin.size, EVENT_ORIGIN_V2_BYTES as u32);
+    assert_eq!(origin.window_owner_ref, 0);
+    assert_eq!(origin.request_client_ref, 0);
+
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = required as u32;
+    event.header.abi_version = 2;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut event, &mut origin),
+        V2_OK
+    );
+    assert_eq!(event.header.tag, 5);
+    assert_eq!(event.header.abi_version, 2);
+    assert_eq!(origin.window_owner_ref, app_ref.connection_ref);
+    assert_eq!(origin.request_client_ref, 0);
+    assert_eq!(event.header.object_generation, origin.window_generation);
+    assert_ne!(event.header.object_generation, 0);
+
+    let mut origin_buf = [0u64; 5];
+    unsafe {
+        origin_buf.as_mut_ptr().cast::<u32>().write_unaligned(40);
+        origin_buf
+            .as_mut_ptr()
+            .cast::<u32>()
+            .add(1)
+            .write_unaligned(2);
+        origin_buf[2] = 0x1111_1111;
+        origin_buf[3] = 0x2222_2222;
+        origin_buf[4] = 0x3333_3333;
+    }
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = required as u32;
+    event.header.abi_version = 2;
+    assert_eq!(
+        xsv_next_event_origin_v2(
+            inst,
+            &mut event,
+            origin_buf.as_mut_ptr().cast::<XsvEventOriginV2>(),
+        ),
+        V2_OK
+    );
+    assert_eq!(
+        unsafe { origin_buf.as_ptr().cast::<u32>().read_unaligned() },
+        40,
+        "the origin prefix is preserved"
+    );
+    assert_eq!(
+        unsafe { origin_buf.as_ptr().cast::<u32>().add(1).read_unaligned() },
+        2
+    );
+    assert_eq!(origin_buf[4], 0x3333_3333, "the origin tail is preserved");
+    assert_eq!(origin_buf[2], app_ref.connection_ref);
+    assert_eq!(origin_buf[3], 0);
+    assert_ne!(origin_buf[1], 0);
+    assert_eq!(event.header.object_generation, origin_buf[1]);
+
+    let mut old_event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    old_event.header.size = std::mem::size_of::<XsvEventV2>() as u32;
+    old_event.header.abi_version = 2;
+    assert_eq!(xsv_next_event_v2(inst, &mut old_event), V2_OK);
+    assert_eq!(old_event.header.tag, 5);
+    assert_eq!(old_event.header.abi_version, 2);
+    assert_eq!(
+        old_event.header.payload_size as usize,
+        std::mem::size_of::<XsvSurfaceUpsertV2>()
+    );
+
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = required as u32;
+    event.header.abi_version = 2;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut event, &mut origin),
+        V2_OK,
+        "old and new dequeue entries share one FIFO"
+    );
+    assert_eq!(event.header.tag, 5);
+    assert_eq!(origin.window_owner_ref, app_ref.connection_ref);
+    for _ in 0..windows.len() {
+        let (frame, _) = next_origin(inst).expect("software frame");
+        assert_eq!(frame.header.tag, 9);
+    }
+
+    let mut empty_event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    empty_event.header.size = required as u32;
+    empty_event.header.abi_version = 2;
+    let mut empty_origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut empty_event, &mut empty_origin),
+        V2_AGAIN,
+        "an empty queue reports AGAIN"
+    );
+    assert_eq!(empty_event.header.tag, 0);
+    assert_eq!(empty_origin.window_owner_ref, 0);
+    assert_eq!(empty_origin.request_client_ref, 0);
+    assert_eq!(
+        xsv_next_event_v2(inst, &mut empty_event),
+        V2_AGAIN,
+        "neither entry consumes twice"
+    );
+    teardown(inst);
+}
+
+#[test]
+fn origin_dequeue__rejects_overlapping_records_and_preserves_queue_and_lease() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_RENDER_ARGB;
+    let inst = create(&config);
+    let (mut app, reference, base) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("setup");
+    let window = base | 2;
+    send(
+        &mut app,
+        &create_window_request(order, window, 0x25, 0, 0, 16, 16, 0),
+    );
+    send(&mut app, &map_request(order, window));
+    pump(inst);
+    let (code, event, origin) = next_origin_with_capacities(
+        inst,
+        std::mem::size_of::<XsvEventV2>(),
+        std::mem::size_of::<XsvEventOriginV2>(),
+    );
+    assert_eq!(code, V2_OK);
+    assert_eq!(event.header.tag, 5);
+    assert_eq!(origin.window_owner_ref, reference.connection_ref);
+    pump(inst);
+
+    let mut buffer = [0x5555_5555_5555_5555u64; 32];
+    unsafe {
+        buffer
+            .as_mut_ptr()
+            .cast::<u32>()
+            .write_unaligned(EVENT_M as u32);
+        buffer.as_mut_ptr().cast::<u32>().add(1).write_unaligned(2);
+        buffer
+            .as_mut_ptr()
+            .cast::<u32>()
+            .add(4)
+            .write_unaligned(EVENT_ORIGIN_V2_BYTES as u32);
+        buffer.as_mut_ptr().cast::<u32>().add(5).write_unaligned(2);
+    }
+    let before = buffer;
+    let overlapping_event = buffer.as_mut_ptr().cast::<XsvEventV2>();
+    let overlapping_origin = unsafe { buffer.as_mut_ptr().add(2).cast::<XsvEventOriginV2>() };
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, overlapping_event, overlapping_origin),
+        V2_INVALID,
+        "overlapping output records are rejected"
+    );
+    assert_eq!(
+        buffer, before,
+        "overlap rejection leaves both output records untouched"
+    );
+
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = EVENT_M as u32;
+    event.header.abi_version = 2;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut event, &mut origin),
+        V2_OK,
+        "overlap rejection leaves the frame at the queue head"
+    );
+    assert_eq!(event.header.tag, EVENT_V2_FRAME);
+    assert_eq!(origin.window_owner_ref, reference.connection_ref);
+    assert_eq!(origin.request_client_ref, 0);
+    let token = unsafe { event.payload.frame.token };
+    assert_ne!(token, 0);
+    assert_eq!(
+        xsv_buffer_done_v2(inst, token, BUFFER_PRESENTED, -1),
+        V2_OK,
+        "overlap rejection preserves the read ticket"
+    );
+    teardown(inst);
+}
+
+#[test]
+fn origin_dequeue__preserves_frame_lease_on_capacity_limit() {
+    let order = ByteOrder::Little;
+    let cookie = COOKIE;
+    let mut config = base_config(cookie);
+    config.enabled_profiles = xserver_core::PROFILE_CORE_MODERN | xserver_core::PROFILE_RENDER_ARGB;
+    let inst = create(&config);
+    let (mut app, reference, base) =
+        adopt_ref_and_setup(inst, order, cookie, false).expect("setup");
+    let window = base | 2;
+    send(
+        &mut app,
+        &create_window_request(order, window, 0x25, 0, 0, 16, 16, 0),
+    );
+    send(&mut app, &map_request(order, window));
+    pump(inst);
+    let (code, event, origin) = next_origin_with_capacities(
+        inst,
+        std::mem::size_of::<XsvEventV2>(),
+        std::mem::size_of::<XsvEventOriginV2>(),
+    );
+    assert_eq!(code, V2_OK);
+    assert_eq!(event.header.tag, 5);
+    assert_eq!(origin.window_owner_ref, reference.connection_ref);
+    pump(inst);
+
+    let (code, event, origin) =
+        next_origin_with_capacities(inst, EVENT_M - 1, EVENT_ORIGIN_V2_BYTES);
+    assert_eq!(code, V2_LIMIT);
+    assert_eq!(event.header.size, (EVENT_M - 1) as u32);
+    assert_eq!(event.header.tag, 0);
+    assert_eq!(origin.window_generation, 0);
+    assert_eq!(origin.window_owner_ref, 0);
+
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = EVENT_M as u32;
+    event.header.abi_version = 2;
+    let mut origin = origin_record();
+    assert_eq!(
+        xsv_next_event_origin_v2(inst, &mut event, &mut origin),
+        V2_OK,
+        "the exact FRAME capacity delivers the preserved lease"
+    );
+    assert_eq!(event.header.tag, EVENT_V2_FRAME);
+    assert_eq!(origin.window_owner_ref, reference.connection_ref);
+    assert_eq!(origin.request_client_ref, 0);
+    let token = unsafe { event.payload.frame.token };
+    assert_ne!(token, 0);
+    assert_eq!(
+        xsv_buffer_done_v2(inst, token, BUFFER_PRESENTED, -1),
+        V2_OK,
+        "the preserved frame lease is settleable"
+    );
+    teardown(inst);
 }
 
 #[test]

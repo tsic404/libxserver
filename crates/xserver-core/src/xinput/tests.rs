@@ -9,6 +9,7 @@ use std::rc::Rc;
 fn window(parent: u32, id: u32, owner: ClientId) -> Window {
     Window {
         identity: u64::from(id),
+        creator_ref: 0,
         parent,
         owner: Some(owner),
         x: 0,

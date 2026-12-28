@@ -205,14 +205,19 @@ impl crate::server::Server {
             let retired = self
                 .windows
                 .get(&request.window)
-                .map(|window| (window.surface, window.identity));
+                .map(|window| (window.surface, window.identity, window.creator_ref));
             match retired {
-                Some((Some(surface), identity)) => {
+                Some((Some(surface), identity, creator_ref)) => {
                     // The identity never comes back, so the move retires it:
                     // one `DESTROY` for it (never a `HIDE`), and the record,
                     // its XID index and its delivered leases go with it.
                     self.drop_v2_frames(surface);
-                    self.wm_window_destroyed(request.window, identity, Some(surface.0));
+                    self.wm_window_destroyed(
+                        request.window,
+                        identity,
+                        creator_ref,
+                        Some(surface.0),
+                    );
                     self.host_destroyed_window(
                         request.window,
                         Some(surface),
