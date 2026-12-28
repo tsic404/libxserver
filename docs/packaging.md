@@ -310,6 +310,22 @@ vblanks and reader settlement; see
 [`verification/x11-modern-gpu-host/README.md`](../verification/x11-modern-gpu-host/README.md)
 for the D/U procedure and missing-evidence rules.
 
+`verification/x11-modern-x07-host/` is the standalone host for the X07
+library-side U evidence. It creates one ABI v2 instance with
+`xsv_create_v2`/`xsv_config_v2` and profile mask `core_modern |
+present_software` (`0x9`), exposes an authenticated X11 socket entry, drives
+two real GTK3 `GtkTextView` editors through local `CLIPBOARD` and `PRIMARY`
+copy/paste, closes the source and verifies the target pastes only the new
+source content. It records the installed deployment identity, the
+correspondence of both authenticated connections to the same instance and
+both-side visible text; bitmask/quota/event checks remain T/D in
+`crates/acceptance`. Build with `make`, run `./x07-host --self-test-negatives`
+for the validator negatives, then run `./x07-host --record PATH` on a host
+with a free X display number. Negative runs (Seatloom-only endpoint, wire
+probe instead of application operations, clients on different instances or
+missing evidence) must be rejected; see
+[`verification/x11-modern-x07-host/README.md`](../verification/x11-modern-x07-host/README.md).
+
 ## Evidence boundary
 
 This document defines how the package is built, signed, published, installed,
