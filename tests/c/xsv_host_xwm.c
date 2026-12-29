@@ -64,6 +64,17 @@
 /* The resize performed with the cover gone. */
 #define RESIZED_W 400
 #define RESIZED_H 300
+/* A shaped window whose bounding circle leaves every probe point outside the
+ * shape: only its geometry can identify it (C-145, C-167, AC-184, TC-291). */
+#define SHAPE_X 560
+#define SHAPE_Y 320
+#define SHAPE_W 240
+#define SHAPE_H 180
+#define SHAPE_RESIZE_W 300
+#define SHAPE_RESIZE_H 210
+#define SHAPE_CIRCLE_X 40
+#define SHAPE_CIRCLE_Y 40
+#define SHAPE_CIRCLE_R 30
 #define MAX_WAIT_MS 8000
 #define MAX_SURFACES 8
 
@@ -71,6 +82,7 @@ static xsv_instance *g_instance;
 static int g_listener = -1;
 static pid_t g_child = -1;
 static pid_t g_cover = -1;
+static pid_t g_shape = -1;
 static struct host_xwm *g_xwm;
 static struct host_x11 *g_backlog;
 /* One dispatch step is the shipped main-loop budget; the backlog case lowers
@@ -78,6 +90,7 @@ static struct host_x11 *g_backlog;
 static uint32_t g_dispatch_units = DISPATCH_UNITS;
 static const char *g_log_path;
 static const char *g_cover_log_path;
+static const char *g_shape_log_path;
 static const char *g_case = "";
 static const char *g_socket_path = "";
 static const char *g_cookie_hex = "";
@@ -372,6 +385,9 @@ static void expect_exit(pid_t *child, const char *name)
 static void spawn_app(pid_t *child, const char *log, const char *main,
                       const char *dialog, const char *socket_path,
                       const char *cookie_hex);
+static void spawn_shaped_app(pid_t *child, const char *log, const char *main,
+                             const char *circle, const char *socket_path,
+                             const char *cookie_hex);
 
 static uint32_t g_main_xid;
 static uint32_t g_protocols_atom;
@@ -535,6 +551,75 @@ static void case_host_resize__delivers_configure_notify_to_the_visible_client(vo
           "the resize changed the window identity");
 }
 
+/* The shaped window's bounding circle leaves every probe point (the four
+ * inset corners and the centre) outside the shape, so the host must identify
+ * it from the root tree and its geometry: focus, resize and close all act on
+ * the window the surface presents. */
+static void case_shaped_window__resolves_by_geometry_when_no_probe_point_hits(void)
+{
+    char circle[32];
+    snprintf(circle, sizeof(circle), "%d,%d,%d", SHAPE_CIRCLE_X,
+             SHAPE_CIRCLE_Y, SHAPE_CIRCLE_R);
+    spawn_shaped_app(&g_shape, g_shape_log_path, "560,320,240,180", circle,
+                     g_socket_path, g_cookie_hex);
+    int client = accept(g_listener, NULL, NULL);
+    CHECK(client >= 0, "accept shape: %s", strerror(errno));
+    xsv_status status = xsv_adopt_client(g_instance, client);
+    CHECK(status == XSV_OK, "adopt shape returned %d", (int)status);
+
+    wait_for_log_at(g_shape_log_path, "\"event\":\"shape_applied\"",
+                    "the shaped mask");
+    wait_for_surface(SHAPE_X, SHAPE_Y, SHAPE_W, SHAPE_H);
+    uint32_t shape_xid = 0;
+    CHECK(log_uint_at(g_shape_log_path, "\"main\":", &shape_xid) &&
+              shape_xid != 0,
+          "shaped window id");
+
+    /* All five probe points sit outside the bounding circle, so the point
+     * probe cannot name this window. */
+    int probes[5][2] = {
+        {SHAPE_X + 1, SHAPE_Y + 1},
+        {SHAPE_X + SHAPE_W - 2, SHAPE_Y + 1},
+        {SHAPE_X + 1, SHAPE_Y + SHAPE_H - 2},
+        {SHAPE_X + SHAPE_W - 2, SHAPE_Y + SHAPE_H - 2},
+        {SHAPE_X + SHAPE_W / 2, SHAPE_Y + SHAPE_H / 2},
+    };
+    for (size_t index = 0; index < 5; index++) {
+        CHECK(host_xwm_child_at(g_xwm, probes[index][0], probes[index][1]) == 0,
+              "probe %zu named a window inside the shaped outline", index);
+    }
+    struct host_xwm_rect shaped_rect = {SHAPE_X, SHAPE_Y, SHAPE_W, SHAPE_H};
+    uint32_t resolved = host_xwm_resolve(g_xwm, NULL, 0, &shaped_rect);
+    CHECK(resolved == shape_xid, "shaped resolve returned %u, expected %u",
+          resolved, shape_xid);
+    CHECK(host_xwm_set_focus(g_xwm, resolved), "focus on the shaped window failed");
+    CHECK(host_xwm_resize(g_xwm, resolved, SHAPE_RESIZE_W, SHAPE_RESIZE_H),
+          "ConfigureWindow on the shaped window failed");
+    char pattern[192];
+    snprintf(pattern, sizeof(pattern),
+             "\"event\":\"configure_notify\",\"window\":%u", shape_xid);
+    wait_for_log_at(g_shape_log_path, pattern, "the shaped ConfigureNotify");
+    snprintf(pattern, sizeof(pattern), "\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d}",
+             SHAPE_X, SHAPE_Y, SHAPE_RESIZE_W, SHAPE_RESIZE_H);
+    wait_for_log_at(g_shape_log_path, pattern, "the shaped configured geometry");
+    wait_for_surface(SHAPE_X, SHAPE_Y, SHAPE_RESIZE_W, SHAPE_RESIZE_H);
+    CHECK(host_xwm_request_close(g_xwm, resolved) == HOST_XWM_CLOSE_ROUTED,
+          "the shaped window did not accept WM_DELETE_WINDOW");
+    wait_for_log_at(g_shape_log_path, "\"event\":\"delete_window\"",
+                    "the shaped WM_DELETE_WINDOW");
+    wait_for_log_at(g_shape_log_path, "\"event\":\"normal_close\"",
+                    "the shaped client's own exit path");
+    expect_exit(&g_shape, "the shaped application");
+    uint64_t deadline = now_ms() + MAX_WAIT_MS;
+    while (now_ms() < deadline &&
+           surface_by_rect(SHAPE_X, SHAPE_Y, SHAPE_RESIZE_W, SHAPE_RESIZE_H) !=
+               NULL) {
+        pump_wait();
+    }
+    CHECK(surface_by_rect(SHAPE_X, SHAPE_Y, SHAPE_RESIZE_W, SHAPE_RESIZE_H) == NULL,
+          "the shaped window surface did not retire");
+}
+
 static void case_bounded_backlog__keeps_host_operations_and_the_loop_alive(void)
 {
     CHECK(g_backlog != NULL, "the backlog connection is missing");
@@ -683,6 +768,30 @@ static void spawn_app(pid_t *child, const char *log, const char *main,
     _exit(127);
 }
 
+static void spawn_shaped_app(pid_t *child, const char *log, const char *main,
+                             const char *circle, const char *socket_path,
+                             const char *cookie_hex)
+{
+    *child = fork();
+    CHECK(*child >= 0, "fork shape: %s", strerror(errno));
+    if (*child != 0) {
+        return;
+    }
+    char *argv[] = {"./x11-app",
+                    "--socket", (char *)socket_path,
+                    "--cookie", (char *)cookie_hex,
+                    "--log", (char *)log,
+                    "--main", (char *)main,
+                    "--no-popup",
+                    "--protocols", "delete-window",
+                    "--dialog", "0,0,0,0",
+                    "--main-shape-circle", (char *)circle,
+                    "--exit-after-ms", "20000",
+                    NULL};
+    execv(argv[0], argv);
+    _exit(127);
+}
+
 static void run_scenario(const char *socket_path, const char *cookie_hex)
 {
     g_socket_path = socket_path;
@@ -715,7 +824,7 @@ static void run_scenario(const char *socket_path, const char *cookie_hex)
     config.max_output_bytes = 512 * 1024;
     config.cookie = (const uint8_t *)cookie;
     config.cookie_len = strlen(cookie);
-    config.enabled_extensions = 0;
+    config.enabled_extensions = XSV_EXTENSION_SHAPE;
 
     xsv_status status = xsv_create(&config, &g_instance);
     CHECK(status == XSV_OK, "xsv_create returned %d", (int)status);
@@ -766,6 +875,8 @@ static void run_scenario(const char *socket_path, const char *cookie_hex)
              case_occlusion__resolves_the_owned_window_when_another_window_covers_it);
     run_case("host_resize__delivers_configure_notify_to_the_visible_client",
              case_host_resize__delivers_configure_notify_to_the_visible_client);
+    run_case("shaped_window__resolves_by_geometry_when_no_probe_point_hits",
+             case_shaped_window__resolves_by_geometry_when_no_probe_point_hits);
     run_case("bounded_backlog__keeps_host_operations_and_the_loop_alive",
              case_bounded_backlog__keeps_host_operations_and_the_loop_alive);
     run_case("host_close__routes_wm_delete_window_to_the_declaring_client",
@@ -793,8 +904,10 @@ int main(int argc, char **argv)
     (void)argv[1];
     g_log_path = argv[2];
     g_cover_log_path = argv[3];
+    g_shape_log_path = "x11-shape.jsonl";
     unlink(g_log_path);
     unlink(g_cover_log_path);
+    unlink(g_shape_log_path);
 
     char cookie_hex[64];
     const char *cookie = "host-window-operations";

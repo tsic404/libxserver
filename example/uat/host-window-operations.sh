@@ -27,17 +27,20 @@ wait_for_line "$WORK/x11.jsonl" '"event":"transient_for"'
 wait_for_line "$WORK/trace.jsonl" '"event":"host_xwm".*"status":"OK"'
 sleep 0.3
 
-say "host window operations: host frame edge resizes the visible window"
-driver_send "motion 70 240"
+say "host window operations: host left-resize control resizes the visible window"
+# The 24x24 left-resize control starts at (x-24, y+height-24) and is on-output.
+driver_send "motion 68 348"
 sleep 0.2
 driver_send "button 1 press"
 sleep 0.2
-driver_send "motion 150 320"
+driver_send "motion 148 428"
 sleep 0.4
 driver_send "button 1 release"
 sleep 0.4
 wait_for_line "$WORK/trace.jsonl" '"event":"host_resize".*"status":"OK"'
 wait_for_line "$WORK/x11.jsonl" '"event":"configure_notify"'
+grep -q '"event":"host_resize".*"width":400,"height":320.*"status":"OK"' "$WORK/trace.jsonl" ||
+    fail "the host left-resize control did not produce the expected size"
 grep -q '"event":"configure_notify".*"width":400,"height":320' "$WORK/x11.jsonl" ||
     fail "the client did not observe the host-configured interior size"
 grep -q '"event":"repaint".*"width":400,"height":320' "$WORK/x11.jsonl" ||
@@ -67,13 +70,14 @@ wait_for_line "$WORK/x11-cover.jsonl" '"event":"main_mapped"'
 wait_for_line "$WORK/trace.jsonl" '"event":"upsert".*"width":240,"height":200'
 sleep 0.3
 
-# Resize the covered window from its still-visible right frame strip.  The
-# cover keeps its geometry; only the intended window is configured.
-driver_send "motion 486 280"
+# Resize the covered window through its still-visible left-resize control.
+# The cover keeps its geometry; only the intended window is configured.
+# The window is at 80,120 with interior 400x320, so its control is at (56,416).
+driver_send "motion 68 428"
 sleep 0.2
 driver_send "button 1 press"
 sleep 0.2
-driver_send "motion 566 280"
+driver_send "motion 148 428"
 sleep 0.4
 driver_send "button 1 release"
 sleep 0.4
@@ -91,7 +95,8 @@ wait "$cover_pid" 2>/dev/null || true
 sleep 0.3
 
 say "host window operations: host close control routes WM_DELETE_WINDOW"
-driver_send "motion 532 105"
+# After the resize the close natural/final rectangle is (536,96,24,24).
+driver_send "motion 548 108"
 sleep 0.2
 driver_send "button 1 press"
 sleep 0.2
@@ -141,8 +146,8 @@ start_x11 --no-popup --main 300,400,200,150 --main-color 22cc55 \
 wait_for_line "$WORK/x11.jsonl" '"event":"delete_window_declared"'
 wait_for_line "$WORK/trace.jsonl" '"event":"upsert".*"x":300'
 sleep 0.3
-# The close control of the second window: 300+200-24-4 wide, one title strip up.
-driver_send "motion 484 386"
+# The close natural/final rectangle of the second window is (476,376,24,24).
+driver_send "motion 488 388"
 sleep 0.3
 driver_send "button 1 press"
 sleep 0.2

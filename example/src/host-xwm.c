@@ -20,6 +20,7 @@
 #define OP_GET_WINDOW_ATTRIBUTES 3
 #define OP_CONFIGURE_WINDOW 12
 #define OP_GET_GEOMETRY 14
+#define OP_QUERY_TREE 15
 #define OP_CHANGE_PROPERTY 18
 #define OP_GET_PROPERTY 20
 #define OP_SET_SELECTION_OWNER 22
@@ -28,6 +29,11 @@
 #define OP_GET_INPUT_FOCUS 43
 #define OP_SET_INPUT_FOCUS 42
 #define OP_TRANSLATE_COORDINATES 40
+
+#define MAP_STATE_VIEWABLE 2u
+/* The host connection rejects a single reply above its own read limit, so the
+ * QueryTree buffer matches that cap and the reply is read in one round trip. */
+#define QUERY_TREE_REPLY_CAPACITY 4096u
 
 #define ATOM_ATOM 4u
 #define EVENT_CLIENT_MESSAGE 33
@@ -138,51 +144,75 @@ static bool query_geometry(struct host_xwm *xwm, uint32_t window,
     return true;
 }
 
-static bool rect_contains(const struct host_xwm_rect *rect, int x, int y) {
-    if (x < rect->x || y < rect->y) {
+/* QueryTree (15) on the root: immediate children bottom-to-top, including
+ * unmapped and InputOnly windows (C-171), so the caller filters by map state
+ * and geometry. */
+static bool query_root_children(struct host_xwm *xwm, uint32_t **children,
+                                size_t *child_count) {
+    uint8_t request[8];
+    memset(request, 0, sizeof(request));
+    request[0] = OP_QUERY_TREE;
+    host_x11_put16(request + 2, 2);
+    host_x11_put32(request + 4, xwm->root);
+    uint16_t sequence = host_x11_send(xwm->x11, request, sizeof(request));
+    if (sequence == 0) {
         return false;
     }
-    return (uint64_t)(x - rect->x) < rect->width &&
-           (uint64_t)(y - rect->y) < rect->height;
-}
-
-/* Every point of the target is behind something: no probe can name it, so the
- * host reports that it cannot identify the window instead of guessing. */
-static uint32_t probe_target(struct host_xwm *xwm,
-                             const struct host_xwm_rect *occluders, size_t count,
-                             const struct host_xwm_rect *target) {
-    /* Probe the interior corners first, then the middle: an occluder usually
-     * covers part of the window, and the corners are what a frame drag leaves
-     * visible. */
-    int inset_x = target->width > 2 ? 1 : 0;
-    int inset_y = target->height > 2 ? 1 : 0;
-    int candidates[5][2] = {
-        {target->x + inset_x, target->y + inset_y},
-        {target->x + (int)target->width - 1 - inset_x, target->y + inset_y},
-        {target->x + inset_x, target->y + (int)target->height - 1 - inset_y},
-        {target->x + (int)target->width - 1 - inset_x,
-         target->y + (int)target->height - 1 - inset_y},
-        {target->x + (int)(target->width / 2), target->y + (int)(target->height / 2)},
-    };
-    for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]); index++) {
-        int x = candidates[index][0];
-        int y = candidates[index][1];
-        bool hidden = false;
-        for (size_t other = 0; other < count; other++) {
-            if (rect_contains(&occluders[other], x, y)) {
-                hidden = true;
-                break;
-            }
-        }
-        if (hidden) {
-            continue;
-        }
-        uint32_t child = host_xwm_child_at(xwm, x, y);
-        if (child != 0) {
-            return child;
+    uint8_t *reply = calloc(1, QUERY_TREE_REPLY_CAPACITY);
+    if (reply == NULL) {
+        return false;
+    }
+    size_t length = 0;
+    bool ok = host_x11_await_reply(xwm->x11, sequence, reply,
+                                   QUERY_TREE_REPLY_CAPACITY, &length) &&
+              length >= 32u && reply[0] == 1;
+    size_t count = ok ? (size_t)host_x11_get16(reply + 16) : 0;
+    ok = ok && length >= 32u + count * 4u;
+    uint32_t *list = NULL;
+    if (ok && count > 0) {
+        list = calloc(count, sizeof(*list));
+        ok = list != NULL;
+    }
+    if (ok) {
+        for (size_t index = 0; index < count; index++) {
+            list[index] = host_x11_get32(reply + 32u + index * 4u);
         }
     }
-    return 0;
+    free(reply);
+    if (!ok) {
+        free(list);
+        return false;
+    }
+    *children = list;
+    *child_count = count;
+    return true;
+}
+
+static bool geometry_matches(const struct host_xwm_rect *geometry,
+                             const struct host_xwm_rect *target) {
+    return geometry->x == target->x && geometry->y == target->y &&
+           geometry->width == target->width &&
+           geometry->height == target->height;
+}
+
+static bool rects_intersect(const struct host_xwm_rect *first,
+                            const struct host_xwm_rect *second) {
+    long long first_right = (long long)first->x + first->width;
+    long long first_bottom = (long long)first->y + first->height;
+    long long second_right = (long long)second->x + second->width;
+    long long second_bottom = (long long)second->y + second->height;
+    return first->x < second_right && second->x < first_right &&
+           first->y < second_bottom && second->y < first_bottom;
+}
+
+static bool rect_contains_rect(const struct host_xwm_rect *outer,
+                               const struct host_xwm_rect *inner) {
+    long long inner_right = (long long)inner->x + inner->width;
+    long long inner_bottom = (long long)inner->y + inner->height;
+    long long outer_right = (long long)outer->x + outer->width;
+    long long outer_bottom = (long long)outer->y + outer->height;
+    return inner->x >= outer->x && inner->y >= outer->y &&
+           inner_right <= outer_right && inner_bottom <= outer_bottom;
 }
 
 uint32_t host_xwm_resolve(struct host_xwm *xwm,
@@ -195,22 +225,67 @@ uint32_t host_xwm_resolve(struct host_xwm *xwm,
     if (xwm->in_request) {
         return 0;
     }
-    uint32_t child = probe_target(xwm, occluders, count, target);
-    if (child == 0) {
-        return 0;
-    }
-    /* The point may name a window stacked above the one we meant; only a hit
-     * whose own geometry is the target rectangle is that window. */
-    struct host_xwm_rect geometry;
-    memset(&geometry, 0, sizeof(geometry));
     xwm->in_request = true;
-    bool ok = query_geometry(xwm, child, &geometry);
-    xwm->in_request = false;
-    if (!ok || geometry.x != target->x || geometry.y != target->y ||
-        geometry.width != target->width || geometry.height != target->height) {
-        return 0;
+    uint32_t *children = NULL;
+    size_t child_count = 0;
+    uint32_t resolved = 0;
+    bool ok = query_root_children(xwm, &children, &child_count);
+    /* Walk the stack top-down so the visible window wins.  A shape can leave
+     * no point of the target under a probe, so geometry identifies the window
+     * instead of a point hit (C-145, C-167). */
+    if (ok) {
+        for (size_t index = child_count; index > 0 && resolved == 0; index--) {
+            uint32_t child = children[index - 1];
+            uint8_t map_state = 0;
+            if (!host_xwm_window_map_state(xwm, child, &map_state) ||
+                map_state != MAP_STATE_VIEWABLE) {
+                continue;
+            }
+            struct host_xwm_rect geometry;
+            memset(&geometry, 0, sizeof(geometry));
+            if (!query_geometry(xwm, child, &geometry) ||
+                !geometry_matches(&geometry, target)) {
+                continue;
+            }
+            bool blocked = false;
+            /* A window stacked above the match is acceptable only when the
+             * caller knew about it as an occluder; otherwise the host cannot
+             * tell whether the target is actually visible. */
+            for (size_t above = index; above < child_count; above++) {
+                uint32_t covering = children[above];
+                uint8_t covering_state = 0;
+                if (!host_xwm_window_map_state(xwm, covering,
+                                               &covering_state) ||
+                    covering_state != MAP_STATE_VIEWABLE) {
+                    continue;
+                }
+                struct host_xwm_rect covering_geometry;
+                memset(&covering_geometry, 0, sizeof(covering_geometry));
+                if (!query_geometry(xwm, covering, &covering_geometry) ||
+                    !rects_intersect(&covering_geometry, target)) {
+                    continue;
+                }
+                bool known = false;
+                for (size_t other = 0; other < count; other++) {
+                    if (rect_contains_rect(&occluders[other],
+                                           &covering_geometry)) {
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) {
+                resolved = child;
+            }
+        }
     }
-    return child;
+    free(children);
+    xwm->in_request = false;
+    return resolved;
 }
 
 bool host_xwm_resize(struct host_xwm *xwm, uint32_t window, uint32_t width,

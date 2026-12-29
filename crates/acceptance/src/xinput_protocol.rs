@@ -469,6 +469,10 @@ pub fn query_pointer__reports_the_committed_seat_position() -> Result<(), String
             order.u32(&reply[8..12]) == client.root,
             "{order:?} XIQueryPointer root"
         );
+        ensure!(
+            order.u32(&reply[12..16]) == 0,
+            "{order:?} XIQueryPointer reported a child for a leaf window"
+        );
         let root_x = order.u32(&reply[16..20]) as i32 >> 16;
         let root_y = order.u32(&reply[20..24]) as i32 >> 16;
         let win_x = order.u32(&reply[24..28]) as i32 >> 16;
@@ -482,6 +486,26 @@ pub fn query_pointer__reports_the_committed_seat_position() -> Result<(), String
             "{order:?} window position ({win_x}, {win_y})"
         );
         ensure!(reply[32] == 1, "{order:?} same_screen was not true");
+
+        let root_reply = client.roundtrip(
+            &mut server,
+            &xi2::query_pointer(order, major, client.root, xi2::MASTER_POINTER),
+        );
+        ensure!(
+            root_reply[0] == 1
+                && order.u32(&root_reply[8..12]) == client.root
+                && order.u32(&root_reply[12..16]) == window,
+            "{order:?} XIQueryPointer did not report the direct root child"
+        );
+        motion(&mut server, 5, 5, 1);
+        let root_reply = client.roundtrip(
+            &mut server,
+            &xi2::query_pointer(order, major, client.root, xi2::MASTER_POINTER),
+        );
+        ensure!(
+            root_reply[0] == 1 && order.u32(&root_reply[12..16]) == 0,
+            "{order:?} XIQueryPointer reported a child with no hit"
+        );
 
         // A non-window is BadWindow.
         let error = parse_error(

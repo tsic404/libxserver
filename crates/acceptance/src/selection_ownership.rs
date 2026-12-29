@@ -8,12 +8,14 @@ use crate::core_wire::{self, WindowAttributes};
 use crate::ensure;
 use crate::session::{self, Client};
 use crate::wirebytes::Order;
+use xserver_core::Status;
 
 const PRIMARY_ATOM: u32 = 1;
 const SECONDARY_ATOM: u32 = 2;
 const UNDEFINED_ATOM: u32 = 0x00FF_FF00;
 const SET_SELECTION_OWNER: u8 = 22;
 const GET_SELECTION_OWNER: u8 = 23;
+const SEAT_ACTIVATE: u32 = 6;
 
 fn create_window(client: &mut Client, server: &mut xserver_core::Server, order: Order, wid: u32) {
     let root = client.root;
@@ -199,6 +201,74 @@ pub fn ownership_transfer__notifies_previous_owner_and_ignores_rejected_changes(
                 && error.bad_value == UNDEFINED_ATOM
                 && error.major == GET_SELECTION_OWNER,
             "{order:?} GetSelectionOwner with an unknown atom: {error:?}"
+        );
+    }
+    Ok(())
+}
+
+/// C-163: clients quote the host monotonic clock they observed in events, so
+/// the server clock must follow that timeline instead of a per-request tick,
+/// and it must keep advancing while no new input arrives.
+pub fn selection_time__follows_the_host_clock_quoted_by_clients() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = session::default_server();
+        server.set_test_monotonic_clock_ns(100_000_000_000);
+        let mut a = Client::connect(&mut server, order);
+        let mut b = Client::connect(&mut server, order);
+        let window_a = a.xid(1);
+        let window_b = b.xid(1);
+        create_window(&mut a, &mut server, order, window_a);
+        create_window(&mut b, &mut server, order, window_b);
+        ensure!(
+            server.inject_input(SEAT_ACTIVATE, 2, 2, 0, 0, 100_000) == Status::Ok,
+            "{order:?} seat activation was refused"
+        );
+        for _ in 0..8 {
+            server.dispatch(4096);
+        }
+        set_owner(&mut a, &mut server, order, window_a, PRIMARY_ATOM, 100_000);
+        ensure!(
+            owner_of(&mut b, &mut server, order, PRIMARY_ATOM) == window_a,
+            "{order:?} a host-clock timestamp was dropped"
+        );
+
+        // Host time advances without any new input; the server clock follows
+        // it and the replaced owner observes the progressed timestamp.
+        server.set_test_monotonic_clock_ns(100_020_000_000);
+        set_owner(&mut b, &mut server, order, window_b, PRIMARY_ATOM, 100_020);
+        ensure!(a.has_pending(), "{order:?} the replaced owner saw no clear");
+        let clear = core_wire::parse_selection_clear(order, &a.event());
+        ensure!(
+            clear.owner == window_a && clear.time == 100_020,
+            "{order:?} SelectionClear carried owner {:#x} time {}",
+            clear.owner,
+            clear.time
+        );
+
+        // A timestamp before the last change or beyond the host clock still
+        // has no effect (C-163).
+        set_owner(&mut a, &mut server, order, window_a, PRIMARY_ATOM, 100_019);
+        ensure!(
+            owner_of(&mut b, &mut server, order, PRIMARY_ATOM) == window_b,
+            "{order:?} a stale host timestamp replaced the owner"
+        );
+        set_owner(&mut a, &mut server, order, window_a, PRIMARY_ATOM, 100_021);
+        ensure!(
+            owner_of(&mut b, &mut server, order, PRIMARY_ATOM) == window_b,
+            "{order:?} a future host timestamp replaced the owner"
+        );
+
+        // CurrentTime resolves to the progressed server time even when no
+        // input event has arrived since the last advance.
+        server.set_test_monotonic_clock_ns(100_040_000_000);
+        set_owner(&mut a, &mut server, order, window_a, PRIMARY_ATOM, 0);
+        ensure!(b.has_pending(), "{order:?} CurrentTime saw no clear");
+        let clear = core_wire::parse_selection_clear(order, &b.event());
+        ensure!(
+            clear.owner == window_b && clear.time == 100_040,
+            "{order:?} CurrentTime clear carried owner {:#x} time {}",
+            clear.owner,
+            clear.time
         );
     }
     Ok(())

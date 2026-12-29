@@ -728,6 +728,9 @@ impl Server {
             return;
         };
         let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let win_x = pointer.0 - origin.0;
+        let win_y = pointer.1 - origin.1;
+        let child = self.translate_child(request.window, win_x, win_y);
         let mut buttons = vec![0u32];
         for button in &self.host.seat.buttons {
             let bit = u32::from(*button);
@@ -737,11 +740,11 @@ impl Server {
         }
         let reply = XIQueryPointerReply {
             root: self.root,
-            child: 0,
+            child,
             root_x: fp1616(pointer.0),
             root_y: fp1616(pointer.1),
-            win_x: fp1616(pointer.0 - origin.0),
-            win_y: fp1616(pointer.1 - origin.1),
+            win_x: fp1616(win_x),
+            win_y: fp1616(win_y),
             same_screen: 1,
             mods: ModifierInfo {
                 base: self.xkb_snapshot().mods as u32,

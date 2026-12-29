@@ -78,12 +78,12 @@ uncovered_frame=$(capture 3)
 $FRAME_CHECK window --ppm "$uncovered_frame" --geometry 240,140,320,240 --view 1 \
     --background 0000ff
 
-say "ARGB live composition: resize the X11 window from the host frame edge"
-driver_send "motion 234 260"
+say "ARGB live composition: resize the X11 window from the host left-resize control"
+driver_send "motion 228 368"
 sleep 0.2
 driver_send "button 1 press"
 sleep 0.2
-driver_send "motion 274 300"
+driver_send "motion 268 408"
 sleep 0.5
 driver_send "button 1 release"
 sleep 0.5

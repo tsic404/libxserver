@@ -817,6 +817,26 @@ static int shape_demo_loop(struct client *client, int width, int height, int ins
     return 0;
 }
 
+/* A circle mask leaves every corner and the centre outside the shape, so the
+ * window is only reachable by its geometry (C-145, C-167). */
+static void shape_main_circle(struct client *client, uint8_t major, int x,
+                              int y, int radius) {
+    uint32_t pixmap = new_id(client);
+    uint32_t gc = new_id(client);
+    create_pixmap(client, pixmap, client->root, client->main_width,
+                  client->main_height);
+    uint32_t gc_values[2] = {3u, 1u};
+    create_gc_values(client, gc, pixmap, GC_FUNCTION | GC_FOREGROUND, gc_values, 2);
+    poly_fill_arc(client, pixmap, gc, (int16_t)(x - radius),
+                  (int16_t)(y - radius), (uint16_t)(2 * radius),
+                  (uint16_t)(2 * radius), 0, 360 * 64);
+    shape_mask(client, major, client->main_window, pixmap);
+    log_event(client,
+              "\"event\":\"shape_applied\",\"window\":%u,\"pixmap\":%u,"
+              "\"x\":%d,\"y\":%d,\"radius\":%d",
+              client->main_window, pixmap, x, y, radius);
+}
+
 
 /* ------------------------------------------------------------ render demo */
 
@@ -1405,6 +1425,11 @@ int main(int argc, char *argv[]) {
     int dialog_y = 0;
     int dialog_w = 0;
     int dialog_h = 0;
+    int shape_circle_x = 0;
+    int shape_circle_y = 0;
+    int shape_circle_radius = 0;
+    uint8_t shape_major = 0;
+    bool shape_available = false;
     int argb_view = 0;
     const char *argb_second = NULL;
     client.main_color[0] = 0.0;
@@ -1430,6 +1455,7 @@ int main(int argc, char *argv[]) {
         {"shape-demo", no_argument, NULL, 'S'},
         {"shape-inset", required_argument, NULL, 'i'},
         {"shape-size", required_argument, NULL, 'z'},
+        {"main-shape-circle", required_argument, NULL, 'O'},
         {"render-demo", no_argument, NULL, 'R'},
         {"argb-view", required_argument, NULL, 'V'},
         {"argb-second", required_argument, NULL, 'Q'},
@@ -1463,6 +1489,8 @@ int main(int argc, char *argv[]) {
         case 'S': shape_demo = true; break;
         case 'i': shape_inset = atoi(optarg); break;
         case 'z': sscanf(optarg, "%d,%d", &shape_width, &shape_height); break;
+        case 'O': sscanf(optarg, "%d,%d,%d", &shape_circle_x, &shape_circle_y,
+                         &shape_circle_radius); break;
         case 'R': render_demo = true; break;
         case 'V': argb_view = atoi(optarg); break;
         case 'Q': argb_second = optarg; break;
@@ -1494,6 +1522,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     client.next_id = 1;
+    if (shape_circle_radius > 0) {
+        shape_available = shape_query_extensions(&client, "SHAPE", &shape_major);
+    }
     if (argb_view != 0) {
         if (argb_view != 1 && argb_view != 2) {
             fprintf(stderr, "x11-app: --argb-view is 1 or 2\n");
@@ -1537,6 +1568,14 @@ int main(int argc, char *argv[]) {
               (uint16_t)(main_w - 24), (uint16_t)(main_h - 24));
     log_event(&client, "\"event\":\"main_mapped\",\"geometry\":\"%d,%d,%d,%d\"",
               main_x, main_y, main_w, main_h);
+    if (shape_circle_radius > 0) {
+        if (shape_available) {
+            shape_main_circle(&client, shape_major, shape_circle_x,
+                              shape_circle_y, shape_circle_radius);
+        } else {
+            log_event(&client, "\"event\":\"shape_missing\"");
+        }
+    }
 
     if (declare_close) {
         declare_delete_window(&client, client.main_window);

@@ -75,11 +75,12 @@ uint32_t host_xwm_root(const struct host_xwm *xwm);
 /* Resolve the root child that presents `target`, or 0 when the host cannot
  * confirm one.
  *
- * `occluders` are the root-space rectangles stacked above the target, so probe
- * points inside them are skipped and an occluded window still resolves.  A hit
- * is accepted only when its own GetGeometry equals the target rectangle: the
- * host never operates on a window it has not identified as the intended one.
- * The core profile serves no tree query, so this is the identification.
+ * `occluders` are the root-space rectangles stacked above the target, so an
+ * occluded window still resolves when its cover is known.  The root tree is
+ * walked top-down and a viewable child is identified by its GetGeometry
+ * equalling the target rectangle, so a window whose shape leaves no point
+ * under a probe still resolves; the host never operates on a window it has
+ * not identified as the intended one.
  */
 uint32_t host_xwm_resolve(struct host_xwm *xwm,
                           const struct host_xwm_rect *occluders, size_t count,

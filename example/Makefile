@@ -75,7 +75,7 @@ $(BUILD)/xsv-virtual-touch-v1-client-protocol.h: protocol/xsv-virtual-touch-v1.x
 
 xsv-compositor: src/compositor.c src/host-x11.c src/host-x11.h src/host-xwm.c \
 		src/host-xwm.h src/host-xsettings.c src/host-xsettings.h \
-		src/host-wait.h src/host-display.h src/host-control.h src/host-input.h src/host-input-quantize.h \
+		src/host-wait.h src/host-display.h src/host-control.h src/host-chrome.h src/host-input.h src/host-input-quantize.h \
 		$(SERVER_PROTOCOLS) | $(BUILD)
 	$(CC) $(SERVER_CFLAGS) -o $@ src/compositor.c src/host-x11.c src/host-xwm.c \
 		src/host-xsettings.c $(BUILD)/xsv-virtual-touch-v1-server-protocol.c \
