@@ -29,6 +29,7 @@ fn capability_host_state__emits_only_host_notification_tags() {
             None,
             xserver_core::host::FRAME_FORMAT_BGRX8888,
             1,
+            0,
         )
         .expect("surface identity");
 

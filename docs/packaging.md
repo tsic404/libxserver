@@ -326,6 +326,24 @@ probe instead of application operations, clients on different instances or
 missing evidence) must be rejected; see
 [`verification/x11-modern-x07-host/README.md`](../verification/x11-modern-x07-host/README.md).
 
+`verification/x11-modern-origin-host/` is the standalone host for the
+TC-V2-ORIGIN D/U evidence chain. It creates one ABI v2 instance with profile
+mask `core_modern | present_software | xi2_modern` (`0x49`), exposes an
+authenticated X11 socket entry, adopts application connections with
+`xsv_adopt_application_ref_v2`, queries them with `xsv_client_ref_state_v2`,
+and takes every event through `xsv_next_event_origin_v2`. Input arrives
+through Linux evdev nodes created with `/dev/uinput` and is submitted with
+`xsv_submit_host_input_v2`; frames are presented on the real DRM/KMS scanout
+with a non-test atomic page flip and flip-complete receipt. Two real GTK3
+editors type distinct self-built text, confirm arrival and presented frames,
+then one closes and restarts through the same entry while the other
+application's attribution stays unchanged. Fixture startup identifiers are
+fixture-only and never claim a Session `launch_id` or require `GetLaunch`.
+Build with `make`, run `./origin-host --self-test-negatives` for validator
+negatives, then run `./origin-host --record PATH --card PATH` on a host with
+a free X display number, `/dev/uinput` and a DRM primary card; see
+[`verification/x11-modern-origin-host/README.md`](../verification/x11-modern-origin-host/README.md).
+
 ## Evidence boundary
 
 This document defines how the package is built, signed, published, installed,

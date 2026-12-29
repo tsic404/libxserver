@@ -73,6 +73,8 @@ pub struct WindowRequest {
     pub instance_generation: u64,
     pub request_id: u64,
     pub window_generation: u64,
+    pub window_owner_ref: u64,
+    pub request_client_ref: u64,
     pub expected_state_version: u64,
     pub xid: u32,
     pub x: i32,
@@ -88,6 +90,8 @@ pub struct WindowCloseRequest {
     pub instance_generation: u64,
     pub request_id: u64,
     pub window_generation: u64,
+    pub window_owner_ref: u64,
+    pub request_client_ref: u64,
     pub xid: u32,
     pub monotonic_ns: u64,
 }
@@ -101,6 +105,7 @@ pub struct SoftwareFrame {
     pub surface: u64,
     pub xid: u32,
     pub window_generation: u64,
+    pub window_owner_ref: u64,
     pub frame_sequence: u64,
     pub format: u32,
     pub width: u32,
@@ -129,6 +134,7 @@ pub enum V2Event {
         surface: u64,
         xid: u32,
         window_generation: u64,
+        window_owner_ref: u64,
         x: i32,
         y: i32,
         width: u32,
@@ -142,12 +148,14 @@ pub enum V2Event {
         surface: u64,
         xid: u32,
         window_generation: u64,
+        window_owner_ref: u64,
     },
     SurfaceDestroy {
         instance_generation: u64,
         surface: u64,
         xid: u32,
         window_generation: u64,
+        window_owner_ref: u64,
     },
     Frame(SoftwareFrame),
     Buffer(BufferEvent),
@@ -155,6 +163,64 @@ pub enum V2Event {
     DisplayConfigRequest(crate::display::DisplayConfigRequestEvent),
     /// Tag 4: committed logical topology snapshot.
     TopologyChanged(crate::display::TopologyChangedEvent),
+}
+
+/// Connection attribution fixed when an event is created; later queue order,
+/// coalescing and delivery never re-resolve it from the current window tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EventOrigin {
+    pub window_generation: u64,
+    pub window_owner_ref: u64,
+    pub request_client_ref: u64,
+}
+
+impl V2Event {
+    pub fn origin(&self) -> EventOrigin {
+        match self {
+            V2Event::WindowRequest(request) => EventOrigin {
+                window_generation: request.window_generation,
+                window_owner_ref: request.window_owner_ref,
+                request_client_ref: request.request_client_ref,
+            },
+            V2Event::WindowCloseRequest(request) => EventOrigin {
+                window_generation: request.window_generation,
+                window_owner_ref: request.window_owner_ref,
+                request_client_ref: request.request_client_ref,
+            },
+            V2Event::SurfaceUpsert {
+                window_generation,
+                window_owner_ref,
+                ..
+            }
+            | V2Event::SurfaceHide {
+                window_generation,
+                window_owner_ref,
+                ..
+            }
+            | V2Event::SurfaceDestroy {
+                window_generation,
+                window_owner_ref,
+                ..
+            } => EventOrigin {
+                window_generation: *window_generation,
+                window_owner_ref: *window_owner_ref,
+                request_client_ref: 0,
+            },
+            V2Event::Frame(frame) => EventOrigin {
+                window_generation: frame.window_generation,
+                window_owner_ref: frame.window_owner_ref,
+                request_client_ref: 0,
+            },
+            V2Event::Buffer(buffer) => EventOrigin {
+                window_generation: buffer.window_generation,
+                window_owner_ref: buffer.window_owner_ref,
+                request_client_ref: 0,
+            },
+            V2Event::DisplayConfigRequest(_) | V2Event::TopologyChanged(_) => {
+                EventOrigin::default()
+            }
+        }
+    }
 }
 
 /// One queued immutable full-Surface GPU snapshot for a delivered `BUFFER`
@@ -165,6 +231,7 @@ pub struct BufferEvent {
     pub surface: u64,
     pub xid: u32,
     pub window_generation: u64,
+    pub window_owner_ref: u64,
     pub frame_sequence: u64,
     pub token: u64,
     pub snapshot: std::rc::Rc<crate::gpu::GpuSnapshot>,
@@ -1029,6 +1096,12 @@ impl Server {
                 instance_generation: self.wm.instance_generation,
                 request_id,
                 window_generation: window.identity,
+                window_owner_ref: window.creator_ref,
+                request_client_ref: self
+                    .clients
+                    .get(&staged.client)
+                    .map(|client| client.connection_ref)
+                    .unwrap_or(0),
                 expected_state_version: self
                     .wm
                     .window_states
@@ -1283,6 +1356,12 @@ impl Server {
             instance_generation: self.wm.instance_generation,
             request_id,
             window_generation: window.identity,
+            window_owner_ref: window.creator_ref,
+            request_client_ref: self
+                .clients
+                .get(&client)
+                .map(|client| client.connection_ref)
+                .unwrap_or(0),
             expected_state_version: self
                 .wm
                 .window_states
@@ -1732,7 +1811,13 @@ impl Server {
     }
 
     /// Emit the v2 surface events and retire a destroyed window's policy state.
-    pub(crate) fn wm_window_destroyed(&mut self, xid: u32, identity: u64, surface: Option<u64>) {
+    pub(crate) fn wm_window_destroyed(
+        &mut self,
+        xid: u32,
+        identity: u64,
+        window_owner_ref: u64,
+        surface: Option<u64>,
+    ) {
         self.cancel_requests_for_window(xid);
         if self.abi_major == 2 {
             if let Some(surface) = surface {
@@ -1746,6 +1831,7 @@ impl Server {
                     surface,
                     xid,
                     window_generation: identity,
+                    window_owner_ref,
                 });
             }
         }
@@ -1770,6 +1856,7 @@ impl Server {
             return;
         };
         let window_generation = window.identity;
+        let window_owner_ref = window.creator_ref;
         let transient_atom = self.atoms.id(b"WM_TRANSIENT_FOR");
         let transient = transient_atom
             .and_then(|atom| {
@@ -1807,6 +1894,7 @@ impl Server {
             surface,
             xid,
             window_generation,
+            window_owner_ref,
             x,
             y,
             width,
@@ -1822,11 +1910,11 @@ impl Server {
         if self.abi_major != 2 {
             return;
         }
-        let window_generation = self
+        let (window_generation, window_owner_ref) = self
             .windows
             .get(&xid)
-            .map(|window| window.identity)
-            .unwrap_or(0);
+            .map(|window| (window.identity, window.creator_ref))
+            .unwrap_or((0, 0));
         if let Some(record) = self.host.surfaces.get_mut(&crate::host::SurfaceId(surface)) {
             record.announced = false;
         }
@@ -1835,6 +1923,7 @@ impl Server {
             surface,
             xid,
             window_generation,
+            window_owner_ref,
         });
     }
 
@@ -1998,6 +2087,7 @@ impl Server {
                     return;
                 }
                 let window_generation = window.identity;
+                let window_owner_ref = window.creator_ref;
                 // Every close request carries its own monotonic request id so
                 // a host can associate, deduplicate and trace it.
                 let request_id = self.wm.next_request_id;
@@ -2006,6 +2096,12 @@ impl Server {
                     instance_generation: self.wm.instance_generation,
                     request_id,
                     window_generation,
+                    window_owner_ref,
+                    request_client_ref: self
+                        .clients
+                        .get(&id)
+                        .map(|client| client.connection_ref)
+                        .unwrap_or(0),
                     xid,
                     monotonic_ns: self.wm.now_ns(),
                 };
@@ -2116,6 +2212,7 @@ mod tests {
             surface,
             xid,
             window_generation: 1,
+            window_owner_ref: 0,
             x: 0,
             y: 0,
             width: 4,
@@ -2132,6 +2229,7 @@ mod tests {
             surface,
             xid,
             window_generation: 1,
+            window_owner_ref: 0,
         }
     }
 
@@ -2141,6 +2239,7 @@ mod tests {
             surface,
             xid,
             window_generation: 1,
+            window_owner_ref: 0,
         }
     }
 

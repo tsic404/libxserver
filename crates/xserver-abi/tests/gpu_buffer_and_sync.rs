@@ -16,11 +16,13 @@ use xserver::{
     test_pending_software_refunds, test_poll_armed, test_poll_fence_fds, test_poll_timer_delay_ns,
     test_queued_v2_buffer_identity, test_readback_holds, test_readback_submissions,
     test_scratch_usage, test_snapshot_bound_bytes, test_software_budget,
-    test_source_readbacks_queued, test_syncobj_point, xsv_adopt_client_v2, xsv_buffer_done_v2,
-    xsv_buffer_fallback_v2, xsv_create_gpu_v2, xsv_create_input_pairing_v2, xsv_create_v2,
-    xsv_destroy, xsv_dispatch, xsv_next_event_v2, xsv_resolve_window_v2, xsv_stop,
-    xsv_submit_topology_v2, XsvBufferDescriptorV2, XsvCreateConfigV2, XsvDamageRectV2, XsvEventV2,
-    XsvFormatV2, XsvGpuConfigV2, XsvInstance, XsvSurfaceUpsertV2, XsvTopologyV2, XsvWindowResultV2,
+    test_source_readbacks_queued, test_syncobj_point, xsv_adopt_application_ref_v2,
+    xsv_adopt_client_v2, xsv_buffer_done_v2, xsv_buffer_fallback_v2, xsv_create_gpu_v2,
+    xsv_create_input_pairing_v2, xsv_create_v2, xsv_destroy, xsv_dispatch,
+    xsv_next_event_origin_v2, xsv_next_event_v2, xsv_resolve_window_v2, xsv_stop,
+    xsv_submit_topology_v2, XsvBufferDescriptorV2, XsvClientRefV2, XsvCreateConfigV2,
+    XsvDamageRectV2, XsvEventOriginV2, XsvEventV2, XsvFormatV2, XsvGpuConfigV2, XsvInstance,
+    XsvSurfaceUpsertV2, XsvTopologyV2, XsvWindowResultV2,
 };
 use xserver_core::gpu::{
     clear_test_hooks, release_test_snapshot_acquires, release_test_snapshot_readbacks,
@@ -735,6 +737,72 @@ fn wait_for_frame_event(instance: *mut XsvInstance) -> (XsvEventV2, Vec<u8>, Vec
     }
 }
 
+fn next_event_with_origin(instance: *mut XsvInstance) -> (u32, XsvEventV2, XsvEventOriginV2) {
+    let mut event: XsvEventV2 = unsafe { std::mem::zeroed() };
+    event.header.size = std::mem::size_of::<XsvEventV2>() as u32;
+    event.header.abi_version = 2;
+    let mut origin = XsvEventOriginV2 {
+        size: std::mem::size_of::<XsvEventOriginV2>() as u32,
+        abi_version: 2,
+        window_generation: 0,
+        window_owner_ref: 0,
+        request_client_ref: 0,
+    };
+    let code = xsv_next_event_origin_v2(instance, &mut event, &mut origin);
+    (code, event, origin)
+}
+
+fn drain_events_with_origin(instance: *mut XsvInstance) -> Vec<(XsvEventV2, XsvEventOriginV2)> {
+    let mut events = Vec::new();
+    loop {
+        let (code, event, origin) = next_event_with_origin(instance);
+        if code == V2_OK {
+            events.push((event, origin));
+        } else {
+            assert_eq!(
+                code, V2_AGAIN,
+                "unexpected next_event_origin_v2 code {code}"
+            );
+            break;
+        }
+    }
+    events
+}
+
+fn drain_and_settle_with_origin(instance: *mut XsvInstance) -> Vec<(XsvEventV2, XsvEventOriginV2)> {
+    let events = drain_events_with_origin(instance);
+    for (event, _) in &events {
+        settle_event(instance, event);
+    }
+    events
+}
+
+fn wait_for_tag_with_origin(
+    instance: *mut XsvInstance,
+    wanted_tag: u32,
+) -> (XsvEventV2, XsvEventOriginV2) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        pump(instance);
+        loop {
+            let (code, event, origin) = next_event_with_origin(instance);
+            if code == V2_AGAIN {
+                break;
+            }
+            assert_eq!(code, V2_OK, "next_event_origin_v2 {code}");
+            if event.header.tag == wanted_tag {
+                return (event, origin);
+            }
+            settle_event(instance, &event);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for event tag {wanted_tag}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 struct MockPresentFixture {
     _guard: HookGuard,
     _render_file: File,
@@ -1122,12 +1190,36 @@ impl Client {
     }
 
     fn connect_role(instance: *mut XsvInstance, order: ByteOrder, role: u32) -> Self {
-        let (server_end, mut client_end) = UnixStream::pair().expect("pair");
+        let (server_end, client_end) = UnixStream::pair().expect("pair");
         assert_eq!(
             xsv_adopt_client_v2(instance, server_end.into_raw_fd(), role),
             V2_OK,
             "adopt"
         );
+        Self::finish_setup(instance, client_end, order)
+    }
+
+    fn connect_ref(instance: *mut XsvInstance, order: ByteOrder) -> (Self, XsvClientRefV2) {
+        let (server_end, client_end) = UnixStream::pair().expect("pair");
+        let mut reference = XsvClientRefV2 {
+            size: std::mem::size_of::<XsvClientRefV2>() as u32,
+            abi_version: 2,
+            instance_generation: 0,
+            connection_ref: 0,
+        };
+        assert_eq!(
+            xsv_adopt_application_ref_v2(instance, server_end.into_raw_fd(), &mut reference),
+            V2_OK,
+            "adopt application ref"
+        );
+        (Self::finish_setup(instance, client_end, order), reference)
+    }
+
+    fn finish_setup(
+        instance: *mut XsvInstance,
+        mut client_end: UnixStream,
+        order: ByteOrder,
+    ) -> Self {
         let mut setup = Vec::new();
         setup.push(match order {
             ByteOrder::Little => b'l',
@@ -2944,6 +3036,150 @@ fn buffer_abi_capacity_subtree_damage_and_canonical_union() {
     assert!(destroyed
         .iter()
         .any(|e| e.header.tag == EVENT_TAG_SURFACE_DESTROY));
+
+    teardown(instance);
+}
+
+#[test]
+fn buffer_and_readback_origins_follow_window_creator() {
+    let (render_file, _rdev, _guard) = open_mock_render_node();
+    let formats = [format_entry(
+        FORMAT_XRGB8888,
+        1,
+        MODIFIER_LINEAR,
+        SYNC_MODE_IMPLICIT | SYNC_MODE_SYNC_FILE,
+    )];
+    let instance = create_gpu_instance(
+        PROFILE_CORE_MODERN | PROFILE_PRESENT_SOFTWARE | PROFILE_DRI3_DMABUF,
+        &formats,
+        render_file.as_raw_fd(),
+        11,
+        16 * 1024 * 1024,
+        64,
+    );
+    let order = ByteOrder::Little;
+    let (mut owner, owner_ref) = Client::connect_ref(instance, order);
+    let top = owner.base | 1;
+    owner.create_window(instance, top, ROOT_WINDOW, 0, 0, 8, 6);
+    owner.map_window(instance, top);
+    pump(instance);
+    let initial = drain_and_settle_with_origin(instance);
+    let (_, upsert_origin) = initial
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_TAG_SURFACE_UPSERT)
+        .expect("map queues UPSERT");
+    let window_generation = upsert_origin.window_generation;
+    assert_ne!(window_generation, 0);
+    assert_eq!(upsert_origin.window_owner_ref, owner_ref.connection_ref);
+    assert_eq!(upsert_origin.request_client_ref, 0);
+    let (first_frame, first_origin) = initial
+        .iter()
+        .find(|(event, _)| event.header.tag == EVENT_V2_FRAME)
+        .expect("map queues a software frame");
+    assert_eq!(first_origin.window_generation, window_generation);
+    assert_eq!(first_origin.window_owner_ref, owner_ref.connection_ref);
+    assert_eq!(first_origin.request_client_ref, 0);
+    assert_eq!(first_frame.header.object_generation, window_generation);
+
+    let (mut drawer, drawer_ref) = Client::connect_ref(instance, order);
+    assert_ne!(drawer_ref.connection_ref, owner_ref.connection_ref);
+    let (_, dmajor, _, _) = drawer.query_extension(instance, b"DRI3");
+    let (_, pmajor, _, _) = drawer.query_extension(instance, b"Present");
+    drawer.reply(instance, &version_u32_request(order, dmajor, 1, 2));
+    drawer.reply(instance, &version_u32_request(order, pmajor, 1, 2));
+
+    let native_pixmap = drawer.base | 10;
+    let native_fd = memfd_with_pixels(&vec![0x0000_00ffu32; 8 * 6]);
+    drawer.send_with_fds(
+        instance,
+        &dri3_pixmap_from_buffers_request(
+            order,
+            dmajor,
+            native_pixmap,
+            top,
+            1,
+            8,
+            6,
+            [32, 0, 0, 0],
+            [0; 4],
+            24,
+            32,
+            MODIFIER_LINEAR,
+        ),
+        &[native_fd.as_raw_fd()],
+    );
+    drawer.send(
+        instance,
+        &present_pixmap_request(
+            order,
+            pmajor,
+            top,
+            native_pixmap,
+            77,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ),
+    );
+    let (buffer_event, buffer_origin) = wait_for_tag_with_origin(instance, EVENT_V2_BUFFER);
+    assert_eq!(buffer_event.header.object_generation, window_generation);
+    assert_eq!(buffer_origin.window_generation, window_generation);
+    assert_eq!(buffer_origin.window_owner_ref, owner_ref.connection_ref);
+    assert_eq!(buffer_origin.request_client_ref, 0);
+    settle_event(instance, &buffer_event);
+
+    set_test_source_outcome(Some(SourceOutcome::CpuReadback));
+    let fallback_pixmap = drawer.base | 11;
+    let fallback_fd = memfd_with_pixels(&vec![0x0000_ff00u32; 8 * 6]);
+    drawer.send_with_fds(
+        instance,
+        &dri3_pixmap_from_buffers_request(
+            order,
+            dmajor,
+            fallback_pixmap,
+            top,
+            1,
+            8,
+            6,
+            [32, 0, 0, 0],
+            [0; 4],
+            24,
+            32,
+            MODIFIER_LINEAR,
+        ),
+        &[fallback_fd.as_raw_fd()],
+    );
+    set_test_source_outcome(None);
+    drawer.send(
+        instance,
+        &present_pixmap_request(
+            order,
+            pmajor,
+            top,
+            fallback_pixmap,
+            78,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ),
+    );
+    let (frame_event, frame_origin) = wait_for_tag_with_origin(instance, EVENT_V2_FRAME);
+    assert_eq!(frame_event.header.object_generation, window_generation);
+    assert_eq!(frame_origin.window_generation, window_generation);
+    assert_eq!(frame_origin.window_owner_ref, owner_ref.connection_ref);
+    assert_eq!(frame_origin.request_client_ref, 0);
+    assert!(frame_event.header.frame_sequence > first_frame.header.frame_sequence);
+    settle_event(instance, &frame_event);
 
     teardown(instance);
 }

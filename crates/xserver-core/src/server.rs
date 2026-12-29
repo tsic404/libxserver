@@ -11,6 +11,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use xserver_wire::generated::core::{
@@ -144,6 +145,19 @@ const XID_BASE_START: u32 = 0x0100_0000;
 const XID_GRANT_LIMIT: usize = 4096;
 /// Most IDs one XC-MISC reply may grant (C-35).
 const XID_GRANT_PER_REPLY: usize = 256;
+
+/// Process-lifetime source of opaque v2 connection references.  Exhaustion
+/// fails closed instead of wrapping onto an earlier value.
+static NEXT_CONNECTION_REF: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_connection_ref() -> Option<u64> {
+    NEXT_CONNECTION_REF
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientState {
     AwaitingSetup,
@@ -197,6 +211,12 @@ pub(crate) struct Client {
     pub(crate) base: u32,
     pub(crate) mask: u32,
     pub(crate) state: ClientState,
+    /// Opaque connection reference issued by the ABI v2 adopt entry; `0` for
+    /// the XWM role and legacy adoption.
+    pub(crate) connection_ref: u64,
+    /// Cleared as soon as the library determines this connection ended, before
+    /// any deferred lifecycle cleanup.
+    pub(crate) connection_live: bool,
     /// Queued output exceeded the configured bound; disconnect after cleanup.
     pub(crate) overflow: bool,
     /// `EPOLLOUT` interest is currently enabled for this client.
@@ -277,6 +297,8 @@ pub(crate) struct Window {
     /// Instance-unique identity; a replacement using the same XID gets a new
     /// one, so queued deliveries never follow XID reuse (C-110).
     pub(crate) identity: u64,
+    /// Connection reference of this window's creator, fixed at creation.
+    pub(crate) creator_ref: u64,
     pub(crate) parent: u32,
     pub(crate) owner: Option<ClientId>,
     pub(crate) x: i16,
@@ -820,6 +842,7 @@ impl Server {
             crate::pixels::WindowPixels::zeroed(root_pixels).map_err(ServerError::Io)?;
         let root_window = Window {
             identity: 1,
+            creator_ref: 0,
             parent: root,
             owner: None,
             x: 0,
@@ -982,6 +1005,15 @@ impl Server {
         stream: UnixStream,
         role: ClientRole,
     ) -> Result<ClientId, (UnixStream, ServerError)> {
+        self.try_adopt_role_with_ref(stream, role, 0)
+    }
+
+    fn try_adopt_role_with_ref(
+        &mut self,
+        stream: UnixStream,
+        role: ClientRole,
+        connection_ref: u64,
+    ) -> Result<ClientId, (UnixStream, ServerError)> {
         if role == ClientRole::Xwm
             && (self.profiles & crate::profile::PROFILE_XWM_ICCCM_EWMH == 0
                 || self.wm.xwm.is_some())
@@ -1031,6 +1063,8 @@ impl Server {
                 base,
                 mask: self.xid_mask,
                 state: ClientState::AwaitingSetup,
+                connection_ref,
+                connection_live: true,
                 overflow: false,
                 wants_write: false,
                 wants_read: true,
@@ -1102,6 +1136,52 @@ impl Server {
             return Err((stream, ServerError::RoleUnavailable));
         }
         self.try_adopt_role(stream, role)
+    }
+
+    /// Adopt an application stream and issue its connection reference in the
+    /// same operation, so a rejected adopt never registers or consumes a ref.
+    pub fn adopt_application_ref_stream(
+        &mut self,
+        stream: UnixStream,
+    ) -> Result<u64, (UnixStream, ServerError)> {
+        let Some(connection_ref) = allocate_connection_ref() else {
+            return Err((stream, ServerError::TooManyClients));
+        };
+        match self.try_adopt_role_with_ref(stream, ClientRole::Application, connection_ref) {
+            Ok(_) => Ok(connection_ref),
+            Err((stream, error)) => Err((stream, error)),
+        }
+    }
+
+    pub fn instance_generation(&self) -> u64 {
+        self.wm.instance_generation
+    }
+
+    /// Resolve one v2 connection reference against the current instance and
+    /// its live connections.  A read-only lookup: it never dispatches or
+    /// consumes events.
+    pub fn connection_ref_state(&self, instance_generation: u64, connection_ref: u64) -> u32 {
+        if self.is_stopped() || self.is_failed() {
+            return crate::wm::V2_STALE;
+        }
+        if connection_ref == 0 || instance_generation != self.wm.instance_generation {
+            return crate::wm::V2_STALE;
+        }
+        let Some(client) = self
+            .clients
+            .values()
+            .find(|client| client.connection_ref == connection_ref)
+        else {
+            return crate::wm::V2_STALE;
+        };
+        if !client.connection_live {
+            return crate::wm::V2_STALE;
+        }
+        match client.state {
+            ClientState::Active => crate::wm::V2_OK,
+            ClientState::AwaitingSetup => crate::wm::V2_AGAIN,
+            ClientState::Closing => crate::wm::V2_STALE,
+        }
     }
 
     /// Drive reads, complete frames, request handling, and queued writes until
@@ -1615,6 +1695,7 @@ impl Server {
                 .output
                 .extend_from_slice(&setup::failure(order, reason));
             client.state = ClientState::Closing;
+            client.connection_live = false;
         }
     }
 
@@ -4292,6 +4373,11 @@ impl Server {
         }
         let window = Window {
             identity: self.next_window_identity,
+            creator_ref: self
+                .clients
+                .get(&id)
+                .map(|client| client.connection_ref)
+                .unwrap_or(0),
             parent: request.parent,
             owner: Some(id),
             x: request.x,
@@ -8764,7 +8850,12 @@ impl Server {
         let Some(mut window) = self.windows.remove(&window_id) else {
             return;
         };
-        self.wm_window_destroyed(window_id, window.identity, window.surface.map(|id| id.0));
+        self.wm_window_destroyed(
+            window_id,
+            window.identity,
+            window.creator_ref,
+            window.surface.map(|id| id.0),
+        );
         for client in self.clients.values_mut() {
             client.randr.selections.remove(&window_id);
         }
@@ -8825,6 +8916,9 @@ impl Server {
     /// no lifecycle-producing surface runs without waiting for queue room
     /// (C-V2-WINDOW-REQUEST cancellation).
     pub(crate) fn drop_client(&mut self, id: ClientId) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.connection_live = false;
+        }
         if self.abi_major == 2 {
             self.cancel_display_for_client(id);
             self.cancel_client_policy_requests(id);
@@ -8887,6 +8981,7 @@ impl Server {
         // windows retire, so the close is reported once as a client close
         // (C-163, C-165).
         if let Some(client) = self.clients.get_mut(&id) {
+            client.connection_live = false;
             for (_, fds) in std::mem::take(&mut client.pending_fds) {
                 close_fds(fds);
             }

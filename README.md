@@ -362,7 +362,9 @@ standalone bare DRM/KMS host for X03 physical output evidence lives in
 [`verification/x11-modern-gpu-host/`](verification/x11-modern-gpu-host/); the
 standalone host driving two real X11 applications through local `PRIMARY` and
 `CLIPBOARD` copy/paste for X07 U evidence lives in
-[`verification/x11-modern-x07-host/`](verification/x11-modern-x07-host/).
+[`verification/x11-modern-x07-host/`](verification/x11-modern-x07-host/). The
+standalone connection-origin host for TC-V2-ORIGIN D/U evidence lives in
+[`verification/x11-modern-origin-host/`](verification/x11-modern-origin-host/).
 
 ## Regenerating the codecs
 

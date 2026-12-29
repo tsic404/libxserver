@@ -79,6 +79,9 @@ fn check_exports_and_dependencies(root: &Path, case: &str) -> Result<(), String>
         "xsv_poll_fd",
         "xsv_dispatch",
         "xsv_next_event",
+        "xsv_adopt_application_ref_v2",
+        "xsv_client_ref_state_v2",
+        "xsv_next_event_origin_v2",
         "xsv_inject_input",
         "xsv_frame_done",
     ] {
@@ -87,6 +90,25 @@ fn check_exports_and_dependencies(root: &Path, case: &str) -> Result<(), String>
                 .lines()
                 .any(|line| line.split_whitespace().last() == Some(entry)),
             "{case}: missing exported entry point `{entry}`"
+        );
+    }
+    let header_path = root.join("include/libxserver.h");
+    let header = fs::read_to_string(&header_path)
+        .map_err(|error| format!("{case}: read {}: {error}", header_path.display()))?;
+    for type_name in ["xsv_client_ref_v2", "xsv_event_origin_v2"] {
+        ensure!(
+            header.contains(&format!("typedef struct {type_name}")),
+            "{case}: public header does not declare `{type_name}`"
+        );
+    }
+    for function in [
+        "xsv_adopt_application_ref_v2",
+        "xsv_client_ref_state_v2",
+        "xsv_next_event_origin_v2",
+    ] {
+        ensure!(
+            header.contains(&format!("xsv_status_v2 {function}(")),
+            "{case}: public header does not declare `{function}`"
         );
     }
     let readelf = Command::new("readelf")

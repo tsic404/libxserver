@@ -166,6 +166,9 @@ pub struct Surface {
     /// Window generation this surface identity belongs to
     /// (C-X04-FRAME `object_generation`).
     pub window_generation: u64,
+    /// Connection reference of the top-level window's creator; `0` when that
+    /// connection has no issuable reference (C-V2-ORIGIN-LAUNCH).
+    pub window_owner_ref: u64,
     /// Frame pixel format of this surface.  Depth-24 surfaces keep
     /// `FRAME_FORMAT_BGRX8888`; a depth-32 ARGB surface reports
     /// `FRAME_FORMAT_ARGB8888` with premultiplied alpha in the fourth byte.
@@ -376,6 +379,7 @@ impl HostState {
         transient: Option<SurfaceId>,
         format: u32,
         window_generation: u64,
+        window_owner_ref: u64,
     ) -> Option<SurfaceId> {
         if self.surfaces.len() >= self.limits.max_surfaces {
             return None;
@@ -400,6 +404,7 @@ impl HostState {
                 frame_sequence: 0,
                 announced: false,
                 window_generation,
+                window_owner_ref,
                 format,
                 last_kind: None,
                 last_size: None,
@@ -1229,6 +1234,7 @@ mod tests {
                 None,
                 FRAME_FORMAT_BGRX8888,
                 1,
+                0,
             )
             .expect("surface registered");
         let upsert = Upsert {
@@ -1384,6 +1390,7 @@ mod tests {
                 None,
                 FRAME_FORMAT_BGRX8888,
                 1,
+                0,
             )
             .expect("surface identity");
         host.surfaces.get_mut(&surface).expect("registered").mapped = true;
