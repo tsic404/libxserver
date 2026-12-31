@@ -64,6 +64,12 @@ fn warp_pointer__moves_the_authorized_pointer_only() -> Result<(), String> {
 }
 
 #[test]
+fn query_pointer__reports_the_topmost_mapped_immediate_child() -> Result<(), String> {
+    // Direct-child lookup, border, stacking, descent and no-hit semantics.
+    acceptance::core_modern::query_pointer__reports_the_topmost_mapped_immediate_child()
+}
+
+#[test]
 fn big_requests__enable_and_declared_length_frames() -> Result<(), String> {
     // BIG-REQUESTS Enable and the CARD32 frame length.
     acceptance::core_modern::big_requests__enable_and_declared_length_frames()

@@ -1881,9 +1881,24 @@ impl Server {
             )
         };
         self.current_request_sequence = full;
-        // Every processed request advances the X server clock used by
-        // committed-property notifications (C-50).
-        self.now = self.now.wrapping_add(1);
+        // Host input supplies the session's monotonic clock and clients quote
+        // it back in requests (C-163), so once host time is known the server
+        // clock follows the live host clock instead of stopping between input
+        // events or ticking ahead of real time.
+        if self.host.seat.host_time_ms == 0 {
+            self.now = self.now.wrapping_add(1);
+        } else {
+            let monotonic_now = (self.display_now_ns() / 1_000_000) as u32;
+            let host_input_now = self.host.seat.time_ms;
+            let host_now = if (monotonic_now.wrapping_sub(host_input_now) as i32) > 0 {
+                monotonic_now
+            } else {
+                host_input_now
+            };
+            if (host_now.wrapping_sub(self.now) as i32) > 0 {
+                self.now = host_now;
+            }
+        }
         if self.abi_major == 2 {
             // A host decision deadline settles before any other request runs
             // (C-X06-WRITE).
@@ -3462,7 +3477,7 @@ impl Server {
 
     /// Topmost mapped immediate child containing the destination point,
     /// including its border and subject to bounding and input shapes (C-145).
-    fn translate_child(&self, destination: u32, x: i32, y: i32) -> u32 {
+    pub(crate) fn translate_child(&self, destination: u32, x: i32, y: i32) -> u32 {
         let Some(window) = self.windows.get(&destination) else {
             return 0;
         };
@@ -5556,11 +5571,15 @@ impl Server {
         }
         let now = self.now;
         let time = if request.time == 0 { now } else { request.time };
+        // Wire times wrap every 2^32 ms; the signed difference is the X11
+        // half-period ordering that keeps stale and future checks correct
+        // across the wrap.
+        let relative = |value: u32, reference: u32| -> i32 { value.wrapping_sub(reference) as i32 };
         let previous = self.selection_owners.get(&request.selection).copied();
         if let Some(previous) = previous {
             // A change before the recorded last-change time or after the
             // server clock has no effect (C-163).
-            if time < previous.last_changed || time > now {
+            if relative(time, previous.last_changed) < 0 || relative(time, now) > 0 {
                 return;
             }
             if let Some(previous_client) = previous.client {
@@ -5572,7 +5591,7 @@ impl Server {
                     });
                 }
             }
-        } else if time > now {
+        } else if relative(time, now) > 0 {
             return;
         }
         self.selection_owners.insert(

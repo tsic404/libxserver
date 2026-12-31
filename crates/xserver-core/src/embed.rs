@@ -3199,6 +3199,9 @@ impl Server {
             return;
         };
         let pointer = (self.host.seat.pointer_x, self.host.seat.pointer_y);
+        let win_x = pointer.0 - origin.0;
+        let win_y = pointer.1 - origin.1;
+        let child = self.translate_child(request.window, win_x, win_y);
         let mask = if self.host.seat.active {
             self.host.seat.state_mask()
         } else {
@@ -3207,11 +3210,11 @@ impl Server {
         let reply = QueryPointerReply {
             same_screen: 1,
             root: self.root,
-            child: 0,
+            child,
             root_x: pointer.0 as i16,
             root_y: pointer.1 as i16,
-            win_x: (pointer.0 - origin.0) as i16,
-            win_y: (pointer.1 - origin.1) as i16,
+            win_x: win_x as i16,
+            win_y: win_y as i16,
             mask,
         };
         match encode_query_pointer_reply(order, sequence, &reply) {

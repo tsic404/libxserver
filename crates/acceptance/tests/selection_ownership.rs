@@ -15,3 +15,9 @@ fn owner_retirement__clears_ownership_on_destroy_and_disconnect() -> Result<(), 
     // TC-272 / AC-167.
     acceptance::selection_ownership::owner_retirement__clears_on_destroy_and_disconnect()
 }
+
+#[test]
+fn selection_time__follows_the_host_clock_quoted_by_clients() -> Result<(), String> {
+    // C-163.
+    acceptance::selection_ownership::selection_time__follows_the_host_clock_quoted_by_clients()
+}

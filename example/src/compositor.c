@@ -19,6 +19,7 @@
  */
 #define _GNU_SOURCE
 #include "libxserver.h"
+#include "host-chrome.h"
 #include "host-control.h"
 #include "host-display.h"
 #include "host-input.h"
@@ -95,21 +96,21 @@
 /* Host-drawn window chrome: the resize frame and the close control.  It is
  * not X content, so input on it is served by the host, never injected (C-167). */
 #define SURFACE_KIND_X_CHROME 3
-#define CHROME_PART_FRAME 1
+#define CHROME_PART_PASSIVE 1
 #define CHROME_PART_CLOSE 2
-/* Four frame strips (top, bottom, left, right) plus the close control. */
+#define CHROME_PART_RESIZE 3
+/* Four decorative frame strips plus the close and left-resize controls. */
 #define CHROME_TOP 0
 #define CHROME_BOTTOM 1
 #define CHROME_LEFT 2
 #define CHROME_RIGHT 3
 #define CHROME_CLOSE 4
-#define CHROME_COUNT 5
+#define CHROME_LEFT_RESIZE 5
+#define CHROME_COUNT 6
 /* Frame thickness in root pixels; the ring and title strip sit outside the
  * client interior so the X window keeps the geometry the client asked for. */
 #define CHROME_BORDER 12
 #define CHROME_TITLE 28
-#define CHROME_CLOSE_WIDTH 24
-#define CHROME_CLOSE_INSET 4
 #define MIN_HOST_WINDOW 64
 /* X buttons are wire values 1..255; four 64-bit words cover every one of
  * them, so a press of 1 and a press of 33 are tracked independently. */
@@ -248,12 +249,13 @@ struct xsv_surface {
     uint64_t pending_mapping_epoch;
     uint32_t pending_output_id;
     uint64_t pending_output_generation;
-    /* Host-drawn chrome around the client interior (C-167): four frame strips
-     * and the close control.  They sit outside the interior rectangle so the
-     * client's own geometry and pixels are untouched, and they are host input,
-     * never X content. */
+    /* Host-drawn chrome around the client interior (C-167): four decorative
+     * frame strips and the fixed 24x24 close and left-resize controls.  The
+     * strips sit outside the interior so the client's own geometry and pixels
+     * are untouched; only the two controls take host input. */
     struct wlr_scene_rect *chrome[CHROME_COUNT];
     struct node_tag chrome_tag[CHROME_COUNT];
+    bool chrome_visible;
 };
 
 /* A delivered frame whose presentation was delayed past the surface lifetime.
@@ -711,6 +713,8 @@ static void xsv_surface_release_pending(struct xsv_surface *surface, bool presen
                                         const char *reason);
 static struct host_fullscreen_window *host_fullscreen_find(struct server *server,
                                                            uint32_t xid);
+static void xsv_surface_chrome_layout(struct server *server,
+                                      struct xsv_surface *surface);
 static bool host_display_surface_output(struct server *server,
                                         const struct xsv_surface *surface,
                                         uint32_t *output_id,
@@ -808,6 +812,9 @@ static void xsv_surface_attach_buffer(struct xsv_surface *surface, uint64_t toke
         surface->node = wlr_scene_buffer_create(surface->tree, &lease->base);
         if (surface->node != NULL) {
             surface->node->node.data = &surface->tag;
+            /* Chrome may already exist in this tree from an earlier UPSERT;
+             * the interior must stay below it so the controls remain hit. */
+            wlr_scene_node_lower_to_bottom(&surface->node->node);
         }
     } else {
         wlr_scene_buffer_set_buffer(surface->node, &lease->base);
@@ -997,15 +1004,66 @@ static void xsv_surface_bring_to_stacking(struct xsv_surface *surface) {
 
 /* ------------------------------------------------------- host window chrome */
 
-/* The host draws the frame and close control the user aims at (C-167).  The
- * strips lie strictly outside the client interior rectangle, so the client's
- * own geometry and pixels are never covered by host chrome and a delayed frame
- * still presents as the interior only. */
-static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
+static bool xsv_chrome_output_bounds(struct server *server,
+                                     const struct xsv_surface *surface,
+                                     struct host_chrome_rect *bounds) {
+    if (server == NULL || surface == NULL || bounds == NULL ||
+        !server->display_active) {
+        return false;
+    }
+    if (!server->logical_display) {
+        if (server->output_width <= 0 || server->output_height <= 0) {
+            return false;
+        }
+        bounds->x = 0;
+        bounds->y = 0;
+        bounds->width = server->output_width;
+        bounds->height = server->output_height;
+        return true;
+    }
+    int origin_x = 0;
+    int origin_y = 0;
+    if (!host_display_active_origin(server->display_outputs,
+                                    server->display_output_count, &origin_x,
+                                    &origin_y)) {
+        return false;
+    }
+    uint32_t output_id = 0;
+    uint64_t generation = 0;
+    if (!host_display_output_for_rect(
+            server->display_outputs, server->display_output_count, surface->x,
+            surface->y, surface->width, surface->height, &output_id,
+            &generation)) {
+        return false;
+    }
+    for (uint32_t index = 0; index < server->display_output_count; index++) {
+        const xsv_output_v2 *output = &server->display_outputs[index];
+        if (output->output_id == output_id && output->generation == generation &&
+            host_display_is_active(output)) {
+            bounds->x = output->x - origin_x;
+            bounds->y = output->y - origin_y;
+            bounds->width = (int)output->width;
+            bounds->height = (int)output->height;
+            return bounds->width > 0 && bounds->height > 0;
+        }
+    }
+    return false;
+}
+
+/* The host draws the frame and the two fixed 24x24 controls the user aims at
+ * (C-167).  The strips lie strictly outside the client interior rectangle, so
+ * the client's own geometry and pixels are never covered by host chrome and a
+ * delayed frame still presents as the interior only.  Only the close and
+ * left-resize controls take host input; near an output edge their natural
+ * rectangles are translated over the visible window so the final hit
+ * rectangles stay wholly on the active output. */
+static void xsv_surface_chrome_layout(struct server *server,
+                                      struct xsv_surface *surface) {
     static const float frame_color[4] = {0.16f, 0.17f, 0.20f, 1.0f};
     static const float close_color[4] = {0.82f, 0.24f, 0.24f, 1.0f};
     if (surface->is_override || surface->is_fullscreen) {
         /* Override-redirect and fullscreen windows have no host frame. */
+        surface->chrome_visible = false;
         for (int index = 0; index < CHROME_COUNT; index++) {
             if (surface->chrome[index] != NULL) {
                 wlr_scene_node_set_enabled(&surface->chrome[index]->node, false);
@@ -1023,7 +1081,10 @@ static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
             }
             surface->chrome_tag[index].kind = SURFACE_KIND_X_CHROME;
             surface->chrome_tag[index].part =
-                index == CHROME_CLOSE ? CHROME_PART_CLOSE : CHROME_PART_FRAME;
+                index == CHROME_CLOSE
+                    ? CHROME_PART_CLOSE
+                    : (index == CHROME_LEFT_RESIZE ? CHROME_PART_RESIZE
+                                                   : CHROME_PART_PASSIVE);
             surface->chrome_tag[index].owner = surface;
             surface->chrome[index]->node.data = &surface->chrome_tag[index];
         }
@@ -1035,6 +1096,39 @@ static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
     }
     int width = (int)surface->width;
     int height = (int)surface->height;
+    struct host_chrome_rect window = {surface->x, surface->y, width, height};
+    struct host_chrome_rect output = {0, 0, 0, 0};
+    bool have_output = xsv_chrome_output_bounds(server, surface, &output);
+    struct host_chrome_placement placement = host_chrome_layout(window, output);
+    if (!have_output) {
+        placement.visible = false;
+    }
+    trace_json(server,
+               "\"event\":\"chrome_layout\",\"surface\":%llu,\"xid\":%u,"
+               "\"window\":[%d,%d,%d,%d],\"output\":[%d,%d,%d,%d],"
+               "\"close_natural\":[%d,%d,%d,%d],"
+               "\"close\":[%d,%d,%d,%d],"
+               "\"left_resize_natural\":[%d,%d,%d,%d],"
+               "\"left_resize\":[%d,%d,%d,%d],\"visible\":%s",
+               (unsigned long long)surface->id, surface->xid, window.x, window.y,
+               window.width, window.height, output.x, output.y, output.width,
+               output.height, placement.close_natural.x,
+               placement.close_natural.y, placement.close_natural.width,
+               placement.close_natural.height, placement.close.x, placement.close.y,
+               placement.close.width, placement.close.height,
+               placement.left_resize_natural.x, placement.left_resize_natural.y,
+               placement.left_resize_natural.width,
+               placement.left_resize_natural.height, placement.left_resize.x,
+               placement.left_resize.y, placement.left_resize.width,
+               placement.left_resize.height,
+               placement.visible ? "true" : "false");
+    if (!placement.visible) {
+        surface->chrome_visible = false;
+        for (int index = 0; index < CHROME_COUNT; index++) {
+            wlr_scene_node_set_enabled(&surface->chrome[index]->node, false);
+        }
+        return;
+    }
     struct {
         int x, y, width, height;
     } layout[CHROME_COUNT] = {
@@ -1044,13 +1138,14 @@ static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
                            CHROME_BORDER},
         [CHROME_LEFT] = {-CHROME_BORDER, 0, CHROME_BORDER, height},
         [CHROME_RIGHT] = {width, 0, CHROME_BORDER, height},
-        [CHROME_CLOSE] = {width - CHROME_CLOSE_WIDTH - CHROME_CLOSE_INSET,
-                          -CHROME_TITLE + CHROME_CLOSE_INSET, CHROME_CLOSE_WIDTH,
-                          CHROME_TITLE - 2 * CHROME_CLOSE_INSET},
+        [CHROME_CLOSE] = {placement.close.x - surface->x,
+                          placement.close.y - surface->y, placement.close.width,
+                          placement.close.height},
+        [CHROME_LEFT_RESIZE] = {placement.left_resize.x - surface->x,
+                                placement.left_resize.y - surface->y,
+                                placement.left_resize.width,
+                                placement.left_resize.height},
     };
-    if (layout[CHROME_CLOSE].x < -CHROME_BORDER) {
-        layout[CHROME_CLOSE].x = -CHROME_BORDER;
-    }
     for (int index = 0; index < CHROME_COUNT; index++) {
         wlr_scene_node_set_enabled(&surface->chrome[index]->node, true);
         wlr_scene_rect_set_size(surface->chrome[index], layout[index].width,
@@ -1058,13 +1153,13 @@ static void xsv_surface_chrome_layout(struct xsv_surface *surface) {
         wlr_scene_node_set_position(&surface->chrome[index]->node, layout[index].x,
                                     layout[index].y);
     }
+    surface->chrome_visible = true;
 }
 
 /* Resolve the XID of the window this surface presents.  The host asks its own
- * X11 connection and passes the surfaces stacked above as occluders: a point
- * inside another window would name that window, so the host probes points the
- * occluders leave visible and accepts a hit only when its geometry is this
- * surface's rectangle.  The ABI surface identity stays opaque (C-16). */
+ * X11 connection and passes the surfaces stacked above as occluders, so a
+ * window covered by a known surface still resolves by geometry; the ABI
+ * surface identity stays opaque (C-16). */
 static uint32_t surface_window_id(struct server *server,
                                   const struct xsv_surface *surface) {
     if (server->xwm == NULL) {
@@ -1290,7 +1385,7 @@ static void xsv_surface_upsert(struct server *server, uint64_t id, int x, int y,
     if (surface->node != NULL) {
         wlr_scene_buffer_set_dest_size(surface->node, (int)width, (int)height);
     }
-    xsv_surface_chrome_layout(surface);
+    xsv_surface_chrome_layout(server, surface);
     xsv_surface_bring_to_stacking(surface);
     if (server->abi_v2) {
         trace_json(server,
@@ -1597,7 +1692,7 @@ static void host_fullscreen_set_surface_state(struct server *server,
             continue;
         }
         surface->is_fullscreen = fullscreen;
-        xsv_surface_chrome_layout(surface);
+        xsv_surface_chrome_layout(server, surface);
     }
 }
 
@@ -1799,6 +1894,7 @@ static void host_display_apply_topology(struct server *server,
         }
         if (surface->is_mapped) {
             wlr_scene_node_set_enabled(&surface->tree->node, true);
+            xsv_surface_chrome_layout(server, surface);
         }
     }
     if (mapping_changed) {
@@ -3556,10 +3652,34 @@ static void inject_key(struct server *server, uint32_t keycode, bool pressed,
 /* --------------------------------------------------------------- hit test */
 
 static struct node_tag *tag_at(struct server *server, double lx, double ly) {
+    /* Decorative frame strips stay visible but never take input: hide them
+     * during the hit test so an underlying window control remains reachable. */
+    for (struct wl_list *item = server->xsurfaces.next;
+         item != &server->xsurfaces; item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        for (int index = CHROME_TOP; index <= CHROME_RIGHT; index++) {
+            if (surface->chrome[index] != NULL &&
+                surface->chrome[index]->node.enabled) {
+                wlr_scene_node_set_enabled(&surface->chrome[index]->node, false);
+            }
+        }
+    }
     double sx = 0;
     double sy = 0;
     struct wlr_scene_node *node =
         wlr_scene_node_at(&server->scene->tree.node, lx, ly, &sx, &sy);
+    for (struct wl_list *item = server->xsurfaces.next;
+         item != &server->xsurfaces; item = item->next) {
+        struct xsv_surface *surface = wl_container_of(item, surface, link);
+        if (!surface->chrome_visible) {
+            continue;
+        }
+        for (int index = CHROME_TOP; index <= CHROME_RIGHT; index++) {
+            if (surface->chrome[index] != NULL) {
+                wlr_scene_node_set_enabled(&surface->chrome[index]->node, true);
+            }
+        }
+    }
     while (node != NULL) {
         if (node->data != NULL) {
             return node->data;
@@ -3780,15 +3900,18 @@ static void server_cursor_motion_absolute(struct wl_listener *listener, void *da
                          server->cursor->y, event->time_msec);
 }
 
-/* Host chrome press: the resize ring starts a host drag, the close control
- * routes WM_DELETE_WINDOW.  Neither reaches the X seat (C-167). */
+/* Host chrome press: the left-resize control starts a host drag, the close
+ * control routes WM_DELETE_WINDOW, and the decorative strips take no input.
+ * None of it reaches the X seat (C-167). */
 static void handle_chrome_press(struct server *server, struct xsv_surface *surface,
                                 int part, double lx, double ly) {
     if (part == CHROME_PART_CLOSE) {
         host_close_window(server, surface);
         return;
     }
-    host_resize_begin(server, surface, lx, ly);
+    if (part == CHROME_PART_RESIZE) {
+        host_resize_begin(server, surface, lx, ly);
+    }
 }
 
 /* The X seat can lose its last surface while a button is in flight: deliver

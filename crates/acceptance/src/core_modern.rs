@@ -786,6 +786,123 @@ pub fn warp_pointer__moves_the_authorized_pointer_only() -> Result<(), String> {
     Ok(())
 }
 
+/// `QueryPointer` reports the topmost mapped immediate child under the pointer,
+/// including a child border, and returns None when no child contains it.
+pub fn query_pointer__reports_the_topmost_mapped_immediate_child() -> Result<(), String> {
+    for order in [Order::Le, Order::Be] {
+        let mut server = server(true);
+        let root = {
+            let client = Client::connect(&mut server, order);
+            client.root
+        };
+        let mut client = Client::connect(&mut server, order);
+        server.inject_input(6, 0, 0, 0, 0, 1);
+        server.dispatch(1);
+        let attributes = WindowAttributes::default();
+        let child = client.xid(2);
+        let grandchild = client.xid(3);
+        let other = client.xid(4);
+        // Border 2 puts root point (11, 11) on the child's top-left border.
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_window(
+                order,
+                child,
+                root,
+                10,
+                10,
+                80,
+                60,
+                2,
+                INPUT_OUTPUT,
+                &attributes,
+            ),
+        );
+        client.send_and_pump(
+            &mut server,
+            &warp_pointer(order, 0, root, (0, 0, 0, 0), (11, 11)),
+        );
+        let reply = client.roundtrip(&mut server, &query_pointer(order, root));
+        ensure!(
+            order.u32(&reply[12..16]) == 0,
+            "{order:?} unmapped child was reported"
+        );
+        client.send_and_pump(&mut server, &core_wire::map_window(order, child));
+        let reply = client.roundtrip(&mut server, &query_pointer(order, root));
+        ensure!(
+            order.u32(&reply[12..16]) == child,
+            "{order:?} border point missed the direct child"
+        );
+        // A descendant is not the direct child of the root.
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_window(
+                order,
+                grandchild,
+                child,
+                5,
+                5,
+                20,
+                20,
+                0,
+                INPUT_OUTPUT,
+                &attributes,
+            ),
+        );
+        client.send_and_pump(&mut server, &core_wire::map_window(order, grandchild));
+        client.send_and_pump(
+            &mut server,
+            &warp_pointer(order, 0, root, (0, 0, 0, 0), (20, 20)),
+        );
+        let reply = client.roundtrip(&mut server, &query_pointer(order, root));
+        ensure!(
+            order.u32(&reply[12..16]) == child,
+            "{order:?} QueryPointer returned a descendant instead of the direct child"
+        );
+        let reply = client.roundtrip(&mut server, &query_pointer(order, child));
+        ensure!(
+            order.u32(&reply[12..16]) == grandchild,
+            "{order:?} QueryPointer on the child missed the grandchild"
+        );
+        ensure!(
+            order.i16(&reply[20..22]) == 8 && order.i16(&reply[22..24]) == 8,
+            "{order:?} child-relative pointer coordinates were wrong"
+        );
+        // The later mapped overlapping root child is on top.
+        client.send_and_pump(
+            &mut server,
+            &core_wire::create_window(
+                order,
+                other,
+                root,
+                10,
+                10,
+                80,
+                60,
+                0,
+                INPUT_OUTPUT,
+                &attributes,
+            ),
+        );
+        client.send_and_pump(&mut server, &core_wire::map_window(order, other));
+        let reply = client.roundtrip(&mut server, &query_pointer(order, root));
+        ensure!(
+            order.u32(&reply[12..16]) == other,
+            "{order:?} QueryPointer ignored root-child stacking"
+        );
+        client.send_and_pump(
+            &mut server,
+            &warp_pointer(order, 0, root, (0, 0, 0, 0), (200, 200)),
+        );
+        let reply = client.roundtrip(&mut server, &query_pointer(order, root));
+        ensure!(
+            order.u32(&reply[12..16]) == 0,
+            "{order:?} QueryPointer reported a child outside all windows"
+        );
+    }
+    Ok(())
+}
+
 /// BIG-REQUESTS `Enable` answers the 4 MiB cap and admits the CARD32 length
 /// form on the same connection.
 pub fn big_requests__enable_and_declared_length_frames() -> Result<(), String> {
